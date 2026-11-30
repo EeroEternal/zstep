@@ -1,0 +1,76 @@
+# Support Matrix, Dependency Boundary & Startup Diagnostics
+
+This document defines the verified **Model × Backend × Precision × Parallelism × Feature**
+support matrix for `zstep`, its vLLM compatibility boundary, and third-party license
+considerations (Issue `#106` P0-A).
+
+The single code-level source of truth lives in
+[`worker/zstep_worker/capabilities.py`](../worker/zstep_worker/capabilities.py) and
+[`worker/zstep_worker/vllm_compat.py`](../worker/zstep_worker/vllm_compat.py). Unverified
+combinations are explicitly rejected at startup rather than silently falling back.
+
+---
+
+## 1. Verified Support Matrix
+
+| Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions | World / PP | CUDA Graph | APC | Spec Decode | `response_format` | Tool Calling | Requires `vllm` |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `deepseek_v41` | `DeepSeekV41StepRunner` | `fp8`, `mxfp4`, `bf16` | `1,2,4,8` / `PP=1,2` | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **Yes (`0.31.0`)** |
+| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `qwen3_5_moe_text`, `qwen35_moe` | `Qwen35MoeStepRunner` | `fp8`, `bf16` | `1,2,4,8` / `PP=1` | Yes | Yes | `none`, `mtp`, `ngram` | Yes | Yes | **No** |
+| `sail` | T-Head PPU-ZW810E (CC 8.0) | `deepseek_v41` | `DeepSeekV41SailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **No** |
+| `sail` | T-Head PPU-ZW810E (CC 8.0) | `qwen4_exp`, `qwen4_exp_text` | `Qwen4ExpSailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | Yes | Yes | `none` | No (pending) | Yes | **No** |
+
+### Explicit Feature & Combination Boundaries
+- `response_format` (`json_object` / `json_schema`) cannot be combined with active `tools` (`tool_choice != "none"`); the HTTP server returns `400 invalid_parameter`.
+- `response_format` (`json_object` / `json_schema`) disables `STEP_FLAG_DEVICE_TOKENS` overlap and speculative drafting on constrained steps so every sampled token respects the active vocabulary bitmask.
+- Any `model_type`, `world_size`, `pp_size`, or `spec_method` outside the table above is rejected before weight loading with `UnsupportedCombinationError`.
+
+---
+
+## 2. Startup Preflight Diagnostics
+
+Every worker launch runs `run_startup_diagnostics(...)` before loading weights and prints a
+single structured summary on rank 0 (`[zstep-preflight]`). You can also run it offline before
+deployment without a GPU:
+
+```bash
+python -m zstep_worker.capabilities \
+  --model-dir /path/to/checkpoint \
+  --backend sm120 \
+  --world-size 8 \
+  --pp-size 1 \
+  --spec-method dspark
+```
+
+Pass `--json` for machine-readable output. The command exits `0` when all checks pass and `1`
+when an unsupported combination or missing required runtime dependency is detected.
+
+---
+
+## 3. vLLM Compatibility & Dependency Boundary
+
+- **vLLM-free core**: Rust control plane (`zs-wire`, `zs-shm`, `zs-kv`, `zs-scheduler`,
+  `zs-tokenizer`, `zs-server`) and Python runtime modules (`shm_bridge`, `runtime_loop`,
+  `sampler`, `Qwen35MoeStepRunner`, `DeepSeekV41SailStepRunner`, `Qwen4ExpSailStepRunner`)
+  have **zero** `vllm` imports.
+- **Guarded allowlist**: `worker/tests/test_hotpath_ast_guards.py` statically enforces
+  `ALLOWED_VLLM_IMPORT_FILES` from `worker/zstep_worker/vllm_compat.py` so `vllm` coupling
+  cannot silently spread to other runners.
+- **Pinned boundary**: `DeepSeekV41StepRunner` (SM120) is verified against `vllm==0.31.0`
+  (model loading, `CUDAGraphMode`, `forward_context`, `workspace`, and SM120 64-token page
+  alignment patches in `models/_deepseek_v41_vllm_patches.py`). Version drift emits an
+  explicit preflight warning, and missing internal symbols fail with `VllmCompatError`.
+
+---
+
+## 4. Third-Party Code & Redistribution License Note
+
+`zstep` itself is licensed under **MIT** (`LICENSE`). Reproducible container images and
+offline deployments typically bundle third-party dependencies with their own licenses and
+redistribution terms, including:
+- **vLLM** (`Apache-2.0`, optional — required only by `DeepSeekV41StepRunner` on SM120)
+- **PyTorch / FlashInfer / Triton / HuggingFace `tokenizers`** (`BSD-3-Clause` / `Apache-2.0` / `MIT`)
+- **Vendor CUDA / SAIL runtime libraries** (governed by NVIDIA / T-Head EULAs)
+
+Checksum/hash verification ensures reproducibility but **does not replace license review**
+before redistributing container images or model overlays outside your organization.
