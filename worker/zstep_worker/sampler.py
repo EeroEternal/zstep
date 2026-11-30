@@ -124,6 +124,37 @@ class SlotPenaltyState:
         self.slot_counts.index_copy_(0, slots, new_counts)
 
 
+def apply_logit_bitmask(
+    logits_f32: torch.Tensor,
+    row_flags: torch.Tensor,
+    bitmask_i32: torch.Tensor,
+) -> torch.Tensor:
+    """Mask disallowed vocabulary tokens to ``-inf`` on GPU with zero host sync.
+
+    ``row_flags`` has shape ``[M]`` (`!= 0` activates masking for that row; `0` leaves
+    unconstrained rows in the same mixed batch untouched). ``bitmask_i32`` has shape
+    ``[M, W]`` where bit ``t & 31`` of word ``t >> 5`` is ``1`` iff token ``t`` is allowed.
+    """
+    vocab_dim = logits_f32.shape[1]
+    max_bits = bitmask_i32.shape[1] * 32
+    covered = min(vocab_dim, max_bits)
+    tok_idx = torch.arange(covered, device=logits_f32.device, dtype=torch.int64)
+    words = bitmask_i32.index_select(1, tok_idx >> 5)
+    shifts = (tok_idx & 31).to(bitmask_i32.dtype)
+    allowed = ((words >> shifts) & 1) != 0
+    if covered < vocab_dim:
+        pad_allowed = torch.zeros(
+            (logits_f32.shape[0], vocab_dim - covered),
+            dtype=torch.bool,
+            device=logits_f32.device,
+        )
+        allowed = torch.cat([allowed, pad_allowed], dim=1)
+    active_row = (row_flags != 0).unsqueeze(-1)
+    row_has_any = allowed.any(dim=-1, keepdim=True)
+    disallow = active_row & row_has_any & (~allowed)
+    return logits_f32.masked_fill(disallow, float("-inf"))
+
+
 def sample_tp8_logits(
     local_logits: torch.Tensor,
     *,
@@ -139,6 +170,8 @@ def sample_tp8_logits(
     reset_mask: torch.Tensor | None = None,
     presence_penalties: torch.Tensor | None = None,
     frequency_penalties: torch.Tensor | None = None,
+    logit_mask_row_flags: torch.Tensor | None = None,
+    logit_mask_bits: torch.Tensor | None = None,
     return_top2: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample global token IDs from TP-sharded `[M, V_local]` logits on GPU.
@@ -177,6 +210,8 @@ def sample_tp8_logits(
             presence_penalties=presence_penalties,
             frequency_penalties=frequency_penalties,
         )
+    if logit_mask_row_flags is not None and logit_mask_bits is not None:
+        logits_f32 = apply_logit_bitmask(logits_f32, logit_mask_row_flags, logit_mask_bits)
     greedy_tokens = torch.argmax(logits_f32, dim=-1)
 
     safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)

@@ -34,9 +34,9 @@ use zs_kv::{
     KvTransferOp, PrefixLease, PrefixTree,
 };
 use zs_wire::{
-    DECODE_GRAPH_BUCKETS, KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, MAX_DECODE_GRAPH_SEQS,
-    STEP_FLAG_DECODE_ONLY, STEP_FLAG_DEVICE_TOKENS, STEP_FLAG_NEXT_PREPUBLISHED, STEP_FLAG_PENALTY,
-    STEP_FLAG_SAMPLING, StepHeader, StepOpcode,
+    DECODE_GRAPH_BUCKETS, KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, LOGIT_MASK_WORDS,
+    MAX_DECODE_GRAPH_SEQS, STEP_FLAG_DECODE_ONLY, STEP_FLAG_DEVICE_TOKENS, STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_NEXT_PREPUBLISHED, STEP_FLAG_PENALTY, STEP_FLAG_SAMPLING, StepHeader, StepOpcode,
 };
 
 use crate::coordinator::{
@@ -266,11 +266,26 @@ impl PrefillSchedulingPolicy {
     }
 }
 
+/// Per-request token constraint state machine (e.g., OpenAI `response_format` JSON / JSON Schema).
+///
+/// Implementations live in `zs-tokenizer` (or caller crates) so `zs-scheduler` stays decoupled
+/// from tokenizer and grammar internals while still enforcing exact per-step vocabulary masking.
+pub trait TokenConstraint: Send {
+    /// Fill `bitmask` (length [`LOGIT_MASK_WORDS`], bit `t` = 1 means token `t` is allowed).
+    /// Returns `true` if a mask was written for this step, or `false` if this step is currently
+    /// unconstrained (for example, while inside `<think>...</think>` reasoning).
+    fn fill_allowed_mask(&self, bitmask: &mut [u32]) -> bool;
+
+    /// Advance the constraint state after `token_id` was sampled by the worker.
+    fn advance(&mut self, token_id: u32);
+}
+
 struct PendingRequest {
     request_id: usize,
     prompt_tokens: Vec<i32>,
     target_output_len: usize,
     sampling: SamplingParams,
+    constraint: Option<Box<dyn TokenConstraint>>,
     permit_time: Instant,
     submit_time: Instant,
 }
@@ -303,6 +318,7 @@ struct ActiveSequence {
     staged_verify: Option<(usize, usize)>,
     target_output_len: usize,
     sampling: SamplingParams,
+    constraint: Option<Box<dyn TokenConstraint>>,
     /// KV pages promised at admission for the whole request; only part may be allocated yet.
     reserved_pages: usize,
     permit_time: Instant,
@@ -566,6 +582,7 @@ fn pp_1f1b_cohorts_ready(
         && active.iter().all(|seq| {
             seq.prefilled_tokens == seq.prompt_tokens.len()
                 && (!has_prefix_cache || seq.computed_prompt_tokens == seq.prompt_tokens.len())
+                && seq.constraint.is_none()
                 && seq.current_seq_len + 2 < max_ctx
                 && seq.generated_tokens.len() + 2 <= seq.target_output_len
         })
@@ -584,6 +601,7 @@ fn decode_continues_for_all(
         && active.iter().all(|seq| {
             seq.prefilled_tokens == seq.prompt_tokens.len()
                 && (!has_prefix_cache || seq.computed_prompt_tokens == seq.prompt_tokens.len())
+                && seq.constraint.is_none()
                 && seq.generated_tokens.len() + in_flight + 1 < seq.target_output_len
         })
 }
@@ -707,6 +725,7 @@ fn admit_request_into_sequence(
         staged_verify: None,
         target_output_len: req.target_output_len,
         sampling: req.sampling,
+        constraint: req.constraint,
         reserved_pages: demand_pages,
         permit_time: req.permit_time,
         submit_time: req.submit_time,
@@ -1896,6 +1915,7 @@ impl ServingEngine {
                 prompt_tokens: prompt.clone(),
                 target_output_len,
                 sampling: SamplingParams::default(),
+                constraint: None,
                 permit_time: now,
                 submit_time: now,
             })
@@ -1972,6 +1992,7 @@ impl ServingEngine {
                     prompt_tokens: prompt,
                     target_output_len: spec.output_len,
                     sampling: SamplingParams::default(),
+                    constraint: None,
                     permit_time: wall_start,
                     submit_time: wall_start,
                 });
@@ -2385,6 +2406,9 @@ impl ServingEngine {
                     seq.last_token_time = Some(now);
                     seq.last_token = tok;
                     seq.generated_tokens.push(tok);
+                    if let Some(constraint) = seq.constraint.as_mut() {
+                        constraint.advance(tok as u32);
+                    }
                     if collect_top2 {
                         let top1_logit = f32::from_bits(
                             output
@@ -2471,6 +2495,7 @@ impl ServingEngine {
                             prompt_tokens: prompt,
                             target_output_len: target_out,
                             sampling: SamplingParams::default(),
+                            constraint: None,
                             permit_time: now,
                             submit_time,
                         });
@@ -2516,6 +2541,7 @@ impl ServingEngine {
         let mut num_sample_rows = 0usize;
         let mut any_sampling = false;
         let mut any_penalty = false;
+        let mut any_logit_mask = false;
 
         let partial_indices = ordered_partial_prefill_indices(active, self.prefill_policy, now);
         for active_idx in partial_indices {
@@ -2542,7 +2568,7 @@ impl ServingEngine {
                     any_penalty = true;
                 }
             }
-            self.stage_prefill_row(
+            if self.stage_prefill_row(
                 step_id,
                 seq,
                 num_seqs,
@@ -2552,7 +2578,10 @@ impl ServingEngine {
                 sample_row_index,
                 page_block_tokens,
                 max_pages_per_seq,
-            )?;
+            )? {
+                any_logit_mask = true;
+                any_sampling = true;
+            }
             token_cursor += chunk_end - chunk_start;
             num_seqs += 1;
         }
@@ -2621,7 +2650,7 @@ impl ServingEngine {
                     any_penalty = true;
                 }
             }
-            self.stage_prefill_row(
+            if self.stage_prefill_row(
                 step_id,
                 &mut seq,
                 num_seqs,
@@ -2631,7 +2660,10 @@ impl ServingEngine {
                 sample_row_index,
                 page_block_tokens,
                 max_pages_per_seq,
-            )?;
+            )? {
+                any_logit_mask = true;
+                any_sampling = true;
+            }
             slot_to_active[slot_id] = active.len();
             active.push(seq);
             token_cursor += chunk_end - chunk_start;
@@ -2660,6 +2692,9 @@ impl ServingEngine {
         if any_penalty {
             flags |= STEP_FLAG_PENALTY;
         }
+        if any_logit_mask {
+            flags |= STEP_FLAG_LOGIT_MASK;
+        }
         *plan.header_mut()? = StepHeader {
             step_id: AtomicU64::new(0),
             opcode: StepOpcode::NormalStep as u32,
@@ -2669,7 +2704,7 @@ impl ServingEngine {
             num_decoder_rows: token_cursor as u32,
             decoder_graph_bucket: 0,
             num_sample_rows: num_sample_rows as u32,
-            is_dspark_verify: u32::from(self.speculative.method.is_neural()),
+            is_dspark_verify: u32::from(self.speculative.method.is_neural() && !any_logit_mask),
             flags,
             _reserved: [0; 3],
         };
@@ -2758,6 +2793,7 @@ impl ServingEngine {
         let mut num_sample_rows = 0usize;
         let mut any_sampling = false;
         let mut any_penalty = false;
+        let mut any_logit_mask = false;
         let has_recurrent_pool = self.recurrent_pool.is_some();
 
         if decode_active_count > 0 {
@@ -2772,6 +2808,8 @@ impl ServingEngine {
             let mut staged_seeds = Vec::with_capacity(decode_active_count);
             let mut staged_pres_pen = Vec::with_capacity(decode_active_count);
             let mut staged_freq_pen = Vec::with_capacity(decode_active_count);
+            let mut staged_mask_flags = Vec::with_capacity(decode_active_count);
+            let mut staged_masks: Vec<(usize, Vec<u32>)> = Vec::new();
             for seq in active
                 .iter_mut()
                 .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
@@ -2794,6 +2832,17 @@ impl ServingEngine {
                 if seq.sampling.has_penalty() {
                     any_penalty = true;
                 }
+                let mut row_masked = 0u8;
+                if let Some(constraint) = seq.constraint.as_ref() {
+                    let mut buf = vec![0u32; LOGIT_MASK_WORDS];
+                    if constraint.fill_allowed_mask(&mut buf) {
+                        row_masked = 1;
+                        any_logit_mask = true;
+                        any_sampling = true;
+                        staged_masks.push((num_sample_rows, buf));
+                    }
+                }
+                staged_mask_flags.push(row_masked);
                 staged_tokens.push(seq.last_token);
                 staged_positions.push(pos);
                 staged_slots.push(seq.slot_lease.id() as i32);
@@ -2823,6 +2872,14 @@ impl ServingEngine {
             plan.presence_penalties_mut()?[..num_seqs].copy_from_slice(&staged_pres_pen);
             plan.frequency_penalties_mut()?[..num_seqs].copy_from_slice(&staged_freq_pen);
             plan.penalty_reset_mask_mut()?[..num_seqs].fill(0);
+            plan.logit_mask_row_flags_mut()?[..num_seqs].copy_from_slice(&staged_mask_flags);
+            if !staged_masks.is_empty() {
+                let bits = plan.logit_mask_bits_mut()?;
+                for (row, buf) in staged_masks {
+                    let base = row * LOGIT_MASK_WORDS;
+                    bits[base..base + LOGIT_MASK_WORDS].copy_from_slice(&buf);
+                }
+            }
             if has_recurrent_pool {
                 plan.compressor_slot_ids_mut()?[..num_seqs].fill(-1);
                 plan.replay_mask_mut()?[..token_cursor].fill(0xFF);
@@ -2879,7 +2936,7 @@ impl ServingEngine {
                     any_penalty = true;
                 }
             }
-            self.stage_prefill_row(
+            if self.stage_prefill_row(
                 step_id,
                 seq,
                 num_seqs,
@@ -2889,7 +2946,10 @@ impl ServingEngine {
                 sample_row_index,
                 page_block_tokens,
                 max_pages_per_seq,
-            )?;
+            )? {
+                any_logit_mask = true;
+                any_sampling = true;
+            }
             token_cursor += chunk_end - chunk_start;
             num_seqs += 1;
             prefill_seqs_staged += 1;
@@ -2961,7 +3021,7 @@ impl ServingEngine {
                     any_penalty = true;
                 }
             }
-            self.stage_prefill_row(
+            if self.stage_prefill_row(
                 step_id,
                 &mut seq,
                 num_seqs,
@@ -2971,7 +3031,10 @@ impl ServingEngine {
                 sample_row_index,
                 page_block_tokens,
                 max_pages_per_seq,
-            )?;
+            )? {
+                any_logit_mask = true;
+                any_sampling = true;
+            }
             slot_to_active[slot_id] = active.len();
             active.push(seq);
             token_cursor += chunk_end - chunk_start;
@@ -3003,6 +3066,9 @@ impl ServingEngine {
         if any_penalty {
             flags |= STEP_FLAG_PENALTY;
         }
+        if any_logit_mask {
+            flags |= STEP_FLAG_LOGIT_MASK;
+        }
 
         let mut plan = self.coordinator.plan_slot_mut(step_id)?;
         plan.query_start_loc_mut()?[num_seqs] = token_cursor as i32;
@@ -3022,7 +3088,7 @@ impl ServingEngine {
             num_decoder_rows: token_cursor as u32,
             decoder_graph_bucket: bucket,
             num_sample_rows: num_sample_rows as u32,
-            is_dspark_verify: u32::from(self.speculative.method.is_neural()),
+            is_dspark_verify: u32::from(self.speculative.method.is_neural() && !any_logit_mask),
             flags,
             _reserved: [0; 3],
         };
@@ -3053,7 +3119,7 @@ impl ServingEngine {
         sample_row_index: Option<usize>,
         page_block_tokens: usize,
         max_pages_per_seq: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         seq.ensure_kv_pages_with_cache(
             chunk_end,
             page_block_tokens,
@@ -3146,6 +3212,7 @@ impl ServingEngine {
                 replay_slice[rel_row] = ckpt_u8;
             }
         }
+        let mut row_has_logit_mask = false;
         if let Some(sample_row) = sample_row_index {
             plan.sample_row_indices_mut()?[sample_row] = (token_cursor + chunk_len - 1) as i32;
             plan.temperatures_mut()?[sample_row] = seq.sampling.temperature;
@@ -3155,10 +3222,16 @@ impl ServingEngine {
             plan.presence_penalties_mut()?[sample_row] = seq.sampling.presence_penalty;
             plan.frequency_penalties_mut()?[sample_row] = seq.sampling.frequency_penalty;
             plan.penalty_reset_mask_mut()?[sample_row] = 1;
+            if let Some(constraint) = seq.constraint.as_ref() {
+                let base = sample_row * LOGIT_MASK_WORDS;
+                let bits = &mut plan.logit_mask_bits_mut()?[base..base + LOGIT_MASK_WORDS];
+                row_has_logit_mask = constraint.fill_allowed_mask(bits);
+            }
+            plan.logit_mask_row_flags_mut()?[sample_row] = u8::from(row_has_logit_mask);
         }
         seq.prefilled_tokens = chunk_end;
         seq.current_seq_len = chunk_end;
-        Ok(())
+        Ok(row_has_logit_mask)
     }
 
     fn stage_speculative_decode_step(
@@ -3281,9 +3354,13 @@ impl ServingEngine {
         max_pages_per_seq: usize,
         commit_tokens_immediately: bool,
     ) -> Result<()> {
-        let any_sampling = active.iter().any(|seq| {
-            seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.needs_sampler()
-        });
+        let any_constraint = active
+            .iter()
+            .any(|seq| seq.prefilled_tokens == seq.prompt_tokens.len() && seq.constraint.is_some());
+        let any_sampling = any_constraint
+            || active.iter().any(|seq| {
+                seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.needs_sampler()
+            });
         let any_penalty = active.iter().any(|seq| {
             seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.has_penalty()
         });
@@ -3358,9 +3435,13 @@ impl ServingEngine {
         let mut staged_seeds = Vec::with_capacity(if any_sampling { num_seqs } else { 0 });
         let mut staged_pres_pen = Vec::with_capacity(if any_penalty { num_seqs } else { 0 });
         let mut staged_freq_pen = Vec::with_capacity(if any_penalty { num_seqs } else { 0 });
-        for seq in active
+        let mut staged_mask_flags = Vec::with_capacity(if any_constraint { num_seqs } else { 0 });
+        let mut staged_masks: Vec<(usize, Vec<u32>)> = Vec::new();
+        let mut any_logit_mask = false;
+        for (row_idx, seq) in active
             .iter_mut()
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            .enumerate()
         {
             let start_pos = seq.current_seq_len;
             touch_seq_swa_window(
@@ -3392,6 +3473,18 @@ impl ServingEngine {
                     staged_freq_pen.push(seq.sampling.frequency_penalty);
                 }
             }
+            if any_constraint {
+                let mut row_masked = 0u8;
+                if let Some(constraint) = seq.constraint.as_ref() {
+                    let mut buf = vec![0u32; LOGIT_MASK_WORDS];
+                    if constraint.fill_allowed_mask(&mut buf) {
+                        row_masked = 1;
+                        any_logit_mask = true;
+                        staged_masks.push((row_idx, buf));
+                    }
+                }
+                staged_mask_flags.push(row_masked);
+            }
         }
 
         let mut plan = self.coordinator.plan_slot_mut(step_id)?;
@@ -3411,6 +3504,14 @@ impl ServingEngine {
                 plan.presence_penalties_mut()?[..num_seqs].copy_from_slice(&staged_pres_pen);
                 plan.frequency_penalties_mut()?[..num_seqs].copy_from_slice(&staged_freq_pen);
                 plan.penalty_reset_mask_mut()?[..num_seqs].fill(0);
+            }
+            if any_logit_mask {
+                plan.logit_mask_row_flags_mut()?[..num_seqs].copy_from_slice(&staged_mask_flags);
+                let bits = plan.logit_mask_bits_mut()?;
+                for (row, buf) in staged_masks {
+                    let base = row * LOGIT_MASK_WORDS;
+                    bits[base..base + LOGIT_MASK_WORDS].copy_from_slice(&buf);
+                }
             }
         }
         {
@@ -3439,6 +3540,9 @@ impl ServingEngine {
         }
         if any_penalty {
             flags |= STEP_FLAG_PENALTY;
+        }
+        if any_logit_mask {
+            flags |= STEP_FLAG_LOGIT_MASK;
         }
         *plan.header_mut()? = StepHeader {
             step_id: AtomicU64::new(0),

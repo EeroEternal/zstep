@@ -77,6 +77,7 @@ STEP_EXECUTION_METHODS: frozenset[str] = frozenset(
         "_run_decode_bucket_forward",
         "_run_prefill_varlen_forward",
         "_apply_stochastic_sampling",
+        "apply_logit_bitmask",
         "sample_tp8_logits",
         "splitmix64_uniform_f32",
         "reset_and_apply_penalties",

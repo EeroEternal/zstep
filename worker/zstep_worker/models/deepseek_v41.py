@@ -84,6 +84,7 @@ from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -2443,6 +2444,7 @@ class DeepSeekV41StepRunner:
         parity: int,
         *,
         use_penalty: bool = False,
+        use_logit_mask: bool = False,
         sample_slots_np: np.ndarray | None = None,
     ) -> None:
         if use_penalty and sample_slots_np is not None and self._penalty_state is None:
@@ -2483,6 +2485,7 @@ class DeepSeekV41StepRunner:
             pres_gpu=self.sample_pres_pen_gpu,
             freq_gpu=self.sample_freq_pen_gpu,
             reset_gpu=self.sample_reset_gpu,
+            use_logit_mask=use_logit_mask,
         )
 
     @torch.inference_mode()
@@ -3595,6 +3598,7 @@ class DeepSeekV41StepRunner:
         )
         is_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
+        is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
         use_dev_tok = (
             self.pp_size == 1
             and is_decode
@@ -3844,6 +3848,7 @@ class DeepSeekV41StepRunner:
                     num_seqs,
                     parity,
                     use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
                     sample_slots_np=slot_np,
                 )
             if self.pp_size == 1:
@@ -4523,6 +4528,7 @@ class DeepSeekV41StepRunner:
                             num_sample,
                             parity,
                             use_penalty=is_penalty,
+                            use_logit_mask=is_logit_mask,
                             sample_slots_np=slot_np[sample_rows_np],
                         )
             if self.pp_size == 1 and is_decode:

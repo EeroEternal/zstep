@@ -9,12 +9,13 @@
 //! cross-chunk `stop` string clipping.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 pub mod chat;
 pub mod stream;
+pub mod structured;
 pub mod tools;
 
 pub use chat::{
@@ -22,6 +23,10 @@ pub use chat::{
     ReasoningSplitter, ThinkingMode, split_reasoning_content,
 };
 pub use stream::{FinishReason, StreamDecoder, StreamDelta};
+pub use structured::{
+    CompiledJsonSchema, JsonSchemaConfig, MASK_WORDS, MAX_MASK_VOCAB, ResponseFormat,
+    StructuredOutputConstraint, VocabConstraintIndex, parse_response_format,
+};
 pub use tools::{
     FunctionDefinition, NamedFunctionChoice, NamedToolChoice, ParsedToolOutput, ResolvedToolChoice,
     StreamToolEvent, ToolCall, ToolCallFunction, ToolCallStreamParser, ToolChoice, ToolDefinition,
@@ -120,6 +125,7 @@ pub struct Tokenizer {
     eos_ids: Vec<u32>,
     model_type: Option<String>,
     pub model_dir: PathBuf,
+    constraint_index: Arc<OnceLock<Arc<VocabConstraintIndex>>>,
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -180,6 +186,7 @@ impl Tokenizer {
             eos_ids,
             model_type,
             model_dir,
+            constraint_index: Arc::new(OnceLock::new()),
         })
     }
 
@@ -210,7 +217,25 @@ impl Tokenizer {
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.inner.get_vocab_size(false)
+        self.inner.get_vocab_size(true)
+    }
+
+    /// Returns `true` if `token_id` is an EOS or special control token.
+    pub fn is_special_token(&self, token_id: u32) -> bool {
+        self.eos_ids.contains(&token_id)
+            || self
+                .inner
+                .get_added_tokens_decoder()
+                .get(&token_id)
+                .is_some_and(|tok| tok.special)
+    }
+
+    /// Lazily build and cache the vocabulary constraint index for structured decoding.
+    pub fn constraint_index(&self) -> Arc<VocabConstraintIndex> {
+        Arc::clone(
+            self.constraint_index
+                .get_or_init(|| Arc::new(VocabConstraintIndex::build(self))),
+        )
     }
 
     /// Encode raw text (no special tokens added; the chat renderer emits them itself).

@@ -97,6 +97,7 @@ def stage_and_sample_stochastic_logits(
     pres_gpu: torch.Tensor | None = None,
     freq_gpu: torch.Tensor | None = None,
     reset_gpu: torch.Tensor | None = None,
+    use_logit_mask: bool = False,
 ) -> None:
     """Stage per-row sampling parameters (and optional repetition penalties) from
     `StepPlanView` into pre-allocated pinned/device buffers, run `sample_tp8_logits`,
@@ -150,6 +151,16 @@ def stage_and_sample_stochastic_logits(
         reset_t.copy_(reset_cpu[:count], non_blocking=True)
         slots_t.copy_(slots_cpu[:count], non_blocking=True)
 
+    mask_flags_t: torch.Tensor | None = None
+    mask_bits_t: torch.Tensor | None = None
+    if use_logit_mask:
+        mask_flags_t = torch.from_numpy(plan.logit_mask_row_flags(count).copy()).to(
+            logits.device, non_blocking=True
+        )
+        mask_bits_t = torch.from_numpy(
+            plan.logit_mask_bits(count).view(np.int32).copy()
+        ).to(logits.device, non_blocking=True)
+
     sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
         logits,
         temperatures=temp_gpu[:count],
@@ -164,6 +175,8 @@ def stage_and_sample_stochastic_logits(
         reset_mask=reset_t,
         presence_penalties=pres_t,
         frequency_penalties=freq_t,
+        logit_mask_row_flags=mask_flags_t,
+        logit_mask_bits=mask_bits_t,
         return_top2=True,
     )
     out_tokens_gpu[:count, 0].copy_(sampled)

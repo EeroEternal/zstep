@@ -29,14 +29,15 @@ use zs_scheduler::{
     DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineState, LoopEvent, LoopFinishReason,
     OnlineConfig, OnlineMetrics, SamplingParams, ServeLoopHandle, ServingEngine, SpeculativeConfig,
     SpeculativeMethod, SubmitError, SubmitRequest, TPOT_BUCKET_BOUNDS_SECS,
-    TTFT_BUCKET_BOUNDS_SECS, WorkerLaunchConfig, request_kv_page_demand,
+    TTFT_BUCKET_BOUNDS_SECS, TokenConstraint, WorkerLaunchConfig, request_kv_page_demand,
     spawn_serve_loop_with_state, splitmix64,
 };
 use zs_tokenizer::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, FinishReason as TokenizerFinishReason,
     ReasoningPiece, ReasoningSplitter, ResolvedToolChoice, StreamDecoder, StreamToolEvent,
-    ThinkingMode, Tokenizer, TokenizerError, ToolCallStreamParser, ToolChoice, ToolDefinition,
-    parse_tool_calls, split_reasoning_content, validate_tools_and_choice,
+    StructuredOutputConstraint, ThinkingMode, Tokenizer, TokenizerError, ToolCallStreamParser,
+    ToolChoice, ToolDefinition, parse_response_format, parse_tool_calls, split_reasoning_content,
+    validate_tools_and_choice,
 };
 use zs_wire::{MAX_DECODE_GRAPH_SEQS, ShmGeometry};
 
@@ -318,6 +319,8 @@ struct ChatTemplateKwargs {
     enable_thinking: Option<bool>,
     #[serde(default)]
     thinking_mode: Option<String>,
+    #[serde(default)]
+    drop_thinking: Option<bool>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -416,6 +419,18 @@ fn extract_traceparent(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+struct StructuredTokenConstraint(StructuredOutputConstraint);
+
+impl TokenConstraint for StructuredTokenConstraint {
+    fn fill_allowed_mask(&self, bitmask: &mut [u32]) -> bool {
+        self.0.fill_allowed_mask(bitmask)
+    }
+
+    fn advance(&mut self, token_id: u32) {
+        self.0.advance_token(token_id);
+    }
+}
+
 fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
     if request.max_tokens == Some(0) || request.max_completion_tokens == Some(0) {
         return Some(error_response(
@@ -433,14 +448,6 @@ fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
             "invalid_request_error",
             "invalid_parameter",
             &format!("n={n} is not supported"),
-        ));
-    }
-    if request.response_format.is_some() {
-        return Some(error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_parameter",
-            "response_format is not supported",
         ));
     }
     if let Some(opts) = &request.stream_options
@@ -667,12 +674,31 @@ fn format_logprob_item(
     })
 }
 
+fn usage_json(
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    reasoning_tokens: Option<usize>,
+) -> Value {
+    let mut usage = json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    });
+    if let Some(rt) = reasoning_tokens {
+        usage["completion_tokens_details"] = json!({
+            "reasoning_tokens": rt,
+        });
+    }
+    usage
+}
+
 fn usage_chunk_json(
     id: &str,
     model: &str,
     created: u64,
     prompt_tokens: usize,
     completion_tokens: usize,
+    reasoning_tokens: Option<usize>,
 ) -> String {
     json!({
         "id": id,
@@ -680,11 +706,7 @@ fn usage_chunk_json(
         "created": created,
         "model": model,
         "choices": [],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        }
+        "usage": usage_json(prompt_tokens, completion_tokens, reasoning_tokens),
     })
     .to_string()
 }
@@ -715,6 +737,8 @@ struct StreamState {
     buffered_logprobs: Vec<Value>,
     tool_parser: Option<ToolCallStreamParser>,
     reasoning: ReasoningSplitter,
+    track_reasoning_tokens: bool,
+    reasoning_tokens: usize,
     sent_role: bool,
     sent_done: bool,
 }
@@ -760,7 +784,10 @@ fn resolve_thinking_mode(request: &ChatRequest) -> Result<ThinkingMode, String> 
             });
         }
     }
-    if request.reasoning_effort.is_some() {
+    if let Some(effort) = request.reasoning_effort.as_deref() {
+        if effort.trim().eq_ignore_ascii_case("none") {
+            return Ok(ThinkingMode::Chat);
+        }
         return Ok(ThinkingMode::Thinking);
     }
     Ok(ThinkingMode::Chat)
@@ -879,11 +906,54 @@ async fn chat_completions(
             }
         };
     let tool_calling_active = !matches!(resolved_tool_choice, ResolvedToolChoice::None);
+    let compiled_schema = if let Some(rf) = request.response_format.as_ref() {
+        match parse_response_format(rf) {
+            Ok((_fmt, compiled)) => compiled,
+            Err(error) => {
+                return with_request_id(
+                    error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "invalid_parameter",
+                        &error.to_string(),
+                    ),
+                    &request_id,
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if compiled_schema.is_some() && tool_calling_active {
+        return with_request_id(
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_parameter",
+                "response_format json_object/json_schema cannot be combined with active tools",
+            ),
+            &request_id,
+        );
+    }
+    let constraint: Option<Box<dyn TokenConstraint>> = compiled_schema.map(|compiled| {
+        let vocab = state.tokenizer.constraint_index();
+        Box::new(StructuredTokenConstraint(StructuredOutputConstraint::new(
+            Arc::new(compiled),
+            vocab,
+            split_thinking,
+        ))) as Box<dyn TokenConstraint>
+    });
     let template_format = state.template_format();
+    let drop_thinking = request
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|k| k.drop_thinking)
+        .unwrap_or(true);
     let options = ChatTemplateOptions {
         format: template_format,
         thinking_mode,
         reasoning_effort: request.reasoning_effort.clone(),
+        drop_thinking,
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
         parallel_tool_calls: allow_parallel,
@@ -986,6 +1056,7 @@ async fn chat_completions(
             prompt_tokens: prompt_ids,
             max_new_tokens,
             sampling,
+            constraint,
             sink,
         }) {
             Ok(id) => {
@@ -1037,6 +1108,8 @@ async fn chat_completions(
                 parser
             }),
             reasoning: ReasoningSplitter::new(split_thinking),
+            track_reasoning_tokens: split_thinking,
+            reasoning_tokens: 0,
             sent_role: false,
             sent_done: false,
         };
@@ -1062,6 +1135,7 @@ async fn chat_completions(
                         ));
                         s.sent_role = true;
                     }
+                    let was_in_reasoning = s.reasoning.is_in_reasoning();
                     let delta = s.decoder.push(token);
                     if s.enable_logprobs {
                         s.buffered_logprobs.push(format_logprob_item(
@@ -1073,6 +1147,9 @@ async fn chat_completions(
                     }
                     if !delta.text.is_empty() {
                         emit_generated_text(&mut s, &delta.text, &mut payloads);
+                    }
+                    if was_in_reasoning {
+                        s.reasoning_tokens += 1;
                     }
                     if delta.finished == Some(TokenizerFinishReason::StopString) {
                         s.guard.disarm();
@@ -1107,6 +1184,7 @@ async fn chat_completions(
                                     s.created,
                                     s.prompt_tokens,
                                     s.decoder.token_count(),
+                                    s.track_reasoning_tokens.then_some(s.reasoning_tokens),
                                 )
                             ));
                         }
@@ -1170,6 +1248,7 @@ async fn chat_completions(
                                 s.created,
                                 s.prompt_tokens,
                                 s.decoder.token_count(),
+                                s.track_reasoning_tokens.then_some(s.reasoning_tokens),
                             )
                         ));
                     }
@@ -1213,6 +1292,7 @@ async fn chat_completions(
         prompt_tokens: prompt_ids,
         max_new_tokens,
         sampling,
+        constraint,
         sink,
     }) {
         Ok(id) => id,
@@ -1239,6 +1319,8 @@ async fn chat_completions(
     let top_logprobs_requested = request.top_logprobs.is_some();
     let mut logprobs_content = Vec::new();
     let mut text = String::new();
+    let mut reasoning_tracker = ReasoningSplitter::new(split_thinking);
+    let mut reasoning_tokens = 0usize;
     let mut finish_reason_str = "length";
     let mut failure: Option<String> = None;
 
@@ -1253,7 +1335,14 @@ async fn chat_completions(
                         top_logprobs_requested,
                     ));
                 }
+                let was_in_reasoning = reasoning_tracker.is_in_reasoning();
                 let delta = decoder.push(token);
+                if !delta.text.is_empty() {
+                    let _ = reasoning_tracker.push(&delta.text);
+                }
+                if was_in_reasoning {
+                    reasoning_tokens += 1;
+                }
                 text.push_str(&delta.text);
                 if delta.finished == Some(TokenizerFinishReason::StopString) {
                     guard.armed = false;
@@ -1321,11 +1410,11 @@ async fn chat_completions(
             "logprobs": logprobs_payload,
             "finish_reason": finish_reason_str,
         }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens,
-        },
+        "usage": usage_json(
+            prompt_tokens,
+            completion_tokens,
+            split_thinking.then_some(reasoning_tokens),
+        ),
     });
     with_request_id(Json(body).into_response(), &request_id)
 }

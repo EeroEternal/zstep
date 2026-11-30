@@ -257,13 +257,16 @@ fn reasoning_budget(effort: Option<&str>) -> Result<u32> {
         return Ok(75); // DEFAULT_REASONING_EFFORT = "high"
     };
     match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(0),
+        "minimal" => Ok(25),
         "low" => Ok(50),
+        "medium" => Ok(65),
         "high" => Ok(75),
         "max" => Ok(100),
         other => {
             let budget: u32 = other.parse().map_err(|_| {
                 TokenizerError::Invalid(format!(
-                    "invalid reasoning_effort `{raw}`: expected low/high/max or an integer in 1..=100"
+                    "invalid reasoning_effort `{raw}`: expected none/minimal/low/medium/high/max or an integer in 1..=100"
                 ))
             })?;
             if (1..=100).contains(&budget) {
@@ -559,13 +562,21 @@ fn strip_leading_think(text: &mut String) {
 ///
 /// The opening `<think>` is part of the prompt, so the generation is
 /// `{reasoning}</think>{answer}`. Chat mode returns the text unchanged.
-/// A thinking-mode generation without the close tag stays in `content`.
+/// A thinking-mode generation truncated before `</think>` (e.g. `max_tokens` hit)
+/// keeps the partial chain-of-thought in `reasoning_content` with empty `content`.
 pub fn split_reasoning_content(text: &str, thinking: bool) -> (Option<String>, String) {
     if !thinking {
         return (None, text.to_owned());
     }
     let Some(end) = text.find(THINK_END_TOKEN) else {
-        return (None, text.to_owned());
+        let mut reasoning = text.to_owned();
+        strip_leading_think(&mut reasoning);
+        let reasoning = reasoning.trim().to_owned();
+        return if reasoning.is_empty() {
+            (None, String::new())
+        } else {
+            (Some(reasoning), String::new())
+        };
     };
     let mut reasoning = text[..end].to_owned();
     strip_leading_think(&mut reasoning);
@@ -577,11 +588,26 @@ pub fn split_reasoning_content(text: &str, thinking: bool) -> (Option<String>, S
     (Some(reasoning), content)
 }
 
-/// One piece of a thinking-mode stream. Text is buffered until `</think>`.
+/// One piece of a thinking-mode stream.
+///
+/// Reasoning text is streamed incrementally as soon as bytes cannot be part of a
+/// split `</think>` closing tag (at most 7 bytes held back at the tail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReasoningPiece {
     Reasoning(String),
     Content(String),
+}
+
+/// Longest trailing suffix length of `text` that is a non-empty prefix of `needle`.
+fn pending_tag_suffix_len(text: &str, needle: &str) -> usize {
+    let max_len = text.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        let start = text.len() - len;
+        if text.is_char_boundary(start) && needle.starts_with(&text[start..]) {
+            return len;
+        }
+    }
+    0
 }
 
 #[derive(Debug)]
@@ -589,6 +615,8 @@ pub struct ReasoningSplitter {
     enabled: bool,
     pending: String,
     closed: bool,
+    emitted_reasoning: bool,
+    strip_leading_content_nl: bool,
 }
 
 impl ReasoningSplitter {
@@ -596,46 +624,118 @@ impl ReasoningSplitter {
         Self {
             enabled,
             pending: String::new(),
-            closed: false,
+            closed: !enabled,
+            emitted_reasoning: false,
+            strip_leading_content_nl: false,
         }
+    }
+
+    /// Returns `true` while the splitter is still inside the thinking segment (before `</think>`).
+    pub fn is_in_reasoning(&self) -> bool {
+        self.enabled && !self.closed
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<ReasoningPiece> {
         if chunk.is_empty() {
             return Vec::new();
         }
-        if !self.enabled || self.closed {
+        if !self.enabled {
             return vec![ReasoningPiece::Content(chunk.to_owned())];
         }
+        if self.closed {
+            let mut text = chunk.to_owned();
+            if self.strip_leading_content_nl {
+                self.strip_leading_content_nl = false;
+                if let Some(stripped) = text.strip_prefix('\n') {
+                    text = stripped.to_owned();
+                }
+            }
+            return if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![ReasoningPiece::Content(text)]
+            };
+        }
+
         self.pending.push_str(chunk);
-        let Some(end) = self.pending.find(THINK_END_TOKEN) else {
+
+        // Strip optional echoed leading `<think>` (and one following `\n`) before emitting reasoning.
+        if !self.emitted_reasoning {
+            if let Some(rest) = self.pending.strip_prefix(THINK_START_TOKEN) {
+                let mut trimmed = rest.to_owned();
+                if let Some(after_nl) = trimmed.strip_prefix('\n') {
+                    trimmed = after_nl.to_owned();
+                } else if trimmed.is_empty() {
+                    self.pending.clear();
+                    self.emitted_reasoning = true;
+                    return Vec::new();
+                }
+                self.pending = trimmed;
+                self.emitted_reasoning = true;
+            } else if THINK_START_TOKEN.starts_with(&self.pending) {
+                return Vec::new();
+            }
+        }
+
+        if let Some(end) = self.pending.find(THINK_END_TOKEN) {
+            let reasoning = self.pending[..end].to_owned();
+            let mut content = self.pending[end + THINK_END_TOKEN.len()..].to_owned();
+            self.pending.clear();
+            self.closed = true;
+            let mut out = Vec::new();
+            if !reasoning.is_empty() {
+                self.emitted_reasoning = true;
+                out.push(ReasoningPiece::Reasoning(reasoning));
+            }
+            if content.is_empty() {
+                self.strip_leading_content_nl = true;
+            } else {
+                if let Some(stripped) = content.strip_prefix('\n') {
+                    content = stripped.to_owned();
+                }
+                if !content.is_empty() {
+                    out.push(ReasoningPiece::Content(content));
+                }
+            }
+            return out;
+        }
+
+        // Stream all reasoning text except a possible partial `</think>` prefix at the tail.
+        let keep = pending_tag_suffix_len(&self.pending, THINK_END_TOKEN);
+        let emit_end = self.pending.len() - keep;
+        if emit_end == 0 {
             return Vec::new();
-        };
-        let mut reasoning = self.pending[..end].to_owned();
-        let mut content = self.pending[end + THINK_END_TOKEN.len()..].to_owned();
-        self.pending.clear();
-        self.closed = true;
-        strip_leading_think(&mut reasoning);
-        let reasoning = reasoning.trim().to_owned();
-        if let Some(stripped) = content.strip_prefix('\n') {
-            content = stripped.to_owned();
         }
-        let mut out = Vec::new();
-        out.push(ReasoningPiece::Reasoning(reasoning));
-        if !content.is_empty() {
-            out.push(ReasoningPiece::Content(content));
-        }
-        out
+        let emit = self.pending[..emit_end].to_owned();
+        self.pending.drain(..emit_end);
+        self.emitted_reasoning = true;
+        vec![ReasoningPiece::Reasoning(emit)]
     }
 
-    /// Flush text that never contained `</think>` as normal content.
+    /// Flush remaining buffered text on stream completion.
+    ///
+    /// If thinking mode was active and `</think>` was never emitted (e.g. `max_tokens` hit),
+    /// the remaining buffered tail stays in `Reasoning` rather than leaking into `Content`.
     pub fn finish(&mut self) -> Vec<ReasoningPiece> {
         if self.pending.is_empty() {
+            self.closed = true;
             return Vec::new();
         }
-        let rest = std::mem::take(&mut self.pending);
-        self.closed = true;
-        vec![ReasoningPiece::Content(rest)]
+        let mut rest = std::mem::take(&mut self.pending);
+        if self.enabled && !self.closed {
+            self.closed = true;
+            if !self.emitted_reasoning {
+                strip_leading_think(&mut rest);
+            }
+            if rest.is_empty() {
+                Vec::new()
+            } else {
+                vec![ReasoningPiece::Reasoning(rest)]
+            }
+        } else {
+            self.closed = true;
+            vec![ReasoningPiece::Content(rest)]
+        }
     }
 }
 
@@ -709,11 +809,54 @@ mod tests {
         assert_eq!(reasoning.as_deref(), Some("step"));
         assert_eq!(content, "ok");
         let (reasoning, content) = split_reasoning_content("plain", true);
-        assert!(reasoning.is_none());
-        assert_eq!(content, "plain");
+        assert_eq!(reasoning.as_deref(), Some("plain"));
+        assert_eq!(content, "");
         let (reasoning, content) = split_reasoning_content("x</think>y", false);
         assert!(reasoning.is_none());
         assert_eq!(content, "x</think>y");
+    }
+
+    #[test]
+    fn streaming_reasoning_splitter_streams_incrementally_and_handles_split_close_tag() {
+        let mut splitter = ReasoningSplitter::new(true);
+        assert!(splitter.is_in_reasoning());
+
+        // Streams reasoning immediately without waiting for `</think>`
+        assert_eq!(
+            splitter.push("step one "),
+            vec![ReasoningPiece::Reasoning("step one ".to_owned())]
+        );
+        assert!(splitter.is_in_reasoning());
+
+        // Partial `</th` is held back while non-tag prefix streams immediately
+        assert_eq!(
+            splitter.push("done</th"),
+            vec![ReasoningPiece::Reasoning("done".to_owned())]
+        );
+        assert!(splitter.is_in_reasoning());
+
+        // Completing `ink>\nanswer` closes reasoning and emits visible content
+        assert_eq!(
+            splitter.push("ink>\nanswer"),
+            vec![ReasoningPiece::Content("answer".to_owned())]
+        );
+        assert!(!splitter.is_in_reasoning());
+        assert_eq!(
+            splitter.push(" more"),
+            vec![ReasoningPiece::Content(" more".to_owned())]
+        );
+        assert!(splitter.finish().is_empty());
+
+        // Truncated thinking without `</think>` stays in Reasoning on finish()
+        let mut truncated = ReasoningSplitter::new(true);
+        assert_eq!(
+            truncated.push("partial</thi"),
+            vec![ReasoningPiece::Reasoning("partial".to_owned())]
+        );
+        assert_eq!(
+            truncated.finish(),
+            vec![ReasoningPiece::Reasoning("</thi".to_owned())]
+        );
     }
 
     #[test]
@@ -801,10 +944,16 @@ mod tests {
     }
 
     #[test]
-    fn invalid_reasoning_effort_is_rejected() {
+    fn reasoning_effort_supports_standard_levels_and_rejects_invalid() {
         let messages = vec![ChatMessage::user("hi")];
+        let med =
+            render_chat(&messages, &ChatTemplateOptions::thinking(Some("medium"))).expect("medium");
+        assert!(med.contains("Reasoning Effort: 65 "));
+        let min = render_chat(&messages, &ChatTemplateOptions::thinking(Some("minimal")))
+            .expect("minimal");
+        assert!(min.contains("Reasoning Effort: 25 "));
         assert!(matches!(
-            render_chat(&messages, &ChatTemplateOptions::thinking(Some("medium"))),
+            render_chat(&messages, &ChatTemplateOptions::thinking(Some("extreme"))),
             Err(TokenizerError::Invalid(_))
         ));
         assert!(matches!(

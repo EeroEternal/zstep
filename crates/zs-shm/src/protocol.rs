@@ -21,10 +21,10 @@
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use zs_wire::{
-    MAX_DECODE_GRAPH_SEQS, MAX_WORKERS, SHM_SUPERBLOCK_REGION_BYTES, SUPERBLOCK_ABORT_OFFSET,
-    SeqStepOutput, ShmGeometry, ShmSuperblock, StepHeader, StepPlanLayout, StepResultHeader,
-    WORKER_STATES_OFFSET, WORKER_STATES_REGION_BYTES, WorkerSlotState, ZSTEP_PROTOCOL_VERSION,
-    ZSTEP_SHM_MAGIC,
+    LOGIT_MASK_WORDS, MAX_DECODE_GRAPH_SEQS, MAX_WORKERS, SHM_SUPERBLOCK_REGION_BYTES,
+    SUPERBLOCK_ABORT_OFFSET, SeqStepOutput, ShmGeometry, ShmSuperblock, StepHeader, StepPlanLayout,
+    StepResultHeader, WORKER_STATES_OFFSET, WORKER_STATES_REGION_BYTES, WorkerSlotState,
+    ZSTEP_PROTOCOL_VERSION, ZSTEP_SHM_MAGIC,
 };
 
 use crate::{Result, SharedMemoryArena, ShmError};
@@ -442,6 +442,20 @@ impl StepPlanSlotMut<'_> {
         penalty_reset_mask_offset,
         u8,
         |g: ShmGeometry| g.max_seqs as usize
+    );
+    plan_accessors!(
+        logit_mask_row_flags,
+        logit_mask_row_flags_mut,
+        logit_mask_row_flags_offset,
+        u8,
+        |g: ShmGeometry| g.max_seqs as usize
+    );
+    plan_accessors!(
+        logit_mask_bits,
+        logit_mask_bits_mut,
+        logit_mask_bits_offset,
+        u32,
+        |g: ShmGeometry| g.max_seqs as usize * LOGIT_MASK_WORDS
     );
 
     /// Release-publish the step ID after all header fields and payload arrays are complete.

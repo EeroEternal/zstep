@@ -38,7 +38,7 @@ pub use serving::{
     OnlineConfig, OnlineMetrics, PrefillSchedulingPolicy, SamplingParams, ServeLoopHandle,
     ServingBenchmarkReport, ServingEngine, SlotLease, SlotPool, StepLogprob, StepTop2Logits,
     StepTopLogprob, SubmitError, SubmitRequest, TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS,
-    TierAggregateStats, build_deterministic_random_prompts,
+    TierAggregateStats, TokenConstraint, build_deterministic_random_prompts,
     build_deterministic_random_prompts_seeded, compute_step_logprob, request_kv_page_demand,
     spawn_mock, spawn_serve_loop, spawn_serve_loop_with_state, splitmix64,
 };
