@@ -320,8 +320,9 @@ class DeepSeekV41DSparkDrafter:
     ) -> None:
         if WorkerRuntimeConfig.from_env().disable_draft_graphs:
             return
-        from vllm.config import CUDAGraphMode
-        from vllm.forward_context import set_forward_context
+        from zstep_worker.vllm_compat import get_forward_context_api
+
+        CUDAGraphMode, set_forward_context = get_forward_context_api()
 
         runner = self.runner
         k = self.num_draft_tokens
@@ -696,8 +697,9 @@ class DeepSeekV41DSparkDrafter:
         positions: np.ndarray,
         page_table: np.ndarray,
     ) -> dict[int, list[int]]:
-        from vllm.config import CUDAGraphMode
-        from vllm.forward_context import set_forward_context
+        from zstep_worker.vllm_compat import get_forward_context_api
+
+        CUDAGraphMode, set_forward_context = get_forward_context_api()
 
         n = len(sequences)
         if n == 0:
