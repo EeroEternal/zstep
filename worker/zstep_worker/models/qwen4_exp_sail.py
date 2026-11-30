@@ -32,6 +32,7 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from zstep_worker.env_config import WorkerRuntimeConfig
+from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sail.ppu_collectives import (
     PpuIcnCollectives,
     get_sail_ops_extension,
@@ -381,6 +382,36 @@ class Qwen4ExpSailStepRunner:
         self.decode_graph_enabled = True
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
+
+        self.exec_auditor = ExecutionPathAuditor(
+            out_path=self.runtime_config.exec_audit_path,
+            rank=self.rank,
+            world_size=self.world_size,
+            policy_result=self.runtime_config.sail_policy_load_result,
+        )
+        if self.exec_auditor.enabled:
+            self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+            self.exec_auditor.record_route(
+                "qwen4_gdn_decode",
+                "triton_fused_gdn",
+                "triton_fused_gdn",
+                phase="decode",
+                is_fallback=False,
+            )
+            self.exec_auditor.record_route(
+                "qwen4_full_attn_paged",
+                "triton_paged_gqa_gated",
+                "triton_paged_gqa_gated",
+                phase="decode",
+                is_fallback=False,
+            )
+            self.exec_auditor.record_route(
+                "qwen4_bf16_moe",
+                "triton_bf16_grouped_moe",
+                "triton_bf16_grouped_moe",
+                phase="decode",
+                is_fallback=False,
+            )
 
         dist.barrier(group=self.exchange_group)
         if self.rank == 0:
@@ -1252,6 +1283,30 @@ class Qwen4ExpSailStepRunner:
             )
 
             self.decode_graphs[bucket].replay()
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="decode",
+                    num_tokens=num_seqs,
+                    bucket=bucket,
+                    used_graph=True,
+                )
+                payload_b = bucket * self.cfg.hidden_size * 2
+                ar_exec = (
+                    "oneshot_icn"
+                    if payload_b <= int(self.runtime_config.sail_ar_oneshot_max_bytes)
+                    else (
+                        "ring4_icn"
+                        if self.runtime_config.sail_ar_algo == "ring4_icn"
+                        else "hier_icn"
+                    )
+                )
+                self.exec_auditor.record_collective(
+                    "icn_allreduce",
+                    algo_configured=str(self.runtime_config.sail_ar_algo),
+                    algo_executed=ar_exec,
+                    payload_bytes=payload_b,
+                    is_fallback=False,
+                )
 
             # Commit device-resident next token for `STEP_FLAG_DEVICE_TOKENS`
             self.slot_last_tok_gpu.index_copy_(
@@ -1270,6 +1325,43 @@ class Qwen4ExpSailStepRunner:
             sample_slots_out = [int(slot_np[i]) for i in range(num_seqs)]
             num_out = num_seqs
         else:
+            if self.exec_auditor.enabled:
+                is_decode_only = bool(header.flags & STEP_FLAG_DECODE_ONLY)
+                eager_phase = "decode" if is_decode_only else "prefill"
+                eager_reason = (
+                    "decode_sampling_or_bucket_miss"
+                    if is_decode_only
+                    else "varlen_prefill_or_mixed"
+                )
+                self.exec_auditor.record_graph_step(
+                    phase=eager_phase,
+                    num_tokens=total_tokens,
+                    bucket=0,
+                    used_graph=False,
+                    fallback_reason=eager_reason,
+                )
+                payload_b = total_tokens * self.cfg.hidden_size * 2
+                pccl_min = int(self.runtime_config.sail_ar_pccl_min_bytes)
+                ar_exec = (
+                    "pccl"
+                    if (self.pccl_group is not None and payload_b >= pccl_min)
+                    else (
+                        "oneshot_icn"
+                        if payload_b <= int(self.runtime_config.sail_ar_oneshot_max_bytes)
+                        else (
+                            "ring4_icn"
+                            if self.runtime_config.sail_ar_algo == "ring4_icn"
+                            else "hier_icn"
+                        )
+                    )
+                )
+                self.exec_auditor.record_collective(
+                    "icn_allreduce",
+                    algo_configured=str(self.runtime_config.sail_ar_algo),
+                    algo_executed=ar_exec,
+                    payload_bytes=payload_b,
+                    is_fallback=False,
+                )
             seq_slots_np = slot_np[q_start_np[:num_seqs]]
             self.token_ids_cpu[:total_tokens].numpy()[:] = tok_np
             self.token_ids_gpu[:total_tokens].copy_(
@@ -1436,6 +1528,8 @@ class Qwen4ExpSailStepRunner:
         self._closed = True
         if abort:
             self.signal_abort()
+        else:
+            self.exec_auditor.flush_json()
         if self.icn_comm is not None:
             self.icn_comm.close()
         if dist.is_initialized():
