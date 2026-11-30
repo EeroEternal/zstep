@@ -871,4 +871,46 @@ mod tests {
         assert_eq!(out, "Hello <tool_call>not closed");
         assert_eq!(parser.emitted_tool_calls(), 0);
     }
+
+    #[test]
+    fn chatml_malformed_json_and_multibyte_utf8_streaming_are_resilient() {
+        // Malformed JSON inside <tool_call> must not panic or emit invalid tool_calls JSON.
+        let malformed = "Prefix <tool_call>{not valid json</tool_call> Suffix";
+        let parsed = parse_tool_calls(ChatTemplateFormat::ChatMl, malformed);
+        assert!(parsed.tool_calls.is_empty());
+
+        // Valid nested JSON + multi-byte UTF-8 streamed char-by-char matches batch output.
+        let valid = "前缀 <tool_call>\n{\"name\":\"search\",\"arguments\":{\"query\":\"北京天气\",\"filters\":[\"今日\",\"湿度\"],\"limit\":3}}\n</tool_call> 后缀";
+        let batch = parse_tool_calls(ChatTemplateFormat::ChatMl, valid);
+        assert_eq!(batch.tool_calls.len(), 1);
+        let batch_args: Value =
+            serde_json::from_str(&batch.tool_calls[0].function.arguments).expect("valid json");
+        assert_eq!(batch_args["query"], "北京天气");
+        assert_eq!(batch_args["limit"], 3);
+
+        let mut parser = ToolCallStreamParser::new(ChatTemplateFormat::ChatMl);
+        let mut streamed_content = String::new();
+        let mut streamed_calls = Vec::new();
+        for ch in valid.chars() {
+            let mut buf = [0u8; 4];
+            for ev in parser.push(ch.encode_utf8(&mut buf)) {
+                match ev {
+                    StreamToolEvent::Content(t) => streamed_content.push_str(&t),
+                    StreamToolEvent::ToolCall { call, .. } => streamed_calls.push(call),
+                }
+            }
+        }
+        for ev in parser.finish() {
+            match ev {
+                StreamToolEvent::Content(t) => streamed_content.push_str(&t),
+                StreamToolEvent::ToolCall { call, .. } => streamed_calls.push(call),
+            }
+        }
+        assert_eq!(streamed_content, batch.content);
+        assert_eq!(streamed_calls.len(), 1);
+        assert_eq!(streamed_calls[0].function.name, "search");
+        let stream_args: Value =
+            serde_json::from_str(&streamed_calls[0].function.arguments).expect("valid json");
+        assert_eq!(stream_args, batch_args);
+    }
 }
