@@ -2193,3 +2193,350 @@ async fn thinking_api_streams_reasoning_incrementally_reports_reasoning_tokens_a
     trunc_handle.shutdown();
     let _ = trunc_handle.join(Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn feature_combination_matrix_supported_and_rejected_paths() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 4, 5, 6, 3],
+        per_token_delay: Duration::from_millis(1),
+        ..zs_scheduler::MockScript::default()
+    });
+    let state = json_test_state(handle.clone());
+    let address = spawn_server(state).await;
+
+    // 1. Full supported combo: sampling + penalties + logprobs + top_logprobs + json_schema + stream + usage.
+    let full_combo_req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 40,
+        "presence_penalty": 0.2,
+        "frequency_penalty": 0.1,
+        "seed": 42,
+        "logprobs": true,
+        "top_logprobs": 2,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "ok_flag",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&full_combo_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "full combo body={body}");
+    let mut content = String::new();
+    let mut saw_logprobs = false;
+    let mut saw_usage = false;
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data).expect("sse json");
+        if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(c);
+        }
+        if chunk["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            saw_logprobs = true;
+        }
+        if chunk.get("usage").is_some_and(|u| !u.is_null()) {
+            saw_usage = true;
+        }
+    }
+    let parsed_out: Value =
+        serde_json::from_str(&content).unwrap_or_else(|e| panic!("invalid JSON `{content}`: {e}"));
+    assert_eq!(parsed_out, json!({"ok": true}));
+    assert!(saw_logprobs, "expected logprobs in streaming combo");
+    assert!(saw_usage, "expected usage chunk in streaming combo");
+
+    // 2. response_format + tools with tool_choice="none" is supported (tools inactive).
+    let inactive_tools_req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {"type": "json_object"},
+        "tools": [{
+            "type": "function",
+            "function": {"name": "noop", "parameters": {"type": "object"}}
+        }],
+        "tool_choice": "none"
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&inactive_tools_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "inactive tools + json_object body={body}");
+
+    // 3. Explicitly rejected invalid combinations return 400.
+    let bad_payloads = [
+        json!({
+            "model": "zstep-json-test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "top_logprobs": 2
+        }),
+        json!({
+            "model": "zstep-json-test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "logprobs": true,
+            "top_logprobs": 6
+        }),
+        json!({
+            "model": "zstep-json-test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "n": 2
+        }),
+    ];
+    for payload in bad_payloads {
+        let req_str = payload.to_string();
+        let (status, _, body) = tokio::task::spawn_blocking(move || {
+            http(address, "POST", "/v1/chat/completions", Some(&req_str), &[])
+        })
+        .await
+        .expect("join");
+        assert_eq!(status, 400, "expected 400 for {payload}, got {body}");
+    }
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn concurrent_disconnects_repeated_cancel_and_cross_request_isolation() {
+    // 12 tokens at 8ms/token so disconnecting clients reliably drop mid-stream while
+    // completing requests run concurrently across constrained and unconstrained modes.
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 4, 5, 6, 3],
+        per_token_delay: Duration::from_millis(8),
+        ..zs_scheduler::MockScript::default()
+    });
+    let state = json_test_state(handle.clone());
+    let address = spawn_server(state).await;
+
+    // Duplicate/non-existent cancels must be safe and idempotent.
+    handle.cancel(999_999);
+    handle.cancel(999_999);
+
+    let mut tasks = Vec::new();
+    // 4 mid-stream disconnecting SSE clients.
+    for _ in 0..4 {
+        tasks.push(tokio::task::spawn_blocking(move || {
+            let body = json!({
+                "model": "zstep-json-test",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": true,
+                "response_format": {"type": "json_object"}
+            })
+            .to_string();
+            let mut stream = TcpStream::connect(address).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf);
+            drop(stream);
+        }));
+    }
+
+    // 4 completing constrained requests + 4 completing unconstrained requests.
+    let mut results = Vec::new();
+    for idx in 0..8 {
+        let constrained = idx % 2 == 0;
+        let payload = if constrained {
+            json!({
+                "model": "zstep-json-test",
+                "messages": [{"role": "user", "content": "hello"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "ok_flag",
+                        "strict": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {"ok": {"type": "boolean"}},
+                            "required": ["ok"],
+                            "additionalProperties": false
+                        }
+                    }
+                }
+            })
+        } else {
+            json!({
+                "model": "zstep-json-test",
+                "messages": [{"role": "user", "content": "hello"}]
+            })
+        }
+        .to_string();
+        results.push((
+            constrained,
+            tokio::task::spawn_blocking(move || {
+                http(address, "POST", "/v1/chat/completions", Some(&payload), &[])
+            }),
+        ));
+    }
+
+    for t in tasks {
+        t.await.expect("disconnect task");
+    }
+    for (constrained, task) in results {
+        let (status, _, body) = task.await.expect("complete task");
+        assert_eq!(
+            status, 200,
+            "unexpected status for constrained={constrained}: {body}"
+        );
+        let parsed: Value = serde_json::from_str(&body).expect("json");
+        let content = parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("content");
+        if constrained {
+            let obj: Value = serde_json::from_str(content)
+                .unwrap_or_else(|e| panic!("constrained output corrupted `{content}`: {e}"));
+            assert_eq!(obj, json!({"ok": true}));
+        } else {
+            assert!(
+                content.starts_with("hello"),
+                "unconstrained output contaminated by constrained request: `{content}`"
+            );
+        }
+    }
+
+    // Wait briefly for cancelled streams to drain and confirm zero leaked active/waiting gauges.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let (status, _, metrics_body) =
+            tokio::task::spawn_blocking(move || http(address, "GET", "/metrics", None, &[]))
+                .await
+                .expect("metrics");
+        assert_eq!(status, 200);
+        if metrics_body.contains("zstep:num_requests_running 0\n")
+            && metrics_body.contains("zstep:num_requests_waiting 0\n")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "leaked running/waiting requests after disconnects:\n{metrics_body}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn mid_stream_worker_fault_transitions_probes_and_rejects_new_traffic() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2, 3, 4],
+        fail_after: Some(2),
+        per_token_delay: Duration::from_millis(2),
+        ..zs_scheduler::MockScript::default()
+    });
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let address = spawn_server(state).await;
+
+    let stream_req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": true
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&stream_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("engine_faulted"),
+        "expected fault event in SSE: {body}"
+    );
+    assert!(
+        body.contains("data: [DONE]"),
+        "expected [DONE] after fault: {body}"
+    );
+
+    // Probes must immediately reflect Faulted state (never claim healthy while faulted).
+    let (livez_status, _, _) =
+        tokio::task::spawn_blocking(move || http(address, "GET", "/livez", None, &[]))
+            .await
+            .expect("livez");
+    let (health_status, _, health_body) =
+        tokio::task::spawn_blocking(move || http(address, "GET", "/health", None, &[]))
+            .await
+            .expect("health");
+    let (ready_status, _, _) =
+        tokio::task::spawn_blocking(move || http(address, "GET", "/ready", None, &[]))
+            .await
+            .expect("ready");
+    assert_eq!(livez_status, 200);
+    assert_eq!(health_status, 503, "health_body={health_body}");
+    assert_eq!(ready_status, 503);
+
+    // Subsequent inference requests must fail fast with 503 engine_faulted.
+    let followup_req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&followup_req),
+            &[],
+        )
+    })
+    .await
+    .expect("followup");
+    assert_eq!(status, 503, "expected 503 after fault, got {body}");
+    assert!(body.contains("engine_faulted"), "body={body}");
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
