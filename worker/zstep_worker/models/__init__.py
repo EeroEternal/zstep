@@ -33,12 +33,15 @@ SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = {
     ("sm120", "qwen3_5_moe_text"): "Qwen35MoeStepRunner",
     ("sm120", "qwen35_moe"): "Qwen35MoeStepRunner",
     ("sail", "deepseek_v41"): "DeepSeekV41SailStepRunner",
+    ("sail", "qwen4_exp"): "Qwen4ExpSailStepRunner",
+    ("sail", "qwen4_exp_text"): "Qwen4ExpSailStepRunner",
 }
 
 __all__ = [
     "DeepSeekV41SailStepRunner",
     "DeepSeekV41StepRunner",
     "Qwen35MoeStepRunner",
+    "Qwen4ExpSailStepRunner",
     "SUPPORTED_MODEL_BACKENDS",
     "instantiate_step_runner",
     "resolve_step_runner_spec",
@@ -55,12 +58,14 @@ def resolve_step_runner_spec(
     use_sail = runtime_config.is_sail_backend(device_capability)
     backend_kind = "sail" if use_sail else "sm120"
     if backend_kind == "sail":
-        if model_type != "deepseek_v41":
-            raise RuntimeError(
-                f"SAIL backend does not support model_type={model_type!r} "
-                "(only 'deepseek_v41' is registered on T-Head PPU-ZW810E)"
-            )
-        return ("sail", "DeepSeekV41SailStepRunner")
+        if model_type == "deepseek_v41":
+            return ("sail", "DeepSeekV41SailStepRunner")
+        if model_type in ("qwen4_exp", "qwen4_exp_text"):
+            return ("sail", "Qwen4ExpSailStepRunner")
+        raise RuntimeError(
+            f"SAIL backend does not support model_type={model_type!r} "
+            "(supported on T-Head PPU-ZW810E: 'deepseek_v41', 'qwen4_exp')"
+        )
 
     if model_type == "deepseek_v41":
         return ("sm120", "DeepSeekV41StepRunner")
@@ -113,4 +118,8 @@ def __getattr__(name: str):
         from zstep_worker.models.qwen35_moe import Qwen35MoeStepRunner
 
         return Qwen35MoeStepRunner
+    if name == "Qwen4ExpSailStepRunner":
+        from zstep_worker.models.qwen4_exp_sail import Qwen4ExpSailStepRunner
+
+        return Qwen4ExpSailStepRunner
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

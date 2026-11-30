@@ -73,11 +73,19 @@ pub struct EncodedChat {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct ModelConfigTextEosProbe {
+    #[serde(default)]
+    eos_token_id: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct ModelConfigEosProbe {
     #[serde(default)]
     model_type: Option<String>,
     #[serde(default)]
     eos_token_id: Option<serde_json::Value>,
+    #[serde(default)]
+    text_config: Option<ModelConfigTextEosProbe>,
 }
 
 fn push_unique_id(dst: &mut Vec<u32>, id: u32) {
@@ -150,6 +158,11 @@ impl Tokenizer {
                     model_type = probe.model_type.filter(|s| !s.is_empty());
                 }
                 if let Some(eos_val) = &probe.eos_token_id {
+                    collect_eos_from_json_value(&mut eos_ids, eos_val);
+                }
+                if let Some(tc) = &probe.text_config
+                    && let Some(eos_val) = &tc.eos_token_id
+                {
                     collect_eos_from_json_value(&mut eos_ids, eos_val);
                 }
             }
