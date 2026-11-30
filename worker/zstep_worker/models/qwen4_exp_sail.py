@@ -15,6 +15,7 @@ Architecture (`Qwen4ExpForConditionalGeneration`, text backbone):
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import timedelta
 import json
@@ -1438,7 +1439,5 @@ class Qwen4ExpSailStepRunner:
         if self.icn_comm is not None:
             self.icn_comm.close()
         if dist.is_initialized():
-            try:
+            with contextlib.suppress(Exception):
                 dist.destroy_process_group()
-            except Exception:
-                pass
