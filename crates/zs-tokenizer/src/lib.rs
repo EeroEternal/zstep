@@ -18,7 +18,8 @@ pub mod stream;
 pub mod tools;
 
 pub use chat::{
-    ChatMessage, ChatTemplateFormat, ChatTemplateOptions, MessageContent, ThinkingMode,
+    ChatMessage, ChatTemplateFormat, ChatTemplateOptions, MessageContent, ReasoningPiece,
+    ReasoningSplitter, ThinkingMode, split_reasoning_content,
 };
 pub use stream::{FinishReason, StreamDecoder, StreamDelta};
 pub use tools::{

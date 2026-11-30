@@ -561,6 +561,7 @@ pub struct ToolCallStreamParser {
     pending: String,
     active_block: Option<(&'static str, &'static str)>,
     next_index: usize,
+    max_calls: usize,
 }
 
 impl ToolCallStreamParser {
@@ -570,7 +571,13 @@ impl ToolCallStreamParser {
             pending: String::new(),
             active_block: None,
             next_index: 0,
+            max_calls: usize::MAX,
         }
+    }
+
+    /// Keep at most `max_calls` parsed calls. Later calls in the same generation are dropped.
+    pub fn set_max_calls(&mut self, max_calls: usize) {
+        self.max_calls = max_calls;
     }
 
     pub fn emitted_tool_calls(&self) -> usize {
@@ -625,6 +632,9 @@ impl ToolCallStreamParser {
                     events.push(StreamToolEvent::Content(raw));
                 } else {
                     for call in parsed_calls {
+                        if self.next_index >= self.max_calls {
+                            break;
+                        }
                         let idx = self.next_index;
                         self.next_index += 1;
                         events.push(StreamToolEvent::ToolCall { index: idx, call });
@@ -815,6 +825,31 @@ mod tests {
         assert_eq!(calls[0].0, 0);
         assert_eq!(calls[0].1.function.name, "get_weather");
         assert_eq!(parser.emitted_tool_calls(), 1);
+    }
+
+    #[test]
+    fn streaming_parser_drops_calls_past_the_limit() {
+        let raw = "<｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"get_weather\">\n\
+            <｜DSML｜ parameter name=\"city\" string=\"true\">Beijing</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            <｜DSML｜ invoke name=\"get_time\">\n\
+            <｜DSML｜ parameter name=\"tz\" string=\"true\">UTC</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n\
+            </｜DSML｜ calls>";
+        let mut parser = ToolCallStreamParser::new(ChatTemplateFormat::DeepSeekV41);
+        parser.set_max_calls(1);
+        let mut calls = Vec::new();
+        let mut content = String::new();
+        for ev in parser.push(raw) {
+            match ev {
+                StreamToolEvent::Content(text) => content.push_str(&text),
+                StreamToolEvent::ToolCall { call, .. } => calls.push(call.function.name),
+            }
+        }
+        assert_eq!(calls, vec!["get_weather".to_owned()]);
+        assert!(!content.contains("get_time"));
+        assert!(!content.contains("DSML"));
     }
 
     #[test]

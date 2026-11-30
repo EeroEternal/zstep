@@ -34,8 +34,9 @@ use zs_scheduler::{
 };
 use zs_tokenizer::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, FinishReason as TokenizerFinishReason,
-    ResolvedToolChoice, StreamDecoder, StreamToolEvent, ThinkingMode, Tokenizer, TokenizerError,
-    ToolCallStreamParser, ToolChoice, ToolDefinition, parse_tool_calls, validate_tools_and_choice,
+    ReasoningPiece, ReasoningSplitter, ResolvedToolChoice, StreamDecoder, StreamToolEvent,
+    ThinkingMode, Tokenizer, TokenizerError, ToolCallStreamParser, ToolChoice, ToolDefinition,
+    parse_tool_calls, split_reasoning_content, validate_tools_and_choice,
 };
 use zs_wire::{MAX_DECODE_GRAPH_SEQS, ShmGeometry};
 
@@ -691,9 +692,9 @@ fn usage_chunk_json(
 fn finish_reason_text(reason: LoopFinishReason) -> &'static str {
     match reason {
         LoopFinishReason::Length => "length",
-        LoopFinishReason::StopToken | LoopFinishReason::Cancelled | LoopFinishReason::Failed => {
-            "stop"
-        }
+        LoopFinishReason::StopToken => "stop",
+        LoopFinishReason::Cancelled => "cancelled",
+        LoopFinishReason::Failed => "failed",
     }
 }
 
@@ -713,6 +714,7 @@ struct StreamState {
     top_logprobs_requested: bool,
     buffered_logprobs: Vec<Value>,
     tool_parser: Option<ToolCallStreamParser>,
+    reasoning: ReasoningSplitter,
     sent_role: bool,
     sent_done: bool,
 }
@@ -859,7 +861,8 @@ async fn chat_completions(
             );
         }
     };
-    let _ = request.parallel_tool_calls;
+    let allow_parallel = request.parallel_tool_calls.unwrap_or(true);
+    let split_thinking = thinking_mode == ThinkingMode::Thinking;
     let resolved_tool_choice =
         match validate_tools_and_choice(request.tools.as_deref(), request.tool_choice.as_ref()) {
             Ok(choice) => choice,
@@ -883,6 +886,7 @@ async fn chat_completions(
         reasoning_effort: request.reasoning_effort.clone(),
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
+        parallel_tool_calls: allow_parallel,
         ..ChatTemplateOptions::default()
     };
     let encoded = match state.tokenizer.encode_chat(&request.messages, &options) {
@@ -1025,7 +1029,14 @@ async fn chat_completions(
             enable_logprobs: request.logprobs.unwrap_or(false),
             top_logprobs_requested: request.top_logprobs.is_some(),
             buffered_logprobs: Vec::new(),
-            tool_parser: tool_calling_active.then(|| ToolCallStreamParser::new(template_format)),
+            tool_parser: tool_calling_active.then(|| {
+                let mut parser = ToolCallStreamParser::new(template_format);
+                if !allow_parallel {
+                    parser.set_max_calls(1);
+                }
+                parser
+            }),
+            reasoning: ReasoningSplitter::new(split_thinking),
             sent_role: false,
             sent_done: false,
         };
@@ -1061,37 +1072,12 @@ async fn chat_completions(
                         ));
                     }
                     if !delta.text.is_empty() {
-                        if let Some(parser) = s.tool_parser.as_mut() {
-                            let events = parser.push(&delta.text);
-                            emit_stream_tool_events(&mut s, events, &mut payloads);
-                        } else {
-                            let logprobs_chunk = if s.enable_logprobs {
-                                Some(json!({
-                                    "content": std::mem::take(&mut s.buffered_logprobs),
-                                }))
-                            } else {
-                                None
-                            };
-                            payloads.push(format!(
-                                "data: {}\n\n",
-                                chunk_json(
-                                    &s.req_id,
-                                    &s.model,
-                                    s.created,
-                                    json!({"content": delta.text}),
-                                    None,
-                                    logprobs_chunk,
-                                )
-                            ));
-                        }
+                        emit_generated_text(&mut s, &delta.text, &mut payloads);
                     }
                     if delta.finished == Some(TokenizerFinishReason::StopString) {
                         s.guard.disarm();
                         s.handle.complete_stop(s.loop_id);
-                        if let Some(parser) = s.tool_parser.as_mut() {
-                            let flushed = parser.finish();
-                            emit_stream_tool_events(&mut s, flushed, &mut payloads);
-                        }
+                        flush_reasoning_and_tools(&mut s, &mut payloads);
                         let stop_reason = if s
                             .tool_parser
                             .as_ref()
@@ -1146,40 +1132,16 @@ async fn chat_completions(
                         ));
                     }
                     let tail = s.decoder.finish(finish_reason_to_tokenizer(reason));
-                    if let Some(parser) = s.tool_parser.as_mut() {
-                        let mut events = if tail.text.is_empty() {
-                            Vec::new()
-                        } else {
-                            parser.push(&tail.text)
-                        };
-                        events.extend(parser.finish());
-                        emit_stream_tool_events(&mut s, events, &mut payloads);
-                    } else if !tail.text.is_empty() {
-                        let logprobs_chunk = if s.enable_logprobs {
-                            Some(json!({
-                                "content": std::mem::take(&mut s.buffered_logprobs),
-                            }))
-                        } else {
-                            None
-                        };
-                        payloads.push(format!(
-                            "data: {}\n\n",
-                            chunk_json(
-                                &s.req_id,
-                                &s.model,
-                                s.created,
-                                json!({"content": tail.text}),
-                                None,
-                                logprobs_chunk,
-                            )
-                        ));
+                    if !tail.text.is_empty() {
+                        emit_generated_text(&mut s, &tail.text, &mut payloads);
                     }
+                    flush_reasoning_and_tools(&mut s, &mut payloads);
                     let base_reason = if tail.finished == Some(TokenizerFinishReason::StopString) {
                         "stop"
                     } else {
                         finish_reason_text(reason)
                     };
-                    let final_reason = if base_reason != "length"
+                    let final_reason = if !matches!(base_reason, "length" | "cancelled" | "failed")
                         && s.tool_parser
                             .as_ref()
                             .is_some_and(|p| p.emitted_tool_calls() > 0)
@@ -1340,28 +1302,14 @@ async fn chat_completions(
     } else {
         None
     };
-    let message_payload = if tool_calling_active {
-        let parsed = parse_tool_calls(template_format, &text);
-        if parsed.tool_calls.is_empty() {
-            json!({"role": "assistant", "content": text})
-        } else {
-            if finish_reason_str != "length" {
-                finish_reason_str = "tool_calls";
-            }
-            let content_val = if parsed.content.trim().is_empty() {
-                Value::Null
-            } else {
-                Value::String(parsed.content)
-            };
-            json!({
-                "role": "assistant",
-                "content": content_val,
-                "tool_calls": parsed.tool_calls,
-            })
-        }
-    } else {
-        json!({"role": "assistant", "content": text})
-    };
+    let (message_payload, finish_reason_str) = assistant_message(
+        &text,
+        split_thinking,
+        tool_calling_active,
+        allow_parallel,
+        template_format,
+        finish_reason_str,
+    );
     let body = json!({
         "id": request_id,
         "object": "chat.completion",
@@ -1380,6 +1328,119 @@ async fn chat_completions(
         },
     });
     with_request_id(Json(body).into_response(), &request_id)
+}
+
+fn assistant_message(
+    text: &str,
+    thinking: bool,
+    tool_calling_active: bool,
+    allow_parallel: bool,
+    template_format: ChatTemplateFormat,
+    finish_reason: &str,
+) -> (Value, String) {
+    let (reasoning, visible) = split_reasoning_content(text, thinking);
+    let (content_text, calls) = if tool_calling_active {
+        let parsed = parse_tool_calls(template_format, &visible);
+        let mut calls = parsed.tool_calls;
+        if !allow_parallel {
+            calls.truncate(1);
+        }
+        (parsed.content, calls)
+    } else {
+        (visible, Vec::new())
+    };
+    let finish_reason =
+        if !calls.is_empty() && !matches!(finish_reason, "length" | "cancelled" | "failed") {
+            "tool_calls".to_owned()
+        } else {
+            finish_reason.to_owned()
+        };
+    let content_val = if !calls.is_empty() && content_text.trim().is_empty() {
+        Value::Null
+    } else {
+        Value::String(content_text)
+    };
+    let mut message = json!({
+        "role": "assistant",
+        "content": content_val,
+    });
+    if let Some(reasoning) = reasoning {
+        message["reasoning_content"] = Value::String(reasoning);
+    }
+    if !calls.is_empty() {
+        message["tool_calls"] = json!(calls);
+    }
+    (message, finish_reason)
+}
+
+fn take_logprobs(s: &mut StreamState) -> Option<Value> {
+    if s.enable_logprobs {
+        Some(json!({
+            "content": std::mem::take(&mut s.buffered_logprobs),
+        }))
+    } else {
+        None
+    }
+}
+
+fn emit_pieces(s: &mut StreamState, pieces: Vec<ReasoningPiece>, payloads: &mut Vec<String>) {
+    for piece in pieces {
+        match piece {
+            ReasoningPiece::Reasoning(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                let logprobs = take_logprobs(s);
+                payloads.push(format!(
+                    "data: {}\n\n",
+                    chunk_json(
+                        &s.req_id,
+                        &s.model,
+                        s.created,
+                        json!({"reasoning_content": text}),
+                        None,
+                        logprobs,
+                    )
+                ));
+            }
+            ReasoningPiece::Content(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                if s.tool_parser.is_some() {
+                    let events = s.tool_parser.as_mut().unwrap().push(&text);
+                    emit_stream_tool_events(s, events, payloads);
+                } else {
+                    let logprobs = take_logprobs(s);
+                    payloads.push(format!(
+                        "data: {}\n\n",
+                        chunk_json(
+                            &s.req_id,
+                            &s.model,
+                            s.created,
+                            json!({"content": text}),
+                            None,
+                            logprobs,
+                        )
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn emit_generated_text(s: &mut StreamState, text: &str, payloads: &mut Vec<String>) {
+    let pieces = s.reasoning.push(text);
+    emit_pieces(s, pieces, payloads);
+}
+
+fn flush_reasoning_and_tools(s: &mut StreamState, payloads: &mut Vec<String>) {
+    let pieces = s.reasoning.finish();
+    emit_pieces(s, pieces, payloads);
+    if s.tool_parser.is_some() {
+        let flushed = s.tool_parser.as_mut().unwrap().finish();
+        emit_stream_tool_events(s, flushed, payloads);
+    }
 }
 
 fn emit_stream_tool_events(

@@ -207,6 +207,13 @@ pub struct ChatTemplateOptions {
     /// Optional OpenAI `tool_choice` directive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// OpenAI `parallel_tool_calls`. `false` asks for a single tool call.
+    #[serde(default = "default_parallel_tool_calls")]
+    pub parallel_tool_calls: bool,
+}
+
+fn default_parallel_tool_calls() -> bool {
+    true
 }
 
 impl Default for ChatTemplateOptions {
@@ -219,6 +226,7 @@ impl Default for ChatTemplateOptions {
             add_bos: true,
             tools: None,
             tool_choice: None,
+            parallel_tool_calls: true,
         }
     }
 }
@@ -533,6 +541,104 @@ fn render_chatml(
     Ok(prompt)
 }
 
+fn note_single_tool(prompt: &mut String, parallel: bool) {
+    if !parallel && !prompt.is_empty() {
+        prompt.push_str("\nInvoke at most one tool.");
+    }
+}
+
+fn strip_leading_think(text: &mut String) {
+    let Some(rest) = text.strip_prefix(THINK_START_TOKEN) else {
+        return;
+    };
+    let rest = rest.strip_prefix('\n').unwrap_or(rest);
+    *text = rest.to_owned();
+}
+
+/// Split a thinking-mode completion on `</think>`.
+///
+/// The opening `<think>` is part of the prompt, so the generation is
+/// `{reasoning}</think>{answer}`. Chat mode returns the text unchanged.
+/// A thinking-mode generation without the close tag stays in `content`.
+pub fn split_reasoning_content(text: &str, thinking: bool) -> (Option<String>, String) {
+    if !thinking {
+        return (None, text.to_owned());
+    }
+    let Some(end) = text.find(THINK_END_TOKEN) else {
+        return (None, text.to_owned());
+    };
+    let mut reasoning = text[..end].to_owned();
+    strip_leading_think(&mut reasoning);
+    let reasoning = reasoning.trim().to_owned();
+    let mut content = text[end + THINK_END_TOKEN.len()..].to_owned();
+    if let Some(stripped) = content.strip_prefix('\n') {
+        content = stripped.to_owned();
+    }
+    (Some(reasoning), content)
+}
+
+/// One piece of a thinking-mode stream. Text is buffered until `</think>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReasoningPiece {
+    Reasoning(String),
+    Content(String),
+}
+
+#[derive(Debug)]
+pub struct ReasoningSplitter {
+    enabled: bool,
+    pending: String,
+    closed: bool,
+}
+
+impl ReasoningSplitter {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            pending: String::new(),
+            closed: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &str) -> Vec<ReasoningPiece> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        if !self.enabled || self.closed {
+            return vec![ReasoningPiece::Content(chunk.to_owned())];
+        }
+        self.pending.push_str(chunk);
+        let Some(end) = self.pending.find(THINK_END_TOKEN) else {
+            return Vec::new();
+        };
+        let mut reasoning = self.pending[..end].to_owned();
+        let mut content = self.pending[end + THINK_END_TOKEN.len()..].to_owned();
+        self.pending.clear();
+        self.closed = true;
+        strip_leading_think(&mut reasoning);
+        let reasoning = reasoning.trim().to_owned();
+        if let Some(stripped) = content.strip_prefix('\n') {
+            content = stripped.to_owned();
+        }
+        let mut out = Vec::new();
+        out.push(ReasoningPiece::Reasoning(reasoning));
+        if !content.is_empty() {
+            out.push(ReasoningPiece::Content(content));
+        }
+        out
+    }
+
+    /// Flush text that never contained `</think>` as normal content.
+    pub fn finish(&mut self) -> Vec<ReasoningPiece> {
+        if self.pending.is_empty() {
+            return Vec::new();
+        }
+        let rest = std::mem::take(&mut self.pending);
+        self.closed = true;
+        vec![ReasoningPiece::Content(rest)]
+    }
+}
+
 /// Render a prompt string from OpenAI-style messages according to `options.format`.
 pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> Result<String> {
     if messages.is_empty() {
@@ -548,19 +654,21 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
     let tools_slice = options.tools.as_deref().unwrap_or(&[]);
 
     if options.format == ChatTemplateFormat::ChatMl {
-        let tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
+        let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
             String::new()
         } else {
             render_chatml_tools_prompt(tools_slice, &resolved_choice)
         };
+        note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
         return render_chatml(messages, options, &tools_prompt);
     }
 
-    let tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
+    let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
         String::new()
     } else {
         render_deepseek_tools_prompt(tools_slice, &resolved_choice)
     };
+    note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
 
     let effective = if options.thinking_mode == ThinkingMode::Thinking && options.drop_thinking {
         drop_thinking_messages(messages)
@@ -591,6 +699,40 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_completion_splits_on_close_tag() {
+        let (reasoning, content) = split_reasoning_content("step one\n</think>\nfour", true);
+        assert_eq!(reasoning.as_deref(), Some("step one"));
+        assert_eq!(content, "four");
+        let (reasoning, content) = split_reasoning_content("<think>\nstep\n</think>\nok", true);
+        assert_eq!(reasoning.as_deref(), Some("step"));
+        assert_eq!(content, "ok");
+        let (reasoning, content) = split_reasoning_content("plain", true);
+        assert!(reasoning.is_none());
+        assert_eq!(content, "plain");
+        let (reasoning, content) = split_reasoning_content("x</think>y", false);
+        assert!(reasoning.is_none());
+        assert_eq!(content, "x</think>y");
+    }
+
+    #[test]
+    fn parallel_false_adds_single_tool_instruction() {
+        let tools = vec![crate::tools::ToolDefinition {
+            kind: "function".to_owned(),
+            function: crate::tools::FunctionDefinition {
+                name: "get_weather".to_owned(),
+                description: None,
+                parameters: None,
+                strict: None,
+            },
+        }];
+        let mut options = ChatTemplateOptions::chat();
+        options.tools = Some(tools);
+        options.parallel_tool_calls = false;
+        let prompt = render_chat(&[ChatMessage::user("hi")], &options).expect("render");
+        assert!(prompt.contains("Invoke at most one tool."));
+    }
 
     #[test]
     fn chat_mode_appends_closed_thinking_tag() {
