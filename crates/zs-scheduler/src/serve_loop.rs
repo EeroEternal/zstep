@@ -145,6 +145,7 @@ pub struct SubmitRequest {
     pub prompt_tokens: Vec<i32>,
     pub max_new_tokens: usize,
     pub sampling: SamplingParams,
+    pub constraint: Option<Box<dyn TokenConstraint>>,
     pub sink: EventSink,
 }
 
@@ -540,6 +541,7 @@ fn run_loop(
                             prompt_tokens: request.prompt_tokens,
                             target_output_len: request.max_new_tokens.max(1),
                             sampling: request.sampling,
+                            constraint: request.constraint,
                             permit_time: now,
                             submit_time: now,
                         });
@@ -1347,6 +1349,9 @@ fn online_step(
                 seq.last_token_time = Some(now);
                 seq.last_token = token;
                 seq.generated_tokens.push(token);
+                if let Some(constraint) = seq.constraint.as_mut() {
+                    constraint.advance(token as u32);
+                }
                 seq.request_id as u64
             };
             let logprob = if seq.sampling.logprobs {
@@ -1517,9 +1522,16 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 cursor: usize,
                 last_emit: Instant,
                 sampling: SamplingParams,
+                constraint: Option<Box<dyn TokenConstraint>>,
             }
+            type MockWaiting = (
+                u64,
+                EventSink,
+                SamplingParams,
+                Option<Box<dyn TokenConstraint>>,
+            );
             let mut active: Vec<MockSeq> = Vec::new();
-            let mut waiting: VecDeque<(u64, EventSink, SamplingParams)> = VecDeque::new();
+            let mut waiting: VecDeque<MockWaiting> = VecDeque::new();
             let mut cancelled: HashSet<u64> = HashSet::new();
             let mut completed_stops: HashSet<u64> = HashSet::new();
             let mut next_id = 1u64;
@@ -1549,7 +1561,12 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                             let id = next_id;
                             next_id += 1;
                             let _ = reply.send(Ok(id));
-                            waiting.push_back((id, request.sink, request.sampling));
+                            waiting.push_back((
+                                id,
+                                request.sink,
+                                request.sampling,
+                                request.constraint,
+                            ));
                         }
                         Ok(LoopCommand::Cancel(id)) => {
                             cancelled.insert(id);
@@ -1587,7 +1604,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 while w_idx < waiting.len() {
                     let id = waiting[w_idx].0;
                     if completed_stops.contains(&id) || cancelled.contains(&id) {
-                        let (_, sink, _) = waiting.remove(w_idx).expect("waiting entry");
+                        let (_, sink, _, _) = waiting.remove(w_idx).expect("waiting entry");
                         let reason = if completed_stops.contains(&id) {
                             metrics.finished.fetch_add(1, Ordering::Relaxed);
                             LoopFinishReason::StopToken
@@ -1629,7 +1646,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 completed_stops.clear();
 
                 while active.len() < max_seqs {
-                    let Some((id, sink, sampling)) = waiting.pop_front() else {
+                    let Some((id, sink, sampling, constraint)) = waiting.pop_front() else {
                         break;
                     };
                     active.push(MockSeq {
@@ -1640,6 +1657,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                             .checked_sub(script.per_token_delay)
                             .unwrap_or_else(Instant::now),
                         sampling,
+                        constraint,
                     });
                 }
 
@@ -1675,7 +1693,33 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         metrics.failed.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    if let Some(&token) = script.tokens.get(step_idx) {
+                    if let Some(&scripted_token) = script.tokens.get(step_idx) {
+                        let token = if let Some(constraint) = active[idx].constraint.as_mut() {
+                            let mut mask = vec![0u32; LOGIT_MASK_WORDS];
+                            let chosen = if constraint.fill_allowed_mask(&mut mask) {
+                                let t_idx = scripted_token as usize;
+                                let allowed = (t_idx >> 5) < mask.len()
+                                    && (mask[t_idx >> 5] & (1u32 << (t_idx & 31))) != 0;
+                                if allowed {
+                                    scripted_token
+                                } else {
+                                    mask.iter()
+                                        .enumerate()
+                                        .find_map(|(w, &bits)| {
+                                            (bits != 0).then(|| {
+                                                ((w << 5) + bits.trailing_zeros() as usize) as u32
+                                            })
+                                        })
+                                        .unwrap_or(scripted_token)
+                                }
+                            } else {
+                                scripted_token
+                            };
+                            constraint.advance(chosen);
+                            chosen
+                        } else {
+                            scripted_token
+                        };
                         active[idx].cursor += 1;
                         active[idx].last_emit = now;
                         if step_idx == 0 {
@@ -1816,6 +1860,7 @@ mod tests {
                     prompt_tokens: vec![11; prompt_len],
                     target_output_len: target_out,
                     sampling: SamplingParams::default(),
+                    constraint: None,
                     permit_time: Instant::now(),
                     submit_time: Instant::now(),
                 });
@@ -1859,6 +1904,7 @@ mod tests {
                     pending_draft_tokens: Vec::new(),
                     staged_verify: None,
                     sampling: SamplingParams::default(),
+                    constraint: None,
                     target_output_len: req.target_output_len,
                     reserved_pages: demand,
                     permit_time: req.permit_time,
@@ -2036,6 +2082,7 @@ mod tests {
             pending_draft_tokens: Vec::new(),
             staged_verify: None,
             sampling: SamplingParams::default(),
+            constraint: None,
             target_output_len: 64,
             reserved_pages: 5,
             permit_time: Instant::now(),
@@ -2085,6 +2132,7 @@ mod tests {
                 prompt_tokens: vec![1, 2],
                 max_new_tokens: 10,
                 sampling: SamplingParams::default(),
+                constraint: None,
                 sink: Arc::new(move |ev| done_clone.lock().expect("lock").push(ev)),
             })
             .expect("submit");
@@ -2100,6 +2148,7 @@ mod tests {
             prompt_tokens: vec![1],
             max_new_tokens: 4,
             sampling: SamplingParams::default(),
+            constraint: None,
             sink: Arc::new(|_| {}),
         });
         assert_eq!(
@@ -2179,6 +2228,7 @@ mod tests {
                     prompt_tokens: prompt,
                     target_output_len: target_out,
                     sampling: SamplingParams::default(),
+                    constraint: None,
                     permit_time: Instant::now(),
                     submit_time: Instant::now(),
                 });
@@ -2405,6 +2455,7 @@ mod tests {
             pending_draft_tokens: Vec::new(),
             staged_verify: None,
             sampling: SamplingParams::default(),
+            constraint: None,
             target_output_len: 64,
             reserved_pages: 5,
             permit_time: Instant::now(),
@@ -2441,6 +2492,7 @@ mod tests {
             pending_draft_tokens: Vec::new(),
             staged_verify: None,
             sampling: SamplingParams::default(),
+            constraint: None,
             target_output_len: 64,
             reserved_pages: 5,
             permit_time: Instant::now(),
@@ -2560,6 +2612,7 @@ mod tests {
                 pending_draft_tokens: Vec::new(),
                 staged_verify: None,
                 sampling: SamplingParams::default(),
+                constraint: None,
                 target_output_len: target_len,
                 reserved_pages: 1,
                 permit_time: now,

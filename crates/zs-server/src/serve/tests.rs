@@ -1803,3 +1803,393 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
 }
+
+const JSON_TEST_TOKENIZER: &str = r#"{
+      "version": "1.0",
+      "truncation": null,
+      "padding": null,
+      "added_tokens": [
+        {"id": 10, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 11, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 12, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 13, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 14, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+      ],
+      "normalizer": null,
+      "pre_tokenizer": {"type": "Whitespace"},
+      "post_processor": null,
+      "decoder": null,
+      "model": {
+        "type": "WordLevel",
+        "vocab": {
+          "[UNK]": 0, "hello": 1, "{": 2, "}": 3, "\"ok\"": 4, ":": 5, "true": 6, "false": 7,
+          "<think>": 8, "</think>": 9, "<｜begin▁of▁sentence｜>": 10, "<｜end▁of▁sentence｜>": 11,
+          "<｜System｜>": 12, "<｜User｜>": 13, "<｜Assistant｜>": 14, "\"bad\"": 15, "42": 16
+        },
+        "unk_token": "[UNK]"
+      }
+    }"#;
+
+fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = TempModelDir(std::env::temp_dir().join(format!(
+        "zstep_serve_json_tok_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir_all(&dir.0).expect("temp dir");
+    std::fs::write(dir.0.join("tokenizer.json"), JSON_TEST_TOKENIZER).expect("write tokenizer");
+    let tokenizer = Tokenizer::from_model_dir(&dir.0).expect("load json tokenizer");
+    handle.set_state(EngineState::Ready);
+    Arc::new(AppState {
+        phase: handle.state_arc(),
+        handle: Mutex::new(Some(handle)),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        allow_remote_metrics: true,
+        tokenizer,
+        served_model_name: "zstep-json-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: false,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: 4096,
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+    })
+}
+
+#[tokio::test]
+async fn response_format_json_schema_constrains_output_and_validates_errors() {
+    // Mock script attempts to emit an invalid token (`1` = "hello") at step 0, then valid
+    // schema tokens `{"ok": true}` -> constraint must replace step 0 with `{` (token 2).
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 4, 5, 6, 3],
+        per_token_delay: Duration::from_millis(1),
+        ..zs_scheduler::MockScript::default()
+    });
+    let state = json_test_state(handle.clone());
+    let address = spawn_server(state).await;
+
+    // 1. Valid json_schema request: mock's invalid first token ("hello") is masked out and
+    //    replaced by `{`, producing valid JSON conforming to the schema.
+    let schema_req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "ok_flag",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&schema_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "json_schema response={body}");
+    let parsed: Value = serde_json::from_str(&body).expect("http json");
+    let content = parsed["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("assistant content");
+    let json_out: Value =
+        serde_json::from_str(content).unwrap_or_else(|e| panic!("invalid JSON `{content}`: {e}"));
+    assert_eq!(json_out, json!({"ok": true}));
+
+    // 2. response_format: {"type": "text"} is accepted without constraining.
+    let text_req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {"type": "text"}
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&text_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "text response={body}");
+
+    // 3. Unsupported schema keyword (`pattern`) returns 400 invalid_parameter.
+    let bad_kw_req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "bad",
+                "schema": {"type": "string", "pattern": "^[a-z]+$"}
+            }
+        }
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&bad_kw_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        status, 400,
+        "expected 400 for unsupported keyword, got {body}"
+    );
+    assert!(body.contains("pattern"), "body={body}");
+
+    // 4. Combining json_object/json_schema with active tools returns 400 invalid_parameter.
+    let tools_combo_req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {"type": "json_object"},
+        "tools": [{
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}}
+        }]
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&tools_combo_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        status, 400,
+        "expected 400 for response_format+tools, got {body}"
+    );
+    assert!(body.contains("active tools"), "body={body}");
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn response_format_json_schema_works_with_thinking_mode_prefix() {
+    // Thinking tokens `hello </think>` (1, 9) are unconstrained; after `</think>`,
+    // the invalid token `1` ("hello") is masked out to `{` (2), producing `{"ok": true}`.
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 9, 1, 4, 5, 6, 3],
+        per_token_delay: Duration::from_millis(1),
+        ..zs_scheduler::MockScript::default()
+    });
+    let state = json_test_state(handle.clone());
+    let address = spawn_server(state).await;
+
+    let req = json!({
+        "model": "zstep-json-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "chat_template_kwargs": {"enable_thinking": true},
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "ok_flag",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(address, "POST", "/v1/chat/completions", Some(&req), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "thinking json_schema response={body}");
+    let parsed: Value = serde_json::from_str(&body).expect("http json");
+    assert_eq!(
+        parsed["choices"][0]["message"]["reasoning_content"].as_str(),
+        Some("hello")
+    );
+    let content = parsed["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("assistant content");
+    let json_out: Value =
+        serde_json::from_str(content).unwrap_or_else(|e| panic!("invalid JSON `{content}`: {e}"));
+    assert_eq!(json_out, json!({"ok": true}));
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn thinking_api_streams_reasoning_incrementally_reports_reasoning_tokens_and_handles_effort()
+{
+    // Emit two reasoning tokens ("hello", "world"), then `</think>` (9), then answer ("hi", "!").
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2, 9, 4, 3],
+        per_token_delay: Duration::from_millis(1),
+        ..zs_scheduler::MockScript::default()
+    });
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let address = spawn_server(state).await;
+
+    // 1. Streaming with `reasoning_effort: "medium"`, `drop_thinking: false`, `include_usage: true`.
+    let stream_req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "reasoning_effort": "medium",
+        "chat_template_kwargs": {"drop_thinking": false}
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&stream_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "stream thinking body={body}");
+    let mut reasoning_chunks = Vec::new();
+    let mut content_chunks = Vec::new();
+    let mut usage_obj: Option<Value> = None;
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data).expect("sse json");
+        if let Some(rc) = chunk["choices"][0]["delta"]["reasoning_content"].as_str() {
+            reasoning_chunks.push(rc.to_owned());
+        }
+        if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str()
+            && !c.is_empty()
+        {
+            content_chunks.push(c.to_owned());
+        }
+        if chunk.get("usage").is_some_and(|u| !u.is_null()) {
+            usage_obj = Some(chunk["usage"].clone());
+        }
+    }
+    assert!(
+        reasoning_chunks.len() >= 2,
+        "expected incremental reasoning SSE chunks, got {reasoning_chunks:?}"
+    );
+    assert!(reasoning_chunks.concat().contains("hello"));
+    assert!(reasoning_chunks.concat().contains("world"));
+    assert!(content_chunks.concat().contains("hi"));
+    let usage = usage_obj.expect("usage chunk");
+    assert_eq!(usage["completion_tokens"], json!(5));
+    assert_eq!(
+        usage["completion_tokens_details"]["reasoning_tokens"],
+        json!(3)
+    );
+
+    // 2. `reasoning_effort: "none"` keeps chat mode (no reasoning split or reasoning_tokens).
+    let none_req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "reasoning_effort": "none"
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&none_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "none effort body={body}");
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert!(
+        parsed["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none()
+    );
+    assert!(parsed["usage"].get("completion_tokens_details").is_none());
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+
+    // 3. Truncated thinking (`</think>` never emitted): stays in `reasoning_content` with empty `content`.
+    let trunc_handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2],
+        finish: LoopFinishReason::Length,
+        per_token_delay: Duration::from_millis(1),
+        ..zs_scheduler::MockScript::default()
+    });
+    let trunc_state = test_state(EngineState::Ready, Some(trunc_handle.clone()));
+    let trunc_addr = spawn_server(trunc_state).await;
+
+    let trunc_req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello"}],
+        "chat_template_kwargs": {"enable_thinking": true}
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            trunc_addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&trunc_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "truncated thinking body={body}");
+    let parsed: Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["choices"][0]["finish_reason"], json!("length"));
+    assert_eq!(
+        parsed["choices"][0]["message"]["reasoning_content"],
+        json!("hello world")
+    );
+    assert_eq!(parsed["choices"][0]["message"]["content"], json!(""));
+    assert_eq!(
+        parsed["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        json!(2)
+    );
+
+    trunc_handle.shutdown();
+    let _ = trunc_handle.join(Duration::from_secs(2));
+}

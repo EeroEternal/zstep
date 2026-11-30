@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 
 ZSTEP_SHM_MAGIC: int = 0x5A53_5445_505F_5631
-ZSTEP_PROTOCOL_VERSION: int = 5
+ZSTEP_PROTOCOL_VERSION: int = 6
 SHM_SUPERBLOCK_STRUCT_BYTES: int = 128
 SHM_SUPERBLOCK_REGION_BYTES: int = 4096
 SUPERBLOCK_TOTAL_BYTES_OFFSET: int = 48
@@ -71,6 +71,9 @@ STEP_FLAG_DEVICE_TOKENS: int = 1 << 1
 STEP_FLAG_NEXT_PREPUBLISHED: int = 1 << 2
 STEP_FLAG_SAMPLING: int = 1 << 3
 STEP_FLAG_PENALTY: int = 1 << 4
+STEP_FLAG_LOGIT_MASK: int = 1 << 5
+MAX_LOGIT_MASK_VOCAB: int = 262_144
+LOGIT_MASK_WORDS: int = MAX_LOGIT_MASK_VOCAB // 32
 DECODE_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128)
 MAX_DECODE_GRAPH_SEQS: int = 128
 
@@ -182,6 +185,8 @@ class StepPlanLayout:
     presence_penalties_offset: int
     frequency_penalties_offset: int
     penalty_reset_mask_offset: int
+    logit_mask_row_flags_offset: int
+    logit_mask_bits_offset: int
 
     @classmethod
     def compute(cls, g: ShmGeometry) -> StepPlanLayout:
@@ -248,7 +253,13 @@ class StepPlanLayout:
         cursor = _align_up(cursor + max_b * 4, VEC_ALIGN)
 
         penalty_reset_mask_offset = cursor
-        cursor = _align_up(cursor + max_b, 4096)
+        cursor = _align_up(cursor + max_b, VEC_ALIGN)
+
+        logit_mask_row_flags_offset = cursor
+        cursor = _align_up(cursor + max_b, VEC_ALIGN)
+
+        logit_mask_bits_offset = cursor
+        cursor = _align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, 4096)
 
         return cls(
             total_slot_bytes=cursor,
@@ -272,6 +283,8 @@ class StepPlanLayout:
             presence_penalties_offset=presence_penalties_offset,
             frequency_penalties_offset=frequency_penalties_offset,
             penalty_reset_mask_offset=penalty_reset_mask_offset,
+            logit_mask_row_flags_offset=logit_mask_row_flags_offset,
+            logit_mask_bits_offset=logit_mask_bits_offset,
         )
 
 
@@ -309,6 +322,8 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
         STEP_FLAG_NEXT_PREPUBLISHED,
         STEP_FLAG_SAMPLING,
         STEP_FLAG_PENALTY,
+        STEP_FLAG_LOGIT_MASK,
+        LOGIT_MASK_WORDS,
         MAX_DECODE_GRAPH_SEQS,
         SUPERBLOCK_TOTAL_BYTES_OFFSET,
         SUPERBLOCK_PLAN_OFFSETS_OFFSET,
@@ -345,6 +360,8 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
         layout.presence_penalties_offset,
         layout.frequency_penalties_offset,
         layout.penalty_reset_mask_offset,
+        layout.logit_mask_row_flags_offset,
+        layout.logit_mask_bits_offset,
         result_slot_stride,
     )
     for word in words:
@@ -768,6 +785,21 @@ class StepPlanView:
             count=num_seqs,
             dtype=np.dtype(np.uint8),
         )
+
+    def logit_mask_row_flags(self, num_seqs: int) -> np.ndarray:
+        return self.bridge.array(
+            offset=self.base + self.layout.logit_mask_row_flags_offset,
+            count=num_seqs,
+            dtype=np.dtype(np.uint8),
+        )
+
+    def logit_mask_bits(self, num_seqs: int) -> np.ndarray:
+        flat = self.bridge.array(
+            offset=self.base + self.layout.logit_mask_bits_offset,
+            count=num_seqs * LOGIT_MASK_WORDS,
+            dtype=np.dtype(np.uint32),
+        )
+        return flat.reshape(num_seqs, LOGIT_MASK_WORDS)
 
 
 class StepResultView:

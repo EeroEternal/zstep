@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 /// ASCII `"ZSTEP_V1"` in little-endian (`0x5A53_5445_505F_5631`).
 pub const ZSTEP_SHM_MAGIC: u64 = 0x5A53_5445_505F_5631;
 /// Wire ABI version. Must match exactly between master and GPU workers.
-pub const ZSTEP_PROTOCOL_VERSION: u32 = 5;
+pub const ZSTEP_PROTOCOL_VERSION: u32 = 6;
 /// Maximum GPU workers supported per single-node shared-memory segment.
 pub const MAX_WORKERS: usize = 8;
 /// Token ID sentinel indicating the GPU worker should self-bootstrap the token
@@ -65,6 +65,14 @@ pub const STEP_FLAG_SAMPLING: u32 = 1 << 3;
 /// [`StepHeader::flags`] bit indicating at least one sampled sequence in this step has a
 /// non-zero `presence_penalty` or `frequency_penalty` (always paired with [`STEP_FLAG_SAMPLING`]).
 pub const STEP_FLAG_PENALTY: u32 = 1 << 4;
+/// [`StepHeader::flags`] bit indicating at least one sampled sequence in this step carries an
+/// active vocabulary logit bitmask for constrained/structured decoding (always paired with
+/// [`STEP_FLAG_SAMPLING`]).
+pub const STEP_FLAG_LOGIT_MASK: u32 = 1 << 5;
+/// Maximum vocabulary size covered by per-sequence SHM logit bitmasks (`262,144` tokens).
+pub const MAX_LOGIT_MASK_VOCAB: usize = 262_144;
+/// Number of `u32` bitmask words per sequence (`MAX_LOGIT_MASK_VOCAB / 32 = 8192`, 32 KiB).
+pub const LOGIT_MASK_WORDS: usize = MAX_LOGIT_MASK_VOCAB / 32;
 /// Canonical CUDA Graph batch buckets for decode-only steps.
 pub const DECODE_GRAPH_BUCKETS: [u32; 14] = [1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128];
 /// Maximum active decode sequences supported by pre-captured decode CUDA Graphs.
@@ -189,6 +197,8 @@ pub struct StepPlanLayout {
     pub presence_penalties_offset: usize,
     pub frequency_penalties_offset: usize,
     pub penalty_reset_mask_offset: usize,
+    pub logit_mask_row_flags_offset: usize,
+    pub logit_mask_bits_offset: usize,
 }
 
 /// Geometry parameters that size the shared-memory segment.
@@ -327,7 +337,13 @@ impl StepPlanLayout {
         cursor = align_up(cursor + max_b * 4, VEC_ALIGN);
 
         let penalty_reset_mask_offset = cursor;
-        cursor = align_up(cursor + max_b, 4096);
+        cursor = align_up(cursor + max_b, VEC_ALIGN);
+
+        let logit_mask_row_flags_offset = cursor;
+        cursor = align_up(cursor + max_b, VEC_ALIGN);
+
+        let logit_mask_bits_offset = cursor;
+        cursor = align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, 4096);
 
         Self {
             total_slot_bytes: cursor,
@@ -351,6 +367,8 @@ impl StepPlanLayout {
             presence_penalties_offset,
             frequency_penalties_offset,
             penalty_reset_mask_offset,
+            logit_mask_row_flags_offset,
+            logit_mask_bits_offset,
         }
     }
 
@@ -392,6 +410,8 @@ impl StepPlanLayout {
             STEP_FLAG_NEXT_PREPUBLISHED as u64,
             STEP_FLAG_SAMPLING as u64,
             STEP_FLAG_PENALTY as u64,
+            STEP_FLAG_LOGIT_MASK as u64,
+            LOGIT_MASK_WORDS as u64,
             MAX_DECODE_GRAPH_SEQS as u64,
             std::mem::offset_of!(ShmSuperblock, total_shm_bytes) as u64,
             std::mem::offset_of!(ShmSuperblock, plan_slot_offsets) as u64,
@@ -428,6 +448,8 @@ impl StepPlanLayout {
             self.presence_penalties_offset as u64,
             self.frequency_penalties_offset as u64,
             self.penalty_reset_mask_offset as u64,
+            self.logit_mask_row_flags_offset as u64,
+            self.logit_mask_bits_offset as u64,
             result_slot_stride as u64,
         ];
 
@@ -795,6 +817,11 @@ mod tests {
                     geom.max_seqs as usize * 4,
                 ),
                 (layout.penalty_reset_mask_offset, geom.max_seqs as usize),
+                (layout.logit_mask_row_flags_offset, geom.max_seqs as usize),
+                (
+                    layout.logit_mask_bits_offset,
+                    geom.max_seqs as usize * LOGIT_MASK_WORDS * 4,
+                ),
             ];
             for window in regions.windows(2) {
                 let (prev_off, prev_len) = window[0];
@@ -838,7 +865,7 @@ mod tests {
             page_block_tokens: 128,
             spec_verify_width: 1,
         });
-        assert_eq!(dsv.layout_hash(16384), 0x8ccf_1991_3d8a_7d3e);
+        assert_eq!(dsv.layout_hash(16384), 0x975f_d267_9af5_93c8);
 
         let qwen_geom = ShmGeometry::from_vram_budget(VramGeometrySpec {
             world_size: 8,
@@ -853,7 +880,7 @@ mod tests {
         })
         .expect("qwen35 32g vram geometry");
         let qwen = StepPlanLayout::compute(qwen_geom);
-        assert_eq!(qwen.layout_hash(16384), 0x4450_af24_74ee_3c85);
+        assert_eq!(qwen.layout_hash(16384), 0x2200_a455_dd46_6caf);
 
         let odd = StepPlanLayout::compute(ShmGeometry {
             world_size: 1,
@@ -864,6 +891,6 @@ mod tests {
             page_block_tokens: 64,
             spec_verify_width: 1,
         });
-        assert_eq!(odd.layout_hash(4096), 0xb538_be80_431c_1a1b);
+        assert_eq!(odd.layout_hash(4096), 0x401a_59b5_3323_5c76);
     }
 }

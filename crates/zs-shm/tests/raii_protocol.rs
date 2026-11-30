@@ -179,7 +179,7 @@ fn cross_language_golden_layout_and_hash_parity() {
     struct GoldenCase {
         name: &'static str,
         geom: ShmGeometry,
-        expected_offsets: [usize; 20],
+        expected_offsets: [usize; 22],
         total_slot_bytes: usize,
         result_slot_stride: usize,
         layout_hash: u64,
@@ -212,11 +212,11 @@ fn cross_language_golden_layout_and_hash_parity() {
             },
             expected_offsets: [
                 0, 256, 16640, 33024, 49408, 53504, 102656, 119040, 135424, 135936, 136704, 267776,
-                269824, 270336, 270848, 271360, 271872, 272896, 273408, 273920,
+                269824, 270336, 270848, 271360, 271872, 272896, 273408, 273920, 274176, 274432,
             ],
-            total_slot_bytes: 274432,
+            total_slot_bytes: 4468736,
             result_slot_stride: 16384,
-            layout_hash: 0x8ccf_1991_3d8a_7d3e,
+            layout_hash: 0x975f_d267_9af5_93c8,
         },
         GoldenCase {
             name: "qwen35_tp8_vram32g",
@@ -224,10 +224,11 @@ fn cross_language_golden_layout_and_hash_parity() {
             expected_offsets: [
                 0, 256, 33024, 65792, 98560, 106752, 205056, 237824, 270592, 271104, 271872,
                 2369024, 2371072, 2371584, 2372096, 2372608, 2373120, 2374144, 2374656, 2375168,
+                2375424, 2375680,
             ],
-            total_slot_bytes: 2375680,
+            total_slot_bytes: 6569984,
             result_slot_stride: 16384,
-            layout_hash: 0x4450_af24_74ee_3c85,
+            layout_hash: 0x2200_a455_dd46_6caf,
         },
         GoldenCase {
             name: "odd_prime_bounds",
@@ -242,11 +243,11 @@ fn cross_language_golden_layout_and_hash_parity() {
             },
             expected_offsets: [
                 0, 256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584,
-                3840, 4096, 4352, 4608, 4864,
+                3840, 4096, 4352, 4608, 4864, 5120, 5376,
             ],
-            total_slot_bytes: 8192,
+            total_slot_bytes: 106496,
             result_slot_stride: 4096,
-            layout_hash: 0xb538_be80_431c_1a1b,
+            layout_hash: 0x401a_59b5_3323_5c76,
         },
     ];
 
@@ -274,6 +275,8 @@ fn cross_language_golden_layout_and_hash_parity() {
             p.presence_penalties_offset,
             p.frequency_penalties_offset,
             p.penalty_reset_mask_offset,
+            p.logit_mask_row_flags_offset,
+            p.logit_mask_bits_offset,
         ];
         assert_eq!(actual, c.expected_offsets, "{} offsets mismatch", c.name);
         assert_eq!(

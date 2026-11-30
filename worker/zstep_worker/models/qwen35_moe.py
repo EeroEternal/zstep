@@ -68,6 +68,7 @@ from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -1548,6 +1549,7 @@ class Qwen35MoeStepRunner:
         parity: int,
         *,
         use_penalty: bool = False,
+        use_logit_mask: bool = False,
         sample_slots_np: np.ndarray | None = None,
     ) -> None:
         np.copyto(self._sample_temp_np[parity][:count], plan.temperatures(count))
@@ -1595,6 +1597,15 @@ class Qwen35MoeStepRunner:
             reset_gpu = self.sample_reset_gpu[:count]
             pres_gpu = self.sample_pres_pen_gpu[:count]
             freq_gpu = self.sample_freq_pen_gpu[:count]
+        mask_flags_gpu: torch.Tensor | None = None
+        mask_bits_gpu: torch.Tensor | None = None
+        if use_logit_mask:
+            mask_flags_gpu = torch.from_numpy(plan.logit_mask_row_flags(count).copy()).to(
+                self.device, non_blocking=True
+            )
+            mask_bits_gpu = torch.from_numpy(
+                plan.logit_mask_bits(count).view(np.int32).copy()
+            ).to(self.device, non_blocking=True)
         sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
             self.logits_local_buf[:count],
             temperatures=self.sample_temp_gpu[:count],
@@ -1609,6 +1620,8 @@ class Qwen35MoeStepRunner:
             reset_mask=reset_gpu,
             presence_penalties=pres_gpu,
             frequency_penalties=freq_gpu,
+            logit_mask_row_flags=mask_flags_gpu,
+            logit_mask_bits=mask_bits_gpu,
             return_top2=True,
         )
         self.out_tokens_gpu[:count, 0].copy_(sampled)
@@ -1644,6 +1657,7 @@ class Qwen35MoeStepRunner:
         is_decode = (header.flags & STEP_FLAG_DECODE_ONLY) != 0
         is_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
+        is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
         restored_seq_indices: frozenset[int] = frozenset()
         pt_end = max_slot_end * self.max_pages_per_seq
         np.copyto(self._page_table_np[parity][:max_slot_end], pt_np)
@@ -1673,6 +1687,7 @@ class Qwen35MoeStepRunner:
                     num_seqs,
                     parity,
                     use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
                     sample_slots_np=slot_np,
                 )
                 ext = get_qwen35_cuda_ext()
@@ -1840,6 +1855,7 @@ class Qwen35MoeStepRunner:
                         num_sample,
                         parity,
                         use_penalty=is_penalty,
+                        use_logit_mask=is_logit_mask,
                         sample_slots_np=slot_np[sample_rows_np],
                     )
                 if (self.rank == 0 or header.is_dspark_verify != 0) and num_sample > 0:

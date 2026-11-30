@@ -68,6 +68,7 @@ from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -2728,6 +2729,7 @@ class DeepSeekV41SailStepRunner:
         num_sample: int,
         *,
         use_penalty: bool,
+        use_logit_mask: bool = False,
         sample_slots_np: np.ndarray,
     ) -> None:
         if use_penalty and self._penalty_state is None:
@@ -2770,6 +2772,7 @@ class DeepSeekV41SailStepRunner:
             pres_gpu=self.samp_pres_gpu,
             freq_gpu=self.samp_freq_gpu,
             reset_gpu=self.samp_reset_gpu,
+            use_logit_mask=use_logit_mask,
         )
 
     # -----------------------------------------------------------------------
@@ -2988,6 +2991,7 @@ class DeepSeekV41SailStepRunner:
         is_decode = (header.flags & STEP_FLAG_DECODE_ONLY) != 0 and not is_spec_step
         is_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
+        is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
         use_dev_tok = is_decode and (header.flags & STEP_FLAG_DEVICE_TOKENS) != 0
 
         width = self.num_spec_tokens + 1
@@ -3176,6 +3180,7 @@ class DeepSeekV41SailStepRunner:
                     local_bf16,
                     num_seqs,
                     use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
                     sample_slots_np=slot_np,
                 )
             self._commit_decode_slot_state(num_seqs)
@@ -3480,6 +3485,7 @@ class DeepSeekV41SailStepRunner:
                         local_bf16,
                         num_sample,
                         use_penalty=is_penalty,
+                        use_logit_mask=is_logit_mask,
                         sample_slots_np=seq_slots_np if is_decode else slot_np[sample_rows_np],
                     )
             if is_decode:

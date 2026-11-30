@@ -28,6 +28,7 @@ torch = pytest.importorskip("torch")
 
 from zstep_worker.sampler import (  # noqa: E402
     SlotPenaltyState,
+    apply_logit_bitmask,
     sample_tp8_logits,
     splitmix64_uniform_f32,
 )
@@ -382,4 +383,42 @@ def test_sample_tp8_logits_return_top2() -> None:
     assert lps.tolist() == [10.0, 8.0]
     assert ru_toks.tolist() == [1, 2]
     assert ru_lps.tolist() == [5.0, 4.0]
+
+
+def test_apply_logit_bitmask_and_mixed_batch_sampling() -> None:
+    logits = torch.tensor(
+        [
+            [10.0, 5.0, 2.0, 1.0],
+            [10.0, 5.0, 2.0, 1.0],
+            [10.0, 5.0, 2.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    # Row 0: constrained to tokens {2, 3} -> greedy picks 2, runner-up 3
+    # Row 1: unconstrained (row_flag=0) -> greedy picks 0, runner-up 1
+    # Row 2: constrained with all-zero mask -> safety fallback leaves logits unmasked (picks 0)
+    row_flags = torch.tensor([1, 0, 1], dtype=torch.uint8)
+    bitmask = torch.tensor([[0b1100], [0b0000], [0b0000]], dtype=torch.int32)
+
+    masked = apply_logit_bitmask(logits, row_flags, bitmask)
+    assert torch.isneginf(masked[0, 0]) and torch.isneginf(masked[0, 1])
+    assert masked[0, 2].item() == 2.0 and masked[0, 3].item() == 1.0
+    assert torch.equal(masked[1], logits[1])
+    assert torch.equal(masked[2], logits[2])
+
+    tokens, lps, ru_toks, ru_lps = sample_tp8_logits(
+        logits,
+        temperatures=torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32),
+        top_p=torch.tensor([1.0, 1.0, 1.0], dtype=torch.float32),
+        top_k=torch.tensor([0, 0, 0], dtype=torch.int32),
+        rng_seeds=torch.tensor([0, 0, 0], dtype=torch.int64),
+        logit_mask_row_flags=row_flags,
+        logit_mask_bits=bitmask,
+        return_top2=True,
+    )
+    assert tokens.tolist() == [2, 0, 0]
+    assert lps.tolist() == [2.0, 10.0, 10.0]
+    assert ru_toks.tolist() == [3, 1, 1]
+    assert ru_lps.tolist() == [1.0, 5.0, 5.0]
+
 

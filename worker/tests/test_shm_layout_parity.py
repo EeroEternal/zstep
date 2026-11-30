@@ -33,13 +33,16 @@ import threading
 import pytest
 
 from zstep_worker.shm_bridge import (
+    LOGIT_MASK_WORDS,
     MAX_DECODE_GRAPH_SEQS,
+    MAX_LOGIT_MASK_VOCAB,
     SEQ_OUTPUT_LOGPROBS_OFFSET,
     SEQ_STEP_OUTPUT_BYTES,
     SHM_SUPERBLOCK_REGION_BYTES,
     SHM_SUPERBLOCK_STRUCT_BYTES,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
     STEP_FLAG_NEXT_PREPUBLISHED,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
@@ -102,6 +105,8 @@ def _assert_layout_invariants(geom: ShmGeometry, layout: StepPlanLayout) -> None
         (layout.presence_penalties_offset, geom.max_seqs * 4),
         (layout.frequency_penalties_offset, geom.max_seqs * 4),
         (layout.penalty_reset_mask_offset, geom.max_seqs),
+        (layout.logit_mask_row_flags_offset, geom.max_seqs),
+        (layout.logit_mask_bits_offset, geom.max_seqs * LOGIT_MASK_WORDS * 4),
     ]
     for (prev_off, prev_len), (next_off, _next_len) in zip(
         regions, regions[1:], strict=False
@@ -234,6 +239,8 @@ def test_cross_language_golden_layout_and_hash_parity() -> None:
             "presence_penalties_offset",
             "frequency_penalties_offset",
             "penalty_reset_mask_offset",
+            "logit_mask_row_flags_offset",
+            "logit_mask_bits_offset",
             "total_slot_bytes",
         ):
             actual = getattr(layout, field_name)
@@ -333,6 +340,9 @@ def test_select_decode_bucket_never_clamps_overflow() -> None:
     assert STEP_FLAG_NEXT_PREPUBLISHED == (1 << 2)
     assert STEP_FLAG_SAMPLING == (1 << 3)
     assert STEP_FLAG_PENALTY == (1 << 4)
+    assert STEP_FLAG_LOGIT_MASK == (1 << 5)
+    assert MAX_LOGIT_MASK_VOCAB == 262_144
+    assert LOGIT_MASK_WORDS == 8192
     assert select_decode_bucket(1, 128) == 1
     assert select_decode_bucket(3, 128) == 4
     assert select_decode_bucket(10, 128) == 10
