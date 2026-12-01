@@ -25,6 +25,7 @@
 mod dram_tier;
 mod hybrid_alias;
 pub mod kv_hash;
+pub mod ledger;
 mod prefix_cache;
 
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,10 @@ pub use dram_tier::{
 pub use hybrid_alias::{
     GDN_FINE_GRAINED_TOKENS, HybridBlockAliasEntry, HybridBlockAliasTable, SubPageAllocator,
     SubPageLease,
+};
+pub use ledger::{
+    KvPageState, LedgerCounts, LedgerTraceEvent, LedgerViolation, QuarantineReason, SlotState,
+    SlotToken, ZsLedger,
 };
 pub use prefix_cache::{
     KvCacheEvent, KvCacheEventSink, KvCacheManager, KvError, PrefillSchedule, PrefixLease,
