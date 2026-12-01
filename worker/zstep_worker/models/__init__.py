@@ -89,9 +89,7 @@ def instantiate_step_runner(
         "allreduce_threads": allreduce_threads,
         "num_kv_pages": num_kv_pages,
     }
-    if backend_kind == "sail":
-        return runner_cls(**common_kwargs, runtime_config=runtime_config)
-    return runner_cls(**common_kwargs)
+    return runner_cls(**common_kwargs, runtime_config=runtime_config)
 
 
 def __getattr__(name: str):

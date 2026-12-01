@@ -49,6 +49,7 @@ from zstep_worker.cuda_driver import (
     VmmAllocationHandle,
     load_cuda_driver,
 )
+from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sm120.b12x_dsv41 import (
     SM120_DSA_CANDIDATE_COVER_TOKENS,
     B12xPrepareSummary,
@@ -291,6 +292,7 @@ class DeepSeekV41StepRunner:
         allreduce_blocks: int,
         allreduce_threads: int,
         num_kv_pages: int,
+        runtime_config: Any | None = None,
     ) -> None:
         os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "1")
         os.environ.setdefault("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
@@ -333,6 +335,7 @@ class DeepSeekV41StepRunner:
                 allreduce_blocks=allreduce_blocks,
                 allreduce_threads=allreduce_threads,
                 num_kv_pages=num_kv_pages,
+                runtime_config=runtime_config,
             )
         except BaseException:
             self._abort_close()
@@ -349,13 +352,16 @@ class DeepSeekV41StepRunner:
         allreduce_blocks: int,
         allreduce_threads: int,
         num_kv_pages: int,
+        runtime_config: Any | None = None,
     ) -> None:
 
         self.model_dir: Path = model_dir
         self.rank: int = rank
         from zstep_worker.env_config import WorkerRuntimeConfig
 
-        self.runtime_config: WorkerRuntimeConfig = WorkerRuntimeConfig.from_env()
+        self.runtime_config: WorkerRuntimeConfig = (
+            runtime_config if runtime_config is not None else WorkerRuntimeConfig.from_env()
+        )
         self.spec_method: str = self.runtime_config.spec_method
         self.num_spec_tokens: int = self.runtime_config.num_spec_tokens
         if self.spec_method not in {"none", "ngram", "dspark"}:
@@ -364,6 +370,12 @@ class DeepSeekV41StepRunner:
         self.bridge: ShmBridge = bridge
         self.geometry = bridge.superblock.geometry
         self.world_size: int = self.geometry.world_size
+        self.exec_auditor = ExecutionPathAuditor(
+            out_path=self.runtime_config.exec_audit_path,
+            rank=rank,
+            world_size=self.world_size,
+            policy_result=self.runtime_config.sm120_policy_load_result,
+        )
         if self.world_size not in (4, 8):
             raise ValueError(
                 f"DeepSeekV41StepRunner requires world_size in (4, 8), got world_size={self.world_size}"
@@ -1222,6 +1234,7 @@ class DeepSeekV41StepRunner:
             enabled=self.dram_kv_tier is not None and self.runtime_config.enable_sm_h2d
         )
         self._warmup_and_capture_decode_graphs()
+        self._register_static_audit_routes()
 
     def _load_flashinfer_autotune_cache(self) -> int:
         loaded_files = 0
@@ -3828,6 +3841,30 @@ class DeepSeekV41StepRunner:
                     self._pp_inter_hidden[:bucket], self._pp_inter_pre_mix[:bucket]
                 )
             (self.long_decode_graphs if use_long_decode_graph else self.decode_graphs)[bucket].replay()
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="decode",
+                    num_tokens=num_seqs,
+                    bucket=bucket,
+                    used_graph=True,
+                )
+                ar_algo = (
+                    "shm_v5_pxb"
+                    if (self.shm_ar_decode is not None and self.shm_ar_decode.pxb_enabled)
+                    else (
+                        "shm_v5_pxb"
+                        if (self.shm_ar is not None and self.shm_ar.pxb_enabled)
+                        else ("shm_v5" if self.shm_ar is not None else "nccl")
+                    )
+                )
+                self.exec_auditor.record_collective(
+                    op_name="all_reduce_decode",
+                    algo_configured="shm_v5_pxb",
+                    algo_executed=ar_algo,
+                    payload_bytes=bucket * self.hidden_size * 2,
+                    is_fallback=(ar_algo == "nccl"),
+                    fallback_reason="nccl_fallback" if ar_algo == "nccl" else "",
+                )
             if self.pp_size > 1 and self.is_first_pp:
                 assert (
                     self._pp_inter_hidden is not None
@@ -4110,6 +4147,26 @@ class DeepSeekV41StepRunner:
                 if use_long_verify_graph
                 else self.verify_graphs[v_bucket]
             )
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="verify",
+                    num_tokens=total_tokens,
+                    bucket=v_bucket,
+                    used_graph=True,
+                )
+                ar_algo = (
+                    "shm_v5_pxb"
+                    if (self.shm_ar is not None and self.shm_ar.pxb_enabled)
+                    else ("shm_v5" if self.shm_ar is not None else "nccl")
+                )
+                self.exec_auditor.record_collective(
+                    op_name="all_reduce_verify",
+                    algo_configured="shm_v5_pxb",
+                    algo_executed=ar_algo,
+                    payload_bytes=v_bucket * width * self.hidden_size * 2,
+                    is_fallback=(ar_algo == "nccl"),
+                    fallback_reason="nccl_fallback" if ar_algo == "nccl" else "",
+                )
             if can_fuse_spec and drafter is not None:
                 self._h2d_done_event.record()
                 active_verify_graph.replay()
@@ -4417,6 +4474,79 @@ class DeepSeekV41StepRunner:
                     self.positions_gpu[total_tokens:pw_b].zero_()
                 self._pw_live_lookback = self.lookback_gpu[:num_seqs]
                 self._pw_live_num_tokens = total_tokens
+            if self.exec_auditor.enabled:
+                if pw_b is not None:
+                    self.exec_auditor.record_graph_step(
+                        phase="decode" if is_decode else ("verify" if is_spec_step else "prefill"),
+                        num_tokens=total_tokens,
+                        bucket=pw_b,
+                        used_graph=True,
+                    )
+                elif use_pp2_prefill:
+                    self.exec_auditor.record_graph_step(
+                        phase="prefill",
+                        num_tokens=total_tokens,
+                        bucket=0,
+                        used_graph=False,
+                        fallback_reason="pp2_prefill_eager",
+                    )
+                elif use_tbo:
+                    self.exec_auditor.record_graph_step(
+                        phase="prefill",
+                        num_tokens=total_tokens,
+                        bucket=0,
+                        used_graph=False,
+                        fallback_reason="prefill_tbo_eager",
+                    )
+                    self.exec_auditor.record_route(
+                        "prefill_tbo",
+                        "tbo",
+                        "tbo",
+                        phase="prefill",
+                        is_fallback=False,
+                    )
+                else:
+                    if is_decode:
+                        fb_reason = (
+                            f"decode_seq_len_exceeds_graph_tier_{max_decode_seq}"
+                            if max_decode_seq > self.decode_graph_max_seq_len
+                            else f"decode_bucket_missing_{num_seqs}"
+                        )
+                        ph = "decode"
+                    elif is_spec_step:
+                        fb_reason = f"spec_verify_eager_seqs_{num_seqs}_max_seq_{max_spec_seq}"
+                        ph = "verify"
+                    else:
+                        fb_reason = f"prefill_eager_tokens_{total_tokens}"
+                        ph = "prefill"
+                    self.exec_auditor.record_graph_step(
+                        phase=ph,
+                        num_tokens=total_tokens,
+                        bucket=0,
+                        used_graph=False,
+                        fallback_reason=fb_reason,
+                    )
+                shm_max_numel = self.runtime_config.effective_shm_max_ar_numel(
+                    pxb_enabled=bool(self.shm_ar is not None and self.shm_ar.pxb_enabled)
+                )
+                step_numel = (pw_b if pw_b is not None else total_tokens) * self.hidden_size
+                used_shm_ar = (
+                    self.shm_ar is not None
+                    and (pw_b is not None or step_numel <= shm_max_numel)
+                )
+                ar_algo = (
+                    ("shm_v5_pxb" if self.shm_ar.pxb_enabled else "shm_v5")
+                    if used_shm_ar and self.shm_ar is not None
+                    else "nccl"
+                )
+                self.exec_auditor.record_collective(
+                    op_name="all_reduce_prefill",
+                    algo_configured="shm_v5_pxb",
+                    algo_executed=ar_algo,
+                    payload_bytes=step_numel * 2,
+                    is_fallback=False,
+                    fallback_reason="payload_exceeds_shm_cap" if ar_algo == "nccl" else "",
+                )
             with set_forward_context(
                 attn_meta,
                 self.vllm_config,
@@ -4700,6 +4830,86 @@ class DeepSeekV41StepRunner:
             self._vllm_config_ctx.__exit__(None, None, None)
             self._vllm_config_ctx = None
 
+    def _register_static_audit_routes(self) -> None:
+        if not self.exec_auditor.enabled:
+            return
+        sm120 = self.runtime_config.sm120
+        b12x_summary = getattr(self, "b12x_summary", None)
+        b12x_active = bool(b12x_summary is not None and b12x_summary.enabled)
+        dsa_active = bool(b12x_summary is not None and b12x_summary.dsa_decode_enabled)
+        mg_active = bool(b12x_summary is not None and b12x_summary.mega_gate_layers > 0)
+        self.exec_auditor.record_route(
+            "b12x_dsv41",
+            "b12x" if sm120.enable_b12x else "vllm_default",
+            "b12x" if b12x_active else "vllm_default",
+            phase="decode",
+            is_fallback=(sm120.enable_b12x and not b12x_active),
+            fallback_reason="b12x_unavailable" if (sm120.enable_b12x and not b12x_active) else "",
+        )
+        self.exec_auditor.record_route(
+            "sm120_dsa_decode",
+            "b12x_dsa" if sm120.enable_sm120_dsa_decode else "vllm_mla",
+            "b12x_dsa" if dsa_active else "vllm_mla",
+            phase="decode",
+            is_fallback=(sm120.enable_sm120_dsa_decode and not dsa_active),
+            fallback_reason=(
+                "dsa_decode_unavailable"
+                if (sm120.enable_sm120_dsa_decode and not dsa_active)
+                else ""
+            ),
+        )
+        self.exec_auditor.record_route(
+            "sm12x_mega_gate",
+            "mega_gate" if sm120.enable_sm12x_mega_gate else "separate_gate",
+            "mega_gate" if mg_active else "separate_gate",
+            phase="decode",
+            is_fallback=(sm120.enable_sm12x_mega_gate and not mg_active),
+            fallback_reason=(
+                "mega_gate_unavailable"
+                if (sm120.enable_sm12x_mega_gate and not mg_active)
+                else ""
+            ),
+        )
+        self.exec_auditor.record_route(
+            "sm120_candidate_mqa",
+            "candidate_mqa_v2" if sm120.enable_sm120_candidate_mqa else "dense_mqa",
+            "candidate_mqa_v2" if sm120.enable_sm120_candidate_mqa else "dense_mqa",
+            phase="prefill",
+            is_fallback=False,
+        )
+        self.exec_auditor.record_route(
+            "sm120_fuse_mhc_ar",
+            "fused_mhc_ar" if sm120.enable_sm120_fuse_mhc_ar else "separate",
+            "fused_mhc_ar" if (sm120.enable_sm120_fuse_mhc_ar and self.shm_ar is not None) else "separate",
+            phase="decode",
+            is_fallback=(sm120.enable_sm120_fuse_mhc_ar and self.shm_ar is None),
+            fallback_reason=(
+                "shm_ar_unavailable"
+                if (sm120.enable_sm120_fuse_mhc_ar and self.shm_ar is None)
+                else ""
+            ),
+        )
+        self.exec_auditor.record_route(
+            "sm120_mla_rope_prefetch",
+            "mla_rope_prefetch" if sm120.enable_sm120_mla_rope_prefetch else "default",
+            "mla_rope_prefetch" if sm120.enable_sm120_mla_rope_prefetch else "default",
+            phase="decode",
+            is_fallback=False,
+        )
+        self.exec_auditor.record_route(
+            "nvfp4_act_mode",
+            sm120.nvfp4_act_mode,
+            sm120.nvfp4_act_mode,
+            phase="decode",
+            is_fallback=False,
+        )
+        all_buckets = sorted(
+            set(self.decode_graphs.keys())
+            | set(self.long_decode_graphs.keys())
+            | set(self.piecewise_graphs.keys())
+        )
+        self.exec_auditor.set_captured_buckets(all_buckets)
+
     def close(self, *, abort: bool = False) -> None:
         if abort:
             self._abort_close()
@@ -4707,6 +4917,14 @@ class DeepSeekV41StepRunner:
         if self._closed:
             return
         self._closed = True
+        if self.exec_auditor.enabled:
+            all_buckets = sorted(
+                set(self.decode_graphs.keys())
+                | set(self.long_decode_graphs.keys())
+                | set(self.piecewise_graphs.keys())
+            )
+            self.exec_auditor.set_captured_buckets(all_buckets)
+            self.exec_auditor.flush_json()
         from vllm.distributed import (
             destroy_distributed_environment,
             destroy_model_parallel,

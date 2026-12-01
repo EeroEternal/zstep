@@ -43,6 +43,7 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 
+from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sm120.qwen35_ops import (
     fused_add_zero_centered_rmsnorm,
     get_qwen35_cuda_ext,
@@ -389,6 +390,7 @@ class Qwen35MoeStepRunner:
         allreduce_blocks: int,
         allreduce_threads: int,
         num_kv_pages: int,
+        runtime_config: Any | None = None,
     ) -> None:
         self.model_dir: Path = model_dir
         self.rank: int = rank
@@ -414,7 +416,15 @@ class Qwen35MoeStepRunner:
         self.dummy_page: int = num_kv_pages
         from zstep_worker.env_config import WorkerRuntimeConfig
 
-        self.runtime_config: WorkerRuntimeConfig = WorkerRuntimeConfig.from_env()
+        self.runtime_config: WorkerRuntimeConfig = (
+            runtime_config if runtime_config is not None else WorkerRuntimeConfig.from_env()
+        )
+        self.exec_auditor = ExecutionPathAuditor(
+            out_path=self.runtime_config.exec_audit_path,
+            rank=rank,
+            world_size=self.world_size,
+            policy_result=self.runtime_config.sm120_policy_load_result,
+        )
         self.spec_method: str = self.runtime_config.spec_method
         self.num_spec_tokens: int = self.runtime_config.num_spec_tokens
         if self.spec_method not in {"none", "ngram", "mtp"}:
@@ -849,6 +859,7 @@ class Qwen35MoeStepRunner:
 
             self.mtp_drafter = Qwen35MtpDrafter(self)
         self._warmup_and_capture_decode_graphs()
+        self._register_static_audit_routes()
 
     def _load_tp8_weights(self) -> None:
         r = self.rank
@@ -1681,6 +1692,21 @@ class Qwen35MoeStepRunner:
             self.dec_io_gpu[:io_end].copy_(self.dec_io_cpu[parity, :io_end], non_blocking=True)
 
             self.decode_graphs[bucket].replay()
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="decode",
+                    num_tokens=num_seqs,
+                    bucket=bucket,
+                    used_graph=True,
+                )
+                ar_algo = "shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5"
+                self.exec_auditor.record_collective(
+                    op_name="all_reduce_decode",
+                    algo_configured="shm_v5_pxb",
+                    algo_executed=ar_algo,
+                    payload_bytes=bucket * self.config.hidden_size * 2,
+                    is_fallback=False,
+                )
             if is_sampling:
                 self._apply_stochastic_sampling(
                     plan,
@@ -1766,6 +1792,21 @@ class Qwen35MoeStepRunner:
                         self.save_slot_ids_cpu[parity, :rows], non_blocking=True
                     )
                 self.verify_graphs[v_bucket].replay()
+                if self.exec_auditor.enabled:
+                    self.exec_auditor.record_graph_step(
+                        phase="verify",
+                        num_tokens=total_tokens,
+                        bucket=v_bucket,
+                        used_graph=True,
+                    )
+                    ar_algo = "shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5"
+                    self.exec_auditor.record_collective(
+                        op_name="all_reduce_verify",
+                        algo_configured="shm_v5_pxb",
+                        algo_executed=ar_algo,
+                        payload_bytes=rows * self.config.hidden_size * 2,
+                        is_fallback=False,
+                    )
                 # `tp8_argmax_gather_shm_kernel` in `qwen35_ops.py` merges Top-2 on ALL ranks,
                 # so every rank copies its own verified tokens without any `dist.broadcast`.
                 self._copy_out_io_to_host(num_sample, parity)
@@ -1843,6 +1884,35 @@ class Qwen35MoeStepRunner:
                     )
 
                 max_q_len = int(q_lens.max()) if num_seqs > 0 else 1
+                if self.exec_auditor.enabled:
+                    ph = "verify" if is_spec_verify else "prefill"
+                    fb_reason = (
+                        f"spec_verify_eager_seqs_{num_seqs}_tokens_{total_tokens}"
+                        if is_spec_verify
+                        else f"prefill_eager_tokens_{total_tokens}"
+                    )
+                    self.exec_auditor.record_graph_step(
+                        phase=ph,
+                        num_tokens=total_tokens,
+                        bucket=0,
+                        used_graph=False,
+                        fallback_reason=fb_reason,
+                    )
+                    step_numel = total_tokens * self.config.hidden_size
+                    used_shm = step_numel <= self.shm_max_ar_numel
+                    ar_algo = (
+                        ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
+                        if used_shm
+                        else "nccl"
+                    )
+                    self.exec_auditor.record_collective(
+                        op_name="all_reduce_prefill",
+                        algo_configured="shm_v5_pxb",
+                        algo_executed=ar_algo,
+                        payload_bytes=step_numel * 2,
+                        is_fallback=False,
+                        fallback_reason="payload_exceeds_shm_cap" if ar_algo == "nccl" else "",
+                    )
                 self._run_prefill_varlen_forward(
                     total_tokens=total_tokens,
                     num_seqs=num_seqs,
@@ -1959,9 +2029,34 @@ class Qwen35MoeStepRunner:
         self.argmax_channel.signal_abort()
         self.communicator.signal_abort()
 
+    def _register_static_audit_routes(self) -> None:
+        if not self.exec_auditor.enabled:
+            return
+        sm120 = self.runtime_config.sm120
+        self.exec_auditor.record_route(
+            "qwen_fused_gdn",
+            "fused_gdn" if sm120.qwen_enable_fused_gdn else "unfused",
+            "fused_gdn" if sm120.qwen_enable_fused_gdn else "unfused",
+            phase="decode",
+            is_fallback=not sm120.qwen_enable_fused_gdn,
+            fallback_reason="" if sm120.qwen_enable_fused_gdn else "fused_gdn_disabled",
+        )
+        self.exec_auditor.record_route(
+            "qwen_gdn_decode",
+            sm120.qwen_gdn_decode_mode,
+            sm120.qwen_gdn_decode_mode if sm120.qwen_enable_fused_gdn else "unfused",
+            phase="decode",
+            is_fallback=not sm120.qwen_enable_fused_gdn,
+            fallback_reason="" if sm120.qwen_enable_fused_gdn else "fused_gdn_disabled",
+        )
+        self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+
     def close(self, *, abort: bool = False) -> None:
         if abort:
             self.signal_abort()
+        elif self.exec_auditor.enabled:
+            self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+            self.exec_auditor.flush_json()
         self.decode_graphs.clear()
         self.verify_graphs.clear()
         if self.mtp_drafter is not None:
