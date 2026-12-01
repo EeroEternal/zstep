@@ -605,3 +605,31 @@ def test_sm120_bfp7_csrc_device_functions_compile_and_pass_host_cxx() -> None:
             check=True,
         )
         subprocess.run([str(bin_file)], check=True)
+
+
+def test_vllm_imports_stay_within_explicit_compat_allowlist() -> None:
+    """Enforce Issue #106 P0-A: `vllm` imports may only appear in audited compat/runner files."""
+    from zstep_worker.vllm_compat import ALLOWED_VLLM_IMPORT_FILES
+
+    violations: list[str] = []
+    for path in sorted(WORKER_PKG.rglob("*.py")):
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        has_vllm_import = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(alias.name == "vllm" or alias.name.startswith("vllm.") for alias in node.names):
+                    has_vllm_import = True
+                    break
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "vllm" or mod.startswith("vllm."):
+                    has_vllm_import = True
+                    break
+        if has_vllm_import and rel not in ALLOWED_VLLM_IMPORT_FILES:
+            violations.append(rel)
+
+    assert not violations, (
+        "Unauthorized `vllm` imports outside ALLOWED_VLLM_IMPORT_FILES "
+        f"(route through zstep_worker.vllm_compat instead): {violations}"
+    )

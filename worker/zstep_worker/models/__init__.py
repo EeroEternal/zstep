@@ -25,17 +25,16 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from zstep_worker.capabilities import (
+    UnsupportedCombinationError,
+    lookup_capability,
+    supported_model_backends_map,
+)
+
 if TYPE_CHECKING:
     from zstep_worker.env_config import WorkerRuntimeConfig
 
-SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = {
-    ("sm120", "deepseek_v41"): "DeepSeekV41StepRunner",
-    ("sm120", "qwen3_5_moe_text"): "Qwen35MoeStepRunner",
-    ("sm120", "qwen35_moe"): "Qwen35MoeStepRunner",
-    ("sail", "deepseek_v41"): "DeepSeekV41SailStepRunner",
-    ("sail", "qwen4_exp"): "Qwen4ExpSailStepRunner",
-    ("sail", "qwen4_exp_text"): "Qwen4ExpSailStepRunner",
-}
+SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = supported_model_backends_map()
 
 __all__ = [
     "DeepSeekV41SailStepRunner",
@@ -43,6 +42,7 @@ __all__ = [
     "Qwen35MoeStepRunner",
     "Qwen4ExpSailStepRunner",
     "SUPPORTED_MODEL_BACKENDS",
+    "UnsupportedCombinationError",
     "instantiate_step_runner",
     "resolve_step_runner_spec",
 ]
@@ -57,19 +57,8 @@ def resolve_step_runner_spec(
     """Resolve `(backend_kind, runner_class_name)` with explicit capability boundaries."""
     use_sail = runtime_config.is_sail_backend(device_capability)
     backend_kind = "sail" if use_sail else "sm120"
-    if backend_kind == "sail":
-        if model_type == "deepseek_v41":
-            return ("sail", "DeepSeekV41SailStepRunner")
-        if model_type in ("qwen4_exp", "qwen4_exp_text"):
-            return ("sail", "Qwen4ExpSailStepRunner")
-        raise RuntimeError(
-            f"SAIL backend does not support model_type={model_type!r} "
-            "(supported on T-Head PPU-ZW810E: 'deepseek_v41', 'qwen4_exp')"
-        )
-
-    if model_type == "deepseek_v41":
-        return ("sm120", "DeepSeekV41StepRunner")
-    return ("sm120", "Qwen35MoeStepRunner")
+    cap = lookup_capability(backend_kind, model_type)
+    return (cap.backend, cap.runner_class)
 
 
 def instantiate_step_runner(

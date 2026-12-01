@@ -432,13 +432,30 @@ class RuntimeLoop:
             if args.model_dir:
                 import torch
 
+                from zstep_worker.capabilities import (
+                    UnsupportedCombinationError,
+                    run_startup_diagnostics,
+                )
                 from zstep_worker.models import instantiate_step_runner
 
-                dev_cap = (
-                    torch.cuda.get_device_capability(args.rank)
-                    if self.runtime_config.backend == "auto"
-                    else None
+                dev_cap = torch.cuda.get_device_capability(args.rank)
+                geom = self.bridge.superblock.geometry
+                diag = run_startup_diagnostics(
+                    model_dir=Path(args.model_dir),
+                    model_type=self.model_type,
+                    runtime_config=self.runtime_config,
+                    world_size=geom.world_size,
+                    pp_size=pp_size,
+                    spec_method=self.runtime_config.spec_method,
+                    device_capability=dev_cap,
+                    num_kv_pages=args.num_kv_pages,
+                    max_pages_per_seq=geom.max_pages_per_seq,
+                    page_block_tokens=geom.page_block_tokens,
                 )
+                if args.rank == 0:
+                    print(diag.format_report(), flush=True)
+                if not diag.ok:
+                    raise UnsupportedCombinationError(diag.format_report())
                 is_sail = self.runtime_config.is_sail_backend(dev_cap)
                 self.runtime_env = _probe_runtime_environment(
                     model_type=self.model_type,
@@ -486,7 +503,7 @@ class RuntimeLoop:
                     allreduce_threads=args.allreduce_threads,
                     num_kv_pages=args.num_kv_pages,
                     runtime_config=self.runtime_config,
-                    device_capability=dev_cap,
+                    device_capability=dev_cap if self.runtime_config.backend == "auto" else None,
                 )
                 auditor = getattr(self.runner, "exec_auditor", None)
                 if auditor is not None:

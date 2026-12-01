@@ -1835,3 +1835,63 @@ fn adaptive_pure_prefill_chunk_bursts_only_without_active_decodes_and_preserves_
         usize::MAX
     );
 }
+
+struct DummyConstraint;
+
+impl TokenConstraint for DummyConstraint {
+    fn fill_allowed_mask(&self, bitmask: &mut [u32]) -> bool {
+        if let Some(first) = bitmask.first_mut() {
+            *first = 1;
+        }
+        true
+    }
+
+    fn advance(&mut self, _token_id: u32) {}
+}
+
+#[test]
+fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
+    let slot_pool = SlotPool::new(8);
+    let now = Instant::now();
+    let mk = |constrained: bool| ActiveSequence {
+        request_id: 1,
+        slot_lease: slot_pool.allocate().expect("slot"),
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: Vec::new(),
+        prompt_tokens: vec![1; 16],
+        prefilled_tokens: 16,
+        computed_prompt_tokens: 16,
+        cached_prefix_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 16,
+        last_token: 1,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        pending_draft_tokens: Vec::new(),
+        staged_verify: None,
+        target_output_len: 8,
+        sampling: SamplingParams::default(),
+        constraint: constrained.then(|| Box::new(DummyConstraint) as Box<dyn TokenConstraint>),
+        reserved_pages: 1,
+        permit_time: now,
+        submit_time: now,
+        first_token_time: None,
+        last_token_time: None,
+    };
+
+    let unconstrained = vec![mk(false), mk(false), mk(false), mk(false)];
+    assert!(decode_continues_for_all(&unconstrained, false, 0, false));
+    assert!(pp_1f1b_cohorts_ready(&unconstrained, 2, 128, false));
+
+    let mixed_constrained = vec![mk(false), mk(true), mk(false), mk(false)];
+    assert!(!decode_continues_for_all(
+        &mixed_constrained,
+        false,
+        0,
+        false
+    ));
+    assert!(!pp_1f1b_cohorts_ready(&mixed_constrained, 2, 128, false));
+}
