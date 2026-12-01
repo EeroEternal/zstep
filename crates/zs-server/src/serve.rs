@@ -1910,7 +1910,7 @@ fn launch_engine(
             publish_launched_handle(&state, handle);
             println!(
                 "zstep_serve engine ready (mixed_step_tokens={mixed:?}, enable_prefix_caching={}, apc_pages_per_node={apc_pages_per_node}, apc_recurrent_checkpoints={apc_recurrent_checkpoints})",
-                args.enable_prefix_caching
+                apc_pages_per_node > 0
             );
             let _ = launch_done_tx.send(());
             // Release `Arc<AppState>` before keeping this spawning thread alive until shutdown

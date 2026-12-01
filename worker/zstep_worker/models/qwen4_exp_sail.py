@@ -659,16 +659,18 @@ class Qwen4ExpSailStepRunner:
     def _allocate_caches_and_workspaces(self) -> None:
         dev = self.device
         max_b = self.max_seqs
+        self.dummy_slot = max_b
+        state_slots = max_b + 1
         max_t = self.max_step_tokens
         h = self.cfg.hidden_size
         hc_h = self.cfg.hc_count * h
 
-        # GDN recurrent + conv states (36 layers)
+        # GDN recurrent + conv states (36 layers); slot `dummy_slot` absorbs graph padding rows
         self.conv_states = torch.zeros(
-            (self.num_linear_layers, max_b, 1280, 3), dtype=torch.bfloat16, device=dev
+            (self.num_linear_layers, state_slots, 1280, 3), dtype=torch.bfloat16, device=dev
         )
         self.ssm_states = torch.zeros(
-            (self.num_linear_layers, max_b, 6, 128, 128), dtype=torch.float32, device=dev
+            (self.num_linear_layers, state_slots, 6, 128, 128), dtype=torch.float32, device=dev
         )
 
         # QSA paged KV caches (12 layers, 1 KV head per TP=8 rank, head_dim=256)
@@ -685,9 +687,11 @@ class Qwen4ExpSailStepRunner:
 
         # PLE state buffers (context_len=2 token history + dilated conv state_len=9)
         self.ple_tok_hist = torch.full(
-            (max_b, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+            (state_slots, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
         )
-        self.ple_conv_state = torch.zeros((max_b, hc_h, 9), dtype=torch.bfloat16, device=dev)
+        self.ple_conv_state = torch.zeros(
+            (state_slots, hc_h, 9), dtype=torch.bfloat16, device=dev
+        )
 
         # Reusable activation workspaces
         self.hyper_buf = torch.empty((max_t, hc_h), dtype=torch.bfloat16, device=dev)
@@ -1342,7 +1346,7 @@ class Qwen4ExpSailStepRunner:
             rs_c = self.req_slots_cpu[:bucket].numpy()
             rs_c[:num_seqs] = slot_np
             if bucket > num_seqs:
-                rs_c[num_seqs:bucket] = 0
+                rs_c[num_seqs:bucket] = self.dummy_slot
             self.req_slots_gpu[:bucket].copy_(self.req_slots_cpu[:bucket], non_blocking=True)
 
             sl_c = self.seq_lens_cpu[:bucket].numpy()
@@ -1449,10 +1453,20 @@ class Qwen4ExpSailStepRunner:
                     is_fallback=False,
                 )
             seq_slots_np = slot_np[q_start_np[:num_seqs]]
-            self.token_ids_cpu[:total_tokens].numpy()[:] = tok_np
-            self.token_ids_gpu[:total_tokens].copy_(
-                self.token_ids_cpu[:total_tokens], non_blocking=True
-            )
+            if use_dev_tok:
+                self.slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
+                self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
+                torch.index_select(
+                    self.slot_last_tok_gpu,
+                    0,
+                    self.slots_gpu[:num_seqs],
+                    out=self.token_ids_gpu[:num_seqs],
+                )
+            else:
+                self.token_ids_cpu[:total_tokens].numpy()[:] = tok_np
+                self.token_ids_gpu[:total_tokens].copy_(
+                    self.token_ids_cpu[:total_tokens], non_blocking=True
+                )
             self.positions_cpu[:total_tokens].numpy()[:] = pos_np
             self.positions_gpu[:total_tokens].copy_(
                 self.positions_cpu[:total_tokens], non_blocking=True

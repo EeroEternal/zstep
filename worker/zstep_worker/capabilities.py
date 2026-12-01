@@ -109,12 +109,12 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supported_world_sizes=(8,),
         supported_pp_sizes=(1,),
         supports_cuda_graph=True,
-        supports_apc=True,
+        supports_apc=False,
         supports_spec_methods=("none",),
-        supports_response_format=False,
+        supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
-        notes="Experimental TP=8 SAIL runner; response_format logit-mask wiring pending.",
+        notes="TP=8 SAIL runner; APC recurrent checkpoint save/restore pending (auto-disabled at startup).",
     ),
 )
 

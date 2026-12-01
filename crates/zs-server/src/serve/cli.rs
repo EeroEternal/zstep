@@ -642,6 +642,10 @@ impl ServeArgs {
                 ));
             }
             Ok((1, 0))
+        } else if is_qwen4_exp_dir(&self.model_dir) {
+            // Qwen4ExpSailStepRunner does not yet save/restore 36-layer GDN + PLE
+            // recurrent checkpoints; auto-disable APC so prefix hits never corrupt state.
+            Ok((0, 0))
         } else {
             let gdn_node_tokens = self.apc_gdn_node_tokens;
             if self.page_block_tokens > gdn_node_tokens
@@ -778,6 +782,21 @@ pub(super) fn is_deepseek_v41_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| kind == "deepseek_v41")
+}
+
+pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
+    let config = model_dir.join("config.json");
+    std::fs::read_to_string(config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("model_type")
+                .or_else(|| value.get("text_config").and_then(|tc| tc.get("model_type")))
+                .and_then(|kind| kind.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|kind| kind == "qwen4_exp")
 }
 
 pub(super) fn unique_shm_name(label: &str) -> String {
