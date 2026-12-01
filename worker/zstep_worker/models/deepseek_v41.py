@@ -4526,9 +4526,12 @@ class DeepSeekV41StepRunner:
                         used_graph=False,
                         fallback_reason=fb_reason,
                     )
-                shm_max_numel = self.runtime_config.effective_shm_max_ar_numel(
-                    pxb_enabled=bool(self.shm_ar is not None and self.shm_ar.pxb_enabled)
+                default_ar_numel = (
+                    (self.shm_ar.pxb_max_vecs * 8 if self.shm_ar.pxb_enabled else 384 * 5120)
+                    if self.shm_ar is not None
+                    else 0
                 )
+                shm_max_numel = self.runtime_config.effective_shm_max_ar_numel(default_ar_numel)
                 step_numel = (pw_b if pw_b is not None else total_tokens) * self.hidden_size
                 used_shm_ar = (
                     self.shm_ar is not None
