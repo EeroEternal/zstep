@@ -111,6 +111,68 @@ def _gated_residual_mix_mean_kernel(
     tl.store(mixed_out_ptr + row * HIDDEN + offs, acc.to(tl.bfloat16), mask=mask)
 
 
+@triton.jit
+def _qwen4_hc_up_mix_gemv_kernel(
+    mix_low_ptr,
+    w_up_ptr,
+    normed_ptr,
+    out_ptr,
+    HC_COUNT: tl.constexpr,
+    LR: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h_blk = tl.program_id(1).to(tl.int64)
+    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
+    ml_base = mix_low_ptr + row * LR
+    norm_base = normed_ptr + row * (HC_COUNT * HIDDEN)
+
+    mixed_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    for s in tl.static_range(0, HC_COUNT):
+        mr = tl.zeros([BLOCK_H], dtype=tl.float32)
+        w_s_base = w_up_ptr + (s * HIDDEN + h_offs[:, None]) * LR
+        for k0 in tl.static_range(0, LR, BLOCK_K):
+            k_offs = k0 + tl.arange(0, BLOCK_K)
+            ml = tl.load(ml_base + k_offs).to(tl.float32)
+            w = tl.load(w_s_base + k_offs[None, :]).to(tl.float32)
+            mr += tl.sum(w * ml[None, :], axis=1)
+        n = tl.load(norm_base + s * HIDDEN + h_offs).to(tl.float32)
+        mixed_acc += tl.sigmoid(mr) * n
+
+    tl.store(out_ptr + row * HIDDEN + h_offs, (mixed_acc * (1.0 / HC_COUNT)).to(tl.bfloat16))
+
+
+def gated_residual_up_mix_mean(
+    mix_low: torch.Tensor,
+    w_up: torch.Tensor,
+    normed: torch.Tensor,
+    *,
+    hc_count: int = 4,
+    hidden: int = 2560,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused `sigmoid(mix_low @ w_up^T) * normed` mean for small-batch decode (`rows <= 4`)."""
+    rows, lr = mix_low.shape
+    if out is None:
+        out = torch.empty((rows, hidden), dtype=mix_low.dtype, device=mix_low.device)
+    block_h = 32
+    _qwen4_hc_up_mix_gemv_kernel[(rows, hidden // block_h)](
+        mix_low,
+        w_up,
+        normed,
+        out,
+        HC_COUNT=hc_count,
+        LR=lr,
+        HIDDEN=hidden,
+        BLOCK_H=block_h,
+        BLOCK_K=64,
+        num_warps=4,
+    )
+    return out
+
+
 def gated_residual_mix_mean(
     mix_raw: torch.Tensor,
     normed: torch.Tensor,
@@ -161,6 +223,131 @@ def _gated_residual_inject_kernel(
             (h_in + sub * w).to(tl.bfloat16),
             mask=mask,
         )
+
+
+@triton.jit
+def _qwen4_hc_down_act_kernel(
+    down_inj_ptr,
+    mix_low_ptr,
+    inj_out_ptr,
+    stride_in_row,
+    LR: tl.constexpr,
+    HC_COUNT: tl.constexpr,
+    INV_HC: tl.constexpr,
+    BLOCK_LR: tl.constexpr,
+    HAS_INJECT: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    in_base = down_inj_ptr + row * stride_in_row
+    offs = tl.arange(0, BLOCK_LR)
+    mask = offs < LR
+    x = tl.load(in_base + offs, mask=mask, other=0.0).to(tl.float32) * INV_HC
+    y = x * tl.sigmoid(x)
+    tl.store(mix_low_ptr + row * LR + offs, y.to(tl.bfloat16), mask=mask)
+    if HAS_INJECT:
+        s_offs = tl.arange(0, HC_COUNT)
+        w = tl.load(in_base + LR + s_offs).to(tl.float32) * INV_HC
+        inj = 2.0 * tl.sigmoid(w)
+        tl.store(inj_out_ptr + row * HC_COUNT + s_offs, inj.to(tl.bfloat16))
+
+
+def gated_residual_down_act(
+    down_inj: torch.Tensor,
+    *,
+    hc_lowrank: int = 320,
+    hc_count: int = 4,
+    has_inject: bool = True,
+    mix_low_out: torch.Tensor | None = None,
+    inj_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused `silu(down_inj[:, :lr] / hc_count)` + `2*sigmoid(down_inj[:, lr:] / hc_count)`."""
+    rows = down_inj.shape[0]
+    mix_low = (
+        torch.empty((rows, hc_lowrank), dtype=down_inj.dtype, device=down_inj.device)
+        if mix_low_out is None
+        else mix_low_out[:rows]
+    )
+    if has_inject:
+        inj = (
+            torch.empty((rows, hc_count), dtype=down_inj.dtype, device=down_inj.device)
+            if inj_out is None
+            else inj_out[:rows]
+        )
+    else:
+        inj = mix_low  # dummy pointer, never accessed when HAS_INJECT=False
+    _qwen4_hc_down_act_kernel[(rows,)](
+        down_inj,
+        mix_low,
+        inj,
+        down_inj.stride(0),
+        LR=hc_lowrank,
+        HC_COUNT=hc_count,
+        INV_HC=1.0 / float(hc_count),
+        BLOCK_LR=triton.next_power_of_2(hc_lowrank),
+        HAS_INJECT=has_inject,
+        num_warps=4,
+    )
+    return mix_low, (inj if has_inject else None)
+
+
+@triton.jit
+def _qwen4_inject_and_group_rmsnorm_kernel(
+    hyper_ptr,
+    sub_out_ptr,
+    inj_w_ptr,
+    norm_w_ptr,
+    normed_out_ptr,
+    eps,
+    HC_COUNT: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    s = tl.program_id(1).to(tl.int64)
+    offs = tl.arange(0, BLOCK_D)
+    mask = offs < HIDDEN
+    h_off = row * (HC_COUNT * HIDDEN) + s * HIDDEN + offs
+    h_in = tl.load(hyper_ptr + h_off, mask=mask, other=0.0).to(tl.float32)
+    sub = tl.load(sub_out_ptr + row * HIDDEN + offs, mask=mask, other=0.0).to(tl.float32)
+    w_inj = tl.load(inj_w_ptr + row * HC_COUNT + s).to(tl.float32)
+    h_new_bf16 = (h_in + sub * w_inj).to(tl.bfloat16)
+    tl.store(hyper_ptr + h_off, h_new_bf16, mask=mask)
+
+    x = h_new_bf16.to(tl.float32)
+    w_norm = tl.load(norm_w_ptr + s * HIDDEN + offs, mask=mask, other=0.0).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / HIDDEN) + eps)
+    y = x * inv_rms * (1.0 + w_norm)
+    tl.store(normed_out_ptr + h_off, y.to(tl.bfloat16), mask=mask)
+
+
+def gated_residual_inject_and_rmsnorm(
+    hyper_in: torch.Tensor,
+    sub_out: torch.Tensor,
+    inj_weights: torch.Tensor,
+    next_norm_w: torch.Tensor,
+    *,
+    eps: float = 1e-6,
+    normed_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused in-place `gated_residual_inject` + next-block `group_zero_centered_rmsnorm`."""
+    rows, hidden = sub_out.shape
+    hc_count = inj_weights.shape[1]
+    if normed_out is None:
+        normed_out = torch.empty_like(hyper_in)
+    block_d = triton.next_power_of_2(hidden)
+    _qwen4_inject_and_group_rmsnorm_kernel[(rows, hc_count)](
+        hyper_in,
+        sub_out,
+        inj_weights,
+        next_norm_w,
+        normed_out,
+        eps,
+        HC_COUNT=hc_count,
+        HIDDEN=hidden,
+        BLOCK_D=block_d,
+        num_warps=4 if block_d <= 2048 else 8,
+    )
+    return hyper_in, normed_out
 
 
 def gated_residual_inject(
@@ -538,6 +725,227 @@ def qwen4_linear_attn_decode(
     return attn_normed_buf[:rows]
 
 
+@triton.jit
+def _qwen4_gdn_chunk_wy_prep_kernel(
+    qkv_conv_ptr,
+    qkvzba_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    query_start_loc_ptr,
+    q_norm_out_ptr,
+    k_norm_out_ptr,
+    g_cum_out_ptr,
+    w_out_ptr,
+    u_out_ptr,
+    a_ws_ptr,
+    stride_qkvzba_row,
+    CHUNK: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+    k_head = v_head // 3
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * CHUNK
+    if c_start >= q_end:
+        return
+
+    offs_c = tl.arange(0, CHUNK)
+    rows = c_start + offs_c
+    valid = rows < q_end
+    offs_d = tl.arange(0, 128)
+
+    q = tl.load(
+        qkv_conv_ptr + rows[:, None] * 1280 + k_head * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    k = tl.load(
+        qkv_conv_ptr + rows[:, None] * 1280 + 256 + k_head * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v = tl.load(
+        qkv_conv_ptr + rows[:, None] * 1280 + 512 + v_head * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    q = q * tl.rsqrt(tl.sum(q * q, axis=1, keep_dims=True) + 1.0e-6) * 0.08838834764831845
+    k = k * tl.rsqrt(tl.sum(k * k, axis=1, keep_dims=True) + 1.0e-6)
+
+    b_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + 2048 + v_head, mask=valid, other=0.0
+    ).to(tl.float32)
+    a_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + 2054 + v_head, mask=valid, other=0.0
+    ).to(tl.float32)
+    neg_a = -tl.exp(tl.load(a_log_ptr + v_head).to(tl.float32))
+    dt_bias = tl.load(dt_bias_ptr + v_head).to(tl.float32)
+
+    beta = tl.where(valid, tl.sigmoid(b_raw), 0.0)
+    sp_in = a_raw + dt_bias
+    softplus = tl.where(sp_in > 20.0, sp_in, tl.log(1.0 + tl.exp(sp_in)))
+    g_step = tl.where(valid, neg_a * softplus, 0.0)
+    g_cum = tl.cumsum(g_step, axis=0)
+
+    tl.store(
+        q_norm_out_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_d[None, :],
+        q.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+    tl.store(
+        k_norm_out_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_d[None, :],
+        k.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+    tl.store(g_cum_out_ptr + rows * 6 + v_head, g_cum, mask=valid)
+
+    k_bf16 = k.to(tl.bfloat16)
+    kkt = tl.dot(k_bf16, tl.trans(k_bf16))
+    strict_lower = offs_c[:, None] > offs_c[None, :]
+    g_diff = tl.where(strict_lower, g_cum[:, None] - g_cum[None, :], -1.0e20)
+    a_mat = tl.where(strict_lower, beta[:, None] * tl.exp(g_diff) * kkt, 0.0)
+
+    # Numerically stable exact forward-substitution inversion of (I + A).
+    # Monotonic collision-free chunk slot: `(c_start // CHUNK) + seq_idx`.
+    chunk_slot = (c_start // CHUNK) + seq_idx
+    a_base = a_ws_ptr + (chunk_slot * 6 + v_head) * (CHUNK * CHUNK)
+    tl.store(a_base + offs_c[:, None] * CHUNK + offs_c[None, :], a_mat)
+    for i in range(1, CHUNK):
+        row_a = tl.load(a_base + i * CHUNK + offs_c)
+        row_a = tl.where(offs_c < i, row_a, 0.0)
+        sub = tl.load(
+            a_base + offs_c[:, None] * CHUNK + offs_c[None, :],
+            mask=(offs_c[:, None] < i),
+            other=0.0,
+        )
+        new_row = -row_a - tl.sum(row_a[:, None] * sub, axis=0)
+        tl.store(a_base + i * CHUNK + offs_c, tl.where(offs_c < i, new_row, 0.0))
+
+    inv_a = tl.load(a_base + offs_c[:, None] * CHUNK + offs_c[None, :])
+    inv_a = tl.where(offs_c[:, None] == offs_c[None, :], 1.0, inv_a)
+
+    k_scaled = (k * (beta * tl.exp(g_cum))[:, None]).to(tl.bfloat16)
+    v_scaled = (v * beta[:, None]).to(tl.bfloat16)
+    inv_a_bf16 = inv_a.to(tl.bfloat16)
+    w_mat = tl.dot(inv_a_bf16, k_scaled)
+    u_mat = tl.dot(inv_a_bf16, v_scaled)
+
+    tl.store(
+        w_out_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_d[None, :],
+        w_mat.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+    tl.store(
+        u_out_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_d[None, :],
+        u_mat.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+
+
+@triton.jit
+def _qwen4_gdn_chunk_recurrence_kernel(
+    q_norm_ptr,
+    k_norm_ptr,
+    g_cum_ptr,
+    w_ptr,
+    u_ptr,
+    ssm_state_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    attn_out_ptr,
+    stride_ssm_slot,
+    stride_ssm_head,
+    CHUNK: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    hv_tile = tl.program_id(1).to(tl.int64)
+    v_head = hv_tile // (128 // BLOCK_V)
+    v_blk = hv_tile % (128 // BLOCK_V)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    offs_k = tl.arange(0, 128)
+    offs_v = v_blk * BLOCK_V + tl.arange(0, BLOCK_V)
+    offs_c = tl.arange(0, CHUNK)
+
+    ssm_ptrs = (
+        ssm_state_ptr
+        + slot * stride_ssm_slot
+        + v_head * stride_ssm_head
+        + offs_v[None, :] * 128
+        + offs_k[:, None]
+    )
+    if start_pos == 0:
+        state = tl.zeros([128, BLOCK_V], dtype=tl.float32)
+    else:
+        state = tl.load(ssm_ptrs)
+
+    causal = offs_c[:, None] >= offs_c[None, :]
+    num_chunks = (q_end - q_start + CHUNK - 1) // CHUNK
+    for ci in range(0, num_chunks):
+        c_start = q_start + ci * CHUNK
+        rows = c_start + offs_c
+        valid = rows < q_end
+        last_row = tl.minimum(c_start + CHUNK, q_end) - 1
+
+        q = tl.load(
+            q_norm_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        k = tl.load(
+            k_norm_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        u = tl.load(
+            u_ptr + (rows[:, None] * 6 + v_head) * 128 + offs_v[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        g_cum = tl.load(g_cum_ptr + rows * 6 + v_head, mask=valid, other=0.0)
+        g_last = tl.load(g_cum_ptr + last_row * 6 + v_head)
+
+        state_bf16 = state.to(tl.bfloat16)
+        v_new = u - tl.dot(w, state_bf16)
+        v_new_bf16 = v_new.to(tl.bfloat16)
+
+        o_inter = tl.dot(q, state_bf16) * tl.exp(g_cum)[:, None]
+        qkt = tl.dot(q, tl.trans(k))
+        g_diff = tl.where(causal, g_cum[:, None] - g_cum[None, :], -1.0e20)
+        attn = tl.where(causal, qkt * tl.exp(g_diff), 0.0).to(tl.bfloat16)
+        o_intra = tl.dot(attn, v_new_bf16)
+
+        tl.store(
+            attn_out_ptr + rows[:, None] * 768 + v_head * 128 + offs_v[None, :],
+            (o_inter + o_intra).to(tl.bfloat16),
+            mask=valid[:, None],
+        )
+
+        k_decay = (
+            k.to(tl.float32) * tl.where(valid, tl.exp(g_last - g_cum), 0.0)[:, None]
+        ).to(tl.bfloat16)
+        state = state * tl.exp(g_last) + tl.dot(tl.trans(k_decay), v_new_bf16)
+
+    tl.store(ssm_ptrs, state)
+
+
 def qwen4_linear_attn_prefill_varlen(
     qkvzba: torch.Tensor,
     conv_state: torch.Tensor,
@@ -555,6 +963,8 @@ def qwen4_linear_attn_prefill_varlen(
     attn_raw_buf: torch.Tensor,
     attn_normed_buf: torch.Tensor,
     eps: float = 1e-6,
+    max_seq_len: int = 0,
+    gdn_wy_ws: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     rows = qkvzba.shape[0]
     _qwen4_causal_conv1d_prefill_varlen_kernel[(num_seqs, 10)](
@@ -571,22 +981,59 @@ def qwen4_linear_attn_prefill_varlen(
         BLOCK_C=128,
         num_warps=4,
     )
-    _qwen4_gated_delta_prefill_varlen_kernel[(num_seqs, 6 * 4)](
-        qkv_conv_buf,
-        qkvzba,
-        a_log,
-        dt_bias,
-        ssm_state,
-        query_start_loc,
-        positions,
-        req_slot_ids,
-        attn_raw_buf,
-        qkvzba.stride(0),
-        ssm_state.stride(0),
-        ssm_state.stride(1),
-        BLOCK_V=32,
-        num_warps=4,
-    )
+    eff_max_len = max_seq_len if max_seq_len > 0 else rows
+    if gdn_wy_ws is not None and eff_max_len >= 64:
+        max_chunks = triton.cdiv(eff_max_len, 64)
+        _qwen4_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, 6)](
+            qkv_conv_buf,
+            qkvzba,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            gdn_wy_ws["q_norm"],
+            gdn_wy_ws["k_norm"],
+            gdn_wy_ws["g_cum"],
+            gdn_wy_ws["w"],
+            gdn_wy_ws["u"],
+            gdn_wy_ws["a_ws"],
+            qkvzba.stride(0),
+            CHUNK=64,
+            num_warps=4,
+        )
+        _qwen4_gdn_chunk_recurrence_kernel[(num_seqs, 6 * 2)](
+            gdn_wy_ws["q_norm"],
+            gdn_wy_ws["k_norm"],
+            gdn_wy_ws["g_cum"],
+            gdn_wy_ws["w"],
+            gdn_wy_ws["u"],
+            ssm_state,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            attn_raw_buf,
+            ssm_state.stride(0),
+            ssm_state.stride(1),
+            CHUNK=64,
+            BLOCK_V=64,
+            num_warps=4,
+        )
+    else:
+        _qwen4_gated_delta_prefill_varlen_kernel[(num_seqs, 6 * 4)](
+            qkv_conv_buf,
+            qkvzba,
+            a_log,
+            dt_bias,
+            ssm_state,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            attn_raw_buf,
+            qkvzba.stride(0),
+            ssm_state.stride(0),
+            ssm_state.stride(1),
+            BLOCK_V=32,
+            num_warps=4,
+        )
     _qwen4_rmsnorm_gated_sigmoid_kernel[(rows, 6)](
         attn_raw_buf,
         qkvzba,
@@ -895,6 +1342,666 @@ def _qwen4_attn_prologue_kernel(
         tl.store(k_dst + 32 + half_d, (k1 * c1 + k0 * s1).to(tl.bfloat16))
 
 
+@triton.jit
+def _qwen4_attn_prologue_with_idx_decode_kernel(
+    qkv_idx_ptr,
+    q_norm_w_ptr,
+    k_norm_w_ptr,
+    idx_q_norm_w_ptr,
+    idx_k_norm_w_ptr,
+    cos_ptr,
+    sin_ptr,
+    positions_ptr,
+    req_slots_ptr,
+    slot_mapping_ptr,
+    q_out_ptr,
+    gate_out_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    idx_k_comp_cache_ptr,
+    idx_k_raw_tail_ptr,
+    idx_q_out_ptr,
+    stride_qkv_row,
+    stride_kv_page,
+    stride_kv_tok,
+    stride_comp_page,
+    stride_comp_blk,
+    stride_tail_seq,
+    eps,
+    num_active_rows,
+    N_Q_HEADS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+):
+    # qkv_idx row (2688):
+    #   [0:1536] Q+gate (3*512), [1536:1792] K (256), [1792:2048] V (256),
+    #   [2048:2560] q_idx (4*128), [2560:2688] k_idx (128)
+    row = tl.program_id(0).to(tl.int64)
+    item = tl.program_id(1).to(tl.int64)
+    if row >= num_active_rows:
+        return
+
+    pos = tl.load(positions_ptr + row).to(tl.int64)
+    half_d = tl.arange(0, 32)
+
+    if item < N_Q_HEADS:
+        d = tl.arange(0, 256)
+        base = qkv_idx_ptr + row * stride_qkv_row + item * 512
+        q = tl.load(base + d).to(tl.float32)
+        g = tl.load(base + 256 + d)
+        qw = tl.load(q_norm_w_ptr + d).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(q * q, axis=0) * (1.0 / 256.0) + eps)
+        q = q * inv_rms * (1.0 + qw)
+
+        out_base = q_out_ptr + row * (N_Q_HEADS * 256) + item * 256
+        tl.store(out_base + d, q.to(tl.bfloat16))
+        tl.store(gate_out_ptr + row * (N_Q_HEADS * 256) + item * 256 + d, g)
+
+        q0 = tl.load(out_base + half_d).to(tl.float32)
+        q1 = tl.load(out_base + 32 + half_d).to(tl.float32)
+        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        tl.store(out_base + half_d, (q0 * c0 - q1 * s0).to(tl.bfloat16))
+        tl.store(out_base + 32 + half_d, (q1 * c1 + q0 * s1).to(tl.bfloat16))
+    elif item == N_Q_HEADS:
+        kv_slot = tl.load(slot_mapping_ptr + row).to(tl.int64)
+        if kv_slot < 0:
+            return
+        d = tl.arange(0, 256)
+        page_id = kv_slot // PAGE_SIZE
+        page_off = kv_slot % PAGE_SIZE
+        k_base = qkv_idx_ptr + row * stride_qkv_row + N_Q_HEADS * 512
+        v_base = k_base + 256
+
+        k = tl.load(k_base + d).to(tl.float32)
+        kw = tl.load(k_norm_w_ptr + d).to(tl.float32)
+        inv_rms = tl.rsqrt(tl.sum(k * k, axis=0) * (1.0 / 256.0) + eps)
+        k = k * inv_rms * (1.0 + kw)
+
+        k_dst = k_cache_ptr + page_id * stride_kv_page + page_off * stride_kv_tok
+        v_dst = v_cache_ptr + page_id * stride_kv_page + page_off * stride_kv_tok
+        tl.store(k_dst + d, k.to(tl.bfloat16))
+        tl.store(v_dst + d, tl.load(v_base + d))
+
+        k0 = tl.load(k_dst + half_d).to(tl.float32)
+        k1 = tl.load(k_dst + 32 + half_d).to(tl.float32)
+        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        tl.store(k_dst + half_d, (k0 * c0 - k1 * s0).to(tl.bfloat16))
+        tl.store(k_dst + 32 + half_d, (k1 * c1 + k0 * s1).to(tl.bfloat16))
+    elif item == N_Q_HEADS + 1:
+        # Block-4 QSA indexer key cache maintenance (decode, 1 token per row)
+        kv_slot = tl.load(slot_mapping_ptr + row).to(tl.int64)
+        if kv_slot < 0:
+            return
+        d128 = tl.arange(0, 128)
+        req_slot = tl.load(req_slots_ptr + row).to(tl.int64)
+        raw_base = qkv_idx_ptr + row * stride_qkv_row + 2560
+        rem = pos % 4
+        tail_base = idx_k_raw_tail_ptr + req_slot * stride_tail_seq
+        if rem < 3:
+            tl.store(tail_base + rem * 128 + d128, tl.load(raw_base + d128))
+        else:
+            # Register-only mean + GemmaRMSNorm + 64-dim partial RoPE (no global RAW hazard)
+            d64 = tl.arange(0, 64)
+            m0 = (
+                tl.load(tail_base + half_d).to(tl.float32)
+                + tl.load(tail_base + 128 + half_d).to(tl.float32)
+                + tl.load(tail_base + 256 + half_d).to(tl.float32)
+                + tl.load(raw_base + half_d).to(tl.float32)
+            ) * 0.25
+            m1 = (
+                tl.load(tail_base + 32 + half_d).to(tl.float32)
+                + tl.load(tail_base + 128 + 32 + half_d).to(tl.float32)
+                + tl.load(tail_base + 256 + 32 + half_d).to(tl.float32)
+                + tl.load(raw_base + 32 + half_d).to(tl.float32)
+            ) * 0.25
+            m_hi = (
+                tl.load(tail_base + 64 + d64).to(tl.float32)
+                + tl.load(tail_base + 128 + 64 + d64).to(tl.float32)
+                + tl.load(tail_base + 256 + 64 + d64).to(tl.float32)
+                + tl.load(raw_base + 64 + d64).to(tl.float32)
+            ) * 0.25
+            ss = (
+                tl.sum(m0 * m0, axis=0)
+                + tl.sum(m1 * m1, axis=0)
+                + tl.sum(m_hi * m_hi, axis=0)
+            )
+            inv_rms = tl.rsqrt(ss * (1.0 / 128.0) + eps)
+            k0 = m0 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + half_d).to(tl.float32))
+            k1 = m1 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 32 + half_d).to(tl.float32))
+            k_hi = m_hi * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 64 + d64).to(tl.float32))
+
+            first_pos = pos - 3
+            c0 = tl.load(cos_ptr + first_pos * 64 + half_d).to(tl.float32)
+            s0 = tl.load(sin_ptr + first_pos * 64 + half_d).to(tl.float32)
+            c1 = tl.load(cos_ptr + first_pos * 64 + 32 + half_d).to(tl.float32)
+            s1 = tl.load(sin_ptr + first_pos * 64 + 32 + half_d).to(tl.float32)
+
+            page_id = kv_slot // PAGE_SIZE
+            b_off = (kv_slot % PAGE_SIZE) // 4
+            dst = idx_k_comp_cache_ptr + page_id * stride_comp_page + b_off * stride_comp_blk
+            tl.store(dst + half_d, (k0 * c0 - k1 * s0).to(tl.bfloat16))
+            tl.store(dst + 32 + half_d, (k1 * c1 + k0 * s1).to(tl.bfloat16))
+            tl.store(dst + 64 + d64, k_hi.to(tl.bfloat16))
+    else:
+        # QSA indexer Q norm + 64-dim partial RoPE (items 5..8 -> heads 0..3)
+        qh = item - (N_Q_HEADS + 2)
+        d64 = tl.arange(0, 64)
+        q_base = qkv_idx_ptr + row * stride_qkv_row + 2048 + qh * 128
+        q0_raw = tl.load(q_base + half_d).to(tl.float32)
+        q1_raw = tl.load(q_base + 32 + half_d).to(tl.float32)
+        q_hi_raw = tl.load(q_base + 64 + d64).to(tl.float32)
+        ss = (
+            tl.sum(q0_raw * q0_raw, axis=0)
+            + tl.sum(q1_raw * q1_raw, axis=0)
+            + tl.sum(q_hi_raw * q_hi_raw, axis=0)
+        )
+        inv_rms = tl.rsqrt(ss * (1.0 / 128.0) + eps)
+        q0 = q0_raw * inv_rms * (1.0 + tl.load(idx_q_norm_w_ptr + half_d).to(tl.float32))
+        q1 = q1_raw * inv_rms * (1.0 + tl.load(idx_q_norm_w_ptr + 32 + half_d).to(tl.float32))
+        q_hi = q_hi_raw * inv_rms * (1.0 + tl.load(idx_q_norm_w_ptr + 64 + d64).to(tl.float32))
+
+        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+
+        q_dst = idx_q_out_ptr + (row * 4 + qh) * 128
+        tl.store(q_dst + half_d, (q0 * c0 - q1 * s0).to(tl.bfloat16))
+        tl.store(q_dst + 32 + half_d, (q1 * c1 + q0 * s1).to(tl.bfloat16))
+        tl.store(q_dst + 64 + d64, q_hi.to(tl.bfloat16))
+
+
+@triton.jit
+def _qwen4_qsa_idx_compress_prefill_kernel(
+    qkv_idx_ptr,
+    idx_k_norm_w_ptr,
+    cos_ptr,
+    sin_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slots_ptr,
+    block_table_ptr,
+    idx_k_comp_cache_ptr,
+    idx_k_raw_tail_ptr,
+    stride_qkv_row,
+    stride_bt_row,
+    stride_comp_page,
+    stride_comp_blk,
+    stride_tail_seq,
+    eps,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    blk_slot = tl.program_id(1).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    chunk_len = q_end - q_start
+    if chunk_len <= 0:
+        return
+
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int64)
+    end_pos = start_pos + chunk_len
+    req_slot = tl.load(req_slots_ptr + q_start).to(tl.int64)
+
+    first_comp_blk = start_pos // 4
+    num_comp_blks = (end_pos // 4) - first_comp_blk
+    if blk_slot >= num_comp_blks and blk_slot > 0:
+        return
+
+    d128 = tl.arange(0, 128)
+    d64 = tl.arange(0, 64)
+    half_d = tl.arange(0, 32)
+    tail_base = idx_k_raw_tail_ptr + req_slot * stride_tail_seq
+
+    if blk_slot < num_comp_blks:
+        b = first_comp_blk + blk_slot
+        b_pos = b * 4
+        acc0 = tl.zeros([32], dtype=tl.float32)
+        acc1 = tl.zeros([32], dtype=tl.float32)
+        acc_hi = tl.zeros([64], dtype=tl.float32)
+        for j in tl.static_range(0, 4):
+            t_pos = b_pos + j
+            if t_pos < start_pos:
+                src = tail_base + j * 128
+            else:
+                src = qkv_idx_ptr + (q_start + (t_pos - start_pos)) * stride_qkv_row + 2560
+            acc0 += tl.load(src + half_d).to(tl.float32)
+            acc1 += tl.load(src + 32 + half_d).to(tl.float32)
+            acc_hi += tl.load(src + 64 + d64).to(tl.float32)
+        m0 = acc0 * 0.25
+        m1 = acc1 * 0.25
+        m_hi = acc_hi * 0.25
+        ss = (
+            tl.sum(m0 * m0, axis=0)
+            + tl.sum(m1 * m1, axis=0)
+            + tl.sum(m_hi * m_hi, axis=0)
+        )
+        inv_rms = tl.rsqrt(ss * (1.0 / 128.0) + eps)
+        k0 = m0 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + half_d).to(tl.float32))
+        k1 = m1 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 32 + half_d).to(tl.float32))
+        k_hi = m_hi * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 64 + d64).to(tl.float32))
+
+        c0 = tl.load(cos_ptr + b_pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + b_pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + b_pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + b_pos * 64 + 32 + half_d).to(tl.float32)
+
+        p_idx = b // 4
+        b_off = b % 4
+        phys_page = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+        dst = idx_k_comp_cache_ptr + phys_page * stride_comp_page + b_off * stride_comp_blk
+        tl.store(dst + half_d, (k0 * c0 - k1 * s0).to(tl.bfloat16))
+        tl.store(dst + 32 + half_d, (k1 * c1 + k0 * s1).to(tl.bfloat16))
+        tl.store(dst + 64 + d64, k_hi.to(tl.bfloat16))
+
+    # Only blk_slot == 0 touches idx_k_raw_tail (reads above, then writes trailing tokens here)
+    if blk_slot == 0:
+        rem = end_pos % 4
+        tail_start = end_pos - rem
+        for j in tl.static_range(0, 3):
+            if j < rem:
+                t_pos = tail_start + j
+                if t_pos >= start_pos:
+                    vec = tl.load(
+                        qkv_idx_ptr
+                        + (q_start + (t_pos - start_pos)) * stride_qkv_row
+                        + 2560
+                        + d128
+                    )
+                    tl.store(tail_base + j * 128 + d128, vec)
+
+
+@triton.jit
+def _qwen4_qsa_idx_score_decode_kernel(
+    idx_q_ptr,
+    idx_k_comp_cache_ptr,
+    block_table_ptr,
+    seq_lens_ptr,
+    scores_out_ptr,
+    stride_bt_row,
+    stride_comp_page,
+    stride_comp_blk,
+    stride_scores_row,
+    num_active_rows,
+    score_cols,
+    BLOCK_B: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    b_offs = tile * BLOCK_B + tl.arange(0, BLOCK_B)
+    in_cols = b_offs < score_cols
+
+    if row >= num_active_rows:
+        tl.store(
+            scores_out_ptr + row * stride_scores_row + b_offs,
+            tl.full([BLOCK_B], -1.0e30, dtype=tl.float32),
+            mask=in_cols,
+        )
+        return
+
+    seq_len = tl.load(seq_lens_ptr + row).to(tl.int64)
+    n_valid = seq_len // 4
+    valid = b_offs < n_valid
+    safe_b = tl.where(valid, b_offs, 0)
+    p_idx = safe_b // 4
+    b_off = safe_b % 4
+    phys_p = tl.load(block_table_ptr + row * stride_bt_row + p_idx).to(tl.int64)
+
+    d128 = tl.arange(0, 128)
+    k_comp = tl.load(
+        idx_k_comp_cache_ptr
+        + phys_p[:, None] * stride_comp_page
+        + b_off[:, None] * stride_comp_blk
+        + d128[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    q_base = idx_q_ptr + row * (4 * 128)
+    q0 = tl.load(q_base + d128).to(tl.float32)
+    q1 = tl.load(q_base + 128 + d128).to(tl.float32)
+    q2 = tl.load(q_base + 256 + d128).to(tl.float32)
+    q3 = tl.load(q_base + 384 + d128).to(tl.float32)
+
+    s = tl.maximum(tl.sum(k_comp * q0[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q1[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q2[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q3[None, :], axis=1), 0.0)
+    s = tl.where(valid, s, -1.0e30)
+    tl.store(scores_out_ptr + row * stride_scores_row + b_offs, s, mask=in_cols)
+
+
+@triton.jit
+def _qwen4_paged_gqa_decode_sparse_splitk_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    block_table_ptr,
+    topk_blocks_ptr,
+    seq_lens_ptr,
+    partial_out_ptr,
+    partial_lse_ptr,
+    stride_bt_row,
+    stride_tb_row,
+    stride_kv_page,
+    stride_kv_tok,
+    num_active_rows,
+    N_Q_HEADS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    TOPK_BLOCKS: tl.constexpr,
+    BUDGET: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    split_id = tl.program_id(2).to(tl.int64)
+    d = tl.arange(0, 256)
+
+    lse_slot = (row * N_Q_HEADS + head) * NUM_SPLITS + split_id
+    out_base = partial_out_ptr + lse_slot * 256
+
+    if row >= num_active_rows:
+        tl.store(partial_lse_ptr + lse_slot, -1.0e30)
+        tl.store(out_base + d, tl.zeros([256], dtype=tl.float32))
+        return
+
+    seq_len = tl.load(seq_lens_ptr + row).to(tl.int64)
+    q = tl.load(q_ptr + (row * N_Q_HEADS + head) * 256 + d).to(tl.float32) * 0.0625
+    m_i = -1.0e30
+    l_i = 0.0
+    acc = tl.zeros([256], dtype=tl.float32)
+
+    if seq_len <= BUDGET:
+        p_offs = tl.arange(0, PAGE_SIZE)
+        num_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        pages_per_split = (num_pages + NUM_SPLITS - 1) // NUM_SPLITS
+        p_start = split_id * pages_per_split
+        p_end = tl.minimum(num_pages, p_start + pages_per_split)
+        if p_start >= p_end:
+            tl.store(partial_lse_ptr + lse_slot, -1.0e30)
+            tl.store(out_base + d, tl.zeros([256], dtype=tl.float32))
+            return
+        for p_idx in range(p_start, p_end):
+            phys_page = tl.load(block_table_ptr + row * stride_bt_row + p_idx).to(tl.int64)
+            tok_pos = p_idx * PAGE_SIZE + p_offs
+            valid = tok_pos < seq_len
+            k = tl.load(
+                k_cache_ptr
+                + phys_page * stride_kv_page
+                + p_offs[:, None] * stride_kv_tok
+                + d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            v = tl.load(
+                v_cache_ptr
+                + phys_page * stride_kv_page
+                + p_offs[:, None] * stride_kv_tok
+                + d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            scores = tl.sum(k * q[None, :], axis=1)
+            scores = tl.where(valid, scores, -1.0e30)
+            m_ij = tl.max(scores, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(valid, tl.exp(scores - m_new), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+    else:
+        # Sparse Top-512 compressed blocks (= 2048 tokens) distributed across NUM_SPLITS
+        blks_per_split: tl.constexpr = TOPK_BLOCKS // NUM_SPLITS
+        k_start = split_id * blks_per_split
+        tok16 = tl.arange(0, 16)
+        blk_step = tok16 // 4
+        in_blk = tok16 % 4
+        for it in range(0, blks_per_split // 4):
+            k_base = k_start + it * 4
+            b_ids = tl.load(topk_blocks_ptr + row * stride_tb_row + k_base + blk_step).to(tl.int64)
+            p_idx16 = b_ids // 4
+            p_off16 = (b_ids % 4) * 4 + in_blk
+            phys_p16 = tl.load(block_table_ptr + row * stride_bt_row + p_idx16).to(tl.int64)
+            k = tl.load(
+                k_cache_ptr
+                + phys_p16[:, None] * stride_kv_page
+                + p_off16[:, None] * stride_kv_tok
+                + d[None, :]
+            ).to(tl.float32)
+            v = tl.load(
+                v_cache_ptr
+                + phys_p16[:, None] * stride_kv_page
+                + p_off16[:, None] * stride_kv_tok
+                + d[None, :]
+            ).to(tl.float32)
+            scores = tl.sum(k * q[None, :], axis=1)
+            m_ij = tl.max(scores, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(scores - m_new)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            m_i = m_new
+
+        # Trailing open-group tokens (seq_len % 4 in 1..3) handled by split 0
+        if split_id == 0:
+            rem = seq_len % 4
+            if rem > 0:
+                tail_start = seq_len - rem
+                p_last = tail_start // PAGE_SIZE
+                tail_off = tail_start % PAGE_SIZE
+                phys_last = tl.load(block_table_ptr + row * stride_bt_row + p_last).to(tl.int64)
+                t4 = tl.arange(0, 4)
+                v_tail = t4 < rem
+                k_t = tl.load(
+                    k_cache_ptr
+                    + phys_last * stride_kv_page
+                    + (tail_off + t4[:, None]) * stride_kv_tok
+                    + d[None, :],
+                    mask=v_tail[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                v_t = tl.load(
+                    v_cache_ptr
+                    + phys_last * stride_kv_page
+                    + (tail_off + t4[:, None]) * stride_kv_tok
+                    + d[None, :],
+                    mask=v_tail[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                scores_t = tl.where(v_tail, tl.sum(k_t * q[None, :], axis=1), -1.0e30)
+                m_ij = tl.max(scores_t, axis=0)
+                m_new = tl.maximum(m_i, m_ij)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(v_tail, tl.exp(scores_t - m_new), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=0)
+                acc = acc * alpha + tl.sum(p[:, None] * v_t, axis=0)
+                m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    tl.store(out_base + d, acc * inv_l)
+    tl.store(partial_lse_ptr + lse_slot, tl.where(l_i > 0.0, m_i + tl.log(l_i), -1.0e30))
+
+
+def qwen4_attn_prologue_with_idx_decode(
+    qkv_idx: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    idx_q_norm_w: torch.Tensor,
+    idx_k_norm_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    positions: torch.Tensor,
+    req_slots: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    idx_k_raw_tail: torch.Tensor,
+    *,
+    num_active_rows: int,
+    q_out: torch.Tensor,
+    gate_out: torch.Tensor,
+    idx_q_out: torch.Tensor,
+    write_idx_q: bool = False,
+    page_size: int = 16,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows = qkv_idx.shape[0]
+    n_items = 9 if write_idx_q else 5
+    _qwen4_attn_prologue_with_idx_decode_kernel[(rows, n_items)](
+        qkv_idx,
+        q_norm_w,
+        k_norm_w,
+        idx_q_norm_w,
+        idx_k_norm_w,
+        cos,
+        sin,
+        positions,
+        req_slots,
+        slot_mapping,
+        q_out,
+        gate_out,
+        k_cache,
+        v_cache,
+        idx_k_comp_cache,
+        idx_k_raw_tail,
+        idx_q_out,
+        qkv_idx.stride(0),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        idx_k_comp_cache.stride(0),
+        idx_k_comp_cache.stride(1),
+        idx_k_raw_tail.stride(0),
+        eps,
+        num_active_rows,
+        N_Q_HEADS=3,
+        PAGE_SIZE=page_size,
+        num_warps=4,
+    )
+    return q_out[:rows], gate_out[:rows], idx_q_out[:rows]
+
+
+def qwen4_qsa_idx_compress_prefill(
+    qkv_idx: torch.Tensor,
+    idx_k_norm_w: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slots: torch.Tensor,
+    block_table: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    idx_k_raw_tail: torch.Tensor,
+    *,
+    num_seqs: int,
+    max_seq_len: int,
+    eps: float = 1e-6,
+) -> None:
+    max_blks = max(1, (max_seq_len + 3) // 4 + 1)
+    _qwen4_qsa_idx_compress_prefill_kernel[(num_seqs, max_blks)](
+        qkv_idx,
+        idx_k_norm_w,
+        cos,
+        sin,
+        query_start_loc,
+        positions,
+        req_slots,
+        block_table,
+        idx_k_comp_cache,
+        idx_k_raw_tail,
+        qkv_idx.stride(0),
+        block_table.stride(0),
+        idx_k_comp_cache.stride(0),
+        idx_k_comp_cache.stride(1),
+        idx_k_raw_tail.stride(0),
+        eps,
+        num_warps=4,
+    )
+
+
+def qwen4_paged_gqa_decode_sparse_gated(
+    q: torch.Tensor,
+    gate: torch.Tensor,
+    idx_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    num_active_rows: int,
+    max_seq_len: int,
+    scores_buf: torch.Tensor,
+    partial_out_buf: torch.Tensor,
+    partial_lse_buf: torch.Tensor,
+    out_buf: torch.Tensor,
+    topk_blocks: int = 512,
+    budget: int = 2048,
+    num_splits: int = 8,
+    page_size: int = 16,
+) -> torch.Tensor:
+    rows = q.shape[0]
+    score_cols = max(topk_blocks, triton.cdiv(max(1, max_seq_len // 4), 64) * 64)
+    score_cols = min(score_cols, scores_buf.shape[1])
+    _qwen4_qsa_idx_score_decode_kernel[(rows, triton.cdiv(score_cols, 64))](
+        idx_q,
+        idx_k_comp_cache,
+        block_table,
+        seq_lens,
+        scores_buf,
+        block_table.stride(0),
+        idx_k_comp_cache.stride(0),
+        idx_k_comp_cache.stride(1),
+        scores_buf.stride(0),
+        num_active_rows,
+        score_cols,
+        BLOCK_B=64,
+        num_warps=4,
+    )
+    topk_idx = torch.topk(
+        scores_buf[:rows, :score_cols], k=topk_blocks, dim=-1, sorted=False
+    ).indices.to(torch.int32)
+    _qwen4_paged_gqa_decode_sparse_splitk_kernel[(rows, 3, num_splits)](
+        q,
+        k_cache,
+        v_cache,
+        block_table,
+        topk_idx,
+        seq_lens,
+        partial_out_buf,
+        partial_lse_buf,
+        block_table.stride(0),
+        topk_idx.stride(0),
+        k_cache.stride(0),
+        k_cache.stride(1),
+        num_active_rows,
+        N_Q_HEADS=3,
+        NUM_SPLITS=num_splits,
+        PAGE_SIZE=page_size,
+        TOPK_BLOCKS=topk_blocks,
+        BUDGET=budget,
+        num_warps=4,
+    )
+    _qwen4_paged_gqa_decode_reduce_gated_kernel[(rows, 3)](
+        partial_out_buf,
+        partial_lse_buf,
+        gate,
+        out_buf,
+        num_active_rows,
+        N_Q_HEADS=3,
+        NUM_SPLITS=num_splits,
+        num_warps=4,
+    )
+    return out_buf[:rows]
+
+
 def qwen4_attn_prologue(
     qkv: torch.Tensor,
     q_norm_w: torch.Tensor,
@@ -1165,6 +2272,94 @@ def _qwen4_paged_gqa_prefill_varlen_gated_kernel(
     tl.store(out_ptr + (row * N_Q_HEADS + head) * 256 + d, out.to(tl.bfloat16))
 
 
+@triton.jit
+def _qwen4_paged_gqa_prefill_tiled_gated_kernel(
+    q_ptr,
+    gate_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    block_table_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    out_ptr,
+    stride_bt_row,
+    stride_kv_page,
+    stride_kv_tok,
+    N_Q_HEADS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_blk = tl.program_id(1).to(tl.int64)
+    head = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    m_start = q_start + q_blk * BLOCK_M
+    if m_start >= q_end:
+        return
+
+    offs_m = tl.arange(0, BLOCK_M)
+    rows = m_start + offs_m
+    valid_m = rows < q_end
+    d = tl.arange(0, 256)
+    p_offs = tl.arange(0, PAGE_SIZE)
+
+    q_pos = tl.load(positions_ptr + rows, mask=valid_m, other=0).to(tl.int64)
+    max_q_pos = tl.max(tl.where(valid_m, q_pos, 0), axis=0)
+    num_pages = (max_q_pos + 1 + PAGE_SIZE - 1) // PAGE_SIZE
+
+    q = tl.load(
+        q_ptr + (rows[:, None] * N_Q_HEADS + head) * 256 + d[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    )
+    q_scaled = (q.to(tl.float32) * 0.0625).to(tl.bfloat16)
+
+    m_i = tl.full([BLOCK_M], -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_M, 256], dtype=tl.float32)
+
+    for p_idx in range(0, num_pages):
+        phys_page = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+        tok_pos = p_idx * PAGE_SIZE + p_offs
+        k = tl.load(
+            k_cache_ptr
+            + phys_page * stride_kv_page
+            + p_offs[:, None] * stride_kv_tok
+            + d[None, :]
+        )
+        v = tl.load(
+            v_cache_ptr
+            + phys_page * stride_kv_page
+            + p_offs[:, None] * stride_kv_tok
+            + d[None, :]
+        )
+        scores = tl.dot(q_scaled, tl.trans(k))
+        causal_mask = (tok_pos[None, :] <= q_pos[:, None]) & valid_m[:, None]
+        scores = tl.where(causal_mask, scores, -1.0e30)
+        m_ij = tl.max(scores, axis=1)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+        m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    g = tl.load(
+        gate_ptr + (rows[:, None] * N_Q_HEADS + head) * 256 + d[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = (acc * inv_l[:, None]) * tl.sigmoid(g)
+    tl.store(
+        out_ptr + (rows[:, None] * N_Q_HEADS + head) * 256 + d[None, :],
+        out.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
 def qwen4_paged_gqa_prefill_varlen_gated(
     q: torch.Tensor,
     gate: torch.Tensor,
@@ -1176,8 +2371,33 @@ def qwen4_paged_gqa_prefill_varlen_gated(
     *,
     out_buf: torch.Tensor,
     page_size: int = 16,
+    query_start_loc: torch.Tensor | None = None,
+    num_seqs: int = 0,
+    max_seq_len: int = 0,
 ) -> torch.Tensor:
     rows = q.shape[0]
+    if query_start_loc is not None and num_seqs > 0 and max_seq_len >= 16:
+        block_m = 32
+        _qwen4_paged_gqa_prefill_tiled_gated_kernel[
+            (num_seqs, triton.cdiv(max_seq_len, block_m), 3)
+        ](
+            q,
+            gate,
+            k_cache,
+            v_cache,
+            block_table,
+            query_start_loc,
+            positions,
+            out_buf,
+            block_table.stride(0),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            N_Q_HEADS=3,
+            PAGE_SIZE=page_size,
+            BLOCK_M=block_m,
+            num_warps=4,
+        )
+        return out_buf[:rows]
     _qwen4_paged_gqa_prefill_varlen_gated_kernel[(rows, 3)](
         q,
         gate,
@@ -1250,12 +2470,67 @@ def _qwen4_moe_gate_up_silu_gemv_kernel(
 
 
 @triton.jit
+def _qwen4_moe_router_shared_prep_kernel(
+    rsgu_ptr,
+    topk_w_out_ptr,
+    topk_ids_out_ptr,
+    shared_mid_out_ptr,
+    shared_gate_out_ptr,
+    stride_rsgu_row,
+    NUM_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    INTER_LOCAL: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = rsgu_ptr + row * stride_rsgu_row
+
+    # 1. Shared-expert gate + SwiGLU (inter_local = 80, BLOCK_I = 128)
+    s_gate_raw = tl.load(row_ptr + NUM_EXPERTS).to(tl.float32)
+    tl.store(shared_gate_out_ptr + row, tl.sigmoid(s_gate_raw))
+
+    i_offs = tl.arange(0, BLOCK_I)
+    i_mask = i_offs < INTER_LOCAL
+    s_g = tl.load(row_ptr + NUM_EXPERTS + 1 + i_offs, mask=i_mask, other=0.0).to(tl.float32)
+    s_u = tl.load(row_ptr + NUM_EXPERTS + 1 + INTER_LOCAL + i_offs, mask=i_mask, other=0.0).to(
+        tl.float32
+    )
+    s_mid = (s_g * tl.sigmoid(s_g)) * s_u
+    tl.store(shared_mid_out_ptr + row * INTER_LOCAL + i_offs, s_mid.to(tl.bfloat16), mask=i_mask)
+
+    # 2. Exact FP32 softmax + Top-K + normalize (NUM_EXPERTS = 512, TOP_K = 10)
+    e_offs = tl.arange(0, NUM_EXPERTS)
+    logits = tl.load(row_ptr + e_offs).to(tl.float32)
+    m = tl.max(logits, axis=0)
+    exps = tl.exp(logits - m)
+    probs = exps / tl.sum(exps, axis=0)
+
+    cur = probs
+    w_sum = 0.0
+    out_w_base = topk_w_out_ptr + row * TOP_K
+    out_i_base = topk_ids_out_ptr + row * TOP_K
+    for k in tl.static_range(0, TOP_K):
+        val = tl.max(cur, axis=0)
+        idx = tl.argmax(cur, axis=0)
+        tl.store(out_w_base + k, val)
+        tl.store(out_i_base + k, idx.to(tl.int32))
+        w_sum += val
+        cur = tl.where(e_offs == idx, -1.0, cur)
+
+    inv_sum = tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
+    for k in tl.static_range(0, TOP_K):
+        v = tl.load(out_w_base + k)
+        tl.store(out_w_base + k, v * inv_sum)
+
+
+@triton.jit
 def _qwen4_moe_down_combine_gemv_kernel(
     mid_ptr,
     w_down_ptr,
     topk_ids_ptr,
     topk_w_ptr,
     shared_out_ptr,
+    shared_gate_ptr,
     out_ptr,
     stride_w_e,
     stride_w_h,
@@ -1272,7 +2547,11 @@ def _qwen4_moe_down_combine_gemv_kernel(
     i_offs = tl.arange(0, BLOCK_I)
     i_mask = i_offs < INTER_LOCAL
 
-    acc = tl.load(shared_out_ptr + row * HIDDEN + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+    s_gate = tl.load(shared_gate_ptr + row).to(tl.float32)
+    acc = (
+        tl.load(shared_out_ptr + row * HIDDEN + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        * s_gate
+    )
     for k_idx in range(0, TOP_K):
         pair = row * TOP_K + k_idx
         e_id = tl.load(topk_ids_ptr + pair).to(tl.int64)
@@ -1395,6 +2674,8 @@ def _qwen4_moe_grouped_gate_up_silu_kernel(
     tok_ids = safe_pairs // TOP_K
 
     offs_n = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < INTER_LOCAL
+    safe_n = tl.where(valid_n, offs_n, 0)
     w_expert_base = w_gu_ptr + expert_id * stride_we
 
     acc_g = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
@@ -1407,18 +2688,24 @@ def _qwen4_moe_grouped_gate_up_silu_kernel(
             mask=valid_m[:, None],
             other=0.0,
         )
-        wg_tile = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :])
+        wg_tile = tl.load(
+            w_expert_base + safe_n[:, None] * stride_wn + offs_k[None, :],
+            mask=valid_n[:, None],
+            other=0.0,
+        )
         wu_tile = tl.load(
-            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
+            w_expert_base + (INTER_LOCAL + safe_n[:, None]) * stride_wn + offs_k[None, :],
+            mask=valid_n[:, None],
+            other=0.0,
         )
         acc_g += tl.dot(x_tile, tl.trans(wg_tile))
         acc_u += tl.dot(x_tile, tl.trans(wu_tile))
 
     act = (acc_g * tl.sigmoid(acc_g)) * acc_u
     tl.store(
-        moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + offs_n[None, :],
+        moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + safe_n[None, :],
         act.to(tl.bfloat16),
-        mask=valid_m[:, None],
+        mask=valid_m[:, None] & valid_n[None, :],
     )
 
 
@@ -1486,6 +2773,7 @@ def _qwen4_moe_grouped_down_kernel(
 def _qwen4_moe_combine_top10_and_shared_kernel(
     pair_out_ptr,
     shared_out_ptr,
+    shared_gate_ptr,
     out_ptr,
     TOP_K: tl.constexpr,
     HIDDEN: tl.constexpr,
@@ -1494,7 +2782,8 @@ def _qwen4_moe_combine_top10_and_shared_kernel(
     row = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
     cols = col_blk * BLOCK_COL + tl.arange(0, BLOCK_COL)
-    acc = tl.load(shared_out_ptr + row * HIDDEN + cols).to(tl.float32)
+    s_gate = tl.load(shared_gate_ptr + row).to(tl.float32)
+    acc = tl.load(shared_out_ptr + row * HIDDEN + cols).to(tl.float32) * s_gate
     pair_base = pair_out_ptr + row * TOP_K * HIDDEN + cols
     for k in tl.static_range(0, TOP_K):
         acc += tl.load(pair_base + k * HIDDEN).to(tl.float32)
@@ -1517,31 +2806,49 @@ def qwen4_bf16_moe_tp8_forward(
     rows, hidden = x.shape
     num_experts = w_experts_down.shape[0]
     inter_local = w_experts_down.shape[2]
+    dev = x.device
 
-    # Single fused GEMM for router (512) + shared_gate (1) + shared_gate_up (160)
+    # 1. Single fused GEMM for router (512) + shared_gate (1) + shared_gate_up (160)
     rsgu = F.linear(x, w_router_shared_gu)
-    router_logits = rsgu[:, :num_experts]
-    s_gate = torch.sigmoid(rsgu[:, num_experts : num_experts + 1])
-    s_g = rsgu[:, num_experts + 1 : num_experts + 1 + inter_local]
-    s_u = rsgu[:, num_experts + 1 + inter_local :]
-    shared_out = (F.linear(F.silu(s_g) * s_u, w_shared_down) * s_gate).contiguous()
 
-    # Router: softmax(fp32) -> top-10 -> normalize
-    router_probs = F.softmax(router_logits, dim=-1, dtype=torch.float32)
-    topk_w, topk_ids = torch.topk(router_probs, top_k, dim=-1)
-    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(x.dtype).contiguous()
-    topk_ids_i32 = topk_ids.to(torch.int32).contiguous()
+    # 2. Single fused Triton kernel: FP32 softmax + Top-10 + normalize + shared SwiGLU + s_gate
+    if moe_ws is not None and "topk_w_f32" in moe_ws:
+        topk_w_f32 = moe_ws["topk_w_f32"][:rows]
+        topk_ids_i32 = moe_ws["topk_ids_i32"][:rows]
+        shared_mid = moe_ws["shared_mid"][:rows]
+        shared_gate = moe_ws["shared_gate"][:rows]
+    else:
+        topk_w_f32 = torch.empty((rows, top_k), dtype=torch.float32, device=dev)
+        topk_ids_i32 = torch.empty((rows, top_k), dtype=torch.int32, device=dev)
+        shared_mid = torch.empty((rows, inter_local), dtype=x.dtype, device=dev)
+        shared_gate = torch.empty((rows,), dtype=torch.float32, device=dev)
+
+    _qwen4_moe_router_shared_prep_kernel[(rows,)](
+        rsgu,
+        topk_w_f32,
+        topk_ids_i32,
+        shared_mid,
+        shared_gate,
+        rsgu.stride(0),
+        NUM_EXPERTS=num_experts,
+        TOP_K=top_k,
+        INTER_LOCAL=inter_local,
+        BLOCK_I=triton.next_power_of_2(inter_local),
+        num_warps=4,
+    )
+    shared_out = F.linear(shared_mid, w_shared_down)
 
     out = torch.empty_like(x) if out_buf is None else out_buf[:rows]
     num_pairs = rows * top_k
 
-    if rows <= 16:
+    # 3. Decode / small-to-medium batch (rows <= 64): CUDA-Graph-safe BF16 GEMV
+    if rows <= 64:
         mid = (
-            torch.empty((num_pairs, inter_local), dtype=x.dtype, device=x.device)
+            torch.empty((num_pairs, inter_local), dtype=x.dtype, device=dev)
             if (mid_buf is None or mid_buf.shape[0] < num_pairs)
             else mid_buf[:num_pairs]
         )
-        block_n = 4 if rows <= 4 else 8
+        block_n = 4 if rows <= 4 else (8 if rows <= 16 else 16)
         _qwen4_moe_gate_up_silu_gemv_kernel[(num_pairs, inter_local // block_n)](
             x,
             w_experts_gu,
@@ -1561,8 +2868,9 @@ def qwen4_bf16_moe_tp8_forward(
             mid,
             w_experts_down,
             topk_ids_i32.reshape(-1),
-            topk_w.reshape(-1),
+            topk_w_f32.reshape(-1),
             shared_out,
+            shared_gate,
             out,
             w_experts_down.stride(0),
             w_experts_down.stride(1),
@@ -1575,8 +2883,15 @@ def qwen4_bf16_moe_tp8_forward(
         )
         return out
 
-    # Batched / Prefill (rows > 16): 100% GPU Triton Grouped Tensor-Core MoE GEMM
-    block_m = 16
+    # 4. Prefill / large batch (rows > 64): 100% zero-sync GPU Triton Wide-Tile Grouped MoE GEMM
+    if rows >= 1536:
+        block_m, gu_warps = 64, 8
+    elif rows >= 512:
+        block_m, gu_warps = 32, 4
+    else:
+        block_m, gu_warps = 16, 4
+    block_n_gu = 128
+    block_n_dn = 128
     max_tiles = max_qwen4_moe_tiles(rows, top_k=top_k, num_experts=num_experts, block_m=block_m)
     assert moe_ws is not None
     counts = moe_ws["counts"]
@@ -1622,7 +2937,7 @@ def qwen4_bf16_moe_tp8_forward(
         BLOCK_P=256,
         num_warps=4,
     )
-    _qwen4_moe_grouped_gate_up_silu_kernel[(max_tiles, inter_local // 16)](
+    _qwen4_moe_grouped_gate_up_silu_kernel[(max_tiles, triton.cdiv(inter_local, block_n_gu))](
         x,
         w_experts_gu,
         sorted_pair_ids,
@@ -1636,14 +2951,14 @@ def qwen4_bf16_moe_tp8_forward(
         INTER_LOCAL=inter_local,
         HIDDEN=hidden,
         BLOCK_M=block_m,
-        BLOCK_N=16,
+        BLOCK_N=block_n_gu,
         BLOCK_K=64,
-        num_warps=4,
+        num_warps=gu_warps,
     )
-    _qwen4_moe_grouped_down_kernel[(max_tiles, hidden // 64)](
+    _qwen4_moe_grouped_down_kernel[(max_tiles, hidden // block_n_dn)](
         moe_inter,
         w_experts_down,
-        topk_w.reshape(-1),
+        topk_w_f32.reshape(-1),
         sorted_pair_ids,
         expert_ids_per_tile,
         num_valid_tiles,
@@ -1653,12 +2968,13 @@ def qwen4_bf16_moe_tp8_forward(
         INTER_LOCAL=inter_local,
         HIDDEN=hidden,
         BLOCK_M=block_m,
-        BLOCK_N=64,
+        BLOCK_N=block_n_dn,
         num_warps=4,
     )
     _qwen4_moe_combine_top10_and_shared_kernel[(rows, hidden // 64)](
         pair_out,
         shared_out,
+        shared_gate,
         out,
         TOP_K=top_k,
         HIDDEN=hidden,
