@@ -14,6 +14,10 @@ from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 import os
 
+from zstep_worker.policy_artifact import (
+    PolicyLoadResult as PolicyLoadResult,
+    RuntimeEnvironmentFingerprint as RuntimeEnvironmentFingerprint,
+)
 from zstep_worker.sail_config import (
     VALID_SAIL_BACKENDS as VALID_SAIL_BACKENDS,
     VALID_SAIL_ENGRAM_INDEXER_BACKENDS as VALID_SAIL_ENGRAM_INDEXER_BACKENDS,
@@ -205,8 +209,19 @@ class WorkerRuntimeConfig:
     sail_indexer_candidate_sparse: int = 0
     sail_observe_path: str = ""
 
+    # Execution-path audit & fingerprinted policy validation
+    exec_audit_path: str = ""
+    policy_strict_source: bool = True
+    sail_policy_load_result: PolicyLoadResult | None = None
+    sm120_policy_load_result: PolicyLoadResult | None = None
+
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> WorkerRuntimeConfig:
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        current_env: RuntimeEnvironmentFingerprint | None = None,
+    ) -> WorkerRuntimeConfig:
         env = os.environ if environ is None else environ
 
         spec_method = env.get("ZSTEP_SPEC_METHOD", "none").strip() or "none"
@@ -331,8 +346,20 @@ class WorkerRuntimeConfig:
                 f"Unsupported ZSTEP_BACKEND={backend!r}; "
                 f"expected one of {sorted(VALID_WORKER_BACKENDS)}"
             )
-        sm120 = Sm120RuntimeConfig.from_env(env)
-        sail = SailRuntimeConfig.from_env(env)
+        exec_audit_path = env.get("ZSTEP_EXEC_AUDIT_PATH", "").strip()
+        policy_strict_source = env_flag(
+            "ZSTEP_POLICY_STRICT_SOURCE", default=True, environ=env
+        )
+        sm120 = Sm120RuntimeConfig.from_env(
+            env,
+            current_env=current_env,
+            strict_source=policy_strict_source,
+        )
+        sail = SailRuntimeConfig.from_env(
+            env,
+            current_env=current_env,
+            strict_source=policy_strict_source,
+        )
 
         return cls(
             spec_method=spec_method,
@@ -419,6 +446,10 @@ class WorkerRuntimeConfig:
             sail_ar_algo=sail.ar_algo,
             sail_indexer_candidate_sparse=sail.indexer_candidate_sparse,
             sail_observe_path=sail.observe_path,
+            exec_audit_path=exec_audit_path,
+            policy_strict_source=policy_strict_source,
+            sail_policy_load_result=sail.policy_load_result,
+            sm120_policy_load_result=sm120.policy_load_result,
         )
 
     @property
@@ -452,6 +483,7 @@ class WorkerRuntimeConfig:
             fp8_fmha_zero_c_qk=self.sm120_fp8_fmha_zero_c_qk,
             fp8_fmha_score_recycling=self.sm120_fp8_fmha_score_recycling,
             nvfp4_legacy_preprocess=self.sm120_nvfp4_legacy_preprocess,
+            policy_load_result=self.sm120_policy_load_result,
         )
 
     @property
@@ -481,6 +513,7 @@ class WorkerRuntimeConfig:
             ar_algo=self.sail_ar_algo,
             indexer_candidate_sparse=self.sail_indexer_candidate_sparse,
             observe_path=self.sail_observe_path,
+            policy_load_result=self.sail_policy_load_result,
         )
 
     def is_sail_backend(self, device_capability: tuple[int, int] | None = None) -> bool:

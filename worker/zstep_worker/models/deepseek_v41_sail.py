@@ -34,6 +34,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from zstep_worker.env_config import WorkerRuntimeConfig
+from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sail import dsv41_sail_ops as sail_ops
 from zstep_worker.kernels_sail.ppu_collectives import (
     PpuIcnCollectives,
@@ -244,6 +245,13 @@ class DeepSeekV41SailStepRunner:
         self.observer = _SailOperatorObserver(
             self.runtime_config.sail_observe_path, self.rank, self.world_size
         )
+        self.exec_auditor = ExecutionPathAuditor(
+            out_path=self.runtime_config.exec_audit_path,
+            rank=self.rank,
+            world_size=self.world_size,
+            policy_result=self.runtime_config.sail_policy_load_result,
+        )
+        self._register_static_audit_routes()
 
         # Geometry & KV / RoPE sizing
         self.max_seqs = int(self.geometry.max_seqs)
@@ -3158,6 +3166,30 @@ class DeepSeekV41SailStepRunner:
             self._h2d_done_event.record()
 
             self.decode_graphs_by_tier[decode_tier][bucket].replay()
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="decode",
+                    num_tokens=num_seqs,
+                    bucket=bucket,
+                    used_graph=True,
+                )
+                payload_b = bucket * 6144 * 2
+                ar_exec = (
+                    "oneshot_icn"
+                    if payload_b <= int(self.runtime_config.sail_ar_oneshot_max_bytes)
+                    else (
+                        "ring4_icn"
+                        if self.runtime_config.sail_ar_algo == "ring4_icn"
+                        else "hier_icn"
+                    )
+                )
+                self.exec_auditor.record_collective(
+                    "icn_allreduce",
+                    algo_configured=str(self.runtime_config.sail_ar_algo),
+                    algo_executed=ar_exec,
+                    payload_bytes=payload_b,
+                    is_fallback=False,
+                )
             if is_sampling:
                 local_bf16 = self.logits_bf16_buf[:num_seqs]
                 if self.lm_head_dtype == "bf16":
@@ -3314,6 +3346,13 @@ class DeepSeekV41SailStepRunner:
             self._h2d_done_event.record()
 
             self.verify_graphs_by_tier[verify_tier][v_bucket].replay()
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="verify",
+                    num_tokens=total_tokens,
+                    bucket=v_bucket,
+                    used_graph=True,
+                )
             if use_fused_spec:
                 assert self.dspark_drafter is not None
                 self.dspark_drafter.post_verify_draft_graphs[v_bucket].replay()
@@ -3363,6 +3402,46 @@ class DeepSeekV41SailStepRunner:
 
         else:
             # General varlen forward (prefill, chunked prefill, APC, mixed step, long-context decode/verify)
+            if self.exec_auditor.enabled:
+                is_decode_only = bool(header.flags & STEP_FLAG_DECODE_ONLY)
+                if not is_decode_only:
+                    eager_phase = "prefill"
+                    eager_reason = "varlen_prefill_or_mixed"
+                elif max_s_len > max(self.decode_graph_tiers):
+                    eager_phase = "decode"
+                    eager_reason = "longctx_exceeds_graph_tier"
+                else:
+                    eager_phase = "decode"
+                    eager_reason = "decode_bucket_or_tier_miss"
+                self.exec_auditor.record_graph_step(
+                    phase=eager_phase,
+                    num_tokens=total_tokens,
+                    bucket=0,
+                    used_graph=False,
+                    fallback_reason=eager_reason,
+                )
+                payload_b = total_tokens * 6144 * 2
+                pccl_min = int(self.runtime_config.sail_ar_pccl_min_bytes)
+                ar_exec = (
+                    "pccl"
+                    if (self.pccl_group is not None and payload_b >= pccl_min)
+                    else (
+                        "oneshot_icn"
+                        if payload_b <= int(self.runtime_config.sail_ar_oneshot_max_bytes)
+                        else (
+                            "ring4_icn"
+                            if self.runtime_config.sail_ar_algo == "ring4_icn"
+                            else "hier_icn"
+                        )
+                    )
+                )
+                self.exec_auditor.record_collective(
+                    "icn_allreduce",
+                    algo_configured=str(self.runtime_config.sail_ar_algo),
+                    algo_executed=ar_exec,
+                    payload_bytes=payload_b,
+                    is_fallback=False,
+                )
             seq_slots_np = slot_np[q_start_np[:num_seqs]]
             pos_i64 = pos_np.astype(np.int64)
             p_min = pos_i64[q_start_np[:num_seqs]]
@@ -3589,6 +3668,61 @@ class DeepSeekV41SailStepRunner:
         )
         return outputs, gpu_exec_us
 
+    def _register_static_audit_routes(self) -> None:
+        if not self.exec_auditor.enabled:
+            return
+        self.exec_auditor.record_route(
+            "sparse_attn_tp8",
+            self.sparse_attn_backend,
+            self.sparse_attn_backend if self.sparse_attn_backend != "auto" else "triton_tp8",
+            phase="decode",
+            is_fallback=False,
+        )
+        self.exec_auditor.record_route(
+            "mxfp4_moe_prefill",
+            self.moe_prefill_backend,
+            self.moe_prefill_backend,
+            phase="prefill",
+            is_fallback=False,
+        )
+        self.exec_auditor.record_route(
+            "qkv_fusion",
+            self.qkv_fusion_mode,
+            self.qkv_fusion_mode,
+            phase="decode",
+            is_fallback=(self.qkv_fusion_mode == "separate"),
+            fallback_reason="separate_qkv_unfused" if self.qkv_fusion_mode == "separate" else "",
+        )
+        self.exec_auditor.record_route(
+            "mhc_mixes",
+            self.mhc_backend,
+            self.mhc_backend,
+            phase="decode",
+            is_fallback=False,
+        )
+        self.exec_auditor.record_route(
+            "engram_compressor_indexer",
+            self.engram_indexer_backend,
+            self.engram_indexer_backend,
+            phase="decode",
+            is_fallback=(self.engram_indexer_backend == "eager_py"),
+            fallback_reason="eager_py_indexer" if self.engram_indexer_backend == "eager_py" else "",
+        )
+        self.exec_auditor.record_route(
+            "moe_router",
+            self.moe_router_mode,
+            self.moe_router_mode,
+            phase="decode",
+            is_fallback=False,
+        )
+        self.exec_auditor.record_route(
+            "lm_head",
+            self.lm_head_dtype,
+            self.lm_head_dtype,
+            phase="decode",
+            is_fallback=False,
+        )
+
     def signal_abort(self) -> None:
         if self.icn_comm is not None:
             self.icn_comm.signal_abort()
@@ -3601,6 +3735,8 @@ class DeepSeekV41SailStepRunner:
             self.signal_abort()
         else:
             self.observer.flush_json(self.device)
+            self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+            self.exec_auditor.flush_json()
         self.decode_graphs.clear()
         self.decode_graphs_by_tier.clear()
         self.verify_graphs.clear()

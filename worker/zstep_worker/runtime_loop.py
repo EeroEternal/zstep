@@ -335,6 +335,62 @@ def _probe_model_type(model_dir: str) -> str:
     return str(json.loads(cfg_path.read_text(encoding="utf-8")).get("model_type", ""))
 
 
+def _probe_model_precision(model_dir: str) -> str:
+    if not model_dir:
+        return ""
+    import json
+
+    cfg_path = Path(model_dir) / "config.json"
+    if not cfg_path.is_file():
+        return ""
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    qcfg = raw.get("quantization_config")
+    if isinstance(qcfg, dict) and qcfg.get("quant_method"):
+        qmethod = str(qcfg.get("quant_method")).strip().lower()
+        dtype = str(raw.get("torch_dtype", "bfloat16")).strip().lower()
+        return f"{qmethod}_{dtype}"
+    dtype = str(raw.get("torch_dtype", raw.get("dtype", "bfloat16"))).strip().lower()
+    return dtype or "bfloat16"
+
+
+def _probe_runtime_environment(
+    *,
+    model_type: str,
+    model_dir: str,
+    rank: int,
+    world_size: int,
+    is_sail: bool,
+):
+    import torch
+
+    from zstep_worker.policy_artifact import (
+        RuntimeEnvironmentFingerprint,
+        compute_worker_source_fingerprint,
+    )
+
+    device_name = ""
+    with suppress(Exception):
+        device_name = str(torch.cuda.get_device_name(rank))
+    interconnect = "icn_p2p" if is_sail else "pcie_p2p"
+    sdk_ver = str(getattr(torch.version, "cuda", "") or "")
+    compiler_ver = ""
+    if is_sail:
+        with suppress(Exception):
+            hggc_ver_file = Path("/usr/local/sail/version.txt")
+            if hggc_ver_file.is_file():
+                sdk_ver = hggc_ver_file.read_text(encoding="utf-8").strip()
+    return RuntimeEnvironmentFingerprint(
+        model=model_type,
+        precision=_probe_model_precision(model_dir),
+        device=device_name,
+        world_size=world_size,
+        interconnect=interconnect,
+        runtime_sdk=sdk_ver,
+        compiler_version=compiler_ver,
+        source_fingerprint=compute_worker_source_fingerprint(),
+    )
+
+
 class RuntimeLoop:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -400,6 +456,42 @@ class RuntimeLoop:
                     print(diag.format_report(), flush=True)
                 if not diag.ok:
                     raise UnsupportedCombinationError(diag.format_report())
+                is_sail = self.runtime_config.is_sail_backend(dev_cap)
+                self.runtime_env = _probe_runtime_environment(
+                    model_type=self.model_type,
+                    model_dir=args.model_dir,
+                    rank=args.rank,
+                    world_size=ws,
+                    is_sail=is_sail,
+                )
+                if (
+                    self.runtime_config.sail_policy_path
+                    or self.runtime_config.sm120_policy_path
+                ):
+                    self.runtime_config = WorkerRuntimeConfig.from_env(
+                        current_env=self.runtime_env
+                    )
+                    if args.rank == 0:
+                        res = (
+                            self.runtime_config.sail_policy_load_result
+                            if is_sail
+                            else self.runtime_config.sm120_policy_load_result
+                        )
+                        if res is not None:
+                            if res.applied:
+                                print(
+                                    f"[zstep_policy] APPLIED policy_id={res.policy_id or 'legacy'} "
+                                    f"schema={res.schema_version} rules={len(res.piecewise_rules)} "
+                                    f"path={res.policy_path}",
+                                    flush=True,
+                                )
+                            else:
+                                print(
+                                    f"[zstep_policy] SAFE FALLBACK to defaults: "
+                                    f"policy_id={res.policy_id or 'unknown'} "
+                                    f"reason={res.fallback_reason}",
+                                    flush=True,
+                                )
                 self.runner = instantiate_step_runner(
                     model_type=self.model_type,
                     model_dir=Path(args.model_dir),
@@ -413,6 +505,9 @@ class RuntimeLoop:
                     runtime_config=self.runtime_config,
                     device_capability=dev_cap if self.runtime_config.backend == "auto" else None,
                 )
+                auditor = getattr(self.runner, "exec_auditor", None)
+                if auditor is not None:
+                    auditor.set_environment(self.runtime_env)
             else:
                 self.runner = MicroStep(args, self.bridge)
             import torch

@@ -12,9 +12,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
-import json
 import os
-from pathlib import Path
+
+from zstep_worker.policy_artifact import (
+    PolicyLoadResult,
+    RuntimeEnvironmentFingerprint,
+    load_policy_file,
+)
 
 VALID_QWEN_GDN_DECODE_MODES: tuple[str, ...] = (
     "auto",
@@ -113,6 +117,7 @@ class Sm120RuntimeConfig:
     fp8_fmha_zero_c_qk: bool = True
     fp8_fmha_score_recycling: bool = False
     nvfp4_legacy_preprocess: bool = False
+    policy_load_result: PolicyLoadResult | None = None
 
     @classmethod
     def policy_env_map(cls) -> dict[str, str]:
@@ -120,15 +125,25 @@ class Sm120RuntimeConfig:
         return dict(_SM120_POLICY_ENV_MAP)
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> Sm120RuntimeConfig:
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        current_env: RuntimeEnvironmentFingerprint | None = None,
+        strict_source: bool = True,
+    ) -> Sm120RuntimeConfig:
         raw_env = os.environ if environ is None else environ
         policy_path = raw_env.get("ZSTEP_SM120_POLICY_PATH", "").strip()
         policy_defaults: dict[str, object] = {}
+        policy_load_result: PolicyLoadResult | None = None
         if policy_path:
-            loaded = json.loads(Path(policy_path).read_text(encoding="utf-8"))
-            if not isinstance(loaded, dict):
-                raise ValueError("ZSTEP_SM120_POLICY_PATH must contain a JSON object")
-            policy_defaults = loaded
+            policy_load_result = load_policy_file(
+                policy_path,
+                current_env=current_env,
+                strict_source=strict_source,
+            )
+            if policy_load_result.applied:
+                policy_defaults = dict(policy_load_result.effective_policy)
 
         env: Mapping[str, str] = raw_env
         if policy_defaults:
@@ -228,6 +243,7 @@ class Sm120RuntimeConfig:
             nvfp4_legacy_preprocess=_flag(
                 "ZSTEP_SM120_NVFP4_LEGACY_PREPROCESS", default=False, environ=env
             ),
+            policy_load_result=policy_load_result,
         )
 
     def apply_flashinfer_attention_env(

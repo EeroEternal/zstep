@@ -12,9 +12,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-import json
 import os
-from pathlib import Path
+
+from zstep_worker.policy_artifact import (
+    PolicyLoadResult,
+    RuntimeEnvironmentFingerprint,
+    load_policy_file,
+)
 
 VALID_WORKER_BACKENDS = frozenset({"auto", "cuda", "sail", "sm120"})
 VALID_SAIL_BACKENDS = VALID_WORKER_BACKENDS
@@ -35,7 +39,7 @@ VALID_SAIL_MOE_ROUTER_MODES = frozenset({"fp32", "ozaki_bf16", "ozaki_fast_fp4"}
 VALID_SAIL_MHC_BACKENDS = frozenset({"legacy_2pass", "vec_1pass_ozaki"})
 VALID_SAIL_AR_ALGOS = frozenset({"flat", "ring4_icn"})
 
-_NON_POLICY_FIELDS = frozenset({"policy_path", "observe_path"})
+_NON_POLICY_FIELDS = frozenset({"policy_path", "observe_path", "policy_load_result"})
 
 
 def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
@@ -75,6 +79,7 @@ class SailRuntimeConfig:
     ar_algo: str = "flat"
     indexer_candidate_sparse: int = 0
     observe_path: str = ""
+    policy_load_result: PolicyLoadResult | None = None
 
     @classmethod
     def policy_env_map(cls) -> dict[str, str]:
@@ -86,16 +91,26 @@ class SailRuntimeConfig:
         }
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> SailRuntimeConfig:
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        *,
+        current_env: RuntimeEnvironmentFingerprint | None = None,
+        strict_source: bool = True,
+    ) -> SailRuntimeConfig:
         env = os.environ if environ is None else environ
 
         policy_path = env.get("ZSTEP_SAIL_POLICY_PATH", "").strip()
         policy_defaults: dict[str, object] = {}
+        policy_load_result: PolicyLoadResult | None = None
         if policy_path:
-            raw_policy = json.loads(Path(policy_path).read_text(encoding="utf-8"))
-            if not isinstance(raw_policy, dict):
-                raise ValueError("ZSTEP_SAIL_POLICY_PATH must contain a JSON object")
-            policy_defaults = raw_policy
+            policy_load_result = load_policy_file(
+                policy_path,
+                current_env=current_env,
+                strict_source=strict_source,
+            )
+            if policy_load_result.applied:
+                policy_defaults = dict(policy_load_result.effective_policy)
 
         def _sail_int(env_key: str, policy_key: str, fallback: int) -> int:
             if env.get(env_key, "").strip():
@@ -247,6 +262,7 @@ class SailRuntimeConfig:
             ar_algo=ar_algo,
             indexer_candidate_sparse=indexer_candidate_sparse,
             observe_path=observe_path,
+            policy_load_result=policy_load_result,
         )
 
     def format_log_fragment(self, backend: str) -> str:
