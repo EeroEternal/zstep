@@ -208,6 +208,7 @@ class WorkerRuntimeConfig:
     sail_ar_algo: str = "flat"
     sail_indexer_candidate_sparse: int = 0
     sail_observe_path: str = ""
+    qwen4_disable_sparse_indexer: bool = False
 
     # Execution-path audit & fingerprinted policy validation
     exec_audit_path: str = ""
@@ -446,6 +447,9 @@ class WorkerRuntimeConfig:
             sail_ar_algo=sail.ar_algo,
             sail_indexer_candidate_sparse=sail.indexer_candidate_sparse,
             sail_observe_path=sail.observe_path,
+            qwen4_disable_sparse_indexer=env_flag(
+                "ZSTEP_QWEN4_DISABLE_SPARSE_INDEXER", default=False, environ=env
+            ),
             exec_audit_path=exec_audit_path,
             policy_strict_source=policy_strict_source,
             sail_policy_load_result=sail.policy_load_result,

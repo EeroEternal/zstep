@@ -38,17 +38,22 @@ from zstep_worker.kernels_sail.ppu_collectives import (
     get_sail_ops_extension,
 )
 from zstep_worker.kernels_sail.qwen4_exp_ops import (
+    gated_residual_down_act,
     gated_residual_inject,
+    gated_residual_inject_and_rmsnorm,
     gated_residual_mix_mean,
     group_zero_centered_rmsnorm,
     max_qwen4_moe_tiles,
     qwen4_attn_prologue,
+    qwen4_attn_prologue_with_idx_decode,
     qwen4_bf16_moe_tp8_forward,
     qwen4_linear_attn_decode,
     qwen4_linear_attn_prefill_varlen,
     qwen4_paged_gqa_decode_gated,
+    qwen4_paged_gqa_decode_sparse_gated,
     qwen4_paged_gqa_prefill_varlen_gated,
     qwen4_ple_dilated_conv,
+    qwen4_qsa_idx_compress_prefill,
 )
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from zstep_worker.sampler import SlotPenaltyState
@@ -221,11 +226,10 @@ class _FullLayerWeights:
     kv_idx: int
     attn_hc: _GatedResidualWeights
     mlp_hc: _GatedResidualWeights
-    w_qkv: torch.Tensor  # [2048, 2560]
+    w_qkv_idx: torch.Tensor  # [2688, 2560]: Q+gate(1536), K(256), V(256), q_idx(512), k_idx(128)
     q_norm_w: torch.Tensor  # [256]
     k_norm_w: torch.Tensor  # [256]
     w_o_proj: torch.Tensor  # [2560, 768]
-    w_idx_qk: torch.Tensor  # [640, 2560]
     idx_q_norm_w: torch.Tensor  # [128]
     idx_k_norm_w: torch.Tensor  # [128]
     moe: _MoeWeights
@@ -333,6 +337,7 @@ class Qwen4ExpSailStepRunner:
         self.vocab_per_rank = self.cfg.vocab_size // self.world_size
         self.vocab_start = self.rank * self.vocab_per_rank
         self.rotary_dim = int(round(self.cfg.head_dim * self.cfg.partial_rotary_factor))
+        self._disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
 
         # Initialize SAIL PPU ICN Collectives (ICNLink IPC + PCCL hybrid)
         self.pccl_group = None
@@ -379,8 +384,16 @@ class Qwen4ExpSailStepRunner:
         self._step_parity = 0
         self.penalty_state = SlotPenaltyState(self.max_seqs, device=self.device)
 
-        # Capture decode CUDA Graphs across power-of-two buckets
+        # Pre-compile prefill Triton & DeepGEMM kernels before ready (rank 0 populates cache first)
+        if self.rank == 0:
+            self._warmup_prefill_kernels()
+        dist.barrier(group=self.exchange_group)
+        if self.rank != 0:
+            self._warmup_prefill_kernels()
+
+        # Capture decode CUDA Graphs across power-of-two buckets (short-ctx dense + long-ctx QSA sparse)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.longctx_decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.decode_graph_enabled = True
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
@@ -629,14 +642,17 @@ class Qwen4ExpSailStepRunner:
                 wv = get_slice(f"{apfx}.v_proj.weight")[
                     kv_head_idx * 256 : (kv_head_idx + 1) * 256
                 ]
-                w_qkv = self._pinned_to_gpu(torch.cat([wq, wk, wv], dim=0).to(torch.bfloat16))
+                w_idx_qk = get_slice(f"{apfx}.indexer.index_qk_proj.weight")[:]
+                w_qkv_idx = self._pinned_to_gpu(
+                    torch.cat([wq, wk, wv, w_idx_qk], dim=0).to(torch.bfloat16)
+                )
                 self.layers.append(
                     _FullLayerWeights(
                         layer_idx=lidx,
                         kv_idx=kv_idx,
                         attn_hc=attn_hc,
                         mlp_hc=mlp_hc,
-                        w_qkv=w_qkv,
+                        w_qkv_idx=w_qkv_idx,
                         q_norm_w=load_full(f"{apfx}.q_norm.weight"),
                         k_norm_w=load_full(f"{apfx}.k_norm.weight"),
                         w_o_proj=self._pinned_to_gpu(
@@ -644,7 +660,6 @@ class Qwen4ExpSailStepRunner:
                                 torch.bfloat16
                             )
                         ),
-                        w_idx_qk=load_full(f"{apfx}.indexer.index_qk_proj.weight"),
                         idx_q_norm_w=load_full(f"{apfx}.indexer.q_layernorm.weight"),
                         idx_k_norm_w=load_full(f"{apfx}.indexer.k_layernorm.weight"),
                         moe=moe,
@@ -684,6 +699,37 @@ class Qwen4ExpSailStepRunner:
             dtype=torch.bfloat16,
             device=dev,
         )
+        # QSA Block-4 Sparse Indexer caches (12 layers, 4 compressed blocks per 16-tok page)
+        self.idx_k_comp_cache = torch.zeros(
+            (
+                self.num_full_layers,
+                self.num_kv_pages,
+                self.page_block_tokens // self.cfg.indexer_compress_ratio,
+                self.cfg.indexer_head_dim,
+            ),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.idx_k_raw_tail = torch.zeros(
+            (
+                self.num_full_layers,
+                state_slots,
+                self.cfg.indexer_compress_ratio - 1,
+                self.cfg.indexer_head_dim,
+            ),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.idx_q_buf = torch.empty(
+            (max_t, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        max_comp_blocks = max(
+            self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
+            ((self.max_model_len // self.cfg.indexer_compress_ratio + 63) // 64) * 64,
+        )
+        self.idx_scores_buf = torch.empty((max_b, max_comp_blocks), dtype=torch.float32, device=dev)
 
         # PLE state buffers (context_len=2 token history + dilated conv state_len=9)
         self.ple_tok_hist = torch.full(
@@ -696,10 +742,26 @@ class Qwen4ExpSailStepRunner:
         # Reusable activation workspaces
         self.hyper_buf = torch.empty((max_t, hc_h), dtype=torch.bfloat16, device=dev)
         self.hc_norm_buf = torch.empty((max_t, hc_h), dtype=torch.bfloat16, device=dev)
+        self.hc_mix_low_buf = torch.empty(
+            (max_t, self.cfg.hc_lowrank), dtype=torch.bfloat16, device=dev
+        )
+        self.hc_inj_buf = torch.empty(
+            (max_t, self.cfg.hc_count), dtype=torch.bfloat16, device=dev
+        )
+        self.hc_mixed_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
         self.ar_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
         self.qkv_conv_buf = torch.empty((max_t, 1280), dtype=torch.bfloat16, device=dev)
         self.lin_raw_buf = torch.empty((max_t, 768), dtype=torch.bfloat16, device=dev)
         self.lin_normed_buf = torch.empty((max_t, 768), dtype=torch.bfloat16, device=dev)
+        max_gdn_chunk_slots = (max_t + 63) // 64 + max_b + 1
+        self.gdn_wy_ws: dict[str, torch.Tensor] = {
+            "q_norm": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
+            "k_norm": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
+            "g_cum": torch.empty((max_t, 6), dtype=torch.float32, device=dev),
+            "w": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
+            "u": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
+            "a_ws": torch.empty((max_gdn_chunk_slots * 6, 64, 64), dtype=torch.float32, device=dev),
+        }
         self.q_buf = torch.empty((max_t, 3, 256), dtype=torch.bfloat16, device=dev)
         self.gate_buf = torch.empty((max_t, 3, 256), dtype=torch.bfloat16, device=dev)
         self.attn_out_buf = torch.empty((max_t, 3, 256), dtype=torch.bfloat16, device=dev)
@@ -712,26 +774,45 @@ class Qwen4ExpSailStepRunner:
         )
         self.moe_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
         max_tiles_cap = max_qwen4_moe_tiles(
-            max_t, top_k=self.cfg.num_experts_per_tok, num_experts=self.cfg.num_experts
+            max_t, top_k=self.cfg.num_experts_per_tok, num_experts=self.cfg.num_experts, block_m=16
         )
+        max_bmm_slots = max(
+            max_qwen4_moe_tiles(
+                max_t,
+                top_k=self.cfg.num_experts_per_tok,
+                num_experts=self.cfg.num_experts,
+                block_m=32,
+            )
+            * 32,
+            max_qwen4_moe_tiles(
+                max_t,
+                top_k=self.cfg.num_experts_per_tok,
+                num_experts=self.cfg.num_experts,
+                block_m=64,
+            )
+            * 64,
+        )
+        max_sorted_slots = max(max_tiles_cap * 16, max_bmm_slots)
+        max_pairs_cap = max_t * self.cfg.num_experts_per_tok
+        inter_local = self.cfg.moe_intermediate_size // 8
         self.moe_ws: dict[str, torch.Tensor] = {
             "counts": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
             "tile_beg": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
             "tile_cnt": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
             "cursor": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
             "num_valid_tiles": torch.zeros(1, dtype=torch.int32, device=dev),
-            "sorted_pair_ids": torch.empty(max_tiles_cap * 16, dtype=torch.int32, device=dev),
+            "sorted_pair_ids": torch.empty(max_sorted_slots, dtype=torch.int32, device=dev),
             "expert_ids_per_tile": torch.empty(max_tiles_cap, dtype=torch.int32, device=dev),
-            "moe_inter": torch.empty(
-                (max_t * self.cfg.num_experts_per_tok, self.cfg.moe_intermediate_size // 8),
-                dtype=torch.bfloat16,
-                device=dev,
+            "moe_inter": torch.empty((max_pairs_cap, inter_local), dtype=torch.bfloat16, device=dev),
+            "pair_out": torch.empty((max_pairs_cap, h), dtype=torch.bfloat16, device=dev),
+            "topk_w_f32": torch.empty(
+                (max_t, self.cfg.num_experts_per_tok), dtype=torch.float32, device=dev
             ),
-            "pair_out": torch.empty(
-                (max_t * self.cfg.num_experts_per_tok, h),
-                dtype=torch.bfloat16,
-                device=dev,
+            "topk_ids_i32": torch.empty(
+                (max_t, self.cfg.num_experts_per_tok), dtype=torch.int32, device=dev
             ),
+            "shared_mid": torch.empty((max_t, inter_local), dtype=torch.bfloat16, device=dev),
+            "shared_gate": torch.empty((max_t,), dtype=torch.float32, device=dev),
         }
         self.ple_emb_buf = torch.empty((max_t, self.cfg.ple_embed_dim), dtype=torch.bfloat16, device=dev)
 
@@ -800,29 +881,41 @@ class Qwen4ExpSailStepRunner:
         self._num_active_rows_decode = 0
 
     def _run_gated_residual_pre(
-        self, hyper: torch.Tensor, hc: _GatedResidualWeights
+        self,
+        hyper: torch.Tensor,
+        hc: _GatedResidualWeights,
+        *,
+        pre_normed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         rows = hyper.shape[0]
-        normed = group_zero_centered_rmsnorm(
-            hyper,
-            hc.hc_norm_w,
-            group_size=self.cfg.hidden_size,
-            eps=self.cfg.rms_norm_eps,
-            out=self.hc_norm_buf[:rows],
+        normed = (
+            group_zero_centered_rmsnorm(
+                hyper,
+                hc.hc_norm_w,
+                group_size=self.cfg.hidden_size,
+                eps=self.cfg.rms_norm_eps,
+                out=self.hc_norm_buf[:rows],
+            )
+            if pre_normed is None
+            else pre_normed
         )
         down_inj = F.linear(normed, hc.w_down_inj)
-        lr = self.cfg.hc_lowrank
-        mix_low = F.silu(down_inj[:, :lr] * (1.0 / self.cfg.hc_count))
+        mix_low, inj = gated_residual_down_act(
+            down_inj,
+            hc_lowrank=self.cfg.hc_lowrank,
+            hc_count=self.cfg.hc_count,
+            has_inject=hc.has_inject,
+            mix_low_out=self.hc_mix_low_buf,
+            inj_out=self.hc_inj_buf,
+        )
         mix_raw = F.linear(mix_low, hc.w_up)
         mixed = gated_residual_mix_mean(
             mix_raw,
             normed,
             hc_count=self.cfg.hc_count,
             hidden=self.cfg.hidden_size,
+            out=self.hc_mixed_buf[:rows],
         )
-        if not hc.has_inject:
-            return mixed, None
-        inj = 2.0 * torch.sigmoid(down_inj[:, lr:] * (1.0 / self.cfg.hc_count))
         return mixed, inj
 
     def _run_ple_decode(
@@ -1017,6 +1110,8 @@ class Qwen4ExpSailStepRunner:
         num_active_rows: int,
         is_decode: bool,
         num_seqs: int,
+        is_longctx: bool = False,
+        max_decode_seq_len: int = 0,
         q_start_np: np.ndarray | None = None,
         slot_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
@@ -1032,8 +1127,16 @@ class Qwen4ExpSailStepRunner:
         hyper = self.hyper_buf[:rows]
         hyper.copy_(emb.repeat(1, self.cfg.hc_count))
 
-        for layer in self.layers:
-            if self.ple is not None and layer.layer_idx == self.ple.layer_idx:
+        max_seq_len = (
+            int(np.diff(q_start_np).max())
+            if (not is_decode and q_start_np is not None and len(q_start_np) > 1)
+            else rows
+        )
+        ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
+        num_layers = len(self.layers)
+        pre_normed: torch.Tensor | None = None
+        for idx, layer in enumerate(self.layers):
+            if self.ple is not None and layer.layer_idx == ple_layer_idx:
                 if is_decode:
                     hyper = self._run_ple_decode(
                         hyper, tok_ids, positions, req_slots, num_active_rows
@@ -1048,9 +1151,12 @@ class Qwen4ExpSailStepRunner:
                     hyper = self._run_ple_prefill(
                         hyper, tok_ids, positions, req_slots, q_start_np, slot_np, pos_np, tok_np
                     )
+                pre_normed = None
 
             # 1. Attention GatedResidual pre-mix
-            x, attn_inj = self._run_gated_residual_pre(hyper, layer.attn_hc)
+            x, attn_inj = self._run_gated_residual_pre(
+                hyper, layer.attn_hc, pre_normed=pre_normed
+            )
             assert attn_inj is not None
 
             if isinstance(layer, _LinearLayerWeights):
@@ -1089,41 +1195,102 @@ class Qwen4ExpSailStepRunner:
                         attn_raw_buf=self.lin_raw_buf,
                         attn_normed_buf=self.lin_normed_buf,
                         eps=self.cfg.rms_norm_eps,
+                        max_seq_len=max_seq_len,
+                        gdn_wy_ws=self.gdn_wy_ws,
                     )
                 sub_partial = F.linear(attn_normed, layer.w_out_proj)
             else:
-                qkv = F.linear(x, layer.w_qkv)
-                q, gate = qwen4_attn_prologue(
-                    qkv,
-                    layer.q_norm_w,
-                    layer.k_norm_w,
-                    self.cos_gpu,
-                    self.sin_gpu,
-                    positions,
-                    slot_mapping,
-                    self.k_cache[layer.kv_idx],
-                    self.v_cache[layer.kv_idx],
-                    num_active_rows=num_active_rows,
-                    q_out=self.q_buf,
-                    gate_out=self.gate_buf,
-                    page_size=self.page_block_tokens,
-                    eps=self.cfg.rms_norm_eps,
-                )
+                qkv_idx = F.linear(x, layer.w_qkv_idx)
                 if is_decode:
-                    attn_out = qwen4_paged_gqa_decode_gated(
-                        q,
-                        gate,
+                    q, gate, idx_q = qwen4_attn_prologue_with_idx_decode(
+                        qkv_idx,
+                        layer.q_norm_w,
+                        layer.k_norm_w,
+                        layer.idx_q_norm_w,
+                        layer.idx_k_norm_w,
+                        self.cos_gpu,
+                        self.sin_gpu,
+                        positions,
+                        req_slots,
+                        slot_mapping,
                         self.k_cache[layer.kv_idx],
                         self.v_cache[layer.kv_idx],
-                        self.block_table_gpu[:rows],
-                        self.seq_lens_gpu[:rows],
+                        self.idx_k_comp_cache[layer.kv_idx],
+                        self.idx_k_raw_tail[layer.kv_idx],
                         num_active_rows=num_active_rows,
-                        partial_out_buf=self.gqa_partial_out,
-                        partial_lse_buf=self.gqa_partial_lse,
-                        out_buf=self.attn_out_buf,
+                        q_out=self.q_buf,
+                        gate_out=self.gate_buf,
+                        idx_q_out=self.idx_q_buf,
+                        write_idx_q=is_longctx,
                         page_size=self.page_block_tokens,
+                        eps=self.cfg.rms_norm_eps,
                     )
+                    if is_longctx:
+                        attn_out = qwen4_paged_gqa_decode_sparse_gated(
+                            q,
+                            gate,
+                            idx_q,
+                            self.k_cache[layer.kv_idx],
+                            self.v_cache[layer.kv_idx],
+                            self.idx_k_comp_cache[layer.kv_idx],
+                            self.block_table_gpu[:rows],
+                            self.seq_lens_gpu[:rows],
+                            num_active_rows=num_active_rows,
+                            max_seq_len=max_decode_seq_len,
+                            scores_buf=self.idx_scores_buf,
+                            partial_out_buf=self.gqa_partial_out,
+                            partial_lse_buf=self.gqa_partial_lse,
+                            out_buf=self.attn_out_buf,
+                            topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
+                            budget=self.cfg.indexer_budget,
+                            page_size=self.page_block_tokens,
+                        )
+                    else:
+                        attn_out = qwen4_paged_gqa_decode_gated(
+                            q,
+                            gate,
+                            self.k_cache[layer.kv_idx],
+                            self.v_cache[layer.kv_idx],
+                            self.block_table_gpu[:rows],
+                            self.seq_lens_gpu[:rows],
+                            num_active_rows=num_active_rows,
+                            partial_out_buf=self.gqa_partial_out,
+                            partial_lse_buf=self.gqa_partial_lse,
+                            out_buf=self.attn_out_buf,
+                            page_size=self.page_block_tokens,
+                        )
                 else:
+                    q, gate = qwen4_attn_prologue(
+                        qkv_idx,
+                        layer.q_norm_w,
+                        layer.k_norm_w,
+                        self.cos_gpu,
+                        self.sin_gpu,
+                        positions,
+                        slot_mapping,
+                        self.k_cache[layer.kv_idx],
+                        self.v_cache[layer.kv_idx],
+                        num_active_rows=num_active_rows,
+                        q_out=self.q_buf,
+                        gate_out=self.gate_buf,
+                        page_size=self.page_block_tokens,
+                        eps=self.cfg.rms_norm_eps,
+                    )
+                    qwen4_qsa_idx_compress_prefill(
+                        qkv_idx,
+                        layer.idx_k_norm_w,
+                        self.cos_gpu,
+                        self.sin_gpu,
+                        self.query_start_loc_gpu,
+                        positions,
+                        req_slots,
+                        self.block_table_gpu[:num_seqs],
+                        self.idx_k_comp_cache[layer.kv_idx],
+                        self.idx_k_raw_tail[layer.kv_idx],
+                        num_seqs=num_seqs,
+                        max_seq_len=max_seq_len,
+                        eps=self.cfg.rms_norm_eps,
+                    )
                     attn_out = qwen4_paged_gqa_prefill_varlen_gated(
                         q,
                         gate,
@@ -1134,14 +1301,26 @@ class Qwen4ExpSailStepRunner:
                         positions,
                         out_buf=self.attn_out_buf,
                         page_size=self.page_block_tokens,
+                        query_start_loc=self.query_start_loc_gpu,
+                        num_seqs=num_seqs,
+                        max_seq_len=max_seq_len,
                     )
                 sub_partial = F.linear(attn_out.reshape(rows, 768), layer.w_o_proj)
 
             sub_out = self.icn_comm.all_reduce_bf16(sub_partial, output=self.ar_out_buf[:rows])
-            hyper = gated_residual_inject(hyper, sub_out, attn_inj, out=hyper)
+            hyper, mlp_normed = gated_residual_inject_and_rmsnorm(
+                hyper,
+                sub_out,
+                attn_inj,
+                layer.mlp_hc.hc_norm_w,
+                eps=self.cfg.rms_norm_eps,
+                normed_out=self.hc_norm_buf[:rows],
+            )
 
             # 2. MLP GatedResidual pre-mix + BF16 512-expert MoE
-            mx, mlp_inj = self._run_gated_residual_pre(hyper, layer.mlp_hc)
+            mx, mlp_inj = self._run_gated_residual_pre(
+                hyper, layer.mlp_hc, pre_normed=mlp_normed
+            )
             assert mlp_inj is not None
             moe_partial = qwen4_bf16_moe_tp8_forward(
                 mx,
@@ -1155,10 +1334,29 @@ class Qwen4ExpSailStepRunner:
                 moe_ws=self.moe_ws,
             )
             moe_out = self.icn_comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
-            hyper = gated_residual_inject(hyper, moe_out, mlp_inj, out=hyper)
+            next_layer = self.layers[idx + 1] if (idx + 1) < num_layers else None
+            if next_layer is not None and next_layer.layer_idx == ple_layer_idx:
+                hyper = gated_residual_inject(hyper, moe_out, mlp_inj, out=hyper)
+                pre_normed = None
+            else:
+                next_norm_w = (
+                    next_layer.attn_hc.hc_norm_w
+                    if next_layer is not None
+                    else self.final_hc.hc_norm_w
+                )
+                hyper, pre_normed = gated_residual_inject_and_rmsnorm(
+                    hyper,
+                    moe_out,
+                    mlp_inj,
+                    next_norm_w,
+                    eps=self.cfg.rms_norm_eps,
+                    normed_out=self.hc_norm_buf[:rows],
+                )
 
         # Final hyper_connection_mixer (use_combine=False) -> [rows, 2560]
-        final_hidden, _ = self._run_gated_residual_pre(hyper, self.final_hc)
+        final_hidden, _ = self._run_gated_residual_pre(
+            hyper, self.final_hc, pre_normed=pre_normed
+        )
         return final_hidden
 
     def _sample_rows_into_argmax(
@@ -1182,6 +1380,165 @@ class Qwen4ExpSailStepRunner:
             vocab_per_rank=self.vocab_per_rank,
         )
         return local_logits if return_local_logits else None
+
+    def _warmup_prefill_kernels(self) -> None:
+        """Pre-compile Chunked WY GDN, acBLAS, and DeepGEMM BF16 MoE prefill kernels before live steps."""
+        warmup_sizes = tuple(
+            dict.fromkeys(
+                s for s in (128, 512, 1536) if 64 < s <= self.max_step_tokens
+            )
+        )
+        if not warmup_sizes:
+            n_rows = min(128, self.max_step_tokens)
+            if n_rows <= 64:
+                return
+            warmup_sizes = (n_rows,)
+        lin_layer = next(
+            (ly for ly in self.layers if isinstance(ly, _LinearLayerWeights)), None
+        )
+        full_layer = next(
+            (ly for ly in self.layers if isinstance(ly, _FullLayerWeights)), None
+        )
+        with torch.inference_mode():
+            for n_rows in warmup_sizes:
+                self.positions_gpu[:n_rows].copy_(
+                    torch.arange(n_rows, dtype=torch.int32, device=self.device)
+                )
+                self.req_slots_gpu[:n_rows].zero_()
+                self.query_start_loc_gpu[0] = 0
+                self.query_start_loc_gpu[1] = n_rows
+                # Deterministic non-zero input so router distributes across experts
+                x_dummy = self.ar_out_buf[:n_rows]
+                x_dummy.copy_(
+                    torch.randn(
+                        (n_rows, self.cfg.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    * 0.05
+                )
+                if lin_layer is not None:
+                    self._run_gated_residual_pre(self.hyper_buf[:n_rows].zero_(), lin_layer.attn_hc)
+                    qkvzba = F.linear(x_dummy, lin_layer.w_qkvzba)
+                    attn_n = qwen4_linear_attn_prefill_varlen(
+                        qkvzba,
+                        self.conv_states[lin_layer.state_idx],
+                        lin_layer.conv_w,
+                        lin_layer.a_log,
+                        lin_layer.dt_bias,
+                        self.ssm_states[lin_layer.state_idx],
+                        lin_layer.gated_norm_w,
+                        self.query_start_loc_gpu,
+                        self.positions_gpu[:n_rows],
+                        self.req_slots_gpu[:n_rows],
+                        num_seqs=1,
+                        qkv_conv_buf=self.qkv_conv_buf,
+                        attn_raw_buf=self.lin_raw_buf,
+                        attn_normed_buf=self.lin_normed_buf,
+                        eps=self.cfg.rms_norm_eps,
+                        max_seq_len=n_rows,
+                        gdn_wy_ws=self.gdn_wy_ws,
+                    )
+                    _ = F.linear(attn_n, lin_layer.w_out_proj)
+                    qwen4_bf16_moe_tp8_forward(
+                        x_dummy,
+                        lin_layer.moe.w_router_shared_gu,
+                        lin_layer.moe.w_shared_down,
+                        lin_layer.moe.w_experts_gu,
+                        lin_layer.moe.w_experts_down,
+                        top_k=self.cfg.num_experts_per_tok,
+                        mid_buf=self.moe_mid_buf,
+                        out_buf=self.moe_out_buf,
+                        moe_ws=self.moe_ws,
+                    )
+                if full_layer is not None:
+                    qkv_idx_w = F.linear(x_dummy, full_layer.w_qkv_idx)
+                    if n_rows == 128:
+                        self.block_table_gpu[0].zero_()
+                        self.row_seq_ids_gpu[:n_rows].zero_()
+                        qwen4_qsa_idx_compress_prefill(
+                            qkv_idx_w,
+                            full_layer.idx_k_norm_w,
+                            self.cos_gpu,
+                            self.sin_gpu,
+                            self.query_start_loc_gpu,
+                            self.positions_gpu[:n_rows],
+                            self.req_slots_gpu[:n_rows],
+                            self.block_table_gpu[:1],
+                            self.idx_k_comp_cache[full_layer.kv_idx],
+                            self.idx_k_raw_tail[full_layer.kv_idx],
+                            num_seqs=1,
+                            max_seq_len=n_rows,
+                            eps=self.cfg.rms_norm_eps,
+                        )
+                        qwen4_paged_gqa_prefill_varlen_gated(
+                            self.q_buf[:n_rows].zero_(),
+                            self.gate_buf[:n_rows].zero_(),
+                            self.k_cache[full_layer.kv_idx],
+                            self.v_cache[full_layer.kv_idx],
+                            self.block_table_gpu[:1],
+                            self.row_seq_ids_gpu[:n_rows],
+                            self.positions_gpu[:n_rows],
+                            out_buf=self.attn_out_buf,
+                            page_size=self.page_block_tokens,
+                            query_start_loc=self.query_start_loc_gpu,
+                            num_seqs=1,
+                            max_seq_len=n_rows,
+                        )
+                        # Also pre-compile long-context QSA sparse decode kernels
+                        self.seq_lens_gpu[0] = self.cfg.indexer_budget + 8
+                        self.slot_mapping_gpu[0] = 0
+                        qwen4_attn_prologue_with_idx_decode(
+                            qkv_idx_w[:1],
+                            full_layer.q_norm_w,
+                            full_layer.k_norm_w,
+                            full_layer.idx_q_norm_w,
+                            full_layer.idx_k_norm_w,
+                            self.cos_gpu,
+                            self.sin_gpu,
+                            self.positions_gpu[:1],
+                            self.req_slots_gpu[:1],
+                            self.slot_mapping_gpu[:1],
+                            self.k_cache[full_layer.kv_idx],
+                            self.v_cache[full_layer.kv_idx],
+                            self.idx_k_comp_cache[full_layer.kv_idx],
+                            self.idx_k_raw_tail[full_layer.kv_idx],
+                            num_active_rows=1,
+                            q_out=self.q_buf,
+                            gate_out=self.gate_buf,
+                            idx_q_out=self.idx_q_buf,
+                            write_idx_q=True,
+                            page_size=self.page_block_tokens,
+                            eps=self.cfg.rms_norm_eps,
+                        )
+                        qwen4_paged_gqa_decode_sparse_gated(
+                            self.q_buf[:1],
+                            self.gate_buf[:1],
+                            self.idx_q_buf[:1],
+                            self.k_cache[full_layer.kv_idx],
+                            self.v_cache[full_layer.kv_idx],
+                            self.idx_k_comp_cache[full_layer.kv_idx],
+                            self.block_table_gpu[:1],
+                            self.seq_lens_gpu[:1],
+                            num_active_rows=1,
+                            max_seq_len=self.cfg.indexer_budget + 8,
+                            scores_buf=self.idx_scores_buf,
+                            partial_out_buf=self.gqa_partial_out,
+                            partial_lse_buf=self.gqa_partial_lse,
+                            out_buf=self.attn_out_buf,
+                            topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
+                            budget=self.cfg.indexer_budget,
+                            page_size=self.page_block_tokens,
+                        )
+                    _ = F.linear(
+                        self.attn_out_buf[:n_rows].zero_().reshape(n_rows, 768),
+                        full_layer.w_o_proj,
+                    )
+            self.conv_states.zero_()
+            self.ssm_states.zero_()
+            self.idx_k_comp_cache.zero_()
+            self.idx_k_raw_tail.zero_()
+            torch.cuda.synchronize(self.device)
 
     def _capture_decode_graphs(self) -> None:
         capture_stream = torch.cuda.Stream(device=self.device)
@@ -1213,11 +1570,43 @@ class Qwen4ExpSailStepRunner:
             capture_stream.synchronize()
             self.decode_graphs[b] = g
 
+            # Capture long-context (>2048) QSA Block-4 Top-512 sparse decode CUDA Graph
+            if not self._disable_sparse_indexer and self.max_model_len > self.cfg.indexer_budget:
+                self.seq_lens_gpu[:b].fill_(self.cfg.indexer_budget + 8)
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
+                        h_lc = self._forward_backbone(
+                            rows=b,
+                            num_active_rows=b,
+                            is_decode=True,
+                            num_seqs=b,
+                            is_longctx=True,
+                            max_decode_seq_len=self.max_model_len,
+                        )
+                        self._sample_rows_into_argmax(h_lc, None, b, all_ranks=True)
+                capture_stream.synchronize()
+
+                g_lc = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
+                    h_lc = self._forward_backbone(
+                        rows=b,
+                        num_active_rows=b,
+                        is_decode=True,
+                        num_seqs=b,
+                        is_longctx=True,
+                        max_decode_seq_len=self.max_model_len,
+                    )
+                    self._sample_rows_into_argmax(h_lc, None, b, all_ranks=True)
+                capture_stream.synchronize()
+                self.longctx_decode_graphs[b] = g_lc
+
         # Reset states polluted by warmup/capture
         self.conv_states.zero_()
         self.ssm_states.zero_()
         self.k_cache.zero_()
         self.v_cache.zero_()
+        self.idx_k_comp_cache.zero_()
+        self.idx_k_raw_tail.zero_()
         self.ple_tok_hist.fill_(self.cfg.eos_token_id)
         self.ple_conv_state.zero_()
         torch.cuda.synchronize(self.device)
@@ -1309,12 +1698,19 @@ class Qwen4ExpSailStepRunner:
         max_slot_end = min(self.max_seqs, int(slot_np.max()) + 1)
         pt_np = plan.global_kv_page_table(max_slot_end)[:, : self.max_pages_per_seq]
 
+        max_decode_seq_len = int(seq_lens_np.max()) if is_decode else 0
+        is_longctx = (
+            is_decode
+            and not self._disable_sparse_indexer
+            and max_decode_seq_len > self.cfg.indexer_budget
+        )
         bucket = select_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
+        active_graphs = self.longctx_decode_graphs if is_longctx else self.decode_graphs
         use_decode_graph = (
             is_decode
             and self.decode_graph_enabled
             and not need_stochastic_path
-            and bucket in self.decode_graphs
+            and bucket in active_graphs
         )
 
         if use_decode_graph:
@@ -1372,7 +1768,7 @@ class Qwen4ExpSailStepRunner:
                 self.slot_mapping_cpu[:bucket], non_blocking=True
             )
 
-            self.decode_graphs[bucket].replay()
+            active_graphs[bucket].replay()
             if self.exec_auditor.enabled:
                 self.exec_auditor.record_graph_step(
                     phase="decode",
@@ -1515,6 +1911,8 @@ class Qwen4ExpSailStepRunner:
                 num_active_rows=total_tokens,
                 is_decode=is_decode,
                 num_seqs=num_seqs,
+                is_longctx=is_longctx,
+                max_decode_seq_len=max_decode_seq_len,
                 q_start_np=q_start_np,
                 slot_np=slot_np,
                 pos_np=pos_np,
