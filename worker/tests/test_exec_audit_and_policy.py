@@ -372,3 +372,17 @@ def test_sm120_runners_wire_exec_auditor_lifecycle_and_routes():
             any(arg.arg == "runtime_config" for arg in fn.args.kwonlyargs)
             for fn in init_fns
         ), f"{filename} StepRunner.__init__ must accept keyword-only runtime_config"
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr
+                in ("effective_shm_max_ar_numel", "effective_shm_max_ag_numel")
+            ):
+                bad_kws = [kw.arg for kw in node.keywords if kw.arg != "default_numel"]
+                assert not bad_kws, (
+                    f"{filename}:{node.lineno} passes invalid kwargs {bad_kws} to {node.func.attr}"
+                )
+                assert len(node.args) + len(node.keywords) == 1, (
+                    f"{filename}:{node.lineno} must pass default_numel to {node.func.attr}"
+                )
