@@ -633,3 +633,46 @@ def test_vllm_imports_stay_within_explicit_compat_allowlist() -> None:
         "Unauthorized `vllm` imports outside ALLOWED_VLLM_IMPORT_FILES "
         f"(route through zstep_worker.vllm_compat instead): {violations}"
     )
+
+
+def test_sampler_callsite_kwargs_match_definitions() -> None:
+    """Statically verify all `sample_tp8_logits` and `stage_and_sample_stochastic_logits`
+    call sites only pass keyword arguments declared in the target function signatures."""
+    targets = {
+        "sample_tp8_logits": WORKER_PKG / "sampler.py",
+        "stage_and_sample_stochastic_logits": WORKER_PKG / "models" / "_deepseek_v41_common.py",
+    }
+    valid_kwargs: dict[str, set[str]] = {}
+    for fn_name, def_path in targets.items():
+        tree = ast.parse(def_path.read_text(encoding="utf-8"), filename=str(def_path))
+        fn_def = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == fn_name
+        )
+        valid_kwargs[fn_name] = {
+            arg.arg for arg in (*fn_def.args.args, *fn_def.args.kwonlyargs)
+        }
+
+    violations: list[str] = []
+    for path in sorted(WORKER_PKG.rglob("*.py")):
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if callee not in valid_kwargs:
+                continue
+            allowed = valid_kwargs[callee]
+            for kw in node.keywords:
+                if kw.arg is not None and kw.arg not in allowed:
+                    violations.append(
+                        f"{rel}:{node.lineno}: {callee}() unexpected kwarg {kw.arg!r}"
+                    )
+
+    assert not violations, "Invalid sampler callsite kwargs:\n" + "\n".join(violations)

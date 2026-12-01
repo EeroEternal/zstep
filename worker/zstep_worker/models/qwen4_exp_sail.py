@@ -50,11 +50,13 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     qwen4_paged_gqa_prefill_varlen_gated,
     qwen4_ple_dilated_conv,
 )
-from zstep_worker.sampler import SlotPenaltyState, sample_tp8_logits
+from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
+from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -768,6 +770,29 @@ class Qwen4ExpSailStepRunner:
             self.out_logprobs_cpu[0].numpy(),
             self.out_logprobs_cpu[1].numpy(),
         ]
+        # Zero-sync stochastic sampling / penalty / logit-mask staging buffers
+        max_samp = max(max_b, 128)
+        self.samp_temps_cpu = torch.zeros(max_samp, dtype=torch.float32, pin_memory=True)
+        self.samp_temps_gpu = torch.zeros(max_samp, dtype=torch.float32, device=dev)
+        self.samp_top_p_cpu = torch.ones(max_samp, dtype=torch.float32, pin_memory=True)
+        self.samp_top_p_gpu = torch.ones(max_samp, dtype=torch.float32, device=dev)
+        self.samp_top_k_cpu = torch.full((max_samp,), -1, dtype=torch.int32, pin_memory=True)
+        self.samp_top_k_gpu = torch.full((max_samp,), -1, dtype=torch.int32, device=dev)
+        self.samp_seeds_cpu = torch.zeros(max_samp, dtype=torch.int64, pin_memory=True)
+        self.samp_seeds_gpu = torch.zeros(max_samp, dtype=torch.int64, device=dev)
+        self.samp_pres_cpu = torch.zeros(max_samp, dtype=torch.float32, pin_memory=True)
+        self.samp_pres_gpu = torch.zeros(max_samp, dtype=torch.float32, device=dev)
+        self.samp_freq_cpu = torch.zeros(max_samp, dtype=torch.float32, pin_memory=True)
+        self.samp_freq_gpu = torch.zeros(max_samp, dtype=torch.float32, device=dev)
+        self.samp_reset_cpu = torch.zeros(max_samp, dtype=torch.uint8, pin_memory=True)
+        self.samp_reset_gpu = torch.zeros(max_samp, dtype=torch.uint8, device=dev)
+        self.samp_slots_cpu = torch.zeros(max_samp, dtype=torch.int64, pin_memory=True)
+        self.samp_slots_gpu = torch.zeros(max_samp, dtype=torch.int64, device=dev)
+        self.full_logits_ag_buf = torch.zeros(
+            (max_samp, self.world_size * self.vocab_per_rank),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
         self._num_active_rows_decode = 0
 
     def _run_gated_residual_pre(
@@ -1193,6 +1218,65 @@ class Qwen4ExpSailStepRunner:
         self.ple_conv_state.zero_()
         torch.cuda.synchronize(self.device)
 
+    def _apply_stochastic_sampling(
+        self,
+        plan: StepPlanView,
+        local_logits: torch.Tensor,
+        num_sample: int,
+        *,
+        use_penalty: bool,
+        use_logit_mask: bool = False,
+        sample_slots_np: np.ndarray,
+    ) -> None:
+        full_ag = (
+            self.full_logits_ag_buf[:num_sample]
+            if num_sample <= self.full_logits_ag_buf.shape[0]
+            else torch.empty(
+                (num_sample, self.world_size * self.vocab_per_rank),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+        )
+        self.icn_comm.all_gather_bf16(local_logits, output=full_ag)
+        stage_and_sample_stochastic_logits(
+            plan=plan,
+            logits=full_ag[:, : self.cfg.vocab_size],
+            count=num_sample,
+            vocab_size=self.cfg.vocab_size,
+            world_size=1,
+            tp_group=None,
+            temp_np=self.samp_temps_cpu.numpy(),
+            top_p_np=self.samp_top_p_cpu.numpy(),
+            top_k_np=self.samp_top_k_cpu.numpy(),
+            seed_np=self.samp_seeds_cpu.numpy(),
+            temp_cpu=self.samp_temps_cpu,
+            top_p_cpu=self.samp_top_p_cpu,
+            top_k_cpu=self.samp_top_k_cpu,
+            seed_cpu=self.samp_seeds_cpu,
+            temp_gpu=self.samp_temps_gpu,
+            top_p_gpu=self.samp_top_p_gpu,
+            top_k_gpu=self.samp_top_k_gpu,
+            seed_gpu=self.samp_seeds_gpu,
+            out_tokens_gpu=self.out_tokens_gpu,
+            out_logprobs_gpu=self.out_logprobs_gpu,
+            use_penalty=use_penalty,
+            penalty_state=self.penalty_state,
+            sample_slots_np=sample_slots_np,
+            slots_stage_np=self.samp_slots_cpu.numpy(),
+            pres_stage_np=self.samp_pres_cpu.numpy(),
+            freq_stage_np=self.samp_freq_cpu.numpy(),
+            reset_stage_np=self.samp_reset_cpu.numpy(),
+            slots_cpu=self.samp_slots_cpu,
+            pres_cpu=self.samp_pres_cpu,
+            freq_cpu=self.samp_freq_cpu,
+            reset_cpu=self.samp_reset_cpu,
+            slots_gpu=self.samp_slots_gpu,
+            pres_gpu=self.samp_pres_gpu,
+            freq_gpu=self.samp_freq_gpu,
+            reset_gpu=self.samp_reset_gpu,
+            use_logit_mask=use_logit_mask,
+        )
+
     @torch.inference_mode()
     def launch(self, plan: StepPlanView, header: StepHeader) -> _Qwen4LaunchedStep | None:
         total_tokens = int(header.num_encoder_tokens)
@@ -1209,6 +1293,8 @@ class Qwen4ExpSailStepRunner:
         use_dev_tok = bool(flags & STEP_FLAG_DEVICE_TOKENS) and is_decode
         is_sampling = bool(flags & STEP_FLAG_SAMPLING)
         is_penalty = bool(flags & STEP_FLAG_PENALTY)
+        is_logit_mask = bool(flags & STEP_FLAG_LOGIT_MASK)
+        need_stochastic_path = is_sampling or is_logit_mask
 
         tok_np = plan.token_ids(total_tokens)
         pos_np = plan.positions(total_tokens)
@@ -1223,7 +1309,7 @@ class Qwen4ExpSailStepRunner:
         use_decode_graph = (
             is_decode
             and self.decode_graph_enabled
-            and not is_sampling
+            and not need_stochastic_path
             and bucket in self.decode_graphs
         )
 
@@ -1427,24 +1513,17 @@ class Qwen4ExpSailStepRunner:
                     None if is_decode else self.sample_rows_gpu[:num_sample],
                     num_sample,
                     all_ranks=is_decode,
-                    return_local_logits=is_sampling,
+                    return_local_logits=need_stochastic_path,
                 )
-                if is_sampling and local_logits is not None:
+                if need_stochastic_path and local_logits is not None:
                     sample_slots_arr = seq_slots_np if is_decode else slot_np[sample_rows_np]
-                    sample_tp8_logits(
-                        local_logits=local_logits,
-                        vocab_start=self.vocab_start,
-                        vocab_size=self.cfg.vocab_size,
-                        world_size=self.world_size,
-                        rank=self.rank,
-                        plan=plan,
-                        num_sample=num_sample,
+                    self._apply_stochastic_sampling(
+                        plan,
+                        local_logits,
+                        num_sample,
                         use_penalty=is_penalty,
-                        penalty_state=self.penalty_state,
+                        use_logit_mask=is_logit_mask,
                         sample_slots_np=sample_slots_arr,
-                        out_tokens_gpu=self.out_tokens_gpu[:num_sample],
-                        out_logprobs_gpu=self.out_logprobs_gpu[:num_sample],
-                        gather_group=self.exchange_group,
                     )
 
             if is_decode:
