@@ -318,3 +318,57 @@ def test_execution_path_auditor_records_routes_fallbacks_and_merges(tmp_path: Pa
     bad_res = load_policy_file(tmp_path / "does_not_exist.json", fail_open_on_io_error=True)
     assert bad_res.applied is False
     assert "policy_read_error" in bad_res.fallback_reason
+
+
+def test_instantiate_step_runner_forwards_runtime_config_to_sm120(monkeypatch, tmp_path: Path):
+    import zstep_worker.models as models_mod
+
+    captured: dict[str, object] = {}
+
+    class _FakeSm120Runner:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(models_mod, "__getattr__", lambda _name: _FakeSm120Runner)
+    cfg = WorkerRuntimeConfig.from_env(
+        {
+            "ZSTEP_BACKEND": "sm120",
+            "ZSTEP_EXEC_AUDIT_PATH": str(tmp_path / "sm120_audit.json"),
+        }
+    )
+    models_mod.instantiate_step_runner(
+        model_type="deepseek_v41",
+        model_dir=tmp_path,
+        rank=0,
+        bridge=object(),
+        dist_init_file=str(tmp_path / "dist"),
+        allreduce_name="test_ar",
+        allreduce_blocks=16,
+        allreduce_threads=256,
+        num_kv_pages=64,
+        runtime_config=cfg,
+    )
+    assert captured["runtime_config"] is cfg
+
+
+def test_sm120_runners_wire_exec_auditor_lifecycle_and_routes():
+    import ast
+
+    models_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "models"
+    for filename in ("deepseek_v41.py", "qwen35_moe.py"):
+        src = (models_dir / filename).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=filename)
+        assert "ExecutionPathAuditor" in src, f"{filename} must initialize ExecutionPathAuditor"
+        assert "record_graph_step(" in src, f"{filename} must record graph/eager steps"
+        assert "record_collective(" in src, f"{filename} must record collective transport"
+        assert "_register_static_audit_routes" in src, f"{filename} must register static routes"
+        assert "exec_auditor.flush_json()" in src, f"{filename} must flush audit JSON on close()"
+        init_fns = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+        ]
+        assert any(
+            any(arg.arg == "runtime_config" for arg in fn.args.kwonlyargs)
+            for fn in init_fns
+        ), f"{filename} StepRunner.__init__ must accept keyword-only runtime_config"
