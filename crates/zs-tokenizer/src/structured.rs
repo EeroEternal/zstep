@@ -356,6 +356,14 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         if let Some(ref_val) = obj.get("$ref") {
+            for key in obj.keys() {
+                let k = key.as_str();
+                if k != "$ref" && !ANNOTATION_KEYWORDS.contains(&k) {
+                    return Err(TokenizerError::Unsupported(format!(
+                        "JSON Schema `$ref` combined with sibling keyword `{k}` is not supported"
+                    )));
+                }
+            }
             let ref_str = ref_val.as_str().ok_or_else(|| {
                 TokenizerError::Invalid("JSON Schema `$ref` must be a string".to_owned())
             })?;
@@ -372,10 +380,34 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         if let Some(const_val) = obj.get("const") {
+            for key in obj.keys() {
+                let k = key.as_str();
+                if !matches!(k, "const" | "type") && !ANNOTATION_KEYWORDS.contains(&k) {
+                    return Err(TokenizerError::Unsupported(format!(
+                        "JSON Schema `const` combined with sibling keyword `{k}` is not supported"
+                    )));
+                }
+            }
+            if let Some(ty_val) = obj.get("type")
+                && !value_matches_type_decl(const_val, ty_val)?
+            {
+                return Err(TokenizerError::Invalid(
+                    "JSON Schema `const` value does not satisfy sibling `type` constraint"
+                        .to_owned(),
+                ));
+            }
             return self.compile_const_value(const_val);
         }
 
         if let Some(enum_val) = obj.get("enum") {
+            for key in obj.keys() {
+                let k = key.as_str();
+                if !matches!(k, "enum" | "type") && !ANNOTATION_KEYWORDS.contains(&k) {
+                    return Err(TokenizerError::Unsupported(format!(
+                        "JSON Schema `enum` combined with sibling keyword `{k}` is not supported"
+                    )));
+                }
+            }
             let items = enum_val.as_array().ok_or_else(|| {
                 TokenizerError::Invalid("JSON Schema `enum` must be a non-empty array".to_owned())
             })?;
@@ -384,8 +416,17 @@ impl<'a> SchemaCompiler<'a> {
                     "JSON Schema `enum` must not be empty".to_owned(),
                 ));
             }
+            let ty_decl = obj.get("type");
             let mut branches = Vec::with_capacity(items.len());
             for item in items {
+                if let Some(ty_val) = ty_decl
+                    && !value_matches_type_decl(item, ty_val)?
+                {
+                    return Err(TokenizerError::Invalid(
+                        "JSON Schema `enum` entry does not satisfy sibling `type` constraint"
+                            .to_owned(),
+                    ));
+                }
                 branches.push(self.compile_const_value(item)?);
             }
             return if branches.len() == 1 {
@@ -395,28 +436,79 @@ impl<'a> SchemaCompiler<'a> {
             };
         }
 
-        for combinator in ["anyOf", "oneOf"] {
-            if let Some(arr_val) = obj.get(combinator) {
-                let items = arr_val.as_array().ok_or_else(|| {
-                    TokenizerError::Invalid(format!(
-                        "JSON Schema `{combinator}` must be a non-empty array"
-                    ))
-                })?;
-                if items.is_empty() {
-                    return Err(TokenizerError::Invalid(format!(
-                        "JSON Schema `{combinator}` must not be empty"
+        if obj.contains_key("anyOf") && obj.contains_key("oneOf") {
+            return Err(TokenizerError::Unsupported(
+                "JSON Schema combining `anyOf` and `oneOf` on the same node is not supported"
+                    .to_owned(),
+            ));
+        }
+
+        if let Some(arr_val) = obj.get("anyOf") {
+            for key in obj.keys() {
+                let k = key.as_str();
+                if k != "anyOf" && !ANNOTATION_KEYWORDS.contains(&k) {
+                    return Err(TokenizerError::Unsupported(format!(
+                        "JSON Schema `anyOf` combined with sibling keyword `{k}` is not supported"
                     )));
                 }
-                let mut branches = Vec::with_capacity(items.len());
-                for item in items {
-                    branches.push(self.compile_value(item, depth + 1)?);
-                }
-                return if branches.len() == 1 {
-                    Ok(branches[0])
-                } else {
-                    Ok(self.push(SchemaNode::AnyOf(branches)))
-                };
             }
+            let items = arr_val.as_array().ok_or_else(|| {
+                TokenizerError::Invalid("JSON Schema `anyOf` must be a non-empty array".to_owned())
+            })?;
+            if items.is_empty() {
+                return Err(TokenizerError::Invalid(
+                    "JSON Schema `anyOf` must not be empty".to_owned(),
+                ));
+            }
+            let mut branches = Vec::with_capacity(items.len());
+            for item in items {
+                branches.push(self.compile_value(item, depth + 1)?);
+            }
+            return if branches.len() == 1 {
+                Ok(branches[0])
+            } else {
+                Ok(self.push(SchemaNode::AnyOf(branches)))
+            };
+        }
+
+        if let Some(arr_val) = obj.get("oneOf") {
+            for key in obj.keys() {
+                let k = key.as_str();
+                if k != "oneOf" && !ANNOTATION_KEYWORDS.contains(&k) {
+                    return Err(TokenizerError::Unsupported(format!(
+                        "JSON Schema `oneOf` combined with sibling keyword `{k}` is not supported"
+                    )));
+                }
+            }
+            let items = arr_val.as_array().ok_or_else(|| {
+                TokenizerError::Invalid("JSON Schema `oneOf` must be a non-empty array".to_owned())
+            })?;
+            if items.is_empty() {
+                return Err(TokenizerError::Invalid(
+                    "JSON Schema `oneOf` must not be empty".to_owned(),
+                ));
+            }
+            let mut branches = Vec::with_capacity(items.len());
+            for item in items {
+                branches.push(self.compile_value(item, depth + 1)?);
+            }
+            if branches.len() == 1 {
+                return Ok(branches[0]);
+            }
+            // Soundness guarantee for `oneOf`: a union automaton (`AnyOf`) preserves exact-one
+            // semantics if and only if all branches are pairwise mutually exclusive. If any pair
+            // can overlap (or cannot be statically proven disjoint), reject at schema compile time
+            // rather than silently downgrading `oneOf` to `anyOf`.
+            for i in 0..branches.len() {
+                for j in (i + 1)..branches.len() {
+                    if !self.are_nodes_disjoint(branches[i], branches[j], 0) {
+                        return Err(TokenizerError::Unsupported(format!(
+                            "JSON Schema `oneOf` branches {i} and {j} are not provably mutually exclusive; overlapping `oneOf` schemas are rejected rather than downgraded to `anyOf`"
+                        )));
+                    }
+                }
+            }
+            return Ok(self.push(SchemaNode::AnyOf(branches)));
         }
 
         match obj.get("type") {
@@ -587,6 +679,237 @@ impl<'a> SchemaCompiler<'a> {
             min_items,
             max_items,
         }))
+    }
+
+    fn node_kind_mask(&self, idx: usize, depth: usize) -> u8 {
+        const KIND_NULL: u8 = 1 << 0;
+        const KIND_BOOL: u8 = 1 << 1;
+        const KIND_NUMBER: u8 = 1 << 2;
+        const KIND_STRING: u8 = 1 << 3;
+        const KIND_OBJECT: u8 = 1 << 4;
+        const KIND_ARRAY: u8 = 1 << 5;
+        const KIND_ALL: u8 =
+            KIND_NULL | KIND_BOOL | KIND_NUMBER | KIND_STRING | KIND_OBJECT | KIND_ARRAY;
+
+        if depth > MAX_SCHEMA_DEPTH {
+            return KIND_ALL;
+        }
+        match &self.nodes[idx] {
+            SchemaNode::Any => KIND_ALL,
+            SchemaNode::Null => KIND_NULL,
+            SchemaNode::Boolean => KIND_BOOL,
+            SchemaNode::Integer | SchemaNode::Number => KIND_NUMBER,
+            SchemaNode::String | SchemaNode::ExactString(_) => KIND_STRING,
+            SchemaNode::ExactLiteral(lit) => match lit.as_slice() {
+                b"null" => KIND_NULL,
+                b"true" | b"false" => KIND_BOOL,
+                _ => KIND_NUMBER,
+            },
+            SchemaNode::Object { .. } => KIND_OBJECT,
+            SchemaNode::Array { .. } => KIND_ARRAY,
+            SchemaNode::AnyOf(alts) => alts
+                .iter()
+                .fold(0u8, |acc, &alt| acc | self.node_kind_mask(alt, depth + 1)),
+        }
+    }
+
+    /// Soundness-preserving static disjointness check between two compiled schema nodes.
+    ///
+    /// Returns `true` ONLY when it is mathematically impossible for any JSON value to satisfy
+    /// both `a` and `b`. Whenever uncertain (e.g., `integer` vs `number`, open objects with
+    /// overlapping keys, or depth exceeded), conservatively returns `false`.
+    fn are_nodes_disjoint(&self, a: usize, b: usize, depth: usize) -> bool {
+        if depth > MAX_SCHEMA_DEPTH {
+            return false;
+        }
+        if let SchemaNode::AnyOf(alts) = &self.nodes[a] {
+            return alts
+                .iter()
+                .all(|&alt| self.are_nodes_disjoint(alt, b, depth + 1));
+        }
+        if let SchemaNode::AnyOf(alts) = &self.nodes[b] {
+            return alts
+                .iter()
+                .all(|&alt| self.are_nodes_disjoint(a, alt, depth + 1));
+        }
+
+        if (self.node_kind_mask(a, depth) & self.node_kind_mask(b, depth)) == 0 {
+            return true;
+        }
+
+        match (&self.nodes[a], &self.nodes[b]) {
+            (SchemaNode::ExactString(s1), SchemaNode::ExactString(s2)) => s1 != s2,
+            (SchemaNode::ExactLiteral(l1), SchemaNode::ExactLiteral(l2)) => {
+                are_exact_literals_disjoint(l1, l2)
+            }
+            (SchemaNode::ExactLiteral(lit), SchemaNode::Integer)
+            | (SchemaNode::Integer, SchemaNode::ExactLiteral(lit)) => {
+                is_non_integer_json_number(lit)
+            }
+            (
+                SchemaNode::Object {
+                    properties: p1,
+                    required: r1,
+                    additional_properties: ap1,
+                },
+                SchemaNode::Object {
+                    properties: p2,
+                    required: r2,
+                    additional_properties: ap2,
+                },
+            ) => {
+                // 1. A key required by one object is explicitly forbidden by the other.
+                if r1
+                    .iter()
+                    .any(|k| matches!(ap2, AdditionalProps::False) && !p2.contains_key(k))
+                {
+                    return true;
+                }
+                if r2
+                    .iter()
+                    .any(|k| matches!(ap1, AdditionalProps::False) && !p1.contains_key(k))
+                {
+                    return true;
+                }
+                // 2. A key required by both objects has provably disjoint value schemas
+                //    (e.g., discriminated unions via `{"kind": {"const": "a"}}` vs `"b"`).
+                for k in r1 {
+                    if !r2.iter().any(|rk| rk == k) {
+                        continue;
+                    }
+                    let s1 = p1.get(k).copied().or(match ap1 {
+                        AdditionalProps::Schema(idx) => Some(*idx),
+                        AdditionalProps::Any | AdditionalProps::False => None,
+                    });
+                    let s2 = p2.get(k).copied().or(match ap2 {
+                        AdditionalProps::Schema(idx) => Some(*idx),
+                        AdditionalProps::Any | AdditionalProps::False => None,
+                    });
+                    if let (Some(n1), Some(n2)) = (s1, s2)
+                        && self.are_nodes_disjoint(n1, n2, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+                false
+            }
+            (
+                SchemaNode::Array {
+                    items: items1,
+                    min_items: min1,
+                    max_items: max1,
+                },
+                SchemaNode::Array {
+                    items: items2,
+                    min_items: min2,
+                    max_items: max2,
+                },
+            ) => {
+                if max1.is_some_and(|m1| m1 < *min2) || max2.is_some_and(|m2| m2 < *min1) {
+                    return true;
+                }
+                if *min1 >= 1
+                    && *min2 >= 1
+                    && let (Some(i1), Some(i2)) = (*items1, *items2)
+                    && self.are_nodes_disjoint(i1, i2, depth + 1)
+                {
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+fn are_exact_literals_disjoint(l1: &[u8], l2: &[u8]) -> bool {
+    match (l1, l2) {
+        (b"true", b"false") | (b"false", b"true") => true,
+        (b"true", b"true") | (b"false", b"false") | (b"null", b"null") => false,
+        _ => {
+            let (Ok(Value::Number(n1)), Ok(Value::Number(n2))) = (
+                serde_json::from_slice::<Value>(l1),
+                serde_json::from_slice::<Value>(l2),
+            ) else {
+                return false;
+            };
+            if let (Some(i1), Some(i2)) = (n1.as_i64(), n2.as_i64()) {
+                return i1 != i2;
+            }
+            if let (Some(u1), Some(u2)) = (n1.as_u64(), n2.as_u64()) {
+                return u1 != u2;
+            }
+            if let (Some(f1), Some(f2)) = (n1.as_f64(), n2.as_f64())
+                && f1.is_finite()
+                && f2.is_finite()
+            {
+                let scale = f1.abs().max(f2.abs()).max(1.0);
+                return (f1 - f2).abs() > 1e-9 * scale;
+            }
+            false
+        }
+    }
+}
+
+fn is_non_integer_json_number(lit: &[u8]) -> bool {
+    if let Ok(Value::Number(n)) = serde_json::from_slice::<Value>(lit)
+        && let Some(f) = n.as_f64()
+    {
+        return f.is_finite() && f.fract() != 0.0;
+    }
+    false
+}
+
+fn value_matches_single_type(value: &Value, ty: &str) -> Result<bool> {
+    let ok = match ty {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "integer" => match value {
+            Value::Number(n) => {
+                n.is_i64()
+                    || n.is_u64()
+                    || n.as_f64()
+                        .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+            }
+            _ => false,
+        },
+        "number" => value.is_number(),
+        "string" => value.is_string(),
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        other => {
+            return Err(TokenizerError::Unsupported(format!(
+                "unsupported JSON Schema type `{other}`"
+            )));
+        }
+    };
+    Ok(ok)
+}
+
+fn value_matches_type_decl(value: &Value, ty_decl: &Value) -> Result<bool> {
+    match ty_decl {
+        Value::String(ty) => value_matches_single_type(value, ty),
+        Value::Array(types) => {
+            if types.is_empty() {
+                return Err(TokenizerError::Invalid(
+                    "JSON Schema `type` array must not be empty".to_owned(),
+                ));
+            }
+            for t in types {
+                let ty = t.as_str().ok_or_else(|| {
+                    TokenizerError::Invalid(
+                        "JSON Schema `type` array entries must be strings".to_owned(),
+                    )
+                })?;
+                if value_matches_single_type(value, ty)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Err(TokenizerError::Invalid(
+            "JSON Schema `type` must be a string or array of strings".to_owned(),
+        )),
     }
 }
 
@@ -2465,5 +2788,251 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("recursive"));
+    }
+
+    /// Independent JSON Schema validator implementing Draft 2020-12 semantics (including exact-1
+    /// `oneOf` counting) over parsed `serde_json::Value` to cross-check the compiled automaton.
+    fn independent_validate(root: &Value, schema: &Value, instance: &Value) -> bool {
+        let Some(obj) = schema.as_object() else {
+            return false;
+        };
+        if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+            let Some(ptr) = ref_str.strip_prefix('#') else {
+                return false;
+            };
+            let Some(target) = (if ptr.is_empty() {
+                Some(root)
+            } else {
+                root.pointer(ptr)
+            }) else {
+                return false;
+            };
+            if !independent_validate(root, target, instance) {
+                return false;
+            }
+        }
+        if let Some(c) = obj.get("const")
+            && instance != c
+        {
+            return false;
+        }
+        if let Some(items) = obj.get("enum").and_then(Value::as_array)
+            && !items.iter().any(|item| item == instance)
+        {
+            return false;
+        }
+        if let Some(branches) = obj.get("anyOf").and_then(Value::as_array)
+            && !branches
+                .iter()
+                .any(|br| independent_validate(root, br, instance))
+        {
+            return false;
+        }
+        if let Some(branches) = obj.get("oneOf").and_then(Value::as_array) {
+            let matches = branches
+                .iter()
+                .filter(|br| independent_validate(root, br, instance))
+                .count();
+            if matches != 1 {
+                return false;
+            }
+        }
+        if let Some(ty) = obj.get("type")
+            && !value_matches_type_decl(instance, ty).unwrap_or(false)
+        {
+            return false;
+        }
+        if let Some(map) = instance.as_object() {
+            if let Some(req) = obj.get("required").and_then(Value::as_array) {
+                for r in req {
+                    if let Some(k) = r.as_str()
+                        && !map.contains_key(k)
+                    {
+                        return false;
+                    }
+                }
+            }
+            let props = obj.get("properties").and_then(Value::as_object);
+            for (k, v) in map {
+                if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                    if !independent_validate(root, prop_schema, v) {
+                        return false;
+                    }
+                } else if let Some(ap) = obj.get("additionalProperties") {
+                    match ap {
+                        Value::Bool(false) => return false,
+                        Value::Bool(true) => {}
+                        Value::Object(_) => {
+                            if !independent_validate(root, ap, v) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        if let Some(arr) = instance.as_array() {
+            if let Some(min) = obj.get("minItems").and_then(Value::as_u64)
+                && (arr.len() as u64) < min
+            {
+                return false;
+            }
+            if let Some(max) = obj.get("maxItems").and_then(Value::as_u64)
+                && (arr.len() as u64) > max
+            {
+                return false;
+            }
+            if let Some(item_schema) = obj.get("items") {
+                for elem in arr {
+                    if !independent_validate(root, item_schema, elem) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    #[test]
+    fn oneof_rejects_overlapping_branches_and_accepts_provably_disjoint_unions() {
+        // Counterexample from Issue #106: `integer` is a subset of `number`, so `1` matches both
+        // branches. `anyOf` accepts `1`; `oneOf` MUST be rejected at compile time rather than
+        // downgraded to `AnyOf`.
+        let overlapping_num = json!({
+            "oneOf": [{"type": "integer"}, {"type": "number"}]
+        });
+        let err = CompiledJsonSchema::compile(&overlapping_num).unwrap_err();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "unexpected error: {err}"
+        );
+        // Independent validator confirms `1` violates `oneOf`, while `1.5` matches only `number`.
+        assert!(!independent_validate(
+            &overlapping_num,
+            &overlapping_num,
+            &json!(1)
+        ));
+        assert!(independent_validate(
+            &overlapping_num,
+            &overlapping_num,
+            &json!(1.5)
+        ));
+
+        // Overlapping open objects: `{"a": 1, "b": 2}` matches both branches. Must be rejected.
+        let overlapping_obj = json!({
+            "oneOf": [
+                {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]},
+                {"type": "object", "properties": {"b": {"type": "integer"}}, "required": ["b"]}
+            ]
+        });
+        assert!(CompiledJsonSchema::compile(&overlapping_obj).is_err());
+
+        // Overlapping const + string: `"ok"` matches both branches. Must be rejected.
+        let overlapping_str = json!({
+            "oneOf": [{"const": "ok"}, {"type": "string"}]
+        });
+        assert!(CompiledJsonSchema::compile(&overlapping_str).is_err());
+
+        // Overlapping numeric literals `1` vs `1.0`: equal in JSON Schema. Must be rejected.
+        let overlapping_lit = json!({
+            "oneOf": [{"const": 1}, {"const": 1.0}]
+        });
+        assert!(CompiledJsonSchema::compile(&overlapping_lit).is_err());
+
+        // Sibling keyword combined with `oneOf`/`anyOf` must be rejected (no silent drop).
+        let sibling_oneof = json!({
+            "type": "object",
+            "oneOf": [{"type": "string"}, {"type": "null"}]
+        });
+        assert!(CompiledJsonSchema::compile(&sibling_oneof).is_err());
+
+        // Provably disjoint primitive `oneOf`: string | null | boolean.
+        let disjoint_prim = json!({
+            "oneOf": [{"type": "string"}, {"type": "null"}, {"type": "boolean"}]
+        });
+        let compiled_prim = CompiledJsonSchema::compile(&disjoint_prim).unwrap();
+        for sample in [r#""hi""#, "null", "true", "false", "123", "{}", "[]"] {
+            let val: Value = serde_json::from_str(sample).unwrap();
+            assert_eq!(
+                accepts_full_json(&compiled_prim, sample),
+                independent_validate(&disjoint_prim, &disjoint_prim, &val),
+                "parity mismatch for {sample}"
+            );
+        }
+
+        // Provably disjoint discriminated-union objects (standard Agent action schema).
+        let tagged_union = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {"const": "read"},
+                        "path": {"type": "string"}
+                    },
+                    "required": ["action", "path"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {"const": "calc"},
+                        "expression": {"type": "string"},
+                        "result": {"type": "integer"}
+                    },
+                    "required": ["action", "expression", "result"],
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let compiled_union = CompiledJsonSchema::compile(&tagged_union).unwrap();
+        let samples = [
+            r#"{"action":"read","path":"README.md"}"#,
+            r#"{"action":"calc","expression":"17 * 23","result":391}"#,
+            r#"{"action":"read","expression":"1+1","result":2}"#,
+            r#"{"action":"unknown","path":"a"}"#,
+            r#"{"action":"calc","expression":"1+1","result":2.5}"#,
+            r#"{"action":"read","path":"a","extra":1}"#,
+        ];
+        for sample in samples {
+            let val: Value = serde_json::from_str(sample).unwrap();
+            assert_eq!(
+                accepts_full_json(&compiled_union, sample),
+                independent_validate(&tagged_union, &tagged_union, &val),
+                "parity mismatch for {sample}"
+            );
+        }
+
+        // Disjoint closed objects via mutually forbidden required keys.
+        let closed_disjoint = json!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {"left": {"type": "integer"}},
+                    "required": ["left"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {"right": {"type": "integer"}},
+                    "required": ["right"],
+                    "additionalProperties": false
+                }
+            ]
+        });
+        let compiled_closed = CompiledJsonSchema::compile(&closed_disjoint).unwrap();
+        for sample in [
+            r#"{"left":1}"#,
+            r#"{"right":2}"#,
+            r#"{"left":1,"right":2}"#,
+            r#"{}"#,
+        ] {
+            let val: Value = serde_json::from_str(sample).unwrap();
+            assert_eq!(
+                accepts_full_json(&compiled_closed, sample),
+                independent_validate(&closed_disjoint, &closed_disjoint, &val),
+                "parity mismatch for {sample}"
+            );
+        }
     }
 }
