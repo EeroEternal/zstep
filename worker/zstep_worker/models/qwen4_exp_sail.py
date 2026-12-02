@@ -51,6 +51,7 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     qwen4_linear_attn_prefill_varlen,
     qwen4_paged_gqa_decode_gated,
     qwen4_paged_gqa_decode_sparse_gated,
+    qwen4_paged_gqa_prefill_sparse_varlen_gated,
     qwen4_paged_gqa_prefill_varlen_gated,
     qwen4_ple_dilated_conv,
     qwen4_qsa_idx_compress_prefill,
@@ -1148,6 +1149,11 @@ class Qwen4ExpSailStepRunner:
             if (not is_decode and q_start_np is not None and len(q_start_np) > 1)
             else rows
         )
+        max_kv_pos = (
+            int(pos_np.max())
+            if (not is_decode and pos_np is not None and len(pos_np) > 0)
+            else max_seq_len - 1
+        )
         ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
         num_layers = len(self.layers)
         pre_normed: torch.Tensor | None = None
@@ -1307,20 +1313,44 @@ class Qwen4ExpSailStepRunner:
                         max_seq_len=max_seq_len,
                         eps=self.cfg.rms_norm_eps,
                     )
-                    attn_out = qwen4_paged_gqa_prefill_varlen_gated(
-                        q,
-                        gate,
-                        self.k_cache[layer.kv_idx],
-                        self.v_cache[layer.kv_idx],
-                        self.block_table_gpu[:num_seqs],
-                        self.row_seq_ids_gpu[:rows],
-                        positions,
-                        out_buf=self.attn_out_buf,
-                        page_size=self.page_block_tokens,
-                        query_start_loc=self.query_start_loc_gpu,
-                        num_seqs=num_seqs,
-                        max_seq_len=max_seq_len,
-                    )
+                    if not self._disable_sparse_indexer and max_kv_pos >= self.cfg.indexer_budget:
+                        attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
+                            q,
+                            gate,
+                            qkv_idx,
+                            layer.idx_q_norm_w,
+                            self.cos_gpu,
+                            self.sin_gpu,
+                            self.k_cache[layer.kv_idx],
+                            self.v_cache[layer.kv_idx],
+                            self.idx_k_comp_cache[layer.kv_idx],
+                            self.block_table_gpu[:num_seqs],
+                            self.query_start_loc_gpu,
+                            positions,
+                            num_seqs=num_seqs,
+                            max_seq_len=max_seq_len,
+                            max_kv_pos=max_kv_pos,
+                            tile_q_buf=self.idx_q_buf,
+                            out_buf=self.attn_out_buf,
+                            topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
+                            budget=self.cfg.indexer_budget,
+                            page_size=self.page_block_tokens,
+                        )
+                    else:
+                        attn_out = qwen4_paged_gqa_prefill_varlen_gated(
+                            q,
+                            gate,
+                            self.k_cache[layer.kv_idx],
+                            self.v_cache[layer.kv_idx],
+                            self.block_table_gpu[:num_seqs],
+                            self.row_seq_ids_gpu[:rows],
+                            positions,
+                            out_buf=self.attn_out_buf,
+                            page_size=self.page_block_tokens,
+                            query_start_loc=self.query_start_loc_gpu,
+                            num_seqs=num_seqs,
+                            max_seq_len=max_seq_len,
+                        )
                 sub_partial = F.linear(attn_out.reshape(rows, 768), layer.w_o_proj)
 
             sub_out = self.icn_comm.all_reduce_bf16(sub_partial, output=self.ar_out_buf[:rows])
@@ -1506,6 +1536,40 @@ class Qwen4ExpSailStepRunner:
                             num_seqs=1,
                             max_seq_len=n_rows,
                         )
+                        # Pre-compile long-context QSA sparse prefill kernels
+                        if (
+                            not self._disable_sparse_indexer
+                            and self.max_model_len > self.cfg.indexer_budget
+                        ):
+                            pos_sp = torch.arange(
+                                self.cfg.indexer_budget,
+                                self.cfg.indexer_budget + n_rows,
+                                dtype=torch.int32,
+                                device=self.device,
+                            )
+                            qwen4_paged_gqa_prefill_sparse_varlen_gated(
+                                self.q_buf[:n_rows].zero_(),
+                                self.gate_buf[:n_rows].zero_(),
+                                qkv_idx_w,
+                                full_layer.idx_q_norm_w,
+                                self.cos_gpu,
+                                self.sin_gpu,
+                                self.k_cache[full_layer.kv_idx],
+                                self.v_cache[full_layer.kv_idx],
+                                self.idx_k_comp_cache[full_layer.kv_idx],
+                                self.block_table_gpu[:1],
+                                self.query_start_loc_gpu,
+                                pos_sp,
+                                num_seqs=1,
+                                max_seq_len=n_rows,
+                                max_kv_pos=self.cfg.indexer_budget + n_rows - 1,
+                                tile_q_buf=self.idx_q_buf,
+                                out_buf=self.attn_out_buf,
+                                topk_blocks=self.cfg.indexer_budget
+                                // self.cfg.indexer_compress_ratio,
+                                budget=self.cfg.indexer_budget,
+                                page_size=self.page_block_tokens,
+                            )
                         # Also pre-compile long-context QSA sparse decode kernels
                         self.seq_lens_gpu[0] = self.cfg.indexer_budget + 8
                         self.slot_mapping_gpu[0] = 0
