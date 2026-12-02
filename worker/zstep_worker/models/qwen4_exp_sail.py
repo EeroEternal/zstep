@@ -742,6 +742,13 @@ class Qwen4ExpSailStepRunner:
             ((self.max_model_len // self.cfg.indexer_compress_ratio + 63) // 64) * 64,
         )
         self.idx_scores_buf = torch.empty((max_b, max_comp_blocks), dtype=torch.float32, device=dev)
+        self.idx_hist_buf = torch.zeros((max_b, 4096), dtype=torch.int32, device=dev)
+        self.idx_meta_buf = torch.zeros((max_b, 4), dtype=torch.int32, device=dev)
+        self.idx_topk_buf = torch.empty(
+            (max_b, self.cfg.indexer_budget // self.cfg.indexer_compress_ratio),
+            dtype=torch.int32,
+            device=dev,
+        )
 
         # PLE state buffers (context_len=2 token history + dilated conv state_len=9)
         self.ple_tok_hist = torch.full(
@@ -1263,6 +1270,9 @@ class Qwen4ExpSailStepRunner:
                             partial_out_buf=self.gqa_partial_out,
                             partial_lse_buf=self.gqa_partial_lse,
                             out_buf=self.attn_out_buf,
+                            hist_buf=self.idx_hist_buf,
+                            meta_buf=self.idx_meta_buf,
+                            topk_buf=self.idx_topk_buf,
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
@@ -1611,6 +1621,9 @@ class Qwen4ExpSailStepRunner:
                             partial_out_buf=self.gqa_partial_out,
                             partial_lse_buf=self.gqa_partial_lse,
                             out_buf=self.attn_out_buf,
+                            hist_buf=self.idx_hist_buf,
+                            meta_buf=self.idx_meta_buf,
+                            topk_buf=self.idx_topk_buf,
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
@@ -1692,6 +1705,7 @@ class Qwen4ExpSailStepRunner:
         self.v_cache.zero_()
         self.idx_k_comp_cache.zero_()
         self.idx_k_raw_tail.zero_()
+        self.idx_hist_buf.zero_()
         self.ple_tok_hist.fill_(self.cfg.eos_token_id)
         self.ple_conv_state.zero_()
         torch.cuda.synchronize(self.device)
