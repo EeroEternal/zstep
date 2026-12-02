@@ -208,3 +208,167 @@ def test_pbt_swa_page_pool_and_tbo_slices_when_torch_available() -> None:
         assert u1_qsl[0] == 0 and u1_qsl[-1] == hi1 - lo1
         assert all(u0_qsl[k] < u0_qsl[k + 1] for k in range(len(u0_qsl) - 1))
         assert all(u1_qsl[k] < u1_qsl[k + 1] for k in range(len(u1_qsl) - 1))
+
+
+def _numpy_sample_reference(
+    logits: np.ndarray,
+    temperatures: np.ndarray,
+    top_k: np.ndarray,
+    top_p: np.ndarray,
+    u_vals: np.ndarray,
+    *,
+    max_top_k_hint: int = 0,
+    mask_bits: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy mirror of `zstep_worker.sampler.sample_tp8_logits` for CPU-only PBT."""
+    bsz, vocab_dim = logits.shape
+    logits_f32 = logits.astype(np.float32, copy=True)
+    if mask_bits is not None:
+        logits_f32 = np.where(mask_bits, logits_f32, -np.inf)
+    greedy = np.argmax(logits_f32, axis=-1)
+    safe_temp = np.maximum(temperatures.astype(np.float32), 1e-6)[:, None]
+    scaled = logits_f32 / safe_temp
+
+    # Stable descending sort matching torch.sort / torch.topk tie order
+    full_order = np.argsort(-scaled, axis=-1, kind="stable")
+    if 0 < max_top_k_hint < vocab_dim:
+        sort_dim = min(vocab_dim, max(2, max_top_k_hint))
+        sorted_indices = full_order[:, :sort_dim]
+    else:
+        sort_dim = vocab_dim
+        sorted_indices = full_order
+    sorted_logits = np.take_along_axis(scaled, sorted_indices, axis=-1)
+
+    rank_idx = np.arange(sort_dim, dtype=np.int32)[None, :]
+    eff_tk = np.where(top_k > 0, top_k, sort_dim).astype(np.int32)
+    keep_k = rank_idx < eff_tk[:, None]
+    masked = np.where(keep_k, sorted_logits, -np.inf)
+
+    row_max = np.max(masked, axis=-1, keepdims=True)
+    shifted = np.where(np.isfinite(row_max), masked - row_max, -np.inf)
+    exp_v = np.exp(shifted)
+    probs = exp_v / np.sum(exp_v, axis=-1, keepdims=True)
+    cumprobs = np.cumsum(probs, axis=-1)
+    prior = cumprobs - probs
+    keep_p = (prior < top_p.astype(np.float32)[:, None]) | (rank_idx == 0)
+    filtered = np.where(keep_p, probs, 0.0)
+    raw_cdf = np.cumsum(filtered, axis=-1)
+    total_prob = raw_cdf[:, -1:]
+    thresholds = u_vals.astype(np.float32)[:, None] * total_prob
+
+    sampled = np.empty(bsz, dtype=np.int64)
+    for r in range(bsz):
+        idx = int(np.searchsorted(raw_cdf[r], thresholds[r, 0], side="left"))
+        idx = min(idx, sort_dim - 1)
+        sampled[r] = sorted_indices[r, idx]
+    valid = (temperatures > 0.0) & np.isfinite(total_prob[:, 0]) & (total_prob[:, 0] > 0.0)
+    final_toks = np.where(valid, sampled, greedy).astype(np.int32)
+    runner_up = np.where(final_toks == greedy, sorted_indices[:, 1], greedy).astype(np.int32)
+    return final_toks, runner_up
+
+
+def test_pbt_sampler_topk_hint_math_equivalence_numpy_with_shrink() -> None:
+    """CPU-only PBT verifying `max_top_k_hint` fast-path mathematical equivalence and mask safety."""
+    rng = random.Random(20261205)
+
+    for trial in range(250):
+        vocab_dim = rng.randint(4, 128)
+        bsz = rng.randint(1, 8)
+        np_rng = np.random.default_rng(10_000 + trial)
+        logits = np_rng.normal(0.0, 2.5, size=(bsz, vocab_dim)).astype(np.float32)
+        temps = np.array([0.0 if rng.random() < 0.25 else rng.uniform(0.1, 1.5) for _ in range(bsz)], dtype=np.float32)
+        top_k = np.array(
+            [0 if rng.random() < 0.2 else rng.randint(1, min(vocab_dim, 32)) for _ in range(bsz)],
+            dtype=np.int32,
+        )
+        top_p = np.array([rng.choice([0.1, 0.5, 0.9, 1.0]) for _ in range(bsz)], dtype=np.float32)
+        u_vals = np.array([rng.random() for _ in range(bsz)], dtype=np.float32)
+
+        # Random legal bitmask with >= 1 allowed token per row
+        mask_bits = np.ones((bsz, vocab_dim), dtype=bool)
+        for r in range(bsz):
+            if rng.random() < 0.5:
+                allowed_cnt = rng.randint(1, vocab_dim)
+                allowed_cols = rng.sample(range(vocab_dim), k=allowed_cnt)
+                mask_bits[r, :] = False
+                mask_bits[r, allowed_cols] = True
+
+        # Contract from `_deepseek_v41_common.py`: positive hint ONLY when all rows have top_k > 0.
+        max_top_k_hint = int(top_k.max()) if bool((top_k > 0).all()) else 0
+        toks_ref, ru_ref = _numpy_sample_reference(
+            logits, temps, top_k, top_p, u_vals, max_top_k_hint=0, mask_bits=mask_bits
+        )
+        toks_fast, ru_fast = _numpy_sample_reference(
+            logits, temps, top_k, top_p, u_vals, max_top_k_hint=max_top_k_hint, mask_bits=mask_bits
+        )
+        assert np.array_equal(toks_fast, toks_ref), (
+            f"trial {trial}: top_k fast-path diverged (vocab={vocab_dim}, hint={max_top_k_hint})"
+        )
+        assert np.array_equal(ru_fast, ru_ref), (
+            f"trial {trial}: runner_up diverged (vocab={vocab_dim}, hint={max_top_k_hint})"
+        )
+        # Mask isolation invariant: masked-out tokens must NEVER be sampled.
+        for r in range(bsz):
+            assert mask_bits[r, int(toks_fast[r])], (
+                f"trial {trial} row {r}: sampled masked-out token {int(toks_fast[r])}"
+            )
+            # Greedy & top_k==1 rows must match exact argmax over allowed logits.
+            if temps[r] == 0.0 or top_k[r] == 1:
+                masked_row = np.where(mask_bits[r], logits[r], -np.inf)
+                assert int(toks_fast[r]) == int(np.argmax(masked_row))
+
+
+def test_pbt_sample_tp8_logits_topk_hint_equivalence_when_torch_available() -> None:
+    """Real PyTorch PBT verifying `sample_tp8_logits(..., max_top_k_hint)` == full `torch.sort`."""
+    try:
+        import torch
+        from zstep_worker.sampler import sample_tp8_logits
+    except ImportError as exc:
+        pytest.skip(f"torch-backed sampler PBT skipped: {exc}")
+
+    rng = random.Random(20261206)
+    for trial in range(120):
+        vocab_dim = rng.randint(4, 96)
+        bsz = rng.randint(1, 6)
+        g = torch.Generator().manual_seed(50_000 + trial)
+        logits = torch.randn((bsz, vocab_dim), generator=g, dtype=torch.float32)
+        temps = torch.tensor(
+            [0.0 if rng.random() < 0.25 else rng.uniform(0.1, 1.5) for _ in range(bsz)],
+            dtype=torch.float32,
+        )
+        # Force all rows top_k > 0 in 75% of trials to heavily stress max_top_k_hint > 0.
+        all_pos = rng.random() < 0.75
+        top_k_list = [
+            rng.randint(1, min(vocab_dim, 24)) if (all_pos or rng.random() < 0.7) else 0
+            for _ in range(bsz)
+        ]
+        top_k = torch.tensor(top_k_list, dtype=torch.int32)
+        top_p = torch.tensor([rng.choice([0.1, 0.5, 0.9, 1.0]) for _ in range(bsz)], dtype=torch.float32)
+        seeds = torch.tensor([rng.randint(1, 1_000_000) for _ in range(bsz)], dtype=torch.int64)
+        max_hint = max(top_k_list) if all(k > 0 for k in top_k_list) else 0
+
+        ref = sample_tp8_logits(
+            logits,
+            temperatures=temps,
+            top_k=top_k,
+            top_p=top_p,
+            rng_seeds=seeds,
+            world_size=1,
+            return_top2=True,
+            max_top_k_hint=0,
+        )
+        fast = sample_tp8_logits(
+            logits,
+            temperatures=temps,
+            top_k=top_k,
+            top_p=top_p,
+            rng_seeds=seeds,
+            world_size=1,
+            return_top2=True,
+            max_top_k_hint=max_hint,
+        )
+        assert torch.equal(fast[0], ref[0]), f"trial {trial}: sampled tokens diverged (hint={max_hint})"
+        assert torch.allclose(fast[1], ref[1], atol=1e-6), f"trial {trial}: sampled logits diverged"
+        assert torch.equal(fast[2], ref[2]), f"trial {trial}: runner_up tokens diverged"
+        assert torch.allclose(fast[3], ref[3], atol=1e-6), f"trial {trial}: runner_up logits diverged"
+

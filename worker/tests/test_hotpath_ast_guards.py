@@ -676,3 +676,164 @@ def test_sampler_callsite_kwargs_match_definitions() -> None:
                     )
 
     assert not violations, "Invalid sampler callsite kwargs:\n" + "\n".join(violations)
+
+
+_SAMPLING_TAINT_SEEDS: frozenset[str] = frozenset(
+    {
+        "STEP_FLAG_SAMPLING",
+        "STEP_FLAG_LOGIT_MASK",
+        "is_sampling",
+        "is_logit_mask",
+        "need_stochastic_path",
+        "has_sampling",
+        "use_sampling",
+    }
+)
+_DECODE_GRAPH_GATE_VARS: frozenset[str] = frozenset(
+    {
+        "use_decode_graph",
+        "use_short_decode_graph",
+        "use_long_decode_graph",
+        "can_use_decode_graph",
+        "decode_graph_ok",
+    }
+)
+
+
+def _referenced_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            names.add(child.id)
+        elif isinstance(child, ast.Attribute):
+            names.add(child.attr)
+    return names
+
+
+def _body_contains_decode_graph_replay(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "replay"
+            ):
+                chain = ast.unparse(node.func.value)
+                if "decode" in chain or "active_graphs" in chain:
+                    return True
+    return False
+
+
+def scan_decode_graph_sampling_orthogonality(source: str, rel_path: str) -> list[str]:
+    """Verify decode CUDA Graph eligibility never depends on sampling/logit-mask flags.
+
+    Prevents silent 5x-9x Eager Python fallbacks when `temperature > 0` or structured
+    logit masks are active (cf. Qwen3.8-Flash-Next `qwen4_exp_sail.py` regression).
+    """
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        tainted: set[str] = set(_SAMPLING_TAINT_SEEDS)
+        # Fixed-point intra-procedural taint propagation across assignments.
+        assign_nodes: list[tuple[str, ast.AST, int]] = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        assign_nodes.append((tgt.id, node.value, node.lineno))
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.value is not None:
+                    assign_nodes.append((node.target.id, node.value, node.lineno))
+
+        changed = True
+        while changed:
+            changed = False
+            for var_name, rhs, _lineno in assign_nodes:
+                if var_name in _DECODE_GRAPH_GATE_VARS or var_name in tainted:
+                    continue
+                if _referenced_names(rhs) & tainted:
+                    tainted.add(var_name)
+                    changed = True
+
+        for var_name, rhs, lineno in assign_nodes:
+            if var_name in _DECODE_GRAPH_GATE_VARS:
+                hits = sorted(_referenced_names(rhs) & tainted)
+                if hits:
+                    violations.append(
+                        f"{rel_path}:{lineno}: `{var_name}` depends on sampling/mask flag(s) "
+                        f"{hits}; keep decode CUDA Graph active and run stochastic sampling post-replay"
+                    )
+
+        for node in ast.walk(fn):
+            if isinstance(node, ast.If):
+                hits = sorted(_referenced_names(node.test) & tainted)
+                if hits and _body_contains_decode_graph_replay(node.body):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: decode graph `.replay()` gated by "
+                        f"sampling/mask condition {hits}"
+                    )
+    return violations
+
+
+def test_all_model_runners_keep_decode_graph_orthogonal_to_sampling() -> None:
+    model_files = sorted((WORKER_PKG / "models").rglob("*.py"))
+    assert model_files, "expected model runner files under worker/zstep_worker/models/"
+    violations: list[str] = []
+    for path in model_files:
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        violations.extend(
+            scan_decode_graph_sampling_orthogonality(path.read_text(encoding="utf-8"), rel)
+        )
+    assert not violations, "Decode-graph sampling-orthogonality violations:\n" + "\n".join(
+        violations
+    )
+
+
+def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows_post_replay() -> None:
+    bad_qwen_pattern = textwrap.dedent(
+        """
+        def launch(self, flags, is_decode, bucket, active_graphs):
+            is_sampling = bool(flags & STEP_FLAG_SAMPLING)
+            is_logit_mask = bool(flags & STEP_FLAG_LOGIT_MASK)
+            need_stochastic_path = is_sampling or is_logit_mask
+            use_decode_graph = (
+                is_decode
+                and self.decode_graph_enabled
+                and not need_stochastic_path
+                and bucket in active_graphs
+            )
+            if use_decode_graph:
+                active_graphs[bucket].replay()
+        """
+    )
+    viols = scan_decode_graph_sampling_orthogonality(bad_qwen_pattern, "models/bad.py")
+    assert len(viols) == 1 and "need_stochastic_path" in viols[0]
+
+    bad_direct_replay_guard = textwrap.dedent(
+        """
+        def launch(self, flags, bucket):
+            is_sampling = (flags & STEP_FLAG_SAMPLING) != 0
+            if not is_sampling:
+                self.decode_graphs[bucket].replay()
+        """
+    )
+    viols2 = scan_decode_graph_sampling_orthogonality(bad_direct_replay_guard, "models/bad2.py")
+    assert len(viols2) == 1 and ".replay()" in viols2[0]
+
+    good_post_replay_pattern = textwrap.dedent(
+        """
+        def launch(self, flags, is_decode, bucket, active_graphs):
+            is_sampling = bool(flags & STEP_FLAG_SAMPLING)
+            need_stochastic_path = is_sampling
+            use_decode_graph = is_decode and self.decode_graph_enabled and bucket in active_graphs
+            if use_decode_graph:
+                active_graphs[bucket].replay()
+                if need_stochastic_path:
+                    self._apply_stochastic_sampling()
+        """
+    )
+    assert scan_decode_graph_sampling_orthogonality(good_post_replay_pattern, "models/good.py") == []
+
