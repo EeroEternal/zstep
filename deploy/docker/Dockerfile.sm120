@@ -1,13 +1,16 @@
-# syntax=docker/dockerfile:1.7
 # Production Docker image for zstep on NVIDIA SM120 (RTX 5090 / RTX 6000D)
 # Compatible with Nebula (`nebula-node --zstep-docker-image <image>`).
 #
-# Build:
-#   docker build -f deploy/docker/Dockerfile.sm120 -t zstep:sm120 .
+# Build (prefer @sha256: pinned BASE_IMAGE / RUST_IMAGE for golden releases):
+#   docker build -f deploy/docker/Dockerfile.sm120 \
+#     --build-arg BASE_IMAGE=vllm/vllm-openai@sha256:<digest> \
+#     --build-arg ZSTEP_GIT_REV=$(git rev-parse HEAD) \
+#     -t zstep:sm120 .
 
 ARG RUST_IMAGE=rust:1.85-bookworm
 ARG BASE_IMAGE=vllm/vllm-openai:v0.31.0
 ARG APPLY_SM120_OVERLAY=1
+ARG ZSTEP_GIT_REV=unknown
 
 FROM ${RUST_IMAGE} AS rust-builder
 WORKDIR /src
@@ -17,7 +20,14 @@ RUN cargo build --release -p zs-server && \
     strip target/release/zs-server
 
 FROM ${BASE_IMAGE} AS runtime
+ARG BASE_IMAGE
 ARG APPLY_SM120_OVERLAY
+ARG ZSTEP_GIT_REV
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/zstep" \
+      org.opencontainers.image.revision="${ZSTEP_GIT_REV}" \
+      zstep.backend="sm120" \
+      zstep.base_image="${BASE_IMAGE}"
 
 COPY --from=rust-builder /src/target/release/zs-server /usr/local/bin/zs-server
 COPY worker /opt/zstep/worker

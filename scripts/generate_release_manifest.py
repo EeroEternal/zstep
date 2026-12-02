@@ -146,11 +146,26 @@ def generate_release_manifest(repo_root: Path) -> dict[str, Any]:
         "Cargo.lock",
         "worker/pyproject.toml",
         "worker/tests/fixtures/shm_layout_golden.json",
+        "docs/benchmarks/sail_zw810e_dsv41_approved_policy.json",
         "scripts/ci_linux.sh",
     ):
         p = repo_root / rel
         if p.is_file():
             key_files[rel] = _sha256_file(p)
+
+    sail_policy_path = repo_root / "docs" / "benchmarks" / "sail_zw810e_dsv41_approved_policy.json"
+    bundled_policies: dict[str, Any] = {}
+    if sail_policy_path.is_file():
+        raw_pol = json.loads(sail_policy_path.read_text(encoding="utf-8"))
+        bundled_policies["docs/benchmarks/sail_zw810e_dsv41_approved_policy.json"] = {
+            "sha256": _sha256_file(sail_policy_path),
+            "schema_version": str(raw_pol.get("schema_version", "legacy.flat")),
+            "policy_id": str(raw_pol.get("policy_id", "")),
+            "is_fingerprinted": bool(
+                str(raw_pol.get("schema_version", "")).strip() == "zstep.policy.v1"
+                and isinstance(raw_pol.get("fingerprint"), dict)
+            ),
+        }
 
     return {
         "schema_version": RELEASE_MANIFEST_SCHEMA_VERSION,
@@ -186,12 +201,17 @@ def generate_release_manifest(repo_root: Path) -> dict[str, Any]:
                 "model_types": list(c.model_types),
                 "runner_class": c.runner_class,
                 "supported_precisions": list(c.supported_precisions),
+                "supported_world_sizes": list(c.supported_world_sizes),
+                "supported_pp_sizes": list(c.supported_pp_sizes),
+                "required_page_block_tokens": c.required_page_block_tokens,
+                "supports_apc": c.supports_apc,
                 "requires_vllm": c.requires_vllm,
                 "supports_response_format": c.supports_response_format,
                 "supports_tool_calling": c.supports_tool_calling,
             }
             for c in CAPABILITY_MATRIX
         ],
+        "bundled_policies": bundled_policies,
         "dockerfiles_sha256": dockerfiles,
         "key_files_sha256": key_files,
         "third_party_license_boundaries": list(THIRD_PARTY_LICENSE_BOUNDARIES),
@@ -210,6 +230,7 @@ def verify_manifest_matches(repo_root: Path, expected_path: Path) -> list[str]:
         "python_worker",
         "vllm_compat",
         "capability_matrix",
+        "bundled_policies",
         "dockerfiles_sha256",
         "key_files_sha256",
     ):

@@ -77,9 +77,26 @@ def policy_to_env_map(
         raise ValueError(f"Policy file {policy_path} must contain a JSON object")
 
     declared_track = str(raw.get("precision_track", "lossless")).strip().lower()
+    knobs: dict[str, Any] = raw
+    if str(raw.get("schema_version", "")).strip() == "zstep.policy.v1" or (
+        "fingerprint" in raw and "policy" in raw
+    ):
+        target_backend = str(raw.get("target_backend", "")).strip().lower()
+        if target_backend and target_backend != backend:
+            raise ValueError(
+                f"Policy {policy_path} targets backend {target_backend!r}, expected {backend!r}"
+            )
+        inner = raw.get("policy")
+        if not isinstance(inner, dict):
+            raise ValueError(f"Policy file {policy_path} has non-object `policy` payload")
+        knobs = inner
+        declared_track = str(
+            raw.get("precision_track", inner.get("precision_track", "lossless"))
+        ).strip().lower()
+
     if (
         declared_track == "calibrated_lossy"
-        or bool(raw.get("sm120_nvfp4_attention_enabled", False))
+        or bool(knobs.get("sm120_nvfp4_attention_enabled", False))
     ) and not allow_calibrated_lossy:
         raise ValueError(
             f"Policy {policy_path} targets calibrated_lossy precision; "
@@ -88,25 +105,25 @@ def policy_to_env_map(
 
     if backend == "sail":
         unknown = sorted(
-            k for k in raw if k not in SAIL_POLICY_TO_ENV and k not in POLICY_METADATA_KEYS
+            k for k in knobs if k not in SAIL_POLICY_TO_ENV and k not in POLICY_METADATA_KEYS
         )
         if unknown:
             raise ValueError(f"Unknown SAIL policy keys: {unknown}")
         for key, env_key in SAIL_POLICY_TO_ENV.items():
-            if key in raw and raw[key] is not None:
-                val = raw[key]
+            if key in knobs and knobs[key] is not None:
+                val = knobs[key]
                 env_map[env_key] = str(int(val)) if isinstance(val, bool) else str(val)
     else:
         unknown = sorted(
             k
-            for k in raw
+            for k in knobs
             if k not in SM120_POLICY_TO_ENV
             and k not in ALLOWED_SM120_RAW_ENV_KEYS
             and k not in POLICY_METADATA_KEYS
         )
         if unknown:
             raise ValueError(f"Unknown SM120 policy keys: {unknown}")
-        for key, val in raw.items():
+        for key, val in knobs.items():
             if key in POLICY_METADATA_KEYS or val is None:
                 continue
             env_key = SM120_POLICY_TO_ENV.get(key, key)
