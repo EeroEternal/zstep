@@ -71,6 +71,17 @@ from zstep_worker.shm_bridge import (
     select_decode_bucket,
 )
 
+QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (*DECODE_GRAPH_BUCKETS, 160, 192, 256)
+
+
+def _select_qwen4_decode_bucket(num_seqs: int, max_seqs: int) -> int:
+    if num_seqs <= 128:
+        return select_decode_bucket(num_seqs, min(max_seqs, 128))
+    for b in QWEN4_DECODE_GRAPH_BUCKETS:
+        if b >= num_seqs and b <= max_seqs:
+            return b
+    return 0
+
 
 @dataclass(frozen=True)
 class Qwen4ExpTextConfig:
@@ -1395,12 +1406,12 @@ class Qwen4ExpSailStepRunner:
         """Pre-compile Chunked WY GDN, acBLAS, and DeepGEMM BF16 MoE prefill kernels before live steps."""
         warmup_sizes = tuple(
             dict.fromkeys(
-                s for s in (128, 512, 1536) if 64 < s <= self.max_step_tokens
+                s for s in (256, 512, 1536) if 128 < s <= self.max_step_tokens
             )
         )
         if not warmup_sizes:
-            n_rows = min(128, self.max_step_tokens)
-            if n_rows <= 64:
+            n_rows = min(256, self.max_step_tokens)
+            if n_rows <= 128:
                 return
             warmup_sizes = (n_rows,)
         lin_layer = next(
@@ -1463,7 +1474,7 @@ class Qwen4ExpSailStepRunner:
                     )
                 if full_layer is not None:
                     qkv_idx_w = F.linear(x_dummy, full_layer.w_qkv_idx)
-                    if n_rows == 128:
+                    if n_rows == warmup_sizes[0]:
                         self.block_table_gpu[0].zero_()
                         self.row_seq_ids_gpu[:n_rows].zero_()
                         qwen4_qsa_idx_compress_prefill(
@@ -1553,7 +1564,7 @@ class Qwen4ExpSailStepRunner:
     def _capture_decode_graphs(self) -> None:
         capture_stream = torch.cuda.Stream(device=self.device)
         graph_pool = torch.cuda.graph_pool_handle()
-        for b in DECODE_GRAPH_BUCKETS:
+        for b in QWEN4_DECODE_GRAPH_BUCKETS:
             if b > self.max_seqs:
                 continue
             self.token_ids_gpu[:b].zero_()
@@ -1714,7 +1725,7 @@ class Qwen4ExpSailStepRunner:
             and not self._disable_sparse_indexer
             and max_decode_seq_len > self.cfg.indexer_budget
         )
-        bucket = select_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
+        bucket = _select_qwen4_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
         active_graphs = self.longctx_decode_graphs if is_longctx else self.decode_graphs
         use_decode_graph = (
             is_decode

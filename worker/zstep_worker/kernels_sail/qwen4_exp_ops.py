@@ -2161,6 +2161,75 @@ def _qwen4_paged_gqa_decode_reduce_gated_kernel(
     tl.store(out_base + d, (acc * tl.sigmoid(g)).to(tl.bfloat16))
 
 
+@triton.jit
+def _qwen4_paged_gqa_decode_gated_nosplit_kernel(
+    q_ptr,
+    gate_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    block_table_ptr,
+    seq_lens_ptr,
+    out_ptr,
+    stride_bt_row,
+    stride_kv_page,
+    stride_kv_tok,
+    num_active_rows,
+    N_Q_HEADS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+):
+    """Single-pass fused GQA decode + sigmoid gate for high-batch decode (rows >= 64)."""
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    d = tl.arange(0, 256)
+    out_base = out_ptr + (row * N_Q_HEADS + head) * 256
+    if row >= num_active_rows:
+        tl.store(out_base + d, tl.zeros([256], dtype=tl.bfloat16))
+        return
+
+    seq_len = tl.load(seq_lens_ptr + row).to(tl.int64)
+    num_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+    p_offs = tl.arange(0, PAGE_SIZE)
+
+    q = tl.load(q_ptr + (row * N_Q_HEADS + head) * 256 + d).to(tl.float32) * 0.0625
+    m_i = -1.0e30
+    l_i = 0.0
+    acc = tl.zeros([256], dtype=tl.float32)
+
+    for p_idx in range(0, num_pages):
+        phys_page = tl.load(block_table_ptr + row * stride_bt_row + p_idx).to(tl.int64)
+        tok_pos = p_idx * PAGE_SIZE + p_offs
+        valid = tok_pos < seq_len
+        k = tl.load(
+            k_cache_ptr
+            + phys_page * stride_kv_page
+            + p_offs[:, None] * stride_kv_tok
+            + d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        v = tl.load(
+            v_cache_ptr
+            + phys_page * stride_kv_page
+            + p_offs[:, None] * stride_kv_tok
+            + d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        scores = tl.sum(k * q[None, :], axis=1)
+        scores = tl.where(valid, scores, -1.0e30)
+        m_ij = tl.max(scores, axis=0)
+        m_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(valid, tl.exp(scores - m_new), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=0)
+        acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+        m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    g = tl.load(gate_ptr + (row * N_Q_HEADS + head) * 256 + d).to(tl.float32)
+    tl.store(out_base + d, ((acc * inv_l) * tl.sigmoid(g)).to(tl.bfloat16))
+
+
 def qwen4_paged_gqa_decode_gated(
     q: torch.Tensor,
     gate: torch.Tensor,
@@ -2177,6 +2246,24 @@ def qwen4_paged_gqa_decode_gated(
     page_size: int = 16,
 ) -> torch.Tensor:
     rows = q.shape[0]
+    if rows >= 64:
+        _qwen4_paged_gqa_decode_gated_nosplit_kernel[(rows, 3)](
+            q,
+            gate,
+            k_cache,
+            v_cache,
+            block_table,
+            seq_lens,
+            out_buf,
+            block_table.stride(0),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            num_active_rows,
+            N_Q_HEADS=3,
+            PAGE_SIZE=page_size,
+            num_warps=4,
+        )
+        return out_buf[:rows]
     _qwen4_paged_gqa_decode_splitk_kernel[(rows, 3, num_splits)](
         q,
         k_cache,
@@ -2841,8 +2928,8 @@ def qwen4_bf16_moe_tp8_forward(
     out = torch.empty_like(x) if out_buf is None else out_buf[:rows]
     num_pairs = rows * top_k
 
-    # 3. Decode / small-to-medium batch (rows <= 64): CUDA-Graph-safe BF16 GEMV
-    if rows <= 64:
+    # 3. Decode / small-to-medium batch (rows <= 128): CUDA-Graph-safe BF16 GEMV
+    if rows <= 128:
         mid = (
             torch.empty((num_pairs, inter_local), dtype=x.dtype, device=dev)
             if (mid_buf is None or mid_buf.shape[0] < num_pairs)
