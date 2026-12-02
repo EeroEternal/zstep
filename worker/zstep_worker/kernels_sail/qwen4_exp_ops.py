@@ -1677,6 +1677,177 @@ def _qwen4_qsa_idx_score_decode_kernel(
 
 
 @triton.jit
+def _qwen4_qsa_idx_score_hist_decode_kernel(
+    idx_q_ptr,
+    idx_k_comp_cache_ptr,
+    block_table_ptr,
+    seq_lens_ptr,
+    scores_out_ptr,
+    hist_ptr,
+    stride_bt_row,
+    stride_comp_page,
+    stride_comp_blk,
+    stride_scores_row,
+    num_active_rows,
+    score_cols,
+    NUM_BINS: tl.constexpr,
+    SHIFT: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    """Fused QSA Block-4 decode scorer + 12-bit (4096-bin) radix histogram.
+
+    Skips tiles past ``n_valid = seq_len // 4`` with zero HBM traffic and omits
+    bin 0 (``s == 0.0``) from global atomics to eliminate contention; bin 0's
+    count is reconstructed exactly in ``_qwen4_qsa_idx_radix_thresh_kernel``.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    if row >= num_active_rows:
+        return
+
+    seq_len = tl.load(seq_lens_ptr + row).to(tl.int64)
+    n_valid = seq_len // 4
+    if tile * BLOCK_B >= n_valid:
+        return
+
+    b_offs = tile * BLOCK_B + tl.arange(0, BLOCK_B)
+    valid = b_offs < n_valid
+    safe_b = tl.where(valid, b_offs, 0)
+    p_idx = safe_b // 4
+    b_off = safe_b % 4
+    phys_p = tl.load(block_table_ptr + row * stride_bt_row + p_idx).to(tl.int64)
+
+    d128 = tl.arange(0, 128)
+    k_comp = tl.load(
+        idx_k_comp_cache_ptr
+        + phys_p[:, None] * stride_comp_page
+        + b_off[:, None] * stride_comp_blk
+        + d128[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    q_base = idx_q_ptr + row * (4 * 128)
+    q0 = tl.load(q_base + d128).to(tl.float32)
+    q1 = tl.load(q_base + 128 + d128).to(tl.float32)
+    q2 = tl.load(q_base + 256 + d128).to(tl.float32)
+    q3 = tl.load(q_base + 384 + d128).to(tl.float32)
+
+    s = tl.maximum(tl.sum(k_comp * q0[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q1[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q2[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q3[None, :], axis=1), 0.0)
+
+    tl.store(scores_out_ptr + row * stride_scores_row + b_offs, s, mask=valid)
+    u = s.to(tl.uint32, bitcast=True)
+    bins = ((u >> SHIFT) & (NUM_BINS - 1)).to(tl.int32)
+    tl.atomic_add(hist_ptr + row * NUM_BINS + bins, 1, mask=valid & (bins > 0))
+
+
+@triton.jit
+def _qwen4_qsa_idx_radix_thresh_kernel(
+    hist_ptr,
+    seq_lens_ptr,
+    meta_ptr,
+    num_active_rows,
+    TOPK: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+):
+    """Single-CTA per-row radix threshold finder + inline histogram reset."""
+    row = tl.program_id(0).to(tl.int64)
+    bin_ids = tl.arange(0, NUM_BINS)
+    h = tl.load(hist_ptr + row * NUM_BINS + bin_ids)
+    # Reset histogram in place so the next layer sees a clean zero buffer.
+    tl.store(hist_ptr + row * NUM_BINS + bin_ids, tl.zeros([NUM_BINS], dtype=tl.int32))
+
+    if row >= num_active_rows:
+        tl.store(meta_ptr + row * 4 + 0, 0)
+        tl.store(meta_ptr + row * 4 + 1, 0)
+        tl.store(meta_ptr + row * 4 + 2, 0)
+        tl.store(meta_ptr + row * 4 + 3, 0)
+        return
+
+    n_valid = (tl.load(seq_lens_ptr + row) // 4).to(tl.int32)
+    pos_total = tl.sum(h, axis=0)
+    h = tl.where(bin_ids == 0, tl.maximum(n_valid - pos_total, 0), h)
+
+    total = tl.sum(h, axis=0)
+    pref = tl.cumsum(h, axis=0)
+    suf_inc = total - pref + h
+    suf_exc = total - pref
+
+    cand = tl.where(suf_inc >= TOPK, bin_ids, -1)
+    b_thresh = tl.maximum(tl.max(cand, axis=0), 0)
+    n_gt = tl.sum(tl.where(bin_ids == b_thresh, suf_exc, 0), axis=0)
+
+    tl.store(meta_ptr + row * 4 + 0, b_thresh)
+    tl.store(meta_ptr + row * 4 + 1, n_gt)
+    tl.store(meta_ptr + row * 4 + 2, 0)
+    tl.store(meta_ptr + row * 4 + 3, 0)
+
+
+@triton.jit
+def _qwen4_qsa_idx_radix_gather_kernel(
+    scores_ptr,
+    seq_lens_ptr,
+    meta_ptr,
+    out_idx_ptr,
+    stride_s_row,
+    stride_o_row,
+    num_active_rows,
+    score_cols,
+    TOPK: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+    SHIFT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Parallel early-exit gather of Top-K compressed block indices."""
+    row = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+    if row >= num_active_rows:
+        return
+
+    n_valid = tl.load(seq_lens_ptr + row).to(tl.int64) // 4
+    if tile * BLOCK >= n_valid:
+        return
+
+    offs = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_valid
+    b_thresh = tl.load(meta_ptr + row * 4 + 0)
+    n_gt = tl.load(meta_ptr + row * 4 + 1)
+    n_eq_need = TOPK - n_gt
+
+    s = tl.load(scores_ptr + row * stride_s_row + offs, mask=mask, other=-1.0e30)
+    u = s.to(tl.uint32, bitcast=True)
+    is_valid = mask & (s >= 0.0)
+    b = tl.where(is_valid, ((u >> SHIFT) & (NUM_BINS - 1)).to(tl.int32), -1)
+
+    is_gt = is_valid & (b > b_thresh)
+    cnt_gt = tl.sum(is_gt.to(tl.int32))
+    if cnt_gt > 0:
+        base_gt = tl.atomic_add(meta_ptr + row * 4 + 2, cnt_gt)
+        pos_gt = base_gt + tl.cumsum(is_gt.to(tl.int32), axis=0) - 1
+        tl.store(
+            out_idx_ptr + row * stride_o_row + pos_gt,
+            offs.to(tl.int32),
+            mask=is_gt & (pos_gt < TOPK),
+        )
+
+    is_eq = is_valid & (b == b_thresh)
+    cnt_eq = tl.sum(is_eq.to(tl.int32))
+    if cnt_eq > 0:
+        base_eq = tl.atomic_add(meta_ptr + row * 4 + 3, cnt_eq)
+        if base_eq < n_eq_need:
+            pos_eq = base_eq + tl.cumsum(is_eq.to(tl.int32), axis=0) - 1
+            store_m = is_eq & (pos_eq < n_eq_need)
+            tl.store(
+                out_idx_ptr + row * stride_o_row + n_gt + pos_eq,
+                offs.to(tl.int32),
+                mask=store_m,
+            )
+
+
+@triton.jit
 def _qwen4_paged_gqa_decode_sparse_splitk_kernel(
     q_ptr,
     k_cache_ptr,
@@ -1942,6 +2113,9 @@ def qwen4_paged_gqa_decode_sparse_gated(
     partial_out_buf: torch.Tensor,
     partial_lse_buf: torch.Tensor,
     out_buf: torch.Tensor,
+    hist_buf: torch.Tensor | None = None,
+    meta_buf: torch.Tensor | None = None,
+    topk_buf: torch.Tensor | None = None,
     topk_blocks: int = 512,
     budget: int = 2048,
     num_splits: int = 8,
@@ -1950,24 +2124,75 @@ def qwen4_paged_gqa_decode_sparse_gated(
     rows = q.shape[0]
     score_cols = max(topk_blocks, triton.cdiv(max(1, max_seq_len // 4), 64) * 64)
     score_cols = min(score_cols, scores_buf.shape[1])
-    _qwen4_qsa_idx_score_decode_kernel[(rows, triton.cdiv(score_cols, 64))](
-        idx_q,
-        idx_k_comp_cache,
-        block_table,
-        seq_lens,
-        scores_buf,
-        block_table.stride(0),
-        idx_k_comp_cache.stride(0),
-        idx_k_comp_cache.stride(1),
-        scores_buf.stride(0),
-        num_active_rows,
-        score_cols,
-        BLOCK_B=64,
-        num_warps=4,
-    )
-    topk_idx = torch.topk(
-        scores_buf[:rows, :score_cols], k=topk_blocks, dim=-1, sorted=False
-    ).indices.to(torch.int32)
+    if (
+        hist_buf is not None
+        and meta_buf is not None
+        and topk_buf is not None
+        and hist_buf.shape[1] == 4096
+        and topk_buf.shape[1] >= topk_blocks
+    ):
+        _qwen4_qsa_idx_score_hist_decode_kernel[(rows, triton.cdiv(score_cols, 64))](
+            idx_q,
+            idx_k_comp_cache,
+            block_table,
+            seq_lens,
+            scores_buf,
+            hist_buf,
+            block_table.stride(0),
+            idx_k_comp_cache.stride(0),
+            idx_k_comp_cache.stride(1),
+            scores_buf.stride(0),
+            num_active_rows,
+            score_cols,
+            NUM_BINS=4096,
+            SHIFT=19,
+            BLOCK_B=64,
+            num_warps=4,
+        )
+        _qwen4_qsa_idx_radix_thresh_kernel[(rows,)](
+            hist_buf,
+            seq_lens,
+            meta_buf,
+            num_active_rows,
+            TOPK=topk_blocks,
+            NUM_BINS=4096,
+            num_warps=8,
+        )
+        topk_idx = topk_buf[:rows, :topk_blocks]
+        _qwen4_qsa_idx_radix_gather_kernel[(rows, triton.cdiv(score_cols, 1024))](
+            scores_buf,
+            seq_lens,
+            meta_buf,
+            topk_idx,
+            scores_buf.stride(0),
+            topk_idx.stride(0),
+            num_active_rows,
+            score_cols,
+            TOPK=topk_blocks,
+            NUM_BINS=4096,
+            SHIFT=19,
+            BLOCK=1024,
+            num_warps=4,
+        )
+    else:
+        _qwen4_qsa_idx_score_decode_kernel[(rows, triton.cdiv(score_cols, 64))](
+            idx_q,
+            idx_k_comp_cache,
+            block_table,
+            seq_lens,
+            scores_buf,
+            block_table.stride(0),
+            idx_k_comp_cache.stride(0),
+            idx_k_comp_cache.stride(1),
+            scores_buf.stride(0),
+            num_active_rows,
+            score_cols,
+            BLOCK_B=64,
+            num_warps=4,
+        )
+        topk_idx = torch.topk(
+            scores_buf[:rows, :score_cols], k=topk_blocks, dim=-1, sorted=False
+        ).indices.to(torch.int32)
     _qwen4_paged_gqa_decode_sparse_splitk_kernel[(rows, 3, num_splits)](
         q,
         k_cache,
