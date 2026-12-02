@@ -545,6 +545,40 @@ impl ZsLedger {
         Ok(allocated)
     }
 
+    /// Register a specific physical `page_id` allocated by an external `BlockPool`
+    /// (`Free -> Private { owner_req, inflight_fence: None }`). Fails closed if
+    /// `page_id` is not currently `Free` (e.g., still `Draining`, `Shared`, or `Quarantined`).
+    pub fn allocate_private_page(
+        &mut self,
+        page_id: i32,
+        req_id: u64,
+    ) -> Result<(), LedgerViolation> {
+        let idx = self.page_index(page_id)?;
+        if !matches!(self.pages[idx], KvPageState::Free) {
+            return Err(LedgerViolation::IllegalPageTransition {
+                page_id,
+                from: Self::state_label(self.pages[idx]),
+                action: "allocate_private_page",
+            });
+        }
+        let pos = self
+            .free_queue
+            .iter()
+            .position(|&pid| pid == page_id)
+            .ok_or(LedgerViolation::ConservationBroken {
+                expected: self.counts().free,
+                actual: self.free_queue.len(),
+            })?;
+        self.free_queue.remove(pos);
+        self.pages[idx] = KvPageState::Private {
+            owner_req: req_id,
+            inflight_fence: None,
+        };
+        self.assert_conservation()?;
+        self.record_event("allocate_private", Some(page_id), Some(req_id), None);
+        Ok(())
+    }
+
     /// Bind an owned `Private` page to an active `InflightGpu` slot fence.
     pub fn bind_private_to_fence(
         &mut self,
@@ -803,25 +837,33 @@ impl ZsLedger {
         Ok(())
     }
 
+    /// Stateless SHM `restore_slot_id` sentinel check (`restore_slot == -1` required
+    /// whenever APC is disabled; negative values below `-1` are always rejected).
+    pub fn check_restore_slot(
+        raw_restore_slot: i32,
+        apc_enabled: bool,
+    ) -> Result<Option<u32>, LedgerViolation> {
+        if raw_restore_slot == -1 {
+            return Ok(None);
+        }
+        if raw_restore_slot < -1 || !apc_enabled {
+            return Err(LedgerViolation::ZeroInitRestoreSentinelCollision {
+                raw_slot: raw_restore_slot,
+            });
+        }
+        Ok(Some(raw_restore_slot as u32))
+    }
+
     /// Validate SHM `restore_slot_id` against the zero-init sentinel invariant
     /// (`restore_slot == -1` required whenever APC is disabled).
     pub fn validate_restore_slot(
         &mut self,
         raw_restore_slot: i32,
     ) -> Result<Option<u32>, LedgerViolation> {
-        if raw_restore_slot == -1 {
-            self.last_restore_slot = -1;
-            self.record_event("restore_slot_guard", None, None, None);
-            return Ok(None);
-        }
-        if raw_restore_slot < -1 || !self.apc_enabled {
-            return Err(LedgerViolation::ZeroInitRestoreSentinelCollision {
-                raw_slot: raw_restore_slot,
-            });
-        }
+        let parsed = Self::check_restore_slot(raw_restore_slot, self.apc_enabled)?;
         self.last_restore_slot = raw_restore_slot;
         self.record_event("restore_slot_guard", None, None, None);
-        Ok(Some(raw_restore_slot as u32))
+        Ok(parsed)
     }
 
     fn page_index(&self, page_id: i32) -> Result<usize, LedgerViolation> {
@@ -1108,5 +1150,269 @@ mod tests {
         {
             println!("{}", ev.to_prefixed_json());
         }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum LedgerOp {
+        AcquireSlot,
+        MarkGpuDone,
+        FinishSlot,
+        AllocPrivate,
+        BindFence,
+        CancelPrivate,
+        PromoteShared,
+        AcquireReader,
+        ReleaseReader,
+        ReleaseSharedRef,
+        Quarantine,
+        CheckRestoreSentinel(i32),
+    }
+
+    fn run_ledger_ops(
+        capacity: usize,
+        num_slots: usize,
+        apc: bool,
+        ops: &[LedgerOp],
+    ) -> Result<(), String> {
+        let mut ledger =
+            ZsLedger::new(capacity, num_slots, apc).map_err(|e| format!("init failed: {e}"))?;
+        let mut inflight: Vec<SlotToken> = Vec::new();
+        let mut gpu_done: Vec<SlotToken> = Vec::new();
+        let mut owned: Vec<(i32, u64)> = Vec::new();
+        let mut shared: Vec<i32> = Vec::new();
+        let mut readers: Vec<i32> = Vec::new();
+        let mut quarantined_set: Vec<i32> = Vec::new();
+        let mut next_req: u64 = 1;
+
+        for (step_idx, &op) in ops.iter().enumerate() {
+            match op {
+                LedgerOp::AcquireSlot => {
+                    if let Ok(tok) = ledger.acquire_slot() {
+                        inflight.push(tok);
+                    }
+                }
+                LedgerOp::MarkGpuDone => {
+                    if !inflight.is_empty() {
+                        let tok = inflight.remove(0);
+                        ledger
+                            .mark_gpu_done(tok)
+                            .map_err(|e| format!("step {step_idx} mark_gpu_done: {e}"))?;
+                        gpu_done.push(tok);
+                    }
+                }
+                LedgerOp::FinishSlot => {
+                    if !gpu_done.is_empty() {
+                        let tok = gpu_done.remove(0);
+                        ledger
+                            .finish_slot(tok)
+                            .map_err(|e| format!("step {step_idx} finish_slot: {e}"))?;
+                    }
+                }
+                LedgerOp::AllocPrivate => {
+                    next_req += 1;
+                    if let Ok(pids) = ledger.allocate_private(next_req, 1) {
+                        let pid = pids[0];
+                        if quarantined_set.contains(&pid) {
+                            return Err(format!(
+                                "step {step_idx}: quarantined page {pid} was reallocated!"
+                            ));
+                        }
+                        owned.push((pid, next_req));
+                    }
+                }
+                LedgerOp::BindFence => {
+                    if let (Some(&(pid, req)), Some(&tok)) = (owned.last(), inflight.last()) {
+                        let _ = ledger.bind_private_to_fence(pid, req, tok);
+                    }
+                }
+                LedgerOp::CancelPrivate => {
+                    if let Some((pid, req)) = owned.pop() {
+                        let was_bound = matches!(
+                            ledger.page_state(pid),
+                            Ok(KvPageState::Private {
+                                inflight_fence: Some(_),
+                                ..
+                            })
+                        );
+                        if let Ok(next_st) = ledger.cancel_private_page(pid, req) {
+                            if was_bound && matches!(next_st, KvPageState::Free) {
+                                return Err(format!(
+                                    "step {step_idx}: in-flight page {pid} freed prematurely!"
+                                ));
+                            }
+                        }
+                    }
+                }
+                LedgerOp::PromoteShared => {
+                    if let Some((pid, req)) = owned.pop() {
+                        if ledger.promote_to_shared(pid, req).is_ok() {
+                            shared.push(pid);
+                        } else {
+                            owned.push((pid, req));
+                        }
+                    }
+                }
+                LedgerOp::AcquireReader => {
+                    if let Some(&pid) = shared.last() {
+                        if ledger.acquire_shared_reader(pid).is_ok() {
+                            readers.push(pid);
+                        }
+                    }
+                }
+                LedgerOp::ReleaseReader => {
+                    if let Some(pid) = readers.pop() {
+                        let _ = ledger.release_shared_reader(pid);
+                    }
+                }
+                LedgerOp::ReleaseSharedRef => {
+                    if let Some(pid) = shared.pop() {
+                        let _ = ledger.release_shared_ref(pid);
+                    }
+                }
+                LedgerOp::Quarantine => {
+                    if let Some((pid, _)) = owned.pop() {
+                        if ledger
+                            .quarantine_page(pid, QuarantineReason::TimeoutUnverified)
+                            .is_ok()
+                        {
+                            quarantined_set.push(pid);
+                        }
+                    }
+                }
+                LedgerOp::CheckRestoreSentinel(raw) => {
+                    let res = ledger.validate_restore_slot(raw);
+                    if !apc && raw >= 0 && res.is_ok() {
+                        return Err(format!(
+                            "step {step_idx}: non-negative restore slot {raw} accepted with apc=false"
+                        ));
+                    }
+                    if raw < -1 && res.is_ok() {
+                        return Err(format!(
+                            "step {step_idx}: invalid negative restore slot {raw} accepted"
+                        ));
+                    }
+                }
+            }
+            ledger
+                .assert_conservation()
+                .map_err(|e| format!("step {step_idx} conservation: {e}"))?;
+            if ledger.inflight_slots() > ledger.num_slots() {
+                return Err(format!(
+                    "step {step_idx}: inflight_slots {} > num_slots {}",
+                    ledger.inflight_slots(),
+                    ledger.num_slots()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn shrink_failing_ops(
+        capacity: usize,
+        num_slots: usize,
+        apc: bool,
+        ops: &[LedgerOp],
+    ) -> Vec<LedgerOp> {
+        let mut best = ops.to_vec();
+        let mut improved = true;
+        while improved && best.len() > 1 {
+            improved = false;
+            for i in 0..best.len() {
+                let mut candidate = best.clone();
+                candidate.remove(i);
+                if run_ledger_ops(capacity, num_slots, apc, &candidate).is_err() {
+                    best = candidate;
+                    improved = true;
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn pbt_zs_ledger_random_interleaving_with_shrink() {
+        let mut rng: u64 = 0x5A57_E91E_D6E2_0001;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        for trial in 0..200usize {
+            let cap = 3 + (next_u64(&mut rng) as usize % 10);
+            let slots = 1 + (next_u64(&mut rng) as usize % 3);
+            let apc = (next_u64(&mut rng) & 1) == 1;
+            let len = 10 + (next_u64(&mut rng) as usize % 35);
+            let mut ops = Vec::with_capacity(len);
+            for _ in 0..len {
+                let tag = next_u64(&mut rng) % 12;
+                let op = match tag {
+                    0 => LedgerOp::AcquireSlot,
+                    1 => LedgerOp::MarkGpuDone,
+                    2 => LedgerOp::FinishSlot,
+                    3 => LedgerOp::AllocPrivate,
+                    4 => LedgerOp::BindFence,
+                    5 => LedgerOp::CancelPrivate,
+                    6 => LedgerOp::PromoteShared,
+                    7 => LedgerOp::AcquireReader,
+                    8 => LedgerOp::ReleaseReader,
+                    9 => LedgerOp::ReleaseSharedRef,
+                    10 => LedgerOp::Quarantine,
+                    _ => {
+                        let raw = match next_u64(&mut rng) % 4 {
+                            0 => -1,
+                            1 => 0,
+                            2 => 3,
+                            _ => -2,
+                        };
+                        LedgerOp::CheckRestoreSentinel(raw)
+                    }
+                };
+                ops.push(op);
+            }
+            if let Err(err) = run_ledger_ops(cap, slots, apc, &ops) {
+                let shrunk = shrink_failing_ops(cap, slots, apc, &ops);
+                panic!(
+                    "PBT trial {trial} failed (cap={cap}, slots={slots}, apc={apc}): {err}; \
+                     shrunk sequence ({} -> {} ops): {:?}",
+                    ops.len(),
+                    shrunk.len(),
+                    shrunk
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn allocate_private_page_rejects_non_free_pages() {
+        let mut ledger = ZsLedger::new(4, 2, true).expect("ledger");
+        let tok = ledger.acquire_slot().expect("slot");
+        ledger.allocate_private_page(2, 10).expect("alloc page 2");
+        assert_eq!(ledger.counts().free, 3);
+        assert_eq!(ledger.counts().private, 1);
+        // Double-allocating page 2 fails closed.
+        assert!(matches!(
+            ledger.allocate_private_page(2, 11),
+            Err(LedgerViolation::IllegalPageTransition { page_id: 2, .. })
+        ));
+        // Draining page cannot be externally reallocated until finish_slot.
+        ledger.bind_private_to_fence(2, 10, tok).expect("bind");
+        ledger.cancel_private_page(2, 10).expect("cancel");
+        assert!(matches!(
+            ledger.allocate_private_page(2, 12),
+            Err(LedgerViolation::IllegalPageTransition {
+                page_id: 2,
+                from: "draining",
+                ..
+            })
+        ));
+        ledger.mark_gpu_done(tok).expect("done");
+        ledger.finish_slot(tok).expect("finish");
+        ledger
+            .allocate_private_page(2, 12)
+            .expect("realloc after finish_slot");
     }
 }

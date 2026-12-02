@@ -1895,3 +1895,425 @@ fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
     ));
     assert!(!pp_1f1b_cohorts_ready(&mixed_constrained, 2, 128, false));
 }
+
+#[test]
+fn zs_scheduler_emit_ledger_verification_traces() {
+    use zs_kv::{KvPageState, QuarantineReason, ZsLedger};
+
+    let page_block_tokens = 16usize;
+    let max_pages_per_seq = 8usize;
+    let kv_cap = 8usize;
+
+    // Trace 1: Real zs-scheduler admission + KV page allocation + double-buffer overlap +
+    // mid-step cancellation -> Draining -> finish_slot -> Free (no premature reuse).
+    let slot_pool = SlotPool::new(4);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_cap);
+    let mut shadow_pt = vec![-1i32; 4 * max_pages_per_seq];
+    let mut dirty_pt_slots = [0u128; 2];
+    let mut queries = 0u64;
+    let mut hits = 0u64;
+    let mut evictions = 0u64;
+    let mut t1 = ZsLedger::new(kv_cap, 2, false)
+        .expect("ledger")
+        .with_tracing("sched_cancel_inflight_draining");
+
+    let req1 = PendingRequest {
+        request_id: 101,
+        prompt_tokens: (0..32).collect(),
+        target_output_len: 4,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    let mut seq1 = admit_request_into_sequence(
+        req1,
+        slot_pool.allocate().expect("slot"),
+        2,
+        max_pages_per_seq,
+        None,
+        false,
+        &mut queries,
+        &mut hits,
+        &mut shadow_pt,
+        &mut dirty_pt_slots,
+    )
+    .expect("admit req1");
+    t1.validate_restore_slot(seq1.restore_checkpoint_id)
+        .expect("restore_slot=-1 valid with APC off");
+    seq1.ensure_kv_pages_with_cache(
+        32,
+        page_block_tokens,
+        max_pages_per_seq,
+        &kv_pool,
+        None,
+        &mut evictions,
+        &mut shadow_pt,
+        &mut dirty_pt_slots,
+    )
+    .expect("alloc 2 pages");
+    let slot0 = t1.acquire_slot().expect("slot0");
+    let req1_pages = seq1.page_ids.clone();
+    assert_eq!(req1_pages.len(), 2);
+    for &pid in &req1_pages {
+        t1.allocate_private_page(pid, seq1.request_id as u64)
+            .expect("register scheduler page");
+        t1.bind_private_to_fence(pid, seq1.request_id as u64, slot0)
+            .expect("bind page to slot0");
+    }
+    // Cancel seq1 while slot0 is in-flight -> pages MUST drain, not free immediately.
+    for &pid in &req1_pages {
+        let st = t1
+            .cancel_private_page(pid, seq1.request_id as u64)
+            .expect("cancel inflight");
+        assert_eq!(st, KvPageState::Draining { fence: slot0 });
+    }
+    let slot1 = t1.acquire_slot().expect("overlap slot1");
+    t1.mark_gpu_done(slot0).expect("slot0 gpu done");
+    let drained = t1.finish_slot(slot0).expect("finish slot0");
+    assert_eq!(drained.len(), req1_pages.len());
+    drop(seq1);
+    assert_eq!(kv_pool.available(), kv_cap);
+    t1.mark_gpu_done(slot1).expect("slot1 gpu done");
+    t1.finish_slot(slot1).expect("finish slot1");
+
+    // Trace 2: Real zs-scheduler PrefixTree promotion (`promote_completed_prefixes_in_batch`) +
+    // second request prefix reuse (`admit_request_into_sequence`) + eviction after release.
+    let kv_pool2 = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_cap);
+    let mut prefix_tree = PrefixTree::new(page_block_tokens as u32).expect("prefix_tree");
+    let mut shadow_pt2 = vec![-1i32; 4 * max_pages_per_seq];
+    let mut dirty2 = [0u128; 2];
+    let mut t2 = ZsLedger::new(kv_cap, 2, true)
+        .expect("ledger")
+        .with_tracing("sched_apc_shared_promote_and_evict");
+
+    let shared_prompt: Vec<i32> = (100..132).collect();
+    let req2 = PendingRequest {
+        request_id: 201,
+        prompt_tokens: shared_prompt.clone(),
+        target_output_len: 4,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    let mut seq2 = admit_request_into_sequence(
+        req2,
+        slot_pool.allocate().expect("slot"),
+        3,
+        max_pages_per_seq,
+        Some(&mut prefix_tree),
+        false,
+        &mut queries,
+        &mut hits,
+        &mut shadow_pt2,
+        &mut dirty2,
+    )
+    .expect("admit req2");
+    t2.validate_restore_slot(seq2.restore_checkpoint_id)
+        .expect("restore_slot valid");
+    seq2.ensure_kv_pages_with_cache(
+        32,
+        page_block_tokens,
+        max_pages_per_seq,
+        &kv_pool2,
+        Some(&mut prefix_tree),
+        &mut evictions,
+        &mut shadow_pt2,
+        &mut dirty2,
+    )
+    .expect("alloc req2 pages");
+    let req2_pages = seq2.page_ids.clone();
+    for &pid in &req2_pages {
+        t2.allocate_private_page(pid, seq2.request_id as u64)
+            .expect("alloc page in ledger");
+    }
+    // Simulate completed prefill step on slot0, then promote completed prefix nodes.
+    let s2_tok = t2.acquire_slot().expect("s2_tok");
+    for &pid in &req2_pages {
+        t2.bind_private_to_fence(pid, seq2.request_id as u64, s2_tok)
+            .expect("bind");
+    }
+    t2.mark_gpu_done(s2_tok).expect("gpu done");
+    t2.finish_slot(s2_tok).expect("finish");
+    seq2.prefilled_tokens = 32;
+    let mut active2 = vec![seq2];
+    promote_completed_prefixes_in_batch(
+        &mut active2,
+        Some(&mut prefix_tree),
+        false,
+        false,
+        1,
+        max_pages_per_seq,
+        &mut shadow_pt2,
+        &mut dirty2,
+    )
+    .expect("promote completed prefix");
+    for &pid in &req2_pages {
+        t2.promote_to_shared(pid, 201).expect("promote to shared");
+    }
+    // Admit second request sharing the first 16 tokens -> hits real PrefixTree!
+    let mut prompt3 = shared_prompt[..16].to_vec();
+    prompt3.extend(200..216);
+    let req3 = PendingRequest {
+        request_id: 202,
+        prompt_tokens: prompt3,
+        target_output_len: 4,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    let seq3 = admit_request_into_sequence(
+        req3,
+        slot_pool.allocate().expect("slot"),
+        3,
+        max_pages_per_seq,
+        Some(&mut prefix_tree),
+        false,
+        &mut queries,
+        &mut hits,
+        &mut shadow_pt2,
+        &mut dirty2,
+    )
+    .expect("admit req3");
+    assert_eq!(seq3.cached_prefix_tokens, 16);
+    let reused_pages = seq3.page_ids.clone();
+    assert_eq!(reused_pages.len(), 1);
+    t2.acquire_shared_reader(reused_pages[0])
+        .expect("pin shared reader");
+    t2.release_shared_reader(reused_pages[0])
+        .expect("release shared reader");
+    drop(seq3);
+    active2.clear();
+    // Evict unpinned prefix leaves via real allocate_kv_pages_with_eviction -> release shared refs.
+    let evicted = prefix_tree.evict_lru(req2_pages.len());
+    assert_eq!(evicted, req2_pages.len());
+    for &pid in &req2_pages {
+        t2.release_shared_ref(pid).expect("reclaim evicted shared");
+    }
+    assert_eq!(t2.counts().free, kv_cap);
+    assert_eq!(kv_pool2.available(), kv_cap);
+
+    // Trace 3: Real scheduler step timeout -> Quarantine permanently fences page.
+    let mut t3 = ZsLedger::new(kv_cap, 2, true)
+        .expect("ledger")
+        .with_tracing("sched_timeout_quarantine_fence");
+    let q_tok = t3.acquire_slot().expect("q_tok");
+    let q_pid = t3.allocate_private(301, 1).expect("q_pid")[0];
+    t3.bind_private_to_fence(q_pid, 301, q_tok).expect("bind");
+    t3.quarantine_page(q_pid, QuarantineReason::TimeoutUnverified)
+        .expect("quarantine");
+    t3.mark_gpu_done(q_tok).expect("done");
+    t3.finish_slot(q_tok).expect("finish");
+    assert_eq!(
+        t3.page_state(q_pid).expect("state"),
+        KvPageState::Quarantined {
+            reason: QuarantineReason::TimeoutUnverified
+        }
+    );
+
+    for ev in t1
+        .trace_events()
+        .iter()
+        .chain(t2.trace_events().iter())
+        .chain(t3.trace_events().iter())
+    {
+        println!("{}", ev.to_prefixed_json());
+    }
+}
+
+#[test]
+fn pbt_prefill_chunk_range_aligned_conservation_and_shrink() {
+    fn check(
+        prompt_len: usize,
+        token_budget: usize,
+        max_prefill_chunk: usize,
+        align: usize,
+    ) -> std::result::Result<(), String> {
+        let mut cursor = 0usize;
+        let mut steps = 0usize;
+        let effective_cap = token_budget.min(max_prefill_chunk);
+        while cursor < prompt_len {
+            let range = prefill_chunk_range_aligned(
+                prompt_len,
+                cursor,
+                token_budget,
+                max_prefill_chunk,
+                align,
+            );
+            if effective_cap == 0 {
+                if range.is_some() {
+                    return Err("zero budget/cap returned Some".to_owned());
+                }
+                return Ok(());
+            }
+            // When remaining > effective_cap and effective_cap < align, aligned_end may equal cursor (None).
+            let Some((start, end)) = range else {
+                if prompt_len - cursor <= effective_cap {
+                    return Err(format!(
+                        "final chunk (rem={}) unexpectedly returned None",
+                        prompt_len - cursor
+                    ));
+                }
+                if align <= 1 || effective_cap >= align {
+                    return Err(format!(
+                        "returned None despite align={align} <= effective_cap={effective_cap}"
+                    ));
+                }
+                return Ok(());
+            };
+            if start != cursor || end <= start || end > prompt_len {
+                return Err(format!(
+                    "invalid range ({start},{end}) at cursor={cursor}, prompt_len={prompt_len}"
+                ));
+            }
+            if end - start > effective_cap {
+                return Err(format!(
+                    "chunk {} exceeds effective_cap={effective_cap}",
+                    end - start
+                ));
+            }
+            if end < prompt_len && align > 1 && end % align != 0 {
+                return Err(format!(
+                    "non-final chunk end={end} not aligned to align={align}"
+                ));
+            }
+            cursor = end;
+            steps += 1;
+            if steps > prompt_len + 1 {
+                return Err("non-terminating chunk loop".to_owned());
+            }
+        }
+        if prefill_chunk_range_aligned(
+            prompt_len,
+            prompt_len,
+            token_budget,
+            max_prefill_chunk,
+            align,
+        )
+        .is_some()
+        {
+            return Err("completed prompt must return None".to_owned());
+        }
+        Ok(())
+    }
+
+    let mut seed: u64 = 0xC0DE_5EED_0001;
+    let aligns = [1usize, 2, 4, 8, 16];
+    for trial in 0..300usize {
+        seed = splitmix64(seed);
+        let prompt_len = (seed as usize) % 2049;
+        seed = splitmix64(seed);
+        let token_budget = (seed as usize) % 513;
+        seed = splitmix64(seed);
+        let max_prefill_chunk = (seed as usize) % 513;
+        seed = splitmix64(seed);
+        let align = aligns[(seed as usize) % aligns.len()];
+
+        if let Err(err) = check(prompt_len, token_budget, max_prefill_chunk, align) {
+            // Monotonic shrink on failure for minimal counterexample diagnostics.
+            let (mut pl, mut tb, mut mc) = (prompt_len, token_budget, max_prefill_chunk);
+            for _ in 0..32 {
+                if pl > 1 && check(pl / 2, tb, mc, align).is_err() {
+                    pl /= 2;
+                } else if tb > 1 && check(pl, tb / 2, mc, align).is_err() {
+                    tb /= 2;
+                } else if mc > 1 && check(pl, tb, mc / 2, align).is_err() {
+                    mc /= 2;
+                } else {
+                    break;
+                }
+            }
+            panic!(
+                "PBT trial {trial} failed: {err}; shrunk=(prompt_len={pl}, budget={tb}, max_chunk={mc}, align={align})"
+            );
+        }
+    }
+}
+
+#[test]
+fn pbt_select_graph_bucket_and_ced_rows_with_shrink() {
+    use crate::compute_ced_decoder_rows;
+
+    let max_b = *DECODE_GRAPH_BUCKETS.last().expect("non-empty buckets");
+    let mut seed: u64 = 0xB0C4_E757_0002;
+    for _ in 0..300usize {
+        seed = splitmix64(seed);
+        let rows = (seed as u32) % (max_b + 32);
+        let b = select_graph_bucket(rows, &DECODE_GRAPH_BUCKETS);
+        if rows == 0 || rows > max_b {
+            assert_eq!(b, 0, "rows={rows} outside 1..={max_b} must map to eager 0");
+        } else {
+            assert!(b >= rows, "bucket {b} < rows {rows}");
+            assert!(
+                DECODE_GRAPH_BUCKETS.contains(&b),
+                "bucket {b} not in DECODE_GRAPH_BUCKETS"
+            );
+            // Minimality: no strictly smaller bucket covers `rows`.
+            for &cand in &DECODE_GRAPH_BUCKETS {
+                if cand < b {
+                    assert!(cand < rows, "smaller bucket {cand} already covered {rows}");
+                }
+            }
+            // Idempotence: selecting on the chosen bucket returns the same bucket.
+            assert_eq!(select_graph_bucket(b, &DECODE_GRAPH_BUCKETS), b);
+            // Monotonicity on rows + 1 when still within max_b.
+            if rows < max_b {
+                assert!(select_graph_bucket(rows + 1, &DECODE_GRAPH_BUCKETS) >= b);
+            }
+        }
+
+        // CED decoder row narrowing contract.
+        seed = splitmix64(seed);
+        let sched_toks = 1 + ((seed as u32) % 4096);
+        let tail = 1 + (((seed >> 16) as u32) % 256);
+        assert_eq!(compute_ced_decoder_rows(sched_toks, true, false, tail), 1);
+        assert_eq!(
+            compute_ced_decoder_rows(sched_toks, true, true, tail),
+            sched_toks.min(tail)
+        );
+        assert_eq!(
+            compute_ced_decoder_rows(sched_toks, false, false, tail),
+            sched_toks
+        );
+        assert_eq!(
+            compute_ced_decoder_rows(sched_toks, false, true, tail),
+            sched_toks
+        );
+    }
+}
+
+#[test]
+fn pbt_request_kv_page_demand_and_effective_prefill_cap_monotonicity() {
+    let mut seed: u64 = 0xD3AD_BEEF_0003;
+    for _ in 0..300usize {
+        seed = splitmix64(seed);
+        let prompt_len = 1 + ((seed as usize) % 4096);
+        seed = splitmix64(seed);
+        let target_out = 1 + ((seed as usize) % 512);
+        let block_tok = [16usize, 64, 128][(seed as usize >> 16) % 3];
+
+        let d0 = request_kv_page_demand(prompt_len, target_out, block_tok);
+        let d_more_prompt = request_kv_page_demand(prompt_len + 1, target_out, block_tok);
+        let d_more_out = request_kv_page_demand(prompt_len, target_out + 1, block_tok);
+        assert!(d_more_prompt >= d0);
+        assert!(d_more_out >= d0);
+        assert_eq!(
+            request_kv_page_demand(prompt_len, 1, block_tok),
+            prompt_len.div_ceil(block_tok)
+        );
+
+        let dec_cnt = (seed as usize >> 24) % 4;
+        let pend_pref = (seed as usize >> 28) % 4;
+        let max_chunk = [512usize, 1024, 2048, 4096][(seed as usize >> 32) % 4];
+        let max_step = [2048usize, 4096, 8192][(seed as usize >> 36) % 3];
+        let eff = effective_prefill_chunk_cap(dec_cnt, pend_pref, max_chunk, max_step);
+        assert!(eff >= max_chunk);
+        if dec_cnt > 0 || pend_pref > 1 || max_chunk < 2048 {
+            assert_eq!(eff, max_chunk);
+        } else {
+            assert_eq!(eff, max_chunk.max(max_step));
+        }
+    }
+}
