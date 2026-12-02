@@ -873,6 +873,11 @@ class Qwen4ExpSailStepRunner:
         self.samp_reset_gpu = torch.zeros(max_samp, dtype=torch.uint8, device=dev)
         self.samp_slots_cpu = torch.zeros(max_samp, dtype=torch.int64, pin_memory=True)
         self.samp_slots_gpu = torch.zeros(max_samp, dtype=torch.int64, device=dev)
+        self.local_logits_buf = torch.zeros(
+            (max_samp, self.vocab_per_rank),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
         self.full_logits_ag_buf = torch.zeros(
             (max_samp, self.world_size * self.vocab_per_rank),
             dtype=torch.bfloat16,
@@ -1367,18 +1372,23 @@ class Qwen4ExpSailStepRunner:
         *,
         all_ranks: bool = False,
         return_local_logits: bool = False,
+        skip_argmax: bool = False,
     ) -> torch.Tensor | None:
         _ = all_ranks
         h_sel = hidden[:num_sample] if sample_rows is None else hidden.index_select(0, sample_rows)
-        local_logits = F.linear(h_sel, self.lm_head_w).contiguous()  # [num_sample, vocab_per_rank]
-        self.icn_comm.gather_top2_from_logits(
-            local_logits,
-            local_top2_vals_buf=self.local_top2_vals_buf[:num_sample],
-            local_top2_ids_buf=self.local_top2_ids_buf[:num_sample],
-            out_tokens=self.out_tokens_gpu[:num_sample],
-            out_logprob_bits=self.out_logprobs_gpu[:num_sample],
-            vocab_per_rank=self.vocab_per_rank,
-        )
+        if num_sample <= self.local_logits_buf.shape[0]:
+            local_logits = torch.mm(h_sel, self.lm_head_w.T, out=self.local_logits_buf[:num_sample])
+        else:
+            local_logits = F.linear(h_sel, self.lm_head_w).contiguous()
+        if not skip_argmax:
+            self.icn_comm.gather_top2_from_logits(
+                local_logits,
+                local_top2_vals_buf=self.local_top2_vals_buf[:num_sample],
+                local_top2_ids_buf=self.local_top2_ids_buf[:num_sample],
+                out_tokens=self.out_tokens_gpu[:num_sample],
+                out_logprob_bits=self.out_logprobs_gpu[:num_sample],
+                vocab_per_rank=self.vocab_per_rank,
+            )
         return local_logits if return_local_logits else None
 
     def _warmup_prefill_kernels(self) -> None:
@@ -1709,7 +1719,6 @@ class Qwen4ExpSailStepRunner:
         use_decode_graph = (
             is_decode
             and self.decode_graph_enabled
-            and not need_stochastic_path
             and bucket in active_graphs
         )
 
@@ -1769,6 +1778,15 @@ class Qwen4ExpSailStepRunner:
             )
 
             active_graphs[bucket].replay()
+            if need_stochastic_path:
+                self._apply_stochastic_sampling(
+                    plan,
+                    self.local_logits_buf[:num_seqs],
+                    num_seqs,
+                    use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
+                    sample_slots_np=slot_np,
+                )
             if self.exec_auditor.enabled:
                 self.exec_auditor.record_graph_step(
                     phase="decode",
@@ -1926,6 +1944,7 @@ class Qwen4ExpSailStepRunner:
                     num_sample,
                     all_ranks=is_decode,
                     return_local_logits=need_stochastic_path,
+                    skip_argmax=need_stochastic_path,
                 )
                 if need_stochastic_path and local_logits is not None:
                     sample_slots_arr = seq_slots_np if is_decode else slot_np[sample_rows_np]

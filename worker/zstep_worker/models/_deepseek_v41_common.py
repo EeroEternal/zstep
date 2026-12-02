@@ -161,6 +161,11 @@ def stage_and_sample_stochastic_logits(
             plan.logit_mask_bits(count).view(np.int32).copy()
         ).to(logits.device, non_blocking=True)
 
+    active_tk = top_k_np[:count]
+    max_top_k_hint = (
+        int(active_tk.max()) if count > 0 and bool((active_tk > 0).all()) else 0
+    )
+
     sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
         logits,
         temperatures=temp_gpu[:count],
@@ -178,6 +183,7 @@ def stage_and_sample_stochastic_logits(
         logit_mask_row_flags=mask_flags_t,
         logit_mask_bits=mask_bits_t,
         return_top2=True,
+        max_top_k_hint=max_top_k_hint,
     )
     out_tokens_gpu[:count, 0].copy_(sampled)
     out_tokens_gpu[:count, 1].copy_(ru_toks)
