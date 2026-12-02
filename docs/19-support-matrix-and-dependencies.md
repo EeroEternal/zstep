@@ -13,12 +13,17 @@ combinations are explicitly rejected at startup rather than silently falling bac
 
 ## 1. Verified Support Matrix
 
-| Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions | World / PP | CUDA Graph | APC | Spec Decode | `response_format` | Tool Calling | Requires `vllm` |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `deepseek_v41` | `DeepSeekV41StepRunner` | `fp8`, `mxfp4`, `bf16` | `1,2,4,8` / `PP=1,2` | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **Yes (`0.31.0`)** |
-| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `qwen3_5_moe_text`, `qwen35_moe` | `Qwen35MoeStepRunner` | `fp8`, `bf16` | `1,2,4,8` / `PP=1` | Yes | Yes | `none`, `mtp`, `ngram` | Yes | Yes | **No** |
-| `sail` | T-Head PPU-ZW810E (CC 8.0) | `deepseek_v41` | `DeepSeekV41SailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **No** |
-| `sail` | T-Head PPU-ZW810E (CC 8.0) | `qwen4_exp`, `qwen4_exp_text` | `Qwen4ExpSailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | Yes | Yes | `none` | No (pending) | Yes | **No** |
+<!-- BEGIN GENERATED SUPPORT MATRIX -->
+| Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions | World / PP | Page Block | CUDA Graph | APC | Spec Decode | `response_format` | Tool Calling | Requires `vllm` | Verified Evidence |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `deepseek_v41` | `DeepSeekV41StepRunner` | `fp8`, `mxfp4`, `bf16` | `4,8` / `PP=1,2` | `128` | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **Yes (`0.31.0`)** | 8x RTX 6000D (`docs/17`, `#106` SM120 E2E @ `9ea5f3a`+`#120`) |
+| `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `qwen3_5_moe_text`, `qwen35_moe` | `Qwen35MoeStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | `16` | Yes | Yes | `none`, `mtp`, `ngram` | Yes | Yes | **No** | 8x RTX 6000D TP8 (`docs/06`) |
+| `sail` | T-Head PPU-ZW810E (CC 8.0) | `deepseek_v41` | `DeepSeekV41SailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | runner-defined | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **No** | 8x PPU-ZW810E TP8 (`docs/14`, `#106` SAIL E2E @ `06ecec0`) |
+| `sail` | T-Head PPU-ZW810E (CC 8.0) | `qwen4_exp`, `qwen4_exp_text` | `Qwen4ExpSailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | runner-defined | Yes | No (auto-disabled) | `none` | Yes | Yes | **No** | 8x PPU-ZW810E TP8 (APC auto-disabled) |
+<!-- END GENERATED SUPPORT MATRIX -->
+
+> Regenerate this table from the single source of truth via:
+> `PYTHONPATH=worker python3 -m zstep_worker.capabilities --render-markdown`
 
 ### Explicit Feature & Combination Boundaries
 - `response_format` (`json_object` / `json_schema`) cannot be combined with active `tools` (`tool_choice != "none"`); the HTTP server returns `400 invalid_parameter`.

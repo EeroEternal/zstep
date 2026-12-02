@@ -24,14 +24,14 @@
 //! `zs_kv::BlockLease`) and overlaps next-step decode preparation (`in_flight_depth = 1`)
 //! while the 8 GPU workers execute the current step.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use zs_kv::{
     BlockLease, BlockPool, CacheGroupKind, DramPrefixCache, DramTierConfig, DramTierStats,
-    KvTransferOp, PrefixLease, PrefixTree, ZsLedger,
+    KvTransferOp, LedgerCounts, PrefixLease, PrefixTree, QuarantineReason, SlotToken, ZsLedger,
 };
 use zs_wire::{
     DECODE_GRAPH_BUCKETS, KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, LOGIT_MASK_WORDS,
@@ -327,21 +327,43 @@ struct ActiveSequence {
     last_token_time: Option<Instant>,
 }
 
+fn ledger_err(err: zs_kv::LedgerViolation) -> EngineError {
+    EngineError::Protocol(format!("ZsLedger safety violation: {err}"))
+}
+
 fn allocate_kv_pages_with_eviction(
     delta: usize,
+    req_id: u64,
     kv_pool: &BlockPool,
     prefix_tree: Option<&mut PrefixTree>,
     evictions_pages: &mut u64,
-) -> Option<BlockLease> {
+    mut ledger: Option<&mut ZsLedger>,
+) -> Result<Option<BlockLease>> {
     if kv_pool.available() < delta
         && let Some(tree) = prefix_tree
     {
         let shortfall = delta - kv_pool.available();
         let nodes_needed = shortfall.div_ceil(tree.pages_per_node());
-        let evicted_nodes = tree.evict_lru(nodes_needed);
-        *evictions_pages += (evicted_nodes * tree.pages_per_node()) as u64;
+        let victims = tree.evict_lru_victims(nodes_needed);
+        let pages_per_node = tree.pages_per_node();
+        if let Some(l) = ledger.as_deref_mut() {
+            for victim in &victims {
+                for &pid in victim.lease.ids() {
+                    l.release_shared_ref(pid).map_err(ledger_err)?;
+                }
+            }
+        }
+        *evictions_pages += (victims.len() * pages_per_node) as u64;
+        drop(victims);
     }
-    kv_pool.allocate(delta)
+    let Some(lease) = kv_pool.allocate(delta) else {
+        return Ok(None);
+    };
+    if let Some(l) = ledger {
+        l.sync_allocate_private(req_id, lease.ids())
+            .map_err(ledger_err)?;
+    }
+    Ok(Some(lease))
 }
 
 impl ActiveSequence {
@@ -363,6 +385,7 @@ impl ActiveSequence {
             kv_pool,
             None,
             &mut ignored_evictions,
+            None,
             shadow_page_table,
             dirty_pt_slots,
         )
@@ -377,6 +400,7 @@ impl ActiveSequence {
         kv_pool: &BlockPool,
         prefix_tree: Option<&mut PrefixTree>,
         evictions_pages: &mut u64,
+        ledger: Option<&mut ZsLedger>,
         shadow_page_table: &mut [i32],
         dirty_pt_slots: &mut [u128; 2],
     ) -> Result<()> {
@@ -388,14 +412,20 @@ impl ActiveSequence {
         }
         if needed_pages > self.page_ids.len() {
             let delta = needed_pages - self.page_ids.len();
-            let lease =
-                allocate_kv_pages_with_eviction(delta, kv_pool, prefix_tree, evictions_pages)
-                    .ok_or_else(|| {
-                        EngineError::Protocol(format!(
-                            "KV BlockPool exhausted allocating {delta} pages (free={})",
-                            kv_pool.available()
-                        ))
-                    })?;
+            let lease = allocate_kv_pages_with_eviction(
+                delta,
+                self.request_id as u64,
+                kv_pool,
+                prefix_tree,
+                evictions_pages,
+                ledger,
+            )?
+            .ok_or_else(|| {
+                EngineError::Protocol(format!(
+                    "KV BlockPool exhausted allocating {delta} pages (free={})",
+                    kv_pool.available()
+                ))
+            })?;
             let slot_id = self.slot_lease.id() as usize;
             let slot_row_base = slot_id * max_pages_per_seq;
             for &pid in lease.ids() {
@@ -473,18 +503,20 @@ impl ActiveSequence {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewind_rejected_suffix_pages(
     seq: &mut ActiveSequence,
     verified_len: usize,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
     dummy_page: i32,
+    ledger: Option<&mut ZsLedger>,
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [u128; 2],
-) {
+) -> Result<()> {
     let needed_pages = verified_len.div_ceil(page_block_tokens);
     if needed_pages >= seq.page_ids.len() {
-        return;
+        return Ok(());
     }
     let slot = seq.slot_lease.id() as usize;
     let row_base = slot * max_pages_per_seq;
@@ -494,11 +526,20 @@ fn rewind_rejected_suffix_pages(
         .prefix_lease
         .as_ref()
         .map_or(0, |lease| lease.block_ids().len());
-    seq.kv_leases
-        .truncate(needed_pages.saturating_sub(prefix_pages));
+    let keep_private = needed_pages.saturating_sub(prefix_pages);
+    if let Some(l) = ledger {
+        for lease in seq.kv_leases.iter().skip(keep_private) {
+            for &pid in lease.ids() {
+                l.cancel_private_page(pid, seq.request_id as u64)
+                    .map_err(ledger_err)?;
+            }
+        }
+    }
+    seq.kv_leases.truncate(keep_private);
     let dirty_bit = 1u128 << slot;
     dirty_pt_slots[0] |= dirty_bit;
     dirty_pt_slots[1] |= dirty_bit;
+    Ok(())
 }
 
 fn ngram_draft_tokens(history: &[i32], config: &SpeculativeConfig) -> Vec<i32> {
@@ -533,6 +574,8 @@ pub struct ServingEngine {
     coordinator: WorkerCoordinator,
     slot_pool: SlotPool,
     kv_pool: BlockPool,
+    pub(crate) ledger: ZsLedger,
+    inflight_step_fences: HashMap<u64, (SlotToken, Vec<i32>)>,
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
     recurrent_pool: Option<BlockPool>,
@@ -549,6 +592,7 @@ pub struct ServingEngine {
     max_prefill_coalesce_wait_ms: u64,
     prefill_chunk_align: usize,
     prefill_policy: PrefillSchedulingPolicy,
+    optimistic_kv_admission: bool,
     device_token_overlap: bool,
     pub(crate) pp_decode_pipeline: bool,
     speculative: SpeculativeConfig,
@@ -609,6 +653,7 @@ fn decode_continues_for_all(
 /// Peek prefix-cache reuse and reservation headroom without mutating LRU ticks or pins.
 ///
 /// Returns `(demand_pages, cached_prefix_tokens, extra_demand_pages, reclaimable_after_pin)`.
+#[cfg(test)]
 fn peek_request_admission(
     prompt_tokens: &[i32],
     target_output_len: usize,
@@ -616,8 +661,30 @@ fn peek_request_admission(
     kv_pool: &BlockPool,
     prefix_tree: Option<&PrefixTree>,
 ) -> (usize, usize, usize, usize) {
-    let demand_pages =
-        request_kv_page_demand(prompt_tokens.len(), target_output_len, page_block_tokens);
+    peek_request_admission_with_mode(
+        prompt_tokens,
+        target_output_len,
+        page_block_tokens,
+        kv_pool,
+        prefix_tree,
+        false,
+    )
+}
+
+fn peek_request_admission_with_mode(
+    prompt_tokens: &[i32],
+    target_output_len: usize,
+    page_block_tokens: usize,
+    kv_pool: &BlockPool,
+    prefix_tree: Option<&PrefixTree>,
+    optimistic_kv_admission: bool,
+) -> (usize, usize, usize, usize) {
+    let demand_pages = request_kv_admission_demand(
+        prompt_tokens.len(),
+        target_output_len,
+        page_block_tokens,
+        optimistic_kv_admission,
+    );
     if let Some(tree) = prefix_tree {
         let node_tokens = tree.block_tokens() as usize;
         let max_reusable_nodes = prompt_tokens.len().saturating_sub(1) / node_tokens;
@@ -747,6 +814,7 @@ fn promote_completed_prefixes_in_batch(
     hold_incomplete_tail_token: bool,
     pages_per_node: usize,
     max_pages_per_seq: usize,
+    mut ledger: Option<&mut ZsLedger>,
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [u128; 2],
 ) -> Result<()> {
@@ -809,6 +877,10 @@ fn promote_completed_prefixes_in_batch(
             )));
         }
         let drained: Vec<BlockLease> = seq.kv_leases.drain(..promote_pages).collect();
+        let promoted_private_ids: Vec<i32> = drained
+            .iter()
+            .flat_map(|l| l.ids().iter().copied())
+            .collect();
         let mut node_kv_leases = Vec::with_capacity(promotable_nodes);
         let mut iter = drained.into_iter();
         for _ in 0..promotable_nodes {
@@ -839,6 +911,18 @@ fn promote_completed_prefixes_in_batch(
             )
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         let canonical_pages = new_prefix_lease.block_ids();
+        if let Some(l) = ledger.as_deref_mut() {
+            for pid in promoted_private_ids {
+                if canonical_pages.contains(&pid) {
+                    l.promote_to_shared(pid, seq.request_id as u64)
+                        .map_err(ledger_err)?;
+                } else {
+                    // Concurrent duplicate prefix node was deduplicated and dropped back to BlockPool.
+                    l.cancel_private_page(pid, seq.request_id as u64)
+                        .map_err(ledger_err)?;
+                }
+            }
+        }
         let slot_id = seq.slot_lease.id() as usize;
         let row_base = slot_id * max_pages_per_seq;
         if seq.page_ids[..canonical_pages.len()] != *canonical_pages {
@@ -864,6 +948,154 @@ pub fn request_kv_page_demand(
     prompt_len
         .saturating_add(target_output_len.saturating_sub(1))
         .div_ceil(page_block_tokens.max(1))
+}
+
+/// KV pages required at admission time.
+///
+/// - When `optimistic == false`: conservatively reserves full worst-case `prompt_len + max_tokens`
+///   so running sequences never trigger preemption.
+/// - When `optimistic == true`: reserves `prompt_pages + 1 decode headroom page` (capped at full
+///   worst-case demand), allowing high concurrency for Coding Agents with large `max_tokens` while
+///   relying on recompute-based decode preemption if running sequences simultaneously grow past
+///   physical KV capacity.
+pub fn request_kv_admission_demand(
+    prompt_len: usize,
+    target_output_len: usize,
+    page_block_tokens: usize,
+    optimistic: bool,
+) -> usize {
+    let full = request_kv_page_demand(prompt_len, target_output_len, page_block_tokens);
+    if !optimistic {
+        return full;
+    }
+    let block = page_block_tokens.max(1);
+    let headroom_tokens = block.min(target_output_len.saturating_sub(1));
+    prompt_len
+        .saturating_add(headroom_tokens)
+        .div_ceil(block)
+        .min(full)
+}
+
+/// Additional physical KV pages required by all prompt-complete active sequences for the next
+/// decode step (each advancing by up to `step_tokens_per_seq` tokens).
+fn decode_extra_kv_pages_needed(
+    active: &[ActiveSequence],
+    page_block_tokens: usize,
+    step_tokens_per_seq: usize,
+) -> usize {
+    let block = page_block_tokens.max(1);
+    active
+        .iter()
+        .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+        .map(|seq| {
+            let next_len = seq.current_seq_len.saturating_add(step_tokens_per_seq);
+            next_len.div_ceil(block).saturating_sub(seq.page_ids.len())
+        })
+        .sum()
+}
+
+/// Additional physical KV pages required by all active sequences (both prompt-complete decodes
+/// and in-progress partial prefills) for the next scheduled step.
+fn step_extra_kv_pages_needed(
+    active: &[ActiveSequence],
+    page_block_tokens: usize,
+    step_tokens_per_seq: usize,
+    max_prefill_tokens_this_step: usize,
+) -> usize {
+    let block = page_block_tokens.max(1);
+    let mut total = decode_extra_kv_pages_needed(active, block, step_tokens_per_seq);
+    if max_prefill_tokens_this_step > 0 {
+        let mut budget = max_prefill_tokens_this_step;
+        let mut partial_count = 0usize;
+        for seq in active {
+            if seq.prefilled_tokens < seq.prompt_tokens.len() {
+                partial_count += 1;
+                if budget > 0 {
+                    let rem = seq.prompt_tokens.len() - seq.prefilled_tokens;
+                    let chunk = rem.min(budget);
+                    let next_end = seq.prefilled_tokens + chunk;
+                    total = total.saturating_add(
+                        next_end.div_ceil(block).saturating_sub(seq.page_ids.len()),
+                    );
+                    budget = budget.saturating_sub(chunk);
+                }
+            }
+        }
+        // Account for page-boundary rounding when SRPT reorders multiple partial prefills.
+        if partial_count > 1 {
+            total = total.saturating_add(partial_count - 1);
+        }
+    }
+    total
+}
+
+/// Pick the LIFO preemption victim (most recently submitted sequence) when `active.len() > 1`.
+/// Never selects the oldest surviving sequence, guaranteeing starvation-free forward progress.
+fn select_preemption_victim(active: &[ActiveSequence]) -> Option<usize> {
+    if active.len() <= 1 {
+        return None;
+    }
+    active
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, seq)| (seq.submit_time, seq.request_id))
+        .map(|(idx, _)| idx)
+}
+
+/// Preempt `active[victim_idx]` for recomputation: release its private KV pages (updating
+/// `ZsLedger`), clear its shadow page-table row, and re-enqueue it at the front of `waiting`
+/// with `prompt_tokens = original_prompt + generated_tokens` and remaining `target_output_len`
+/// so streaming clients observe zero duplicate or dropped tokens upon resumption.
+#[allow(clippy::too_many_arguments)]
+fn preempt_active_sequence_for_recompute(
+    victim_idx: usize,
+    active: &mut Vec<ActiveSequence>,
+    slot_to_active: &mut [usize],
+    waiting: &mut VecDeque<PendingRequest>,
+    shadow_page_table: &mut [i32],
+    dirty_pt_slots: &mut [u128; 2],
+    ledger: Option<&mut ZsLedger>,
+    max_pages_per_seq: usize,
+    dummy_page: i32,
+) -> Result<u64> {
+    let mut victim = active.swap_remove(victim_idx);
+    let slot_id = victim.slot_lease.id() as usize;
+    slot_to_active[slot_id] = usize::MAX;
+    let row_start = slot_id * max_pages_per_seq;
+    shadow_page_table[row_start..row_start + max_pages_per_seq].fill(dummy_page);
+    let dirty_bit = 1u128 << slot_id;
+    dirty_pt_slots[0] |= dirty_bit;
+    dirty_pt_slots[1] |= dirty_bit;
+    if victim_idx < active.len() {
+        let moved_slot = active[victim_idx].slot_lease.id() as usize;
+        slot_to_active[moved_slot] = victim_idx;
+    }
+
+    let req_id_u64 = victim.request_id as u64;
+    if let Some(l) = ledger {
+        for lease in &victim.kv_leases {
+            for &pid in lease.ids() {
+                l.cancel_private_page(pid, req_id_u64).map_err(ledger_err)?;
+            }
+        }
+    }
+
+    let emitted = victim.generated_tokens.len();
+    let mut resumed_prompt = std::mem::take(&mut victim.prompt_tokens);
+    resumed_prompt.extend_from_slice(&victim.generated_tokens);
+    let remaining_target = victim.target_output_len.saturating_sub(emitted).max(1);
+    let pending = PendingRequest {
+        request_id: victim.request_id,
+        prompt_tokens: resumed_prompt,
+        target_output_len: remaining_target,
+        sampling: victim.sampling,
+        constraint: victim.constraint.take(),
+        permit_time: victim.permit_time,
+        submit_time: victim.submit_time,
+    };
+    drop(victim);
+    waiting.push_front(pending);
+    Ok(req_id_u64)
 }
 
 /// Pages promised to active sequences but not allocated yet.
@@ -938,12 +1170,13 @@ fn estimate_prefill_backlog_tokens(
         }
     }
     for req in waiting_permitted {
-        let (_, cached_tokens, _, _) = peek_request_admission(
+        let (_, cached_tokens, _, _) = peek_request_admission_with_mode(
             &req.prompt_tokens,
             req.target_output_len,
             page_block_tokens,
             kv_pool,
             prefix_tree,
+            false,
         );
         backlog = backlog.saturating_add(req.prompt_tokens.len().saturating_sub(cached_tokens));
         if backlog >= stop_at {
@@ -992,6 +1225,7 @@ fn select_next_waiting_candidate(
     loading_area_reserve: usize,
     chunk_align: usize,
     policy: PrefillSchedulingPolicy,
+    optimistic_kv_admission: bool,
     now: Instant,
     // Optional `(remaining_budget, max_prefill_chunk, num_seqs_already_staged)` filter.
     budget_filter: Option<(usize, usize, usize)>,
@@ -1024,12 +1258,13 @@ fn select_next_waiting_candidate(
     if !policy.srpt_enabled {
         let front = waiting_permitted.front()?;
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-            peek_request_admission(
+            peek_request_admission_with_mode(
                 &front.prompt_tokens,
                 front.target_output_len,
                 page_block_tokens,
                 kv_pool,
                 prefix_tree,
+                optimistic_kv_admission,
             );
         if !kv_demand_fits(reclaimable_after_pin, outstanding, extra_demand)
             || !budget_accepts(front.prompt_tokens.len(), cached_tokens)
@@ -1054,12 +1289,13 @@ fn select_next_waiting_candidate(
             .min_by_key(|&(idx, req)| (req.submit_time, req.request_id, idx));
         if let Some((idx, req)) = oldest_starved {
             let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-                peek_request_admission(
+                peek_request_admission_with_mode(
                     &req.prompt_tokens,
                     req.target_output_len,
                     page_block_tokens,
                     kv_pool,
                     prefix_tree,
+                    optimistic_kv_admission,
                 );
             if kv_demand_fits(reclaimable_after_pin, outstanding, extra_demand)
                 && budget_accepts(req.prompt_tokens.len(), cached_tokens)
@@ -1079,12 +1315,13 @@ fn select_next_waiting_candidate(
     let mut best: Option<((usize, Instant, usize), WaitingSelection)> = None;
     for (idx, req) in waiting_permitted.iter().enumerate() {
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-            peek_request_admission(
+            peek_request_admission_with_mode(
                 &req.prompt_tokens,
                 req.target_output_len,
                 page_block_tokens,
                 kv_pool,
                 prefix_tree,
+                optimistic_kv_admission,
             );
         if !kv_demand_fits(reclaimable_after_pin, outstanding, extra_demand)
             || !budget_accepts(req.prompt_tokens.len(), cached_tokens)
@@ -1128,6 +1365,7 @@ fn front_request_admissible_in_pools(
         0,
         1,
         PrefillSchedulingPolicy::fifo(),
+        false,
         Instant::now(),
         None,
     )
@@ -1204,10 +1442,21 @@ impl ServingEngine {
                 .global_kv_page_table_mut()?
                 .fill(dummy_page);
         }
+        let ledger = ZsLedger::new(num_kv_pages, 2, false).map_err(ledger_err)?;
+        let optimistic_kv_admission = !matches!(
+            std::env::var("ZSTEP_OPTIMISTIC_KV_ADMISSION")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no" | "off"
+        );
         Ok(Self {
             coordinator,
             slot_pool: SlotPool::new(geometry.max_seqs),
             kv_pool: BlockPool::new(CacheGroupKind::GlobalAndIndex, num_kv_pages),
+            ledger,
+            inflight_step_fences: HashMap::new(),
             prefix_tree: None,
             dram_cache: None,
             recurrent_pool: None,
@@ -1224,6 +1473,7 @@ impl ServingEngine {
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
             prefill_chunk_align: 4,
             prefill_policy: PrefillSchedulingPolicy::default(),
+            optimistic_kv_admission,
             device_token_overlap: false,
             pp_decode_pipeline: std::env::var("ZSTEP_PIPELINE_PARALLEL_SIZE")
                 .ok()
@@ -1272,10 +1522,116 @@ impl ServingEngine {
         let tree = PrefixTree::with_pages_per_node(node_tokens, pages_per_node)
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         self.prefix_tree = Some(tree);
+        self.ledger.set_apc_enabled(true);
         self.pages_per_prefix_node = pages_per_node;
         self.recurrent_pool = (num_recurrent_checkpoints > 0)
             .then(|| BlockPool::new(CacheGroupKind::RecurrentState, num_recurrent_checkpoints));
         Ok(())
+    }
+
+    /// Snapshot of the live VS-1 [`ZsLedger`] physical KV page state counts.
+    pub fn ledger_counts(&self) -> LedgerCounts {
+        self.ledger.counts()
+    }
+
+    pub fn optimistic_kv_admission(&self) -> bool {
+        self.optimistic_kv_admission
+    }
+
+    pub fn set_optimistic_kv_admission(&mut self, enabled: bool) {
+        self.optimistic_kv_admission = enabled;
+    }
+
+    /// Acquire a double-buffer `(slot, generation)` fence in [`ZsLedger`], bind all active
+    /// sequences' private/shared KV pages to it, and publish `step_id` to workers.
+    fn publish_step_fenced(&mut self, step_id: u64, active: &[ActiveSequence]) -> Result<()> {
+        let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+        let mut shared_readers = Vec::new();
+        for seq in active {
+            let req_id = seq.request_id as u64;
+            for lease in &seq.kv_leases {
+                for &pid in lease.ids() {
+                    self.ledger
+                        .bind_private_to_fence(pid, req_id, token)
+                        .map_err(ledger_err)?;
+                }
+            }
+            if let Some(ref prefix) = seq.prefix_lease {
+                for &pid in prefix.block_ids() {
+                    self.ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
+                    shared_readers.push(pid);
+                }
+            }
+        }
+        self.inflight_step_fences
+            .insert(step_id, (token, shared_readers));
+        self.coordinator.publish_step(step_id)
+    }
+
+    /// Wait for `step_id` completion and retire its [`ZsLedger`] fence (`mark_gpu_done` ->
+    /// `finish_slot`), releasing shared readers and draining any `Draining` pages back to `Free`.
+    /// On worker fault or timeout, permanently quarantines all in-flight pages.
+    pub(crate) fn wait_step_completed_fenced(&mut self, step_id: u64) -> Result<()> {
+        if let Err(err) = self.coordinator.wait_step_completed(step_id) {
+            self.ledger
+                .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+            return Err(err);
+        }
+        if let Some((token, shared_readers)) = self.inflight_step_fences.remove(&step_id) {
+            for pid in shared_readers {
+                self.ledger.release_shared_reader(pid).map_err(ledger_err)?;
+            }
+            self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+            let _drained = self.ledger.finish_slot(token).map_err(ledger_err)?;
+        }
+        Ok(())
+    }
+
+    /// Ensure enough KV pages (free + evictable APC) exist for the next step across `active`
+    /// (both active decodes and in-progress partial prefills). When optimistic KV admission causes
+    /// running sequences to outgrow physical KV capacity, preempts LIFO victim sequence(s) back to
+    /// the front of `waiting` for seamless recomputation and returns the number of preempted
+    /// sequences.
+    #[allow(clippy::too_many_arguments)]
+    fn reclaim_kv_for_decode_step(
+        &mut self,
+        active: &mut Vec<ActiveSequence>,
+        slot_to_active: &mut [usize],
+        waiting: &mut VecDeque<PendingRequest>,
+        page_block_tokens: usize,
+        max_pages_per_seq: usize,
+        step_tokens_per_seq: usize,
+        max_prefill_tokens_this_step: usize,
+    ) -> Result<u64> {
+        let dummy_page = self.coordinator.config().launch.num_kv_pages as i32;
+        let mut preempted = 0u64;
+        while active.len() > 1 {
+            let needed = step_extra_kv_pages_needed(
+                active,
+                page_block_tokens,
+                step_tokens_per_seq,
+                max_prefill_tokens_this_step,
+            );
+            if needed <= self.reclaimable_kv_pages() {
+                break;
+            }
+            let Some(victim_idx) = select_preemption_victim(active) else {
+                break;
+            };
+            preempt_active_sequence_for_recompute(
+                victim_idx,
+                active,
+                slot_to_active,
+                waiting,
+                &mut self.shadow_page_table,
+                &mut self.dirty_pt_slots,
+                Some(&mut self.ledger),
+                max_pages_per_seq,
+                dummy_page,
+            )?;
+            preempted += 1;
+        }
+        Ok(preempted)
     }
 
     /// Configure conservative SWA-resident LRU capacity on the prefix tree so matches
@@ -1372,8 +1728,15 @@ impl ServingEngine {
                     _reserved: [0; 3],
                 };
             }
+            let token = self.ledger.acquire_slot().map_err(ledger_err)?;
             self.coordinator.publish_step(transfer_sid)?;
-            self.coordinator.wait_step_completed(transfer_sid)?;
+            if let Err(err) = self.coordinator.wait_step_completed(transfer_sid) {
+                self.ledger
+                    .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+                return Err(err);
+            }
+            self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+            let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
         }
         Ok(())
     }
@@ -1417,8 +1780,18 @@ impl ServingEngine {
                     dram.rollback_failed_offload(path);
                 }
             }
+            for victim in &victims {
+                for &pid in victim.lease.ids() {
+                    let _ = self.ledger.release_shared_ref(pid);
+                }
+            }
             drop(victims);
             return Err(err);
+        }
+        for victim in &victims {
+            for &pid in victim.lease.ids() {
+                self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
+            }
         }
         self.prefix_cache_evictions_pages += victims.len() as u64;
         // Dropping `victims` returns the offloaded HBM `BlockLease`s back to `self.kv_pool`
@@ -1487,19 +1860,42 @@ impl ServingEngine {
         transfer_res?;
 
         let reloaded_blocks = hbm_leases.len();
+        let reloaded_ids: Vec<i32> = hbm_leases
+            .iter()
+            .flat_map(|l| l.ids().iter().copied())
+            .collect();
+        self.ledger
+            .sync_allocate_private(0, &reloaded_ids)
+            .map_err(ledger_err)?;
         if let Some(tree) = self.prefix_tree.as_ref() {
             let full_len = hbm_matched_tokens + reloaded_blocks * (tree.block_tokens() as usize);
             let base_lease = tree.match_prefix_bounded(
                 prompt_tokens,
                 hbm_matched_tokens / (tree.block_tokens() as usize),
             );
-            let _promoted = tree
+            let promoted = tree
                 .extend_prefix(
                     base_lease,
                     &prompt_tokens[hbm_matched_tokens..full_len],
                     hbm_leases,
                 )
                 .map_err(|err| EngineError::Protocol(err.to_string()))?;
+            let canonical_pages = promoted.block_ids();
+            for pid in reloaded_ids {
+                if canonical_pages.contains(&pid) {
+                    self.ledger.promote_to_shared(pid, 0).map_err(ledger_err)?;
+                } else {
+                    self.ledger
+                        .cancel_private_page(pid, 0)
+                        .map_err(ledger_err)?;
+                }
+            }
+        } else {
+            for pid in reloaded_ids {
+                self.ledger
+                    .cancel_private_page(pid, 0)
+                    .map_err(ledger_err)?;
+            }
         }
         Ok(reloaded_blocks)
     }
@@ -1542,18 +1938,20 @@ impl ServingEngine {
             self.loading_area_pages(),
             self.prefill_chunk_align,
             self.prefill_policy,
+            self.optimistic_kv_admission,
             now,
             None,
         ) {
             let prompt = waiting_permitted[sel.index].prompt_tokens.clone();
             let target_output_len = waiting_permitted[sel.index].target_output_len;
             let _ = self.reload_dram_prefix_into_hbm(&prompt)?;
-            let (_, _, extra_demand, _) = peek_request_admission(
+            let (_, _, extra_demand, _) = peek_request_admission_with_mode(
                 &prompt,
                 target_output_len,
                 page_block_tokens,
                 &self.kv_pool,
                 self.prefix_tree.as_ref(),
+                self.optimistic_kv_admission,
             );
             let total_needed = needed_hbm_pages.saturating_add(extra_demand);
             if total_needed > 0 {
@@ -1593,6 +1991,7 @@ impl ServingEngine {
             self.speculative.method == SpeculativeMethod::Mtp,
             self.pages_per_prefix_node,
             max_pages_per_seq,
+            Some(&mut self.ledger),
             &mut self.shadow_page_table,
             &mut self.dirty_pt_slots,
         )
@@ -1716,7 +2115,7 @@ impl ServingEngine {
             Some(promise) => promise,
             None => {
                 self.or_plan_flags(step_id, STEP_FLAG_NEXT_PREPUBLISHED)?;
-                self.coordinator.publish_step(step_id)?;
+                self.publish_step_fenced(step_id, active)?;
                 *steps_out += 1;
                 true
             }
@@ -1737,6 +2136,8 @@ impl ServingEngine {
                 && active.len() >= 4
                 && mid > 0
                 && mid < active.len()
+                && decode_extra_kv_pages_needed(next_slice, page_block_tokens, 1)
+                    <= self.reclaimable_kv_pages()
                 && next_slice.iter().all(|seq| {
                     seq.prefilled_tokens == seq.prompt_tokens.len()
                         && (!has_prefix_cache
@@ -1747,7 +2148,7 @@ impl ServingEngine {
             if next_promise {
                 self.or_plan_flags(next_sid, STEP_FLAG_NEXT_PREPUBLISHED)?;
             }
-            self.coordinator.publish_step(next_sid)?;
+            self.publish_step_fenced(next_sid, active)?;
             *steps_out += 1;
             *published_ahead = Some((next_sid, next_promise));
             *pp_1f1b_split = Some((mid, !next_is_b));
@@ -1826,6 +2227,7 @@ impl ServingEngine {
             self.loading_area_pages(),
             self.prefill_chunk_align,
             self.prefill_policy,
+            self.optimistic_kv_admission,
             now,
             None,
         )
@@ -2124,6 +2526,20 @@ impl ServingEngine {
                     page_block_tokens,
                     step_now,
                 )?;
+                let step_tokens_per_seq = if self.speculative.enabled() {
+                    1 + 2 * self.speculative.num_speculative_tokens
+                } else {
+                    1
+                };
+                let _ = self.reclaim_kv_for_decode_step(
+                    &mut active,
+                    &mut slot_to_active,
+                    waiting_permitted,
+                    page_block_tokens,
+                    max_pages_per_seq,
+                    step_tokens_per_seq,
+                    max_step_tokens,
+                )?;
                 let waiting_admissible = self.front_request_admissible(
                     &active,
                     waiting_permitted,
@@ -2286,8 +2702,12 @@ impl ServingEngine {
                 match ahead_promise {
                     Some(promise) => promise,
                     None => {
+                        let overlap_kv_fits =
+                            decode_extra_kv_pages_needed(&active, page_block_tokens, 1)
+                                <= self.reclaimable_kv_pages();
                         let promise = self.device_token_overlap
                             && !self.speculative.enabled()
+                            && overlap_kv_fits
                             && self.plan_flags(step_id)? & STEP_FLAG_DECODE_ONLY != 0
                             && decode_continues_for_all(
                                 &active,
@@ -2298,7 +2718,7 @@ impl ServingEngine {
                         if promise {
                             self.or_plan_flags(step_id, STEP_FLAG_NEXT_PREPUBLISHED)?;
                         }
-                        self.coordinator.publish_step(step_id)?;
+                        self.publish_step_fenced(step_id, &active)?;
                         *steps_out += 1;
                         promise
                     }
@@ -2319,14 +2739,18 @@ impl ServingEngine {
                     max_pages_per_seq,
                     true,
                 )?;
+                let next_overlap_kv_fits =
+                    decode_extra_kv_pages_needed(&active, page_block_tokens, 1)
+                        <= self.reclaimable_kv_pages();
                 let promise = !self.speculative.enabled()
+                    && next_overlap_kv_fits
                     && decode_continues_for_all(&active, waiting_admissible, 1, has_prefix_cache);
                 let mut flags = STEP_FLAG_DEVICE_TOKENS;
                 if promise {
                     flags |= STEP_FLAG_NEXT_PREPUBLISHED;
                 }
                 self.or_plan_flags(next_sid, flags)?;
-                self.coordinator.publish_step(next_sid)?;
+                self.publish_step_fenced(next_sid, &active)?;
                 *steps_out += 1;
                 published_ahead = Some((next_sid, promise));
             }
@@ -2348,6 +2772,8 @@ impl ServingEngine {
                 && ahead_promise.is_none()
                 && !will_enter_1f1b
                 && !self.speculative.enabled()
+                && decode_extra_kv_pages_needed(&active, page_block_tokens, 1)
+                    <= self.reclaimable_kv_pages()
                 && decode_continues_for_all(&active, waiting_admissible, 0, has_prefix_cache);
 
             if can_overlap_next {
@@ -2363,7 +2789,7 @@ impl ServingEngine {
                 prestaged_step_id = Some(next_sid);
             }
 
-            self.coordinator.wait_step_completed(step_id)?;
+            self.wait_step_completed_fenced(step_id)?;
             let now = Instant::now();
 
             let emitted = self.harvested_outputs(step_id)?;
@@ -2392,9 +2818,10 @@ impl ServingEngine {
                         page_block_tokens,
                         max_pages_per_seq,
                         self.coordinator.config().launch.num_kv_pages as i32,
+                        Some(&mut self.ledger),
                         &mut self.shadow_page_table,
                         &mut self.dirty_pt_slots,
-                    );
+                    )?;
                 }
                 for (accepted_idx, tok) in accepted.into_iter().enumerate() {
                     if let Some(prev_t) = seq.last_token_time {
@@ -2487,6 +2914,13 @@ impl ServingEngine {
                     if let Some(top2_out) = completed_top2.as_deref_mut() {
                         top2_out[finished.request_id] =
                             std::mem::take(&mut finished.generated_top2);
+                    }
+                    for lease in &finished.kv_leases {
+                        for &pid in lease.ids() {
+                            self.ledger
+                                .cancel_private_page(pid, finished.request_id as u64)
+                                .map_err(ledger_err)?;
+                        }
                     }
                     drop(finished);
 
@@ -2602,6 +3036,7 @@ impl ServingEngine {
                 self.loading_area_pages(),
                 self.prefill_chunk_align,
                 self.prefill_policy,
+                self.optimistic_kv_admission,
                 now,
                 Some((max_step_tokens - token_cursor, max_prefill_chunk, 0)),
             ) else {
@@ -2787,6 +3222,7 @@ impl ServingEngine {
                 &self.kv_pool,
                 self.prefix_tree.as_mut(),
                 &mut self.prefix_cache_evictions_pages,
+                Some(&mut self.ledger),
                 &mut self.shadow_page_table,
                 &mut self.dirty_pt_slots,
             )?;
@@ -2973,6 +3409,7 @@ impl ServingEngine {
                 self.loading_area_pages(),
                 self.prefill_chunk_align,
                 self.prefill_policy,
+                self.optimistic_kv_admission,
                 now,
                 Some((remaining_budget, max_prefill_chunk, num_seqs)),
             ) else {
@@ -3131,6 +3568,7 @@ impl ServingEngine {
             &self.kv_pool,
             self.prefix_tree.as_mut(),
             &mut self.prefix_cache_evictions_pages,
+            Some(&mut self.ledger),
             &mut self.shadow_page_table,
             &mut self.dirty_pt_slots,
         )?;
@@ -3156,6 +3594,10 @@ impl ServingEngine {
         } else {
             -1
         };
+        let _ = self
+            .ledger
+            .validate_restore_slot(restore_id)
+            .map_err(ledger_err)?;
 
         let mut checkpoint_rows: Vec<(usize, u8)> = Vec::new();
         if let (Some(recurrent_pool), Some(node_tokens)) = (
@@ -3169,12 +3611,18 @@ impl ServingEngine {
                     && let Some(tree) = self.prefix_tree.as_mut()
                 {
                     while recurrent_pool.available() == 0 {
-                        let evicted = tree.evict_lru(1);
-                        if evicted == 0 {
+                        let victims = tree.evict_lru_victims(1);
+                        if victims.is_empty() {
                             break;
                         }
+                        for victim in &victims {
+                            for &pid in victim.lease.ids() {
+                                self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
+                            }
+                        }
                         self.prefix_cache_evictions_pages +=
-                            (evicted * tree.pages_per_node()) as u64;
+                            (victims.len() * tree.pages_per_node()) as u64;
+                        drop(victims);
                     }
                 }
                 let Some(ckpt_lease) = recurrent_pool.allocate(1) else {
@@ -3280,6 +3728,7 @@ impl ServingEngine {
                 &self.kv_pool,
                 self.prefix_tree.as_mut(),
                 &mut self.prefix_cache_evictions_pages,
+                Some(&mut self.ledger),
                 &mut self.shadow_page_table,
                 &mut self.dirty_pt_slots,
             )?;
@@ -3419,6 +3868,7 @@ impl ServingEngine {
                 &self.kv_pool,
                 self.prefix_tree.as_mut(),
                 &mut self.prefix_cache_evictions_pages,
+                Some(&mut self.ledger),
                 &mut self.shadow_page_table,
                 &mut self.dirty_pt_slots,
             )?;

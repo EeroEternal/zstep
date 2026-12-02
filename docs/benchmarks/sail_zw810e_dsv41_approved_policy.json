@@ -1,23 +1,43 @@
 {
-  "ar_blocks": 64,
-  "ar_threads": 512,
-  "ar_oneshot_max_bytes": 131072,
-  "ar_pccl_min_bytes": 67108864,
-  "ar_fuse_mhc_post": 1,
-  "ar_algo": "ring4_icn",
-  "moe_gemv_max_rows": 256,
-  "moe_gemv_threads": 256,
-  "moe_block_m": 16,
-  "moe_num_warps": 4,
-  "moe_prefill_backend": "dequant_acblas_exact",
-  "moe_router_mode": "ozaki_fast_fp4",
-  "sparse_attn_backend": "triton_splitk",
-  "mhc_split_k": 8,
-  "mhc_fused_max_rows": 256,
-  "mhc_backend": "vec_1pass_ozaki",
-  "qkv_fusion_mode": "fused_epilogue_exact",
-  "engram_indexer_backend": "fused_hggc_ozaki_tc",
-  "lm_head_dtype": "bf16",
-  "longctx_graphs": 2,
-  "indexer_candidate_sparse": 0
+  "schema_version": "zstep.policy.v1",
+  "policy_id": "dsv41-ppu-zw810e-tp8-approved-v1",
+  "target_backend": "sail",
+  "precision_track": "lossless",
+  "fingerprint": {
+    "model": "deepseek_v41",
+    "precision": "",
+    "device": "ZW810E",
+    "topology": {
+      "world_size": 8,
+      "interconnect": "icn_p2p"
+    },
+    "runtime": {
+      "sdk": "",
+      "compiler": ""
+    },
+    "source_fingerprint": ""
+  },
+  "policy": {
+    "ar_blocks": 64,
+    "ar_threads": 512,
+    "ar_oneshot_max_bytes": 131072,
+    "ar_pccl_min_bytes": 67108864,
+    "ar_fuse_mhc_post": 1,
+    "ar_algo": "ring4_icn",
+    "moe_gemv_max_rows": 256,
+    "moe_gemv_threads": 256,
+    "moe_block_m": 16,
+    "moe_num_warps": 4,
+    "moe_prefill_backend": "dequant_acblas_exact",
+    "moe_router_mode": "ozaki_fast_fp4",
+    "sparse_attn_backend": "triton_splitk",
+    "mhc_split_k": 8,
+    "mhc_fused_max_rows": 256,
+    "mhc_backend": "vec_1pass_ozaki",
+    "qkv_fusion_mode": "fused_epilogue_exact",
+    "engram_indexer_backend": "fused_hggc_ozaki_tc",
+    "lm_head_dtype": "bf16",
+    "longctx_graphs": 2,
+    "indexer_candidate_sparse": 0
+  }
 }

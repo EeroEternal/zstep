@@ -1,16 +1,17 @@
-# syntax=docker/dockerfile:1.7
 # Production Docker image for zstep on T-Head PPU-ZW810E (SAIL 1.7 / HGGC 12.3)
 # Compatible with Nebula (`nebula-node --zstep-docker-image <image>`).
 #
-# Build:
+# Build (prefer @sha256: pinned BASE_IMAGE / RUST_IMAGE for golden releases):
 #   docker build -f deploy/docker/Dockerfile.sail \
-#     --build-arg BASE_IMAGE=<your-sail-1.7-image> \
+#     --build-arg BASE_IMAGE=<your-sail-image>@sha256:<digest> \
 #     --build-arg POLICY_FILE=docs/benchmarks/sail_zw810e_dsv41_approved_policy.json \
+#     --build-arg ZSTEP_GIT_REV=$(git rev-parse HEAD) \
 #     -t zstep:sail-zw810e .
 
 ARG RUST_IMAGE=rust:1.85-bookworm
 ARG BASE_IMAGE=ppu-sail:1.7-py312
 ARG POLICY_FILE=docs/benchmarks/sail_zw810e_dsv41_approved_policy.json
+ARG ZSTEP_GIT_REV=unknown
 
 FROM ${RUST_IMAGE} AS rust-builder
 WORKDIR /src
@@ -20,7 +21,15 @@ RUN cargo build --release -p zs-server && \
     strip target/release/zs-server
 
 FROM ${BASE_IMAGE} AS runtime
+ARG BASE_IMAGE
 ARG POLICY_FILE
+ARG ZSTEP_GIT_REV
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/zstep" \
+      org.opencontainers.image.revision="${ZSTEP_GIT_REV}" \
+      zstep.backend="sail" \
+      zstep.base_image="${BASE_IMAGE}" \
+      zstep.policy_file="${POLICY_FILE}"
 
 COPY --from=rust-builder /src/target/release/zs-server /usr/local/bin/zs-server
 COPY worker /opt/zstep/worker

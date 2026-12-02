@@ -97,8 +97,12 @@ class SoakConfig:
     metrics_poll_interval_seconds: float = 2.0
     settle_seconds: float = 3.0
     max_idle_kv_usage: float = 0.001
+    min_peak_kv_usage: float = 0.0
     allow_triton_recompilations: bool = False
     allow_preemptions: bool = True
+    require_preemptions: bool = False
+    verify_output_ownership: bool = False
+    long_ignore_eos: bool = False
 
     @property
     def effective_admin_url(self) -> str:
@@ -129,6 +133,11 @@ class MetricsSnapshot:
     outcomes_cancelled: float = 0.0
     outcomes_overloaded: float = 0.0
     outcomes_failed: float = 0.0
+    kv_ledger_free: float = 0.0
+    kv_ledger_private: float = 0.0
+    kv_ledger_shared: float = 0.0
+    kv_ledger_draining: float = 0.0
+    kv_ledger_quarantined: float = 0.0
     livez_status: int = 0
     health_status: int = 0
     ready_status: int = 0
@@ -161,6 +170,11 @@ def _snapshot_from_metrics(
             'zstep:request_outcomes_total{outcome="rejected_overloaded"}', 0.0
         ),
         outcomes_failed=metrics.get('zstep:request_outcomes_total{outcome="failed"}', 0.0),
+        kv_ledger_free=metrics.get('zstep:kv_ledger_pages{state="free"}', 0.0),
+        kv_ledger_private=metrics.get('zstep:kv_ledger_pages{state="private"}', 0.0),
+        kv_ledger_shared=metrics.get('zstep:kv_ledger_pages{state="shared"}', 0.0),
+        kv_ledger_draining=metrics.get('zstep:kv_ledger_pages{state="draining"}', 0.0),
+        kv_ledger_quarantined=metrics.get('zstep:kv_ledger_pages{state="quarantined"}', 0.0),
         livez_status=livez_status,
         health_status=health_status,
         ready_status=ready_status,
@@ -206,6 +220,14 @@ def evaluate_soak_gates(
             f"leaked_idle_kv_cache_usage={final_snapshot.kv_cache_usage_perc:.6f} "
             f"> {cfg.max_idle_kv_usage:.6f}"
         )
+    if final_snapshot.kv_ledger_private > 0.0:
+        failures.append(f"leaked_kv_ledger_private_pages={final_snapshot.kv_ledger_private}")
+    if final_snapshot.kv_ledger_draining > 0.0:
+        failures.append(f"leaked_kv_ledger_draining_pages={final_snapshot.kv_ledger_draining}")
+    if final_snapshot.kv_ledger_quarantined > 0.0:
+        failures.append(
+            f"kv_ledger_quarantined_pages={final_snapshot.kv_ledger_quarantined}"
+        )
     recomp_delta = (
         final_snapshot.triton_recompilations_total
         - baseline_snapshot.triton_recompilations_total
@@ -215,12 +237,18 @@ def evaluate_soak_gates(
     preempt_delta = final_snapshot.preemptions_total - baseline_snapshot.preemptions_total
     if not cfg.allow_preemptions and preempt_delta > 0.0:
         failures.append(f"preemptions_delta={preempt_delta}")
+    if cfg.require_preemptions and preempt_delta <= 0.0:
+        failures.append(f"expected_preemptions_gt_0_got={preempt_delta}")
+    if cfg.min_peak_kv_usage > 0.0 and peak_kv_usage < cfg.min_peak_kv_usage:
+        failures.append(
+            f"peak_kv_usage={peak_kv_usage:.6f} < min_peak_kv_usage={cfg.min_peak_kv_usage:.6f}"
+        )
     failed_metric_delta = (
         final_snapshot.outcomes_failed - baseline_snapshot.outcomes_failed
     )
     if failed_metric_delta > 0.0:
         failures.append(f"server_failed_outcomes_delta={failed_metric_delta}")
-    _ = (peak_running, peak_kv_usage)
+    _ = peak_running
     return SoakGateEvaluation(passed=not failures, failures=failures)
 
 
@@ -276,13 +304,16 @@ async def scrape_snapshot(cfg: SoakConfig) -> MetricsSnapshot:
     )
 
 
-def _build_prompt(scenario: str, cfg: SoakConfig, rng: random.Random, seq_idx: int) -> tuple[str, int]:
+def _build_prompt(
+    scenario: str, cfg: SoakConfig, rng: random.Random, seq_idx: int
+) -> tuple[str, int, str]:
     if scenario == "long_context":
         # Unique long prompt to pressure KV allocation & avoid accidental APC hits
         filler = " ".join(f"ctx{seq_idx}_{i % 97}" for i in range(cfg.long_prompt_words))
         return (
             f"Summarize this unique log stream ({seq_idx}) in two sentences:\n{filler}",
             cfg.long_max_tokens,
+            "",
         )
     if scenario == "apc_prefix_reuse":
         # Shared system/document prefix across 4 buckets to exercise APC hits + evictions
@@ -291,10 +322,19 @@ def _build_prompt(scenario: str, cfg: SoakConfig, rng: random.Random, seq_idx: i
         return (
             f"{shared}\nQuestion {seq_idx}: What is the key takeaway?",
             cfg.short_max_tokens,
+            "",
+        )
+    if cfg.verify_output_ownership:
+        tag = f"OWN_TAG_{seq_idx:06d}"
+        return (
+            f"Echo ONLY this exact token and nothing else: {tag}",
+            cfg.short_max_tokens,
+            tag,
         )
     return (
         f"Request {seq_idx}: compute {10 + (seq_idx % 89)} + {rng.randint(1, 50)} briefly.",
         cfg.short_max_tokens,
+        "",
     )
 
 
@@ -322,14 +362,16 @@ async def _run_streaming_chat(
     seq_idx: int,
 ) -> RequestOutcome:
     t0 = time.perf_counter()
-    prompt, max_tokens = _build_prompt(scenario, cfg, rng, seq_idx)
-    payload = {
+    prompt, max_tokens, expected_substr = _build_prompt(scenario, cfg, rng, seq_idx)
+    payload: dict[str, Any] = {
         "model": cfg.model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "stream": True,
     }
+    if cfg.long_ignore_eos and scenario == "long_context":
+        payload["ignore_eos"] = True
     body_bytes = json.dumps(payload).encode("utf-8")
     parsed = urlparse(cfg.base_url.rstrip("/") + "/v1/chat/completions")
     host = parsed.hostname or "127.0.0.1"
@@ -357,6 +399,7 @@ async def _run_streaming_chat(
     chunks = 0
     ttft_ms = 0.0
     saw_done = False
+    collected_text: list[str] = []
     try:
         hdrs = [
             f"POST {path} HTTP/1.1",
@@ -407,6 +450,12 @@ async def _run_streaming_chat(
                 saw_done = True
                 break
             chunks += 1
+            if expected_substr:
+                with contextlib.suppress(Exception):
+                    evt = json.loads(data)
+                    delta = ((evt.get("choices") or [{}])[0]).get("delta") or {}
+                    if delta.get("content"):
+                        collected_text.append(str(delta["content"]))
             if chunks == 1:
                 ttft_ms = (time.perf_counter() - t0) * 1000.0
             if disconnect_after > 0 and chunks >= disconnect_after:
@@ -434,6 +483,14 @@ async def _run_streaming_chat(
                 e2el_ms=(time.perf_counter() - t0) * 1000.0,
             )
         ok = saw_done and chunks > 0
+        err_msg = "" if ok else f"incomplete_stream(chunks={chunks},saw_done={saw_done})"
+        if ok and expected_substr:
+            full_reply = "".join(collected_text)
+            if expected_substr not in full_reply:
+                ok = False
+                err_msg = (
+                    f"output_ownership_mismatch(expected={expected_substr!r},reply={full_reply[:80]!r})"
+                )
         return RequestOutcome(
             scenario=scenario,
             ok=ok,
@@ -441,7 +498,7 @@ async def _run_streaming_chat(
             chunks_received=chunks,
             ttft_ms=ttft_ms,
             e2el_ms=(time.perf_counter() - t0) * 1000.0,
-            error="" if ok else f"incomplete_stream(chunks={chunks},saw_done={saw_done})",
+            error=err_msg,
         )
     except Exception as exc:
         return RequestOutcome(
@@ -555,6 +612,9 @@ async def run_soak(cfg: SoakConfig) -> dict[str, Any]:
             "unexpected_failures": sum(1 for o in outcomes if not o.ok and not o.intentional_disconnect),
             "peak_running": peak_running,
             "peak_kv_cache_usage_perc": round(peak_kv_usage, 6),
+            "preemptions_delta": round(
+                final_snapshot.preemptions_total - baseline.preemptions_total, 2
+            ),
             "ttft_p50_ms": round(_percentile(completed_ttft, 50.0), 2),
             "ttft_p99_ms": round(_percentile(completed_ttft, 99.0), 2),
             "e2el_p50_ms": round(_percentile(completed_e2el, 50.0), 2),
@@ -588,8 +648,16 @@ def _parse_args(argv: list[str] | None = None) -> tuple[SoakConfig, str]:
     parser.add_argument("--metrics-poll-interval-seconds", type=float, default=2.0)
     parser.add_argument("--settle-seconds", type=float, default=3.0)
     parser.add_argument("--max-idle-kv-usage", type=float, default=0.001)
+    parser.add_argument("--min-peak-kv-usage", type=float, default=0.0)
     parser.add_argument("--allow-triton-recompilations", action="store_true")
     parser.add_argument("--disallow-preemptions", action="store_true")
+    parser.add_argument("--require-preemptions", action="store_true")
+    parser.add_argument("--verify-output-ownership", action="store_true")
+    parser.add_argument(
+        "--long-ignore-eos",
+        action="store_true",
+        help="Set ignore_eos=true on long_context requests to sustain multi-page decode growth",
+    )
     parser.add_argument("--out", default="", help="Optional JSON report output path")
     args = parser.parse_args(argv)
     cfg = SoakConfig(
@@ -613,8 +681,12 @@ def _parse_args(argv: list[str] | None = None) -> tuple[SoakConfig, str]:
         metrics_poll_interval_seconds=args.metrics_poll_interval_seconds,
         settle_seconds=args.settle_seconds,
         max_idle_kv_usage=args.max_idle_kv_usage,
+        min_peak_kv_usage=args.min_peak_kv_usage,
         allow_triton_recompilations=bool(args.allow_triton_recompilations),
         allow_preemptions=not bool(args.disallow_preemptions),
+        require_preemptions=bool(args.require_preemptions),
+        verify_output_ownership=bool(args.verify_output_ownership),
+        long_ignore_eos=bool(args.long_ignore_eos),
     )
     return cfg, args.out
 
@@ -633,6 +705,12 @@ def main(argv: list[str] | None = None) -> int:
         f"disconnects={s['intentional_disconnects']} failures={s['unexpected_failures']} "
         f"peak_running={s['peak_running']:.0f} peak_kv={s['peak_kv_cache_usage_perc']:.4f} "
         f"final_kv={report['final_metrics']['kv_cache_usage_perc']:.4f} "
+        f"preemptions={s['preemptions_delta']:.0f} "
+        f"ledger_idle=(free={report['final_metrics']['kv_ledger_free']:.0f},"
+        f"priv={report['final_metrics']['kv_ledger_private']:.0f},"
+        f"shared={report['final_metrics']['kv_ledger_shared']:.0f},"
+        f"drain={report['final_metrics']['kv_ledger_draining']:.0f},"
+        f"quar={report['final_metrics']['kv_ledger_quarantined']:.0f}) "
         f"ttft_p99={s['ttft_p99_ms']}ms e2el_p99={s['e2el_p99_ms']}ms"
     )
     if not report["passed"]:

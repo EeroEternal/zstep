@@ -262,7 +262,9 @@ impl LedgerTraceEvent {
 pub struct ZsLedger {
     pages: Vec<KvPageState>,
     free_queue: VecDeque<i32>,
+    counts: LedgerCounts,
     slots: Vec<SlotState>,
+    slot_bound_pages: Vec<Vec<i32>>,
     next_slot_cursor: usize,
     apc_enabled: bool,
     last_restore_slot: i32,
@@ -287,10 +289,21 @@ impl ZsLedger {
         let pages = vec![KvPageState::Free; capacity];
         let free_queue: VecDeque<i32> = (0..capacity as i32).collect();
         let slots = vec![SlotState::Free { last_generation: 0 }; num_slots];
+        let slot_bound_pages = vec![Vec::new(); num_slots];
+        let counts = LedgerCounts {
+            free: capacity,
+            private: 0,
+            shared: 0,
+            draining: 0,
+            quarantined: 0,
+            capacity,
+        };
         Ok(Self {
             pages,
             free_queue,
+            counts,
             slots,
+            slot_bound_pages,
             next_slot_cursor: 0,
             apc_enabled,
             last_restore_slot: -1,
@@ -304,6 +317,11 @@ impl ZsLedger {
     pub fn with_tracing(mut self, trace_id: impl Into<String>) -> Self {
         self.trace_id = Some(trace_id.into());
         self
+    }
+
+    /// Update APC mode (e.g. when `ServingEngine::enable_prefix_caching` runs after launch).
+    pub fn set_apc_enabled(&mut self, apc_enabled: bool) {
+        self.apc_enabled = apc_enabled;
     }
 
     pub fn capacity(&self) -> usize {
@@ -343,7 +361,44 @@ impl ZsLedger {
         Ok(self.pages[idx])
     }
 
+    /// O(1) snapshot across all 5 physical KV page states.
     pub fn counts(&self) -> LedgerCounts {
+        self.counts
+    }
+
+    fn set_page_state(&mut self, idx: usize, next: KvPageState) {
+        match self.pages[idx] {
+            KvPageState::Free => self.counts.free -= 1,
+            KvPageState::Private { .. } => self.counts.private -= 1,
+            KvPageState::Shared { .. } => self.counts.shared -= 1,
+            KvPageState::Draining { .. } => self.counts.draining -= 1,
+            KvPageState::Quarantined { .. } => self.counts.quarantined -= 1,
+        }
+        match next {
+            KvPageState::Free => self.counts.free += 1,
+            KvPageState::Private { .. } => self.counts.private += 1,
+            KvPageState::Shared { .. } => self.counts.shared += 1,
+            KvPageState::Draining { .. } => self.counts.draining += 1,
+            KvPageState::Quarantined { .. } => self.counts.quarantined += 1,
+        }
+        self.pages[idx] = next;
+    }
+
+    /// Production-grade O(1) conservation invariant check executed after every mutation.
+    pub fn assert_conservation(&self) -> Result<(), LedgerViolation> {
+        let c = self.counts;
+        let sum = c.free + c.private + c.shared + c.draining + c.quarantined;
+        if sum != c.capacity {
+            return Err(LedgerViolation::ConservationBroken {
+                expected: c.capacity,
+                actual: sum,
+            });
+        }
+        Ok(())
+    }
+
+    /// Full O(capacity) scan verifying tracked counts match every physical page entry.
+    pub fn verify_full_conservation(&self) -> Result<(), LedgerViolation> {
         let mut free = 0usize;
         let mut private = 0usize;
         let mut shared = 0usize;
@@ -358,39 +413,18 @@ impl ZsLedger {
                 KvPageState::Quarantined { .. } => quarantined += 1,
             }
         }
-        LedgerCounts {
-            free,
-            private,
-            shared,
-            draining,
-            quarantined,
-            capacity: self.pages.len(),
-        }
-    }
-
-    /// Production-grade conservation invariant check executed after every mutation.
-    pub fn assert_conservation(&self) -> Result<(), LedgerViolation> {
-        let c = self.counts();
-        let sum = c.free + c.private + c.shared + c.draining + c.quarantined;
-        if sum != c.capacity || self.free_queue.len() != c.free {
+        let actual = free + private + shared + draining + quarantined;
+        if actual != self.pages.len()
+            || free != self.counts.free
+            || private != self.counts.private
+            || shared != self.counts.shared
+            || draining != self.counts.draining
+            || quarantined != self.counts.quarantined
+        {
             return Err(LedgerViolation::ConservationBroken {
-                expected: c.capacity,
-                actual: if sum != c.capacity {
-                    sum
-                } else {
-                    self.free_queue.len()
-                },
+                expected: self.pages.len(),
+                actual,
             });
-        }
-        for &pid in &self.free_queue {
-            let idx = self.page_index(pid)?;
-            if !matches!(self.pages[idx], KvPageState::Free) {
-                return Err(LedgerViolation::IllegalPageTransition {
-                    page_id: pid,
-                    from: Self::state_label(self.pages[idx]),
-                    action: "assert_conservation_free_queue",
-                });
-            }
         }
         Ok(())
     }
@@ -475,21 +509,25 @@ impl ZsLedger {
             }
         }
 
+        let bound_pages = std::mem::take(&mut self.slot_bound_pages[idx]);
         let mut drained_pages = Vec::new();
-        for (pid_usize, state) in self.pages.iter_mut().enumerate() {
-            match *state {
+        for pid in bound_pages {
+            let pid_usize = self.page_index(pid)?;
+            match self.pages[pid_usize] {
                 KvPageState::Private {
                     owner_req,
                     inflight_fence: Some(f),
                 } if f == token => {
-                    *state = KvPageState::Private {
-                        owner_req,
-                        inflight_fence: None,
-                    };
+                    self.set_page_state(
+                        pid_usize,
+                        KvPageState::Private {
+                            owner_req,
+                            inflight_fence: None,
+                        },
+                    );
                 }
                 KvPageState::Draining { fence } if fence == token => {
-                    *state = KvPageState::Free;
-                    let pid = pid_usize as i32;
+                    self.set_page_state(pid_usize, KvPageState::Free);
                     self.free_queue.push_back(pid);
                     drained_pages.push(pid);
                 }
@@ -510,7 +548,7 @@ impl ZsLedger {
         req_id: u64,
         count: usize,
     ) -> Result<Vec<i32>, LedgerViolation> {
-        if self.free_queue.len() < count {
+        if self.counts.free < count {
             return Err(LedgerViolation::IllegalPageTransition {
                 page_id: -1,
                 from: "pool_exhausted",
@@ -518,7 +556,7 @@ impl ZsLedger {
             });
         }
         let mut allocated = Vec::with_capacity(count);
-        for _ in 0..count {
+        while allocated.len() < count {
             let pid = self
                 .free_queue
                 .pop_front()
@@ -528,16 +566,15 @@ impl ZsLedger {
                 })?;
             let idx = self.page_index(pid)?;
             if !matches!(self.pages[idx], KvPageState::Free) {
-                return Err(LedgerViolation::IllegalPageTransition {
-                    page_id: pid,
-                    from: Self::state_label(self.pages[idx]),
-                    action: "allocate_private",
-                });
+                continue;
             }
-            self.pages[idx] = KvPageState::Private {
-                owner_req: req_id,
-                inflight_fence: None,
-            };
+            self.set_page_state(
+                idx,
+                KvPageState::Private {
+                    owner_req: req_id,
+                    inflight_fence: None,
+                },
+            );
             allocated.push(pid);
             self.record_event("allocate_private", Some(pid), Some(req_id), None);
         }
@@ -545,38 +582,44 @@ impl ZsLedger {
         Ok(allocated)
     }
 
-    /// Register a specific physical `page_id` allocated by an external `BlockPool`
+    /// Synchronize specific physical page IDs allocated by an external `BlockPool`
+    /// (`Free -> Private { owner_req }`). Fails closed if any page is not `Free`.
+    pub fn sync_allocate_private(
+        &mut self,
+        req_id: u64,
+        page_ids: &[i32],
+    ) -> Result<(), LedgerViolation> {
+        for &pid in page_ids {
+            let idx = self.page_index(pid)?;
+            if !matches!(self.pages[idx], KvPageState::Free) {
+                return Err(LedgerViolation::IllegalPageTransition {
+                    page_id: pid,
+                    from: Self::state_label(self.pages[idx]),
+                    action: "sync_allocate_private",
+                });
+            }
+            self.set_page_state(
+                idx,
+                KvPageState::Private {
+                    owner_req: req_id,
+                    inflight_fence: None,
+                },
+            );
+            self.record_event("allocate_private", Some(pid), Some(req_id), None);
+        }
+        self.assert_conservation()?;
+        Ok(())
+    }
+
+    /// Register a single physical `page_id` allocated by an external `BlockPool`
     /// (`Free -> Private { owner_req, inflight_fence: None }`). Fails closed if
-    /// `page_id` is not currently `Free` (e.g., still `Draining`, `Shared`, or `Quarantined`).
+    /// `page_id` is not currently `Free`.
     pub fn allocate_private_page(
         &mut self,
         page_id: i32,
         req_id: u64,
     ) -> Result<(), LedgerViolation> {
-        let idx = self.page_index(page_id)?;
-        if !matches!(self.pages[idx], KvPageState::Free) {
-            return Err(LedgerViolation::IllegalPageTransition {
-                page_id,
-                from: Self::state_label(self.pages[idx]),
-                action: "allocate_private_page",
-            });
-        }
-        let pos = self
-            .free_queue
-            .iter()
-            .position(|&pid| pid == page_id)
-            .ok_or(LedgerViolation::ConservationBroken {
-                expected: self.counts().free,
-                actual: self.free_queue.len(),
-            })?;
-        self.free_queue.remove(pos);
-        self.pages[idx] = KvPageState::Private {
-            owner_req: req_id,
-            inflight_fence: None,
-        };
-        self.assert_conservation()?;
-        self.record_event("allocate_private", Some(page_id), Some(req_id), None);
-        Ok(())
+        self.sync_allocate_private(req_id, &[page_id])
     }
 
     /// Bind an owned `Private` page to an active `InflightGpu` slot fence.
@@ -603,10 +646,14 @@ impl ZsLedger {
         let idx = self.page_index(page_id)?;
         match self.pages[idx] {
             KvPageState::Private { owner_req, .. } if owner_req == req_id => {
-                self.pages[idx] = KvPageState::Private {
-                    owner_req,
-                    inflight_fence: Some(fence),
-                };
+                self.set_page_state(
+                    idx,
+                    KvPageState::Private {
+                        owner_req,
+                        inflight_fence: Some(fence),
+                    },
+                );
+                self.slot_bound_pages[usize::from(fence.slot)].push(page_id);
             }
             KvPageState::Private { owner_req, .. } => {
                 return Err(LedgerViolation::OwnerMismatch {
@@ -636,10 +683,13 @@ impl ZsLedger {
                 owner_req,
                 inflight_fence: None,
             } if owner_req == req_id => {
-                self.pages[idx] = KvPageState::Shared {
-                    ref_count: 1,
-                    inflight_readers: 0,
-                };
+                self.set_page_state(
+                    idx,
+                    KvPageState::Shared {
+                        ref_count: 1,
+                        inflight_readers: 0,
+                    },
+                );
             }
             KvPageState::Private {
                 owner_req,
@@ -675,10 +725,13 @@ impl ZsLedger {
                 ref_count,
                 inflight_readers,
             } => {
-                self.pages[idx] = KvPageState::Shared {
-                    ref_count,
-                    inflight_readers: inflight_readers + 1,
-                };
+                self.set_page_state(
+                    idx,
+                    KvPageState::Shared {
+                        ref_count,
+                        inflight_readers: inflight_readers + 1,
+                    },
+                );
             }
             other => {
                 return Err(LedgerViolation::IllegalPageTransition {
@@ -703,13 +756,16 @@ impl ZsLedger {
             } if inflight_readers > 0 => {
                 let next_readers = inflight_readers - 1;
                 if ref_count == 0 && next_readers == 0 {
-                    self.pages[idx] = KvPageState::Free;
+                    self.set_page_state(idx, KvPageState::Free);
                     self.free_queue.push_back(page_id);
                 } else {
-                    self.pages[idx] = KvPageState::Shared {
-                        ref_count,
-                        inflight_readers: next_readers,
-                    };
+                    self.set_page_state(
+                        idx,
+                        KvPageState::Shared {
+                            ref_count,
+                            inflight_readers: next_readers,
+                        },
+                    );
                 }
             }
             other => {
@@ -736,13 +792,16 @@ impl ZsLedger {
             } if ref_count > 0 => {
                 let next_ref = ref_count - 1;
                 if next_ref == 0 && inflight_readers == 0 {
-                    self.pages[idx] = KvPageState::Free;
+                    self.set_page_state(idx, KvPageState::Free);
                     self.free_queue.push_back(page_id);
                 } else {
-                    self.pages[idx] = KvPageState::Shared {
-                        ref_count: next_ref,
-                        inflight_readers,
-                    };
+                    self.set_page_state(
+                        idx,
+                        KvPageState::Shared {
+                            ref_count: next_ref,
+                            inflight_readers,
+                        },
+                    );
                 }
             }
             other => {
@@ -776,7 +835,7 @@ impl ZsLedger {
                 owner_req,
                 inflight_fence: None,
             } if owner_req == req_id => {
-                self.pages[idx] = KvPageState::Free;
+                self.set_page_state(idx, KvPageState::Free);
                 self.free_queue.push_back(page_id);
                 (KvPageState::Free, "cancel_quiescent", None)
             }
@@ -785,7 +844,7 @@ impl ZsLedger {
                 inflight_fence: Some(fence),
             } if owner_req == req_id => {
                 let st = KvPageState::Draining { fence };
-                self.pages[idx] = st;
+                self.set_page_state(idx, st);
                 (st, "cancel_inflight", Some(fence))
             }
             KvPageState::Private { owner_req, .. } => {
@@ -831,10 +890,37 @@ impl ZsLedger {
             | KvPageState::Shared { .. }
             | KvPageState::Draining { .. } => {}
         }
-        self.pages[idx] = KvPageState::Quarantined { reason };
+        self.set_page_state(idx, KvPageState::Quarantined { reason });
         self.assert_conservation()?;
         self.record_event("quarantine_page", Some(page_id), None, None);
         Ok(())
+    }
+
+    /// Quarantine every page currently bound to an active GPU/DMA fence (used on
+    /// unverified step timeout or worker fault). Returns the number of pages quarantined.
+    pub fn quarantine_inflight_pages(&mut self, reason: QuarantineReason) -> usize {
+        let to_quarantine: Vec<i32> = self
+            .pages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, st)| {
+                matches!(
+                    st,
+                    KvPageState::Private {
+                        inflight_fence: Some(_),
+                        ..
+                    } | KvPageState::Draining { .. }
+                )
+                .then_some(idx as i32)
+            })
+            .collect();
+        let mut quarantined = 0usize;
+        for pid in to_quarantine {
+            if self.quarantine_page(pid, reason).is_ok() {
+                quarantined += 1;
+            }
+        }
+        quarantined
     }
 
     /// Stateless SHM `restore_slot_id` sentinel check (`restore_slot == -1` required

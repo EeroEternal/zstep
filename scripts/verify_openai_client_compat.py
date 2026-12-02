@@ -4,16 +4,22 @@
 
 """OpenAI API client compatibility & stochastic quality suite for `zstep serve` (#106 P0-B).
 
-Pure-stdlib verification suite exercising real Coding Agent / OpenAI client semantics:
+Pure-stdlib verification suite (using `jsonschema` when installed, with a strict
+built-in Draft 2020-12 validator fallback) exercising real Coding Agent / OpenAI
+client semantics:
   1. Non-streaming chat, `stop` clamping, `usage`, and `finish_reason`
   2. SSE streaming with UTF-8 integrity, `stream_options.include_usage`, and `[DONE]`
   3. `response_format: json_object`
-  4. `response_format: json_schema` (`strict: true`, verifying required fields & types)
-  5. Streaming Thinking (`enable_thinking=true`, `delta.reasoning_content` vs `delta.content`,
+  4. `response_format: json_schema` (`strict: true`, independently validated)
+  5. `response_format: json_schema` `oneOf` semantics: overlapping `oneOf` rejected
+     with HTTP 400; provably disjoint discriminated-union `oneOf` generated & validated
+  6. Streaming Thinking (`enable_thinking=true`, `delta.reasoning_content` vs `delta.content`,
      no raw `</think>` leakage in `content`, `reasoning_tokens` in usage)
-  6. Multi-turn Tool Calling (`tool_choice="required"`, `parallel_tool_calls=false`,
-     valid JSON arguments, and `role="tool"` follow-up round-trip)
-  7. Stochastic sampling task-level quality gate (`temperature > 0`, `top_p`, `seed`):
+  7. Multi-turn Tool Calling (`tool_choice="required"`, `parallel_tool_calls=false`,
+     JSON Schema argument validation, `tool_call_id` `role="tool"` backfill, and
+     task-level final answer verification)
+  8. Mid-stream SSE client cancellation & post-cancel recovery
+  9. Stochastic sampling task-level quality gate (`temperature > 0`, `top_p`, `seed`):
      verifies task accuracy rather than assuming cross-engine bit-exact sampling parity.
 
 Usage:
@@ -35,6 +41,116 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 CLIENT_COMPAT_SCHEMA_VERSION = "zstep.client_compat_report.v1"
+
+
+def _matches_json_type(instance: Any, ty: str) -> bool:
+    if ty == "null":
+        return instance is None
+    if ty == "boolean":
+        return isinstance(instance, bool)
+    if ty == "integer":
+        return (isinstance(instance, int) and not isinstance(instance, bool)) or (
+            isinstance(instance, float) and instance.is_integer()
+        )
+    if ty == "number":
+        return isinstance(instance, (int, float)) and not isinstance(instance, bool)
+    if ty == "string":
+        return isinstance(instance, str)
+    if ty == "object":
+        return isinstance(instance, dict)
+    if ty == "array":
+        return isinstance(instance, list)
+    return False
+
+
+def _builtin_validate_schema(
+    root: dict[str, Any], schema: dict[str, Any], instance: Any, path: str = "$"
+) -> list[str]:
+    errors: list[str] = []
+    if "$ref" in schema:
+        ref = str(schema["$ref"])
+        if not ref.startswith("#"):
+            return [f"{path}: external $ref {ref!r} unsupported"]
+        target: Any = root
+        for seg in ref[1:].split("/"):
+            if not seg:
+                continue
+            seg = seg.replace("~1", "/").replace("~0", "~")
+            if isinstance(target, dict) and seg in target:
+                target = target[seg]
+            else:
+                return [f"{path}: unresolved $ref {ref!r}"]
+        if isinstance(target, dict):
+            errors.extend(_builtin_validate_schema(root, target, instance, path))
+    if "const" in schema:
+        expected = schema["const"]
+        if (type(instance) is bool) != (type(expected) is bool) or instance != expected:
+            errors.append(f"{path}: {instance!r} != const {expected!r}")
+    if "enum" in schema:
+        if not any(
+            (type(instance) is bool) == (type(e) is bool) and instance == e
+            for e in schema["enum"]
+        ):
+            errors.append(f"{path}: {instance!r} not in enum {schema['enum']!r}")
+    if "anyOf" in schema:
+        if not any(
+            not _builtin_validate_schema(root, br, instance, path)
+            for br in schema["anyOf"]
+        ):
+            errors.append(f"{path}: failed all anyOf branches")
+    if "oneOf" in schema:
+        matches = sum(
+            1
+            for br in schema["oneOf"]
+            if not _builtin_validate_schema(root, br, instance, path)
+        )
+        if matches != 1:
+            errors.append(f"{path}: oneOf matched {matches} branches (expected exactly 1)")
+    if "type" in schema:
+        ty = schema["type"]
+        types = ty if isinstance(ty, list) else [ty]
+        if not any(_matches_json_type(instance, str(t)) for t in types):
+            errors.append(f"{path}: {instance!r} does not match type {ty!r}")
+    if isinstance(instance, dict):
+        for req in schema.get("required") or []:
+            if req not in instance:
+                errors.append(f"{path}: missing required key {req!r}")
+        props = schema.get("properties") or {}
+        ap = schema.get("additionalProperties", True)
+        for k, v in instance.items():
+            if k in props:
+                errors.extend(_builtin_validate_schema(root, props[k], v, f"{path}.{k}"))
+            elif ap is False:
+                errors.append(f"{path}: unexpected additional property {k!r}")
+            elif isinstance(ap, dict):
+                errors.extend(_builtin_validate_schema(root, ap, v, f"{path}.{k}"))
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < int(schema["minItems"]):
+            errors.append(f"{path}: len={len(instance)} < minItems={schema['minItems']}")
+        if "maxItems" in schema and len(instance) > int(schema["maxItems"]):
+            errors.append(f"{path}: len={len(instance)} > maxItems={schema['maxItems']}")
+        if isinstance(schema.get("items"), dict):
+            for idx, elem in enumerate(instance):
+                errors.extend(
+                    _builtin_validate_schema(root, schema["items"], elem, f"{path}[{idx}]")
+                )
+    return errors
+
+
+def validate_against_json_schema(schema: dict[str, Any], instance: Any) -> list[str]:
+    """Validate `instance` against `schema` using `jsonschema` (if installed) + built-in Draft 2020-12 checks."""
+    errors = _builtin_validate_schema(schema, schema, instance)
+    try:
+        import jsonschema  # type: ignore[import-not-found]
+
+        validator = jsonschema.Draft202012Validator(schema)
+        for err in validator.iter_errors(instance):
+            msg = f"jsonschema: {err.message}"
+            if msg not in errors:
+                errors.append(msg)
+    except ImportError:
+        pass
+    return errors
 
 
 @dataclass
@@ -225,17 +341,124 @@ def _check_json_schema_strict(client: _OpenAIClient, model: str) -> CheckResult:
         return CheckResult(
             "response_format_json_schema_strict", False, dt, f"invalid json: {exc} ({content!r})"
         )
-    if (
-        not isinstance(parsed, dict)
-        or set(parsed.keys()) != {"expression", "result"}
-        or not isinstance(parsed["expression"], str)
-        or not isinstance(parsed["result"], int)
-        or isinstance(parsed["result"], bool)
-    ):
+    schema_errs = validate_against_json_schema(schema, parsed)
+    if schema_errs:
         return CheckResult(
-            "response_format_json_schema_strict", False, dt, f"schema mismatch: {parsed!r}"
+            "response_format_json_schema_strict",
+            False,
+            dt,
+            f"schema mismatch: {'; '.join(schema_errs)} ({parsed!r})",
         )
     return CheckResult("response_format_json_schema_strict", True, dt, f"parsed={parsed}")
+
+
+def _check_json_schema_oneof_semantics(client: _OpenAIClient, model: str) -> CheckResult:
+    """Verify strict `oneOf` semantics: reject overlapping branches and validate disjoint unions."""
+    t0 = time.perf_counter()
+    # 1. Overlapping `oneOf` counterexample (`integer` subset of `number`): MUST be rejected (HTTP 400).
+    overlap_schema = {"oneOf": [{"type": "integer"}, {"type": "number"}]}
+    bad_status, bad_data = client.post_json(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "Return the number 1."}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "overlap_oneof",
+                    "strict": True,
+                    "schema": overlap_schema,
+                },
+            },
+        }
+    )
+    if bad_status != 400:
+        dt = (time.perf_counter() - t0) * 1000.0
+        return CheckResult(
+            "response_format_oneof_strict",
+            False,
+            dt,
+            f"overlapping oneOf should return HTTP 400, got http={bad_status} body={bad_data}",
+        )
+
+    # 2. Provably disjoint discriminated-union `oneOf` MUST succeed and pass independent validation.
+    disjoint_schema: dict[str, Any] = {
+        "oneOf": [
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"const": "read"},
+                    "path": {"type": "string"},
+                },
+                "required": ["action", "path"],
+                "additionalProperties": False,
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "action": {"const": "calc"},
+                    "expression": {"type": "string"},
+                    "result": {"type": "integer"},
+                },
+                "required": ["action", "expression", "result"],
+                "additionalProperties": False,
+            },
+        ]
+    }
+    status, data = client.post_json(
+        {
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": (
+                        'Compute 6 * 7 and return JSON matching the "calc" action object '
+                        'with keys "action", "expression", and "result".'
+                    ),
+                }
+            ],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "disjoint_action_oneof",
+                    "strict": True,
+                    "schema": disjoint_schema,
+                },
+            },
+        }
+    )
+    dt = (time.perf_counter() - t0) * 1000.0
+    if status != 200:
+        return CheckResult(
+            "response_format_oneof_strict",
+            False,
+            dt,
+            f"disjoint oneOf failed: http={status} body={data}",
+        )
+    content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    try:
+        parsed = json.loads(content)
+    except Exception as exc:
+        return CheckResult(
+            "response_format_oneof_strict", False, dt, f"invalid json: {exc} ({content!r})"
+        )
+    schema_errs = validate_against_json_schema(disjoint_schema, parsed)
+    if schema_errs:
+        return CheckResult(
+            "response_format_oneof_strict",
+            False,
+            dt,
+            f"independent validator failed: {'; '.join(schema_errs)} ({parsed!r})",
+        )
+    return CheckResult(
+        "response_format_oneof_strict",
+        True,
+        dt,
+        f"overlap_rejected=400 disjoint_parsed={parsed}",
+    )
 
 
 def _check_streaming_thinking(client: _OpenAIClient, model: str) -> CheckResult:
@@ -312,7 +535,7 @@ def _check_tool_calling_multiturn(client: _OpenAIClient, model: str) -> CheckRes
         },
     ]
     messages: list[dict[str, Any]] = [
-        {"role": "user", "content": "Check the weather and time in Tokyo."}
+        {"role": "user", "content": "Check the weather in Tokyo using the available tool."}
     ]
     status, data = client.post_json(
         {
@@ -339,21 +562,43 @@ def _check_tool_calling_multiturn(client: _OpenAIClient, model: str) -> CheckRes
             f"expected 1 tool_call & finish_reason=tool_calls, got finish={choice.get('finish_reason')} calls={len(tool_calls)}",
         )
     tc = tool_calls[0]
+    tc_id = str(tc.get("id") or "").strip()
+    if not tc_id:
+        return CheckResult("tool_calling_multiturn", False, dt, f"missing tool_call id: {tc!r}")
     fn = tc.get("function") or {}
+    fn_name = str(fn.get("name") or "")
+    tool_schemas = {t["function"]["name"]: t["function"]["parameters"] for t in tools}
+    if fn_name not in tool_schemas:
+        return CheckResult(
+            "tool_calling_multiturn", False, dt, f"unknown tool called: {fn_name!r}"
+        )
     try:
-        json.loads(fn.get("arguments", ""))
+        parsed_args = json.loads(fn.get("arguments", ""))
     except Exception as exc:
         return CheckResult("tool_calling_multiturn", False, dt, f"invalid tool args json: {exc}")
+    arg_errs = validate_against_json_schema(tool_schemas[fn_name], parsed_args)
+    if arg_errs:
+        return CheckResult(
+            "tool_calling_multiturn",
+            False,
+            dt,
+            f"tool args failed schema validation: {'; '.join(arg_errs)} ({parsed_args!r})",
+        )
 
-    # Turn 2: feed role="tool" result back
+    # Turn 2: feed role="tool" result back with exact tool_call_id
     messages.append(
         {"role": "assistant", "content": msg.get("content"), "tool_calls": tool_calls}
+    )
+    tool_payload = (
+        {"city": parsed_args["city"], "temp_c": 22, "condition": "sunny"}
+        if fn_name == "get_weather"
+        else {"city": parsed_args["city"], "local_time": "14:30 JST"}
     )
     messages.append(
         {
             "role": "tool",
-            "tool_call_id": tc.get("id", "call_1"),
-            "content": json.dumps({"city": "Tokyo", "temp_c": 22, "condition": "sunny"}),
+            "tool_call_id": tc_id,
+            "content": json.dumps(tool_payload),
         }
     )
     status2, data2 = client.post_json(
@@ -370,10 +615,98 @@ def _check_tool_calling_multiturn(client: _OpenAIClient, model: str) -> CheckRes
     if status2 != 200:
         return CheckResult("tool_calling_multiturn", False, dt2, f"turn2 http={status2} body={data2}")
     reply = ((data2.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-    if not reply.strip():
-        return CheckResult("tool_calling_multiturn", False, dt2, "turn2 empty assistant reply")
+    expected_fact = "22" if fn_name == "get_weather" else "14:30"
+    if "<｜DSML｜" in reply:
+        return CheckResult(
+            "tool_calling_multiturn",
+            False,
+            dt2,
+            f"turn2 leaked raw DSML block into content: {reply!r}",
+        )
+    if not reply.strip() or (expected_fact not in reply and "sunny" not in reply.lower()):
+        return CheckResult(
+            "tool_calling_multiturn",
+            False,
+            dt2,
+            f"turn2 reply did not incorporate tool output ({expected_fact}): {reply!r}",
+        )
     return CheckResult(
-        "tool_calling_multiturn", True, dt2, f"tool={fn.get('name')} reply_chars={len(reply)}"
+        "tool_calling_multiturn",
+        True,
+        dt2,
+        f"tool={fn_name} id={tc_id} args={parsed_args} reply_chars={len(reply)}",
+    )
+
+
+def _check_stream_cancel_and_recover(client: _OpenAIClient, model: str) -> CheckResult:
+    """Abort an SSE stream after the first chunk and verify immediate clean slot recovery."""
+    t0 = time.perf_counter()
+    cancel_payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Write a 200-word detailed essay about distributed KV cache paging.",
+            }
+        ],
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "stream": True,
+    }
+    body = json.dumps(cancel_payload).encode("utf-8")
+    req = Request(
+        client.endpoint,
+        data=body,
+        headers=client._headers(stream=True),
+        method="POST",
+    )
+    saw_first_chunk = False
+    try:
+        with urlopen(req, timeout=client.timeout_s) as resp:
+            if resp.status != 200:
+                dt = (time.perf_counter() - t0) * 1000.0
+                return CheckResult(
+                    "stream_cancel_and_recover", False, dt, f"cancel stream http={resp.status}"
+                )
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("data:") and line[5:].strip() != "[DONE]":
+                    saw_first_chunk = True
+                    break  # intentionally close socket mid-stream
+    except Exception as exc:
+        dt = (time.perf_counter() - t0) * 1000.0
+        return CheckResult("stream_cancel_and_recover", False, dt, f"cancel stream error: {exc}")
+
+    # Follow-up request must succeed cleanly with exact expected answer.
+    status2, data2 = client.post_json(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "What is 14 + 29? Reply with only the integer."}],
+            "max_tokens": 16,
+            "temperature": 0.0,
+        }
+    )
+    dt = (time.perf_counter() - t0) * 1000.0
+    if not saw_first_chunk or status2 != 200:
+        return CheckResult(
+            "stream_cancel_and_recover",
+            False,
+            dt,
+            f"saw_first_chunk={saw_first_chunk} followup_http={status2} body={data2}",
+        )
+    reply = ((data2.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    if "43" not in reply:
+        return CheckResult(
+            "stream_cancel_and_recover",
+            False,
+            dt,
+            f"followup answer corrupted after cancel: {reply!r}",
+        )
+    return CheckResult(
+        "stream_cancel_and_recover",
+        True,
+        dt,
+        f"aborted_after_first_chunk=True followup_reply={reply.strip()!r}",
     )
 
 
@@ -433,12 +766,14 @@ def run_client_compat_suite(
         _check_stream_utf8_and_usage(client, model),
         _check_json_object(client, model),
         _check_json_schema_strict(client, model),
+        _check_json_schema_oneof_semantics(client, model),
     ]
     if skip_thinking:
         results.append(CheckResult("streaming_thinking_reasoning", True, 0.0, "skipped", skipped=True))
     else:
         results.append(_check_streaming_thinking(client, model))
     results.append(_check_tool_calling_multiturn(client, model))
+    results.append(_check_stream_cancel_and_recover(client, model))
     results.append(
         _check_stochastic_sampling_quality(client, model, min_accuracy=min_stochastic_accuracy)
     )
