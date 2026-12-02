@@ -728,6 +728,7 @@ fn admit_request_into_sequence(
     let mut cached_tokens = 0usize;
     let mut restore_checkpoint_id = -1i32;
 
+    let apc_enabled = prefix_tree.is_some();
     if let Some(tree) = prefix_tree {
         *queries_tokens += req.prompt_tokens.len() as u64;
         let node_tokens = tree.block_tokens() as usize;
@@ -770,6 +771,9 @@ fn admit_request_into_sequence(
         }
         prefix_lease = Some(lease);
     }
+
+    ZsLedger::check_restore_slot(restore_checkpoint_id, apc_enabled)
+        .map_err(|err| EngineError::Protocol(format!("VS-1 restore slot guard failed: {err}")))?;
 
     Ok(ActiveSequence {
         request_id: req.request_id,
