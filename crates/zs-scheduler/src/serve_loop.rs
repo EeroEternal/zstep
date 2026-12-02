@@ -187,6 +187,11 @@ pub struct OnlineMetrics {
     pub running: AtomicU64,
     pub kv_pages_used: AtomicU64,
     pub kv_pages_capacity: AtomicU64,
+    pub kv_ledger_free: AtomicU64,
+    pub kv_ledger_private: AtomicU64,
+    pub kv_ledger_shared: AtomicU64,
+    pub kv_ledger_draining: AtomicU64,
+    pub kv_ledger_quarantined: AtomicU64,
     pub preemptions: AtomicU64,
     pub finished: AtomicU64,
     pub cancelled: AtomicU64,
@@ -241,6 +246,8 @@ impl OnlineMetrics {
 
 struct OnlineSequenceMeta {
     sink: EventSink,
+    first_token_observed: bool,
+    last_token_time: Option<Instant>,
 }
 
 struct OnlineState {
@@ -533,9 +540,14 @@ fn run_loop(
                         let request_id = online.next_request_id;
                         online.next_request_id += 1;
                         let now = Instant::now();
-                        online
-                            .meta
-                            .insert(request_id, OnlineSequenceMeta { sink: request.sink });
+                        online.meta.insert(
+                            request_id,
+                            OnlineSequenceMeta {
+                                sink: request.sink,
+                                first_token_observed: false,
+                                last_token_time: None,
+                            },
+                        );
                         online.waiting.push_back(PendingRequest {
                             request_id: request_id as usize,
                             prompt_tokens: request.prompt_tokens,
@@ -588,6 +600,7 @@ fn run_loop(
         if reclaim_stopped_and_cancelled(
             &mut engine.shadow_page_table,
             &mut engine.dirty_pt_slots,
+            Some(&mut engine.ledger),
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
@@ -677,6 +690,22 @@ fn update_gauges(engine: &ServingEngine, online: &OnlineState, metrics: &OnlineM
         capacity.saturating_sub(engine.reclaimable_kv_pages()) as u64,
         Ordering::Relaxed,
     );
+    let lc = engine.ledger_counts();
+    metrics
+        .kv_ledger_free
+        .store(lc.free as u64, Ordering::Relaxed);
+    metrics
+        .kv_ledger_private
+        .store(lc.private as u64, Ordering::Relaxed);
+    metrics
+        .kv_ledger_shared
+        .store(lc.shared as u64, Ordering::Relaxed);
+    metrics
+        .kv_ledger_draining
+        .store(lc.draining as u64, Ordering::Relaxed);
+    metrics
+        .kv_ledger_quarantined
+        .store(lc.quarantined as u64, Ordering::Relaxed);
     let (queries, hits, evictions) = engine.prefix_cache_counters();
     metrics
         .prefix_cache_queries
@@ -728,11 +757,13 @@ fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
     online.waiting.clear();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewind_post_eos_pages(
     seq: &mut ActiveSequence,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
     dummy_page: i32,
+    ledger: Option<&mut zs_kv::ZsLedger>,
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [u128; 2],
 ) {
@@ -742,24 +773,27 @@ fn rewind_post_eos_pages(
     let committed_len = seq.prefilled_tokens + seq.generated_tokens.len().saturating_sub(1);
     if seq.current_seq_len > committed_len {
         seq.current_seq_len = committed_len;
-        rewind_rejected_suffix_pages(
+        let _ = rewind_rejected_suffix_pages(
             seq,
             committed_len,
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
+            ledger,
             shadow_page_table,
             dirty_pt_slots,
         );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn retire_active_at(
     index: usize,
     active: &mut Vec<ActiveSequence>,
     slot_to_active: &mut [usize],
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [u128; 2],
+    ledger: Option<&mut zs_kv::ZsLedger>,
     max_pages_per_seq: usize,
     dummy_page: i32,
 ) {
@@ -775,15 +809,25 @@ fn retire_active_at(
         let moved_slot = active[index].slot_lease.id() as usize;
         slot_to_active[moved_slot] = index;
     }
+    if let Some(l) = ledger {
+        let req_id = finished.request_id as u64;
+        for lease in &finished.kv_leases {
+            for &pid in lease.ids() {
+                let _ = l.cancel_private_page(pid, req_id);
+            }
+        }
+    }
     drop(finished);
 }
 
 /// Reclaim cancelled or stop-string-completed sequences at a step boundary.
 /// When `online.published_ahead` is in flight on the GPUs, active-sequence reclamation is
 /// deferred into `online.draining_finished` until the in-flight step(s) drain.
+#[allow(clippy::too_many_arguments)]
 fn reclaim_stopped_and_cancelled(
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [u128; 2],
+    mut ledger: Option<&mut zs_kv::ZsLedger>,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
     dummy_page: i32,
@@ -860,6 +904,7 @@ fn reclaim_stopped_and_cancelled(
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
+                ledger.as_deref_mut(),
                 shadow_page_table,
                 dirty_pt_slots,
             );
@@ -869,6 +914,7 @@ fn reclaim_stopped_and_cancelled(
                 &mut online.slot_to_active,
                 shadow_page_table,
                 dirty_pt_slots,
+                ledger.as_deref_mut(),
                 max_pages_per_seq,
                 dummy_page,
             );
@@ -912,9 +958,11 @@ fn reclaim_stopped_and_cancelled(
 /// Retire active sequences that reached `target_output_len`, emitted an EOS token, or finished
 /// draining an overlapped decode burst.
 /// Returns `true` if any active sequence retired (invalidating any `pre_staged` step).
+#[allow(clippy::too_many_arguments)]
 fn retire_completed_sequences(
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [u128; 2],
+    mut ledger: Option<&mut zs_kv::ZsLedger>,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
     dummy_page: i32,
@@ -967,6 +1015,7 @@ fn retire_completed_sequences(
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
+                ledger.as_deref_mut(),
                 shadow_page_table,
                 dirty_pt_slots,
             );
@@ -976,6 +1025,7 @@ fn retire_completed_sequences(
                 &mut online.slot_to_active,
                 shadow_page_table,
                 dirty_pt_slots,
+                ledger.as_deref_mut(),
                 max_pages_per_seq,
                 dummy_page,
             );
@@ -1059,6 +1109,23 @@ fn online_step(
             page_block_tokens,
             step_now,
         )?;
+        let step_tokens_per_seq = if engine.speculative.enabled() {
+            1 + 2 * engine.speculative.num_speculative_tokens
+        } else {
+            1
+        };
+        let preempted = engine.reclaim_kv_for_decode_step(
+            &mut online.active,
+            &mut online.slot_to_active,
+            &mut online.waiting,
+            page_block_tokens,
+            max_pages_per_seq,
+            step_tokens_per_seq,
+            max_step_tokens,
+        )?;
+        if preempted > 0 {
+            metrics.preemptions.fetch_add(preempted, Ordering::Relaxed);
+        }
         let waiting_admissible = engine.front_request_admissible(
             &online.active,
             &online.waiting,
@@ -1197,7 +1264,7 @@ fn online_step(
             Some(promise) => promise,
             None => {
                 engine.or_plan_flags(step_id, STEP_FLAG_NEXT_PREPUBLISHED)?;
-                engine.coordinator.publish_step(step_id)?;
+                engine.publish_step_fenced(step_id, &online.active)?;
                 online.steps += 1;
                 true
             }
@@ -1219,11 +1286,13 @@ fn online_step(
             )?;
             let next_promise = !stop_overlap
                 && !post_admit_waiting_admissible
+                && decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
+                    <= engine.reclaimable_kv_pages()
                 && pp_1f1b_cohorts_eligible(&online.active, mid, max_ctx, spec_width);
             if next_promise {
                 engine.or_plan_flags(next_sid, STEP_FLAG_NEXT_PREPUBLISHED)?;
             }
-            engine.coordinator.publish_step(next_sid)?;
+            engine.publish_step_fenced(next_sid, &online.active)?;
             online.steps += 1;
             online.published_ahead = Some((next_sid, next_promise));
             online.pp_1f1b_split = Some((mid, !next_is_b));
@@ -1234,9 +1303,13 @@ fn online_step(
         let publish_next = match ahead_promise {
             Some(promise) => promise,
             None => {
+                let overlap_kv_fits =
+                    decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
+                        <= engine.reclaimable_kv_pages();
                 let promise = engine.device_token_overlap
                     && !engine.speculative.enabled()
                     && !stop_overlap
+                    && overlap_kv_fits
                     && engine.plan_flags(step_id)? & STEP_FLAG_DECODE_ONLY != 0
                     && decode_continues_for_all(
                         &online.active,
@@ -1247,7 +1320,7 @@ fn online_step(
                 if promise {
                     engine.or_plan_flags(step_id, STEP_FLAG_NEXT_PREPUBLISHED)?;
                 }
-                engine.coordinator.publish_step(step_id)?;
+                engine.publish_step_fenced(step_id, &online.active)?;
                 online.steps += 1;
                 promise
             }
@@ -1263,7 +1336,11 @@ fn online_step(
                 max_pages_per_seq,
                 true,
             )?;
+            let next_overlap_kv_fits =
+                decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
+                    <= engine.reclaimable_kv_pages();
             let next_promise = !stop_overlap
+                && next_overlap_kv_fits
                 && decode_continues_for_all(
                     &online.active,
                     post_admit_waiting_admissible,
@@ -1275,13 +1352,15 @@ fn online_step(
                 flags |= STEP_FLAG_NEXT_PREPUBLISHED;
             }
             engine.or_plan_flags(next_sid, flags)?;
-            engine.coordinator.publish_step(next_sid)?;
+            engine.publish_step_fenced(next_sid, &online.active)?;
             online.steps += 1;
             online.published_ahead = Some((next_sid, next_promise));
         } else if ahead_promise.is_none()
             && !engine.device_token_overlap
             && !engine.speculative.enabled()
             && !stop_overlap
+            && decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
+                <= engine.reclaimable_kv_pages()
             && decode_continues_for_all(
                 &online.active,
                 post_admit_waiting_admissible,
@@ -1301,7 +1380,7 @@ fn online_step(
         }
     }
 
-    engine.coordinator.wait_step_completed(step_id)?;
+    engine.wait_step_completed_fenced(step_id)?;
     let now = Instant::now();
 
     let emitted = engine.harvested_outputs(step_id)?;
@@ -1336,15 +1415,20 @@ fn online_step(
         let mut token_events = Vec::new();
         for (accepted_idx, token) in accepted.into_iter().enumerate() {
             let request_id = {
-                if seq.first_token_time.is_none() {
-                    let (ttft_us, _) =
-                        first_token_latency_us(seq.permit_time, seq.submit_time, now);
-                    metrics.observe_ttft_us(ttft_us);
-                    seq.first_token_time = Some(now);
-                } else {
-                    let prev = seq.last_token_time.unwrap_or(now);
-                    let itl_us = now.duration_since(prev).as_micros() as u64;
-                    metrics.observe_tpot_us(itl_us);
+                let req_id_u64 = seq.request_id as u64;
+                if let Some(meta) = online.meta.get_mut(&req_id_u64) {
+                    if !meta.first_token_observed {
+                        let (ttft_us, _) =
+                            first_token_latency_us(seq.permit_time, seq.submit_time, now);
+                        metrics.observe_ttft_us(ttft_us);
+                        meta.first_token_observed = true;
+                        seq.first_token_time = Some(now);
+                    } else {
+                        let prev = meta.last_token_time.unwrap_or(now);
+                        let itl_us = now.duration_since(prev).as_micros() as u64;
+                        metrics.observe_tpot_us(itl_us);
+                    }
+                    meta.last_token_time = Some(now);
                 }
                 seq.last_token_time = Some(now);
                 seq.last_token = token;
@@ -1352,7 +1436,7 @@ fn online_step(
                 if let Some(constraint) = seq.constraint.as_mut() {
                     constraint.advance(token as u32);
                 }
-                seq.request_id as u64
+                req_id_u64
             };
             let logprob = if seq.sampling.logprobs {
                 let token_logit_bits = output
@@ -1384,9 +1468,10 @@ fn online_step(
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page_value(engine),
+                Some(&mut engine.ledger),
                 &mut engine.shadow_page_table,
                 &mut engine.dirty_pt_slots,
-            );
+            )?;
             if num_drafts > 0 {
                 metrics
                     .spec_decode_num_drafts
@@ -1417,6 +1502,7 @@ fn online_step(
     let _ = retire_completed_sequences(
         &mut engine.shadow_page_table,
         &mut engine.dirty_pt_slots,
+        Some(&mut engine.ledger),
         page_block_tokens,
         max_pages_per_seq,
         dummy_page,
@@ -1853,6 +1939,8 @@ mod tests {
                     id,
                     OnlineSequenceMeta {
                         sink: Arc::new(|_| {}),
+                        first_token_observed: false,
+                        last_token_time: None,
                     },
                 );
                 online.waiting.push_back(PendingRequest {
@@ -1973,6 +2061,7 @@ mod tests {
             reclaim_stopped_and_cancelled(
                 &mut shadow_pt,
                 &mut dirty_pt_slots,
+                None,
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
@@ -1989,6 +2078,7 @@ mod tests {
             retire_completed_sequences(
                 &mut shadow_pt,
                 &mut dirty_pt_slots,
+                None,
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
@@ -2007,6 +2097,7 @@ mod tests {
         reclaim_stopped_and_cancelled(
             &mut shadow_pt,
             &mut dirty_pt_slots,
+            None,
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
@@ -2056,6 +2147,8 @@ mod tests {
             1,
             OnlineSequenceMeta {
                 sink: Arc::new(move |ev| events_sink.lock().expect("lock").push(ev)),
+                first_token_observed: true,
+                last_token_time: Some(Instant::now()),
             },
         );
         let slot = slot_pool.allocate().expect("slot");
@@ -2094,6 +2187,7 @@ mod tests {
         let retired = retire_completed_sequences(
             &mut shadow_pt,
             &mut dirty,
+            None,
             16,
             4,
             16,
@@ -2176,6 +2270,7 @@ mod tests {
         let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
         let ckpt_pool = BlockPool::new(CacheGroupKind::RecurrentState, ckpt_capacity);
         let mut tree = PrefixTree::with_pages_per_node(64, pages_per_node).expect("tree");
+        let mut ledger = zs_kv::ZsLedger::new(kv_capacity, 2, true).expect("ledger");
         let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
         let mut dirty_pt_slots = [0u128; 2];
         let pending = Arc::new(AtomicU64::new(0));
@@ -2221,6 +2316,8 @@ mod tests {
                     id,
                     OnlineSequenceMeta {
                         sink: Arc::new(|_| {}),
+                        first_token_observed: false,
+                        last_token_time: None,
                     },
                 );
                 online.waiting.push_back(PendingRequest {
@@ -2278,13 +2375,18 @@ mod tests {
                     &kv_pool,
                     Some(&mut tree),
                     &mut evictions,
+                    Some(&mut ledger),
                     &mut shadow_pt,
                     &mut dirty_pt_slots,
                 )
                 .expect("initial prefill pages");
                 if first_end == 64 && seq.cached_prefix_tokens == 0 {
                     if ckpt_pool.available() == 0 {
-                        let _ = tree.evict_lru(1);
+                        for victim in tree.evict_lru_victims(1) {
+                            for &pid in victim.lease.ids() {
+                                ledger.release_shared_ref(pid).expect("ledger evict ckpt");
+                            }
+                        }
                     }
                     if let Some(ckpt) = ckpt_pool.allocate(1) {
                         seq.pending_checkpoints.push((64, ckpt));
@@ -2301,6 +2403,7 @@ mod tests {
                 false,
                 pages_per_node,
                 max_pages_per_seq,
+                Some(&mut ledger),
                 &mut shadow_pt,
                 &mut dirty_pt_slots,
             )
@@ -2322,6 +2425,7 @@ mod tests {
                     &kv_pool,
                     Some(&mut tree),
                     &mut evictions,
+                    Some(&mut ledger),
                     &mut shadow_pt,
                     &mut dirty_pt_slots,
                 )
@@ -2344,6 +2448,7 @@ mod tests {
             reclaim_stopped_and_cancelled(
                 &mut shadow_pt,
                 &mut dirty_pt_slots,
+                Some(&mut ledger),
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
@@ -2353,12 +2458,16 @@ mod tests {
             retire_completed_sequences(
                 &mut shadow_pt,
                 &mut dirty_pt_slots,
+                Some(&mut ledger),
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
                 &mut online,
                 &metrics,
             );
+            ledger
+                .verify_full_conservation()
+                .expect("ledger conservation each fuzz step");
         }
 
         for req in &online.waiting {
@@ -2370,6 +2479,7 @@ mod tests {
         reclaim_stopped_and_cancelled(
             &mut shadow_pt,
             &mut dirty_pt_slots,
+            Some(&mut ledger),
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
@@ -2382,9 +2492,20 @@ mod tests {
         assert_eq!(slot_pool.available(), max_seqs);
         assert_eq!(tree.cached_kv_pages(), tree.evictable_kv_pages());
         assert_eq!(kv_pool.available() + tree.cached_kv_pages(), kv_capacity);
-        let _ = tree.evict_lru(usize::MAX);
+        for victim in tree.evict_lru_victims(usize::MAX) {
+            for &pid in victim.lease.ids() {
+                ledger.release_shared_ref(pid).expect("final evict");
+            }
+        }
         assert_eq!(kv_pool.available(), kv_capacity);
         assert_eq!(ckpt_pool.available(), ckpt_capacity);
+        ledger.verify_full_conservation().expect("final ledger");
+        let counts = ledger.counts();
+        assert_eq!(counts.free, kv_capacity);
+        assert_eq!(counts.private, 0);
+        assert_eq!(counts.shared, 0);
+        assert_eq!(counts.draining, 0);
+        assert_eq!(counts.quarantined, 0);
         assert!(hits > 0, "expected warm APC prefix hits across 120 steps");
     }
 
@@ -2422,12 +2543,16 @@ mod tests {
             1,
             OnlineSequenceMeta {
                 sink: Arc::new(move |ev| sink_eos.lock().expect("lock").push(ev)),
+                first_token_observed: true,
+                last_token_time: Some(Instant::now()),
             },
         );
         online.meta.insert(
             2,
             OnlineSequenceMeta {
                 sink: Arc::new(move |ev| sink_cancel.lock().expect("lock").push(ev)),
+                first_token_observed: true,
+                last_token_time: Some(Instant::now()),
             },
         );
 
@@ -2509,6 +2634,7 @@ mod tests {
         assert!(!reclaim_stopped_and_cancelled(
             &mut shadow_pt,
             &mut dirty,
+            None,
             16,
             4,
             16,
@@ -2518,6 +2644,7 @@ mod tests {
         assert!(!retire_completed_sequences(
             &mut shadow_pt,
             &mut dirty,
+            None,
             16,
             4,
             16,
@@ -2542,6 +2669,7 @@ mod tests {
         assert!(retire_completed_sequences(
             &mut shadow_pt,
             &mut dirty,
+            None,
             16,
             4,
             16,

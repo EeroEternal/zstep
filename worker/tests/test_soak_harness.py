@@ -64,6 +64,9 @@ def test_evaluate_soak_gates_fails_closed_on_leaks_and_recompilations():
         kv_cache_usage_perc=0.05,
         triton_recompilations_total=1.0,
         outcomes_failed=1.0,
+        kv_ledger_private=2.0,
+        kv_ledger_draining=1.0,
+        kv_ledger_quarantined=1.0,
         livez_status=200,
         health_status=503,
         ready_status=503,
@@ -91,6 +94,9 @@ def test_evaluate_soak_gates_fails_closed_on_leaks_and_recompilations():
     assert "leaked_running_requests" in joined
     assert "leaked_waiting_requests" in joined
     assert "leaked_idle_kv_cache_usage" in joined
+    assert "leaked_kv_ledger_private_pages" in joined
+    assert "leaked_kv_ledger_draining_pages" in joined
+    assert "kv_ledger_quarantined_pages" in joined
     assert "triton_recompilations_delta" in joined
     assert "final_health_status=503" in joined
     assert "final_ready_status=503" in joined

@@ -115,6 +115,25 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         "zstep:num_preemptions_total {}\n",
         metrics.preemptions.load(Ordering::Relaxed)
     ));
+    let ledger_states = [
+        ("free", metrics.kv_ledger_free.load(Ordering::Relaxed)),
+        ("private", metrics.kv_ledger_private.load(Ordering::Relaxed)),
+        ("shared", metrics.kv_ledger_shared.load(Ordering::Relaxed)),
+        (
+            "draining",
+            metrics.kv_ledger_draining.load(Ordering::Relaxed),
+        ),
+        (
+            "quarantined",
+            metrics.kv_ledger_quarantined.load(Ordering::Relaxed),
+        ),
+    ];
+    out.push_str("# HELP zstep:kv_ledger_pages VS-1 ZsLedger physical KV page counts by state\n# TYPE zstep:kv_ledger_pages gauge\n");
+    for (st, value) in ledger_states {
+        out.push_str(&format!(
+            "zstep:kv_ledger_pages{{state=\"{st}\"}} {value}\n"
+        ));
+    }
     if state.enable_prefix_caching {
         append_prefix_cache_counters(
             &mut out,

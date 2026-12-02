@@ -739,6 +739,7 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -784,6 +785,7 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -799,6 +801,7 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -848,6 +851,7 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -923,6 +927,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -936,6 +941,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         false,
         1,
         8,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -952,6 +958,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -966,6 +973,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         false,
         1,
         8,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -1022,6 +1030,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
             &kv_hybrid,
             Some(&mut hybrid_tree),
             &mut evictions,
+            None,
             &mut hybrid_pt,
             &mut hybrid_dirty,
         )
@@ -1039,6 +1048,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         false,
         4,
         16,
+        None,
         &mut hybrid_pt,
         &mut hybrid_dirty,
     )
@@ -1128,6 +1138,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
         &kv_pool,
         Some(&mut tree),
         &mut evictions,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -1142,6 +1153,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
         false,
         1,
         8,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -1164,6 +1176,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -1174,7 +1187,17 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
 
     // Reject drafts back to verified_len = 31 (still within 2 pages: `31.div_ceil(16) == 2`).
     dirty = [0, 0];
-    rewind_rejected_suffix_pages(&mut active[0], 31, 16, 8, 99, &mut shadow_pt, &mut dirty);
+    rewind_rejected_suffix_pages(
+        &mut active[0],
+        31,
+        16,
+        8,
+        99,
+        None,
+        &mut shadow_pt,
+        &mut dirty,
+    )
+    .expect("rewind");
     let prefix_pages = active[0].prefix_lease.as_ref().unwrap().block_ids().len();
     assert_eq!(active[0].page_ids.len(), 2);
     assert_eq!(active[0].kv_leases.len(), 1);
@@ -1236,6 +1259,7 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
         &kv_pool,
         Some(&mut tree),
         &mut evictions,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -1250,6 +1274,7 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
         true,
         4,
         16,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -1270,6 +1295,7 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
             &kv_pool,
             Some(&mut tree),
             &mut evictions,
+            None,
             &mut shadow_pt,
             &mut dirty,
         )
@@ -1284,6 +1310,7 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
         true,
         4,
         16,
+        None,
         &mut shadow_pt,
         &mut dirty,
     )
@@ -1481,6 +1508,7 @@ fn srpt_prefers_shorter_and_apc_hit_requests_over_cold_long_prompt() {
         0,
         1,
         policy,
+        false,
         now,
         None,
     )
@@ -1500,6 +1528,7 @@ fn srpt_prefers_shorter_and_apc_hit_requests_over_cold_long_prompt() {
         0,
         1,
         PrefillSchedulingPolicy::fifo(),
+        false,
         now,
         None,
     )
@@ -1544,6 +1573,7 @@ fn srpt_tie_breaks_equal_uncached_lengths_in_fifo_order() {
         0,
         1,
         PrefillSchedulingPolicy::default(),
+        false,
         t1,
         None,
     )
@@ -1597,6 +1627,7 @@ fn starvation_cap_promotes_aged_request_and_holds_kv_until_it_fits() {
         0,
         1,
         policy,
+        false,
         now,
         None,
     )
@@ -1617,6 +1648,7 @@ fn starvation_cap_promotes_aged_request_and_holds_kv_until_it_fits() {
         0,
         1,
         policy,
+        false,
         now,
         None,
     );
@@ -1640,6 +1672,7 @@ fn starvation_cap_promotes_aged_request_and_holds_kv_until_it_fits() {
         0,
         1,
         policy,
+        false,
         now,
         None,
     )
@@ -1659,6 +1692,7 @@ fn starvation_cap_promotes_aged_request_and_holds_kv_until_it_fits() {
         2,
         1,
         policy,
+        false,
         now,
         None,
     );
@@ -1894,4 +1928,350 @@ fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
         false
     ));
     assert!(!pp_1f1b_cohorts_ready(&mixed_constrained, 2, 128, false));
+}
+
+#[test]
+fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_and_ledger_conservation()
+ {
+    let page_block = 16usize;
+    let max_pages_per_seq = 16usize;
+    let kv_capacity = 6usize;
+    let dummy_page = kv_capacity as i32;
+
+    // Conservative reserves full worst-case `(16 + 127) / 16 = 9` pages; optimistic reserves
+    // only `prompt_pages + 1 headroom page = 2` pages so multiple high-max_tokens agents admit.
+    assert_eq!(request_kv_admission_demand(16, 128, page_block, false), 9);
+    assert_eq!(request_kv_admission_demand(16, 128, page_block, true), 2);
+
+    let slot_pool = SlotPool::new(4);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let mut ledger = zs_kv::ZsLedger::new(kv_capacity, 2, false).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; 4 * max_pages_per_seq];
+    let mut dirty = [0u128; 2];
+    let mut slot_to_active = vec![usize::MAX; 4];
+    let t0 = Instant::now();
+
+    let mut waiting = VecDeque::from([
+        PendingRequest {
+            request_id: 101,
+            prompt_tokens: vec![10; 16],
+            target_output_len: 128,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            permit_time: t0,
+            submit_time: t0,
+        },
+        PendingRequest {
+            request_id: 102,
+            prompt_tokens: vec![20; 16],
+            target_output_len: 128,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            permit_time: t0 + std::time::Duration::from_millis(5),
+            submit_time: t0 + std::time::Duration::from_millis(5),
+        },
+        PendingRequest {
+            request_id: 103,
+            prompt_tokens: vec![30; 16],
+            target_output_len: 128,
+            sampling: SamplingParams::default(),
+            constraint: Some(Box::new(DummyConstraint) as Box<dyn TokenConstraint>),
+            permit_time: t0 + std::time::Duration::from_millis(10),
+            submit_time: t0 + std::time::Duration::from_millis(10),
+        },
+    ]);
+
+    // Conservative mode admits 0 requests into a 6-page pool; optimistic admits all 3!
+    assert!(
+        select_next_waiting_candidate(
+            &[],
+            &waiting,
+            &slot_pool,
+            &kv_pool,
+            None,
+            4,
+            page_block,
+            0,
+            1,
+            PrefillSchedulingPolicy::fifo(),
+            false,
+            t0,
+            None,
+        )
+        .is_none()
+    );
+
+    let mut active = Vec::new();
+    let mut queries = 0u64;
+    let mut hits = 0u64;
+    let mut evictions = 0u64;
+    while let Some(sel) = select_next_waiting_candidate(
+        &active,
+        &waiting,
+        &slot_pool,
+        &kv_pool,
+        None,
+        4,
+        page_block,
+        0,
+        1,
+        PrefillSchedulingPolicy::fifo(),
+        true,
+        t0,
+        None,
+    ) {
+        let req = waiting.remove(sel.index).expect("selected waiting");
+        let slot_lease = slot_pool.allocate().expect("slot");
+        let slot_id = slot_lease.id() as usize;
+        let mut seq = admit_request_into_sequence(
+            req,
+            slot_lease,
+            sel.demand_pages,
+            max_pages_per_seq,
+            None,
+            false,
+            &mut queries,
+            &mut hits,
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("admit optimistic");
+        seq.prefilled_tokens = seq.prompt_tokens.len();
+        seq.current_seq_len = 32; // grew to 2 pages each -> 6 / 6 pages occupied!
+        seq.generated_tokens = vec![1000 + seq.request_id as i32; 16];
+        seq.last_token = *seq.generated_tokens.last().unwrap();
+        seq.ensure_kv_pages_with_cache(
+            seq.current_seq_len,
+            page_block,
+            max_pages_per_seq,
+            &kv_pool,
+            None,
+            &mut evictions,
+            Some(&mut ledger),
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("allocate 2 pages");
+        slot_to_active[slot_id] = active.len();
+        active.push(seq);
+    }
+
+    assert_eq!(active.len(), 3);
+    assert_eq!(kv_pool.available(), 0);
+    ledger.verify_full_conservation().expect("ledger full");
+    let counts_full = ledger.counts();
+    assert_eq!((counts_full.free, counts_full.private), (0, 6));
+
+    // All 3 sequences are at len=32 (page boundary); next decode step needs 3 extra pages.
+    assert_eq!(decode_extra_kv_pages_needed(&active, page_block, 1), 3);
+    // LIFO selects newest request (103, index 2).
+    let victim_idx = select_preemption_victim(&active).expect("lifo victim");
+    assert_eq!(active[victim_idx].request_id, 103);
+    let victim_slot = active[victim_idx].slot_lease.id() as usize;
+
+    let preempted_id = preempt_active_sequence_for_recompute(
+        victim_idx,
+        &mut active,
+        &mut slot_to_active,
+        &mut waiting,
+        &mut shadow_pt,
+        &mut dirty,
+        Some(&mut ledger),
+        max_pages_per_seq,
+        dummy_page,
+    )
+    .expect("preempt victim");
+    assert_eq!(preempted_id, 103);
+    assert_eq!(active.len(), 2);
+    assert_eq!(kv_pool.available(), 2);
+    assert_eq!(slot_to_active[victim_slot], usize::MAX);
+    assert!(
+        shadow_pt[victim_slot * max_pages_per_seq..(victim_slot + 1) * max_pages_per_seq]
+            .iter()
+            .all(|&p| p == dummy_page)
+    );
+    ledger
+        .verify_full_conservation()
+        .expect("ledger after preempt");
+    let counts_after = ledger.counts();
+    assert_eq!((counts_after.free, counts_after.private), (2, 4));
+
+    // Preempted victim sits at the front of `waiting` with original prompt + generated tokens,
+    // exact remaining target_output_len (128 - 16 = 112), and intact structured constraint.
+    let resumed = waiting.front().expect("requeued victim");
+    assert_eq!(resumed.request_id, 103);
+    assert_eq!(resumed.prompt_tokens.len(), 32);
+    assert_eq!(&resumed.prompt_tokens[..16], &[30; 16]);
+    assert_eq!(&resumed.prompt_tokens[16..], &[1103; 16]);
+    assert_eq!(resumed.target_output_len, 112);
+    assert!(
+        resumed.constraint.is_some(),
+        "preemption must preserve structured decoding constraint state"
+    );
+
+    // Remaining 2 sequences now fit (`decode_extra_kv_pages_needed == 2 <= kv_pool.available() == 2`).
+    assert_eq!(decode_extra_kv_pages_needed(&active, page_block, 1), 2);
+    // Single surviving sequence is never preempted (starvation-free progress).
+    assert_eq!(select_preemption_victim(&active[..1]), None);
+}
+
+#[test]
+fn zs_ledger_wired_alloc_promote_dedup_evict_fence_drain_and_quarantine() {
+    let page_block = 16usize;
+    let max_pages_per_seq = 8usize;
+    let kv_capacity = 8usize;
+    let dummy_page = kv_capacity as i32;
+
+    let slot_pool = SlotPool::new(4);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let mut tree = PrefixTree::with_pages_per_node(16, 1).expect("prefix tree");
+    let mut ledger = zs_kv::ZsLedger::new(kv_capacity, 2, true).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; 4 * max_pages_per_seq];
+    let mut dirty = [0u128; 2];
+    let mut queries = 0u64;
+    let mut hits = 0u64;
+    let mut evictions = 0u64;
+    let now = Instant::now();
+
+    // Two concurrent cold sequences with identical 30-token prompts (1 full 16-tok node + 14 tail).
+    let prompt: Vec<i32> = (0..30).map(|i| 700 + i).collect();
+    let mut active = Vec::new();
+    for req_id in [1usize, 2usize] {
+        let mut seq = admit_request_into_sequence(
+            PendingRequest {
+                request_id: req_id,
+                prompt_tokens: prompt.clone(),
+                target_output_len: 16,
+                sampling: SamplingParams::default(),
+                constraint: None,
+                permit_time: now,
+                submit_time: now,
+            },
+            slot_pool.allocate().expect("slot"),
+            4,
+            max_pages_per_seq,
+            Some(&mut tree),
+            false,
+            &mut queries,
+            &mut hits,
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("admit");
+        seq.prefilled_tokens = 30;
+        seq.current_seq_len = 30;
+        seq.ensure_kv_pages_with_cache(
+            30,
+            page_block,
+            max_pages_per_seq,
+            &kv_pool,
+            Some(&mut tree),
+            &mut evictions,
+            Some(&mut ledger),
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("alloc 2 pages");
+        active.push(seq);
+    }
+    ledger.verify_full_conservation().expect("after alloc");
+    let c1 = ledger.counts();
+    assert_eq!((c1.free, c1.private, c1.shared), (4, 4, 0));
+
+    // Bind seq 1's suffix page to an in-flight GPU step fence, then rewind it while fenced:
+    // ZsLedger must hold it in `Draining` until `mark_gpu_done` + `finish_slot` completes!
+    let tok0 = ledger.acquire_slot().expect("acquire slot 0");
+    let fenced_pid = active[0].page_ids[1];
+    ledger
+        .bind_private_to_fence(fenced_pid, 1, tok0)
+        .expect("bind fence");
+    rewind_rejected_suffix_pages(
+        &mut active[0],
+        16,
+        page_block,
+        max_pages_per_seq,
+        dummy_page,
+        Some(&mut ledger),
+        &mut shadow_pt,
+        &mut dirty,
+    )
+    .expect("rewind fenced suffix");
+    ledger.verify_full_conservation().expect("while draining");
+    let c_drain = ledger.counts();
+    assert_eq!(c_drain.draining, 1);
+    assert_eq!(c_drain.free, 4);
+    ledger.mark_gpu_done(tok0).expect("mark gpu done");
+    let drained = ledger.finish_slot(tok0).expect("finish slot");
+    assert_eq!(drained.len(), 1);
+    ledger.verify_full_conservation().expect("after drain");
+    let c_post_drain = ledger.counts();
+    assert_eq!((c_post_drain.free, c_post_drain.draining), (5, 0));
+
+    // Re-allocate seq 1's tail page and promote completed 16-tok prefix across both sequences:
+    // canonical node 0 becomes Shared (1 page), duplicate node 0 from seq 2 returns to Free!
+    active[0]
+        .ensure_kv_pages_with_cache(
+            30,
+            page_block,
+            max_pages_per_seq,
+            &kv_pool,
+            Some(&mut tree),
+            &mut evictions,
+            Some(&mut ledger),
+            &mut shadow_pt,
+            &mut dirty,
+        )
+        .expect("realloc tail");
+    promote_completed_prefixes_in_batch(
+        &mut active,
+        Some(&mut tree),
+        false,
+        false,
+        1,
+        max_pages_per_seq,
+        Some(&mut ledger),
+        &mut shadow_pt,
+        &mut dirty,
+    )
+    .expect("promote + dedup");
+    ledger.verify_full_conservation().expect("after promote");
+    let c_prom = ledger.counts();
+    assert_eq!((c_prom.free, c_prom.private, c_prom.shared), (5, 2, 1));
+
+    // Simulate a worker fault while seq 1's private tail page is in flight on slot 1:
+    // `quarantine_inflight_pages` must quarantine it cleanly without breaking conservation.
+    let tok1 = ledger.acquire_slot().expect("acquire slot 1");
+    let tail_pid = active[0].kv_leases[0].ids()[0];
+    ledger
+        .bind_private_to_fence(tail_pid, 1, tok1)
+        .expect("bind tail");
+    let quarantined = ledger.quarantine_inflight_pages(zs_kv::QuarantineReason::HardwareFault);
+    assert_eq!(quarantined, 1);
+    ledger.verify_full_conservation().expect("after quarantine");
+    let c_fault = ledger.counts();
+    assert_eq!(c_fault.quarantined, 1);
+
+    // Cancel remaining private page of seq 2 and evict shared APC page -> zero leaked private/shared.
+    let seq2_tail = active[1].kv_leases[0].ids()[0];
+    ledger
+        .cancel_private_page(seq2_tail, 2)
+        .expect("cancel seq2 tail");
+    active.clear();
+    for victim in tree.evict_lru_victims(usize::MAX) {
+        for &pid in victim.lease.ids() {
+            ledger.release_shared_ref(pid).expect("evict shared");
+        }
+    }
+    ledger.verify_full_conservation().expect("final");
+    let c_final = ledger.counts();
+    assert_eq!(
+        (
+            c_final.free,
+            c_final.private,
+            c_final.shared,
+            c_final.draining,
+            c_final.quarantined
+        ),
+        (7, 0, 0, 0, 1)
+    );
 }
