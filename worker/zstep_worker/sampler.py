@@ -173,6 +173,7 @@ def sample_tp8_logits(
     logit_mask_row_flags: torch.Tensor | None = None,
     logit_mask_bits: torch.Tensor | None = None,
     return_top2: bool = False,
+    max_top_k_hint: int = 0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample global token IDs from TP-sharded `[M, V_local]` logits on GPU.
 
@@ -217,13 +218,20 @@ def sample_tp8_logits(
     safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
     scaled = logits_f32 / safe_temp
 
-    sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
-    rank_idx = torch.arange(vocab_dim, device=logits_f32.device, dtype=torch.int32).unsqueeze(0)
+    if 0 < max_top_k_hint < vocab_dim:
+        sort_dim = min(vocab_dim, max(2, max_top_k_hint))
+        sorted_logits, sorted_indices = torch.topk(
+            scaled, k=sort_dim, dim=-1, largest=True, sorted=True
+        )
+    else:
+        sort_dim = vocab_dim
+        sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
+    rank_idx = torch.arange(sort_dim, device=logits_f32.device, dtype=torch.int32).unsqueeze(0)
 
     eff_top_k = torch.where(
         top_k > 0,
         top_k.to(torch.int32),
-        torch.full_like(top_k, vocab_dim, dtype=torch.int32),
+        torch.full_like(top_k, sort_dim, dtype=torch.int32),
     )
     keep_k = rank_idx < eff_top_k.unsqueeze(-1)
     masked_logits = sorted_logits.masked_fill(~keep_k, float("-inf"))
@@ -244,7 +252,7 @@ def sample_tp8_logits(
     picked_rank = (
         torch.searchsorted(raw_cdf, threshold, right=False)
         .squeeze(-1)
-        .clamp(max=vocab_dim - 1)
+        .clamp(max=sort_dim - 1)
     )
     sampled_tokens = torch.gather(
         sorted_indices,
