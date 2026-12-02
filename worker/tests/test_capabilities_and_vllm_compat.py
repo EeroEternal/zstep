@@ -15,6 +15,7 @@ from zstep_worker.capabilities import (
     _main as capabilities_main,
     inspect_model_config,
     lookup_capability,
+    render_support_matrix_markdown,
     run_startup_diagnostics,
 )
 from zstep_worker.env_config import WorkerRuntimeConfig
@@ -87,12 +88,59 @@ def test_startup_diagnostics_validates_config_topology_and_vllm_requirement(
         device_capability=(12, 0),
         num_kv_pages=2048,
         max_pages_per_seq=256,
-        page_block_tokens=64,
+        page_block_tokens=16,
     )
     assert diag_ok.ok, diag_ok.format_report()
     assert diag_ok.runner_class == "Qwen35MoeStepRunner"
     assert "status=PASS" in diag_ok.format_report()
-    assert "max_ctx=16384" in diag_ok.format_report()
+    assert "max_ctx=4096" in diag_ok.format_report()
+
+    # 1b. Unsupported TP=4 on Qwen3.5 SM120 is explicitly rejected (runner requires TP=8).
+    diag_bad_tp4 = run_startup_diagnostics(
+        model_type="qwen35_moe",
+        backend="sm120",
+        world_size=4,
+        pp_size=1,
+    )
+    assert not diag_bad_tp4.ok
+    assert any("world_size=4" in err for err in diag_bad_tp4.errors)
+    assert (
+        capabilities_main(
+            [
+                "--model-type",
+                "qwen35_moe",
+                "--backend",
+                "sm120",
+                "--world-size",
+                "4",
+                "--pp-size",
+                "1",
+            ]
+        )
+        == 1
+    )
+
+    # 1c. Unsupported page_block_tokens on Qwen3.5 SM120 is explicitly rejected.
+    diag_bad_block = run_startup_diagnostics(
+        model_dir=qwen_dir,
+        backend="sm120",
+        world_size=8,
+        pp_size=1,
+        page_block_tokens=64,
+    )
+    assert not diag_bad_block.ok
+    assert any("page_block_tokens=64" in err for err in diag_bad_block.errors)
+
+    # 1d. DeepSeek-V4.1 SM120 requires world_size in (4, 8); world_size=1 or 2 must fail.
+    for bad_ws in (1, 2):
+        diag_dsv_ws = run_startup_diagnostics(
+            model_type="deepseek_v41",
+            backend="sm120",
+            world_size=bad_ws,
+            pp_size=1,
+        )
+        assert not diag_dsv_ws.ok
+        assert any(f"world_size={bad_ws}" in err for err in diag_dsv_ws.errors)
 
     # 2. Unsupported PP=2 on Qwen3.5 SM120 is explicitly rejected.
     diag_bad_pp = run_startup_diagnostics(
@@ -161,3 +209,32 @@ def test_vllm_compat_inventory_and_missing_symbol_error() -> None:
     assert len(VLLM_DEPENDENCY_INVENTORY) >= 5
     with pytest.raises(VllmCompatError, match="vllm"):
         require_vllm_symbol("vllm._nonexistent_module_for_test", "MissingSymbol")
+
+
+def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    doc_path = repo_root / "docs" / "19-support-matrix-and-dependencies.md"
+    doc_text = doc_path.read_text(encoding="utf-8")
+    begin_marker = "<!-- BEGIN GENERATED SUPPORT MATRIX -->"
+    end_marker = "<!-- END GENERATED SUPPORT MATRIX -->"
+    assert begin_marker in doc_text and end_marker in doc_text
+    section = doc_text.split(begin_marker, 1)[1].split(end_marker, 1)[0].strip()
+    assert section == render_support_matrix_markdown().strip()
+
+    # Guard against inverted APC / response_format claims for SAIL qwen4_exp.
+    q4 = lookup_capability("sail", "qwen4_exp")
+    assert q4.supports_apc is False
+    assert q4.supports_response_format is True
+    assert q4.supported_world_sizes == (8,)
+
+    # Guard against TP4 false-pass regression on Qwen35MoeStepRunner.
+    q35 = lookup_capability("sm120", "qwen35_moe")
+    assert q35.supported_world_sizes == (8,)
+    assert q35.required_page_block_tokens == 16
+
+    # Guard DeepSeekV41StepRunner world_size parity with runner check `(4, 8)`.
+    dsv = lookup_capability("sm120", "deepseek_v41")
+    assert dsv.supported_world_sizes == (4, 8)
+    assert dsv.required_page_block_tokens == 128
+
+    assert capabilities_main(["--render-markdown"]) == 0

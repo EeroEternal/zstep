@@ -47,6 +47,8 @@ class BackendCapability:
     supports_response_format: bool
     supports_tool_calling: bool
     requires_vllm: bool
+    required_page_block_tokens: int | None = None
+    verified_evidence: str = ""
     notes: str = ""
 
 
@@ -56,9 +58,9 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         backend="sm120",
         model_types=("deepseek_v41",),
         runner_class="DeepSeekV41StepRunner",
-        hardware_target="NVIDIA SM120 (RTX 6000D / Blackwell Workstation, CC 12.0)",
+        hardware_target="NVIDIA SM120 (RTX 6000D, CC 12.0)",
         supported_precisions=("fp8", "mxfp4", "bf16"),
-        supported_world_sizes=(1, 2, 4, 8),
+        supported_world_sizes=(4, 8),
         supported_pp_sizes=(1, 2),
         supports_cuda_graph=True,
         supports_apc=True,
@@ -66,15 +68,17 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=True,
+        required_page_block_tokens=128,
+        verified_evidence="8x RTX 6000D (`docs/17`, `#106` SM120 E2E @ `9ea5f3a`+`#120`)",
         notes="Uses vllm_compat (tested vllm==0.31.0) for checkpoint load & SM120 page alignment.",
     ),
     BackendCapability(
         backend="sm120",
         model_types=("qwen3_5_moe_text", "qwen35_moe"),
         runner_class="Qwen35MoeStepRunner",
-        hardware_target="NVIDIA SM120 (RTX 6000D / Blackwell Workstation, CC 12.0)",
+        hardware_target="NVIDIA SM120 (RTX 6000D, CC 12.0)",
         supported_precisions=("fp8", "bf16"),
-        supported_world_sizes=(1, 2, 4, 8),
+        supported_world_sizes=(8,),
         supported_pp_sizes=(1,),
         supports_cuda_graph=True,
         supports_apc=True,
@@ -82,13 +86,15 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
-        notes="Standalone PyTorch/CUDA runner with zero vLLM runtime dependency.",
+        required_page_block_tokens=16,
+        verified_evidence="8x RTX 6000D TP8 (`docs/06`)",
+        notes="Standalone PyTorch/CUDA TP=8 runner with zero vLLM runtime dependency.",
     ),
     BackendCapability(
         backend="sail",
         model_types=("deepseek_v41",),
         runner_class="DeepSeekV41SailStepRunner",
-        hardware_target="T-Head PPU-ZW810E (SAIL, CC 8.0)",
+        hardware_target="T-Head PPU-ZW810E (CC 8.0)",
         supported_precisions=("fp8", "bf16"),
         supported_world_sizes=(8,),
         supported_pp_sizes=(1,),
@@ -98,13 +104,14 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
+        verified_evidence="8x PPU-ZW810E TP8 (`docs/14`, `#106` SAIL E2E @ `06ecec0`)",
         notes="Standalone SAIL/Triton runner; optional vLLM import only for custom op registration.",
     ),
     BackendCapability(
         backend="sail",
         model_types=("qwen4_exp", "qwen4_exp_text"),
         runner_class="Qwen4ExpSailStepRunner",
-        hardware_target="T-Head PPU-ZW810E (SAIL, CC 8.0)",
+        hardware_target="T-Head PPU-ZW810E (CC 8.0)",
         supported_precisions=("fp8", "bf16"),
         supported_world_sizes=(8,),
         supported_pp_sizes=(1,),
@@ -114,9 +121,46 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
+        verified_evidence="8x PPU-ZW810E TP8 (APC auto-disabled)",
         notes="TP=8 SAIL runner; APC recurrent checkpoint save/restore pending (auto-disabled at startup).",
     ),
 )
+
+
+def render_support_matrix_markdown() -> str:
+    """Render the canonical Markdown support matrix table from `CAPABILITY_MATRIX`."""
+    from zstep_worker.vllm_compat import TESTED_VLLM_VERSION
+
+    header = (
+        "| Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions "
+        "| World / PP | Page Block | CUDA Graph | APC | Spec Decode | `response_format` "
+        "| Tool Calling | Requires `vllm` | Verified Evidence |"
+    )
+    sep = "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    rows = [header, sep]
+    for cap in CAPABILITY_MATRIX:
+        models = ", ".join(f"`{mt}`" for mt in cap.model_types)
+        precs = ", ".join(f"`{p}`" for p in cap.supported_precisions)
+        worlds = ",".join(str(w) for w in cap.supported_world_sizes)
+        pps = ",".join(str(p) for p in cap.supported_pp_sizes)
+        page_blk = (
+            f"`{cap.required_page_block_tokens}`"
+            if cap.required_page_block_tokens is not None
+            else "runner-defined"
+        )
+        specs = ", ".join(f"`{s}`" for s in cap.supports_spec_methods)
+        apc = "Yes" if cap.supports_apc else "No (auto-disabled)"
+        rf = "Yes" if cap.supports_response_format else "No"
+        tc = "Yes" if cap.supports_tool_calling else "No"
+        cg = "Yes" if cap.supports_cuda_graph else "No"
+        vllm_req = f"**Yes (`{TESTED_VLLM_VERSION}`)**" if cap.requires_vllm else "**No**"
+        evidence = cap.verified_evidence or "unverified"
+        rows.append(
+            f"| `{cap.backend}` | {cap.hardware_target} | {models} | `{cap.runner_class}` "
+            f"| {precs} | `{worlds}` / `PP={pps}` | {page_blk} | {cg} | {apc} | {specs} "
+            f"| {rf} | {tc} | {vllm_req} | {evidence} |"
+        )
+    return "\n".join(rows)
 
 
 def supported_model_backends_map() -> dict[tuple[str, str], str]:
@@ -326,6 +370,16 @@ def run_startup_diagnostics(
                 f"supported={cap.supports_spec_methods}"
             )
         if (
+            page_block_tokens is not None
+            and cap.required_page_block_tokens is not None
+            and page_block_tokens != cap.required_page_block_tokens
+        ):
+            errors.append(
+                f"page_block_tokens={page_block_tokens} is not supported for "
+                f"({cap.backend}, {resolved_model_type}); "
+                f"{cap.runner_class} requires page_block_tokens={cap.required_page_block_tokens}"
+            )
+        if (
             resolved_precision != "unknown"
             and resolved_precision not in cap.supported_precisions
         ):
@@ -390,8 +444,18 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--world-size", type=int, default=8)
     parser.add_argument("--pp-size", type=int, default=1)
     parser.add_argument("--spec-method", type=str, default="none")
+    parser.add_argument("--page-block-tokens", type=int, default=None)
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
+    parser.add_argument(
+        "--render-markdown",
+        action="store_true",
+        help="Print the canonical Markdown support matrix table and exit 0",
+    )
     args = parser.parse_args(argv)
+
+    if args.render_markdown:
+        print(render_support_matrix_markdown())
+        return 0
 
     diag = run_startup_diagnostics(
         model_dir=args.model_dir,
@@ -400,6 +464,7 @@ def _main(argv: list[str] | None = None) -> int:
         world_size=args.world_size,
         pp_size=args.pp_size,
         spec_method=args.spec_method,
+        page_block_tokens=args.page_block_tokens,
     )
     if args.json:
         print(json.dumps(diag.to_dict(), indent=2))
