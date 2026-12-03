@@ -4083,3 +4083,520 @@ def qwen4_local_gumbel_top2(
         BLOCK_V=1024,
         num_warps=8,
     )
+
+
+# ---------------------------------------------------------------------------
+# Zero-AllToAll EP=8 BF16 MoE (64 full experts per rank, INTER=640)
+# ---------------------------------------------------------------------------
+# Because attention + SP-HC AllGather already replicate `x` and `topk_ids`
+# across all 8 TP ranks, sharding the 512 experts by expert ID (`EP=8`) needs
+# ZERO All-to-All dispatch/combine: each rank computes only its local 64
+# experts (8x fewer pairs, 8x smaller `pair_out`, zero non-pow2 padding waste)
+# plus its 1/8 TP-sharded shared expert, then reduces via the existing
+# ReduceScatter (prefill) or AllReduce (decode).
+
+
+@triton.jit
+def _qwen4_moe_ep_gate_up_silu_gemv_kernel(
+    x_ptr,
+    w_gu_ptr,
+    topk_ids_ptr,
+    expert_to_local_ptr,
+    mid_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    TOP_K: tl.constexpr,
+    INTER: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pair = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    e_global = tl.load(topk_ids_ptr + pair).to(tl.int64)
+    e_local = tl.load(expert_to_local_ptr + e_global).to(tl.int64)
+    if e_local < 0:
+        return
+
+    row = pair // TOP_K
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < INTER
+
+    x_base = x_ptr + row * stride_x_row
+    w_base = w_gu_ptr + e_local * stride_we
+    acc_g = tl.zeros([BLOCK_N], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for k0 in range(0, HIDDEN, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        x_v = tl.load(x_base + offs_k).to(tl.float32)
+        wg = tl.load(
+            w_base + offs_n[:, None] * stride_wn + offs_k[None, :],
+            mask=n_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        wu = tl.load(
+            w_base + (INTER + offs_n[:, None]) * stride_wn + offs_k[None, :],
+            mask=n_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        acc_g += tl.sum(wg * x_v[None, :], axis=1)
+        acc_u += tl.sum(wu * x_v[None, :], axis=1)
+
+    act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+    tl.store(mid_ptr + pair * INTER + offs_n, act.to(tl.bfloat16), mask=n_mask)
+
+
+@triton.jit
+def _qwen4_moe_ep_down_combine_gemv_kernel(
+    mid_ptr,
+    w_down_ptr,
+    topk_ids_ptr,
+    topk_w_ptr,
+    expert_to_local_ptr,
+    shared_out_ptr,
+    shared_gate_ptr,
+    out_ptr,
+    stride_w_e,
+    stride_w_h,
+    TOP_K: tl.constexpr,
+    INTER: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h_blk = tl.program_id(1).to(tl.int64)
+    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
+    h_mask = h_offs < HIDDEN
+
+    s_gate = tl.load(shared_gate_ptr + row).to(tl.float32)
+    acc = (
+        tl.load(shared_out_ptr + row * HIDDEN + h_offs, mask=h_mask, other=0.0).to(tl.float32)
+        * s_gate
+    )
+    for k_idx in range(0, TOP_K):
+        pair = row * TOP_K + k_idx
+        e_global = tl.load(topk_ids_ptr + pair).to(tl.int64)
+        e_local = tl.load(expert_to_local_ptr + e_global).to(tl.int64)
+        if e_local >= 0:
+            rw = tl.load(topk_w_ptr + pair).to(tl.float32)
+            w_e_base = w_down_ptr + e_local * stride_w_e
+            m_base = mid_ptr + pair * INTER
+            e_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+            for i0 in range(0, INTER, BLOCK_I):
+                i_offs = i0 + tl.arange(0, BLOCK_I)
+                i_mask = i_offs < INTER
+                mid = tl.load(m_base + i_offs, mask=i_mask, other=0.0).to(tl.float32)
+                w = tl.load(
+                    w_e_base + h_offs[:, None] * stride_w_h + i_offs[None, :],
+                    mask=h_mask[:, None] & i_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                e_acc += tl.sum(w * mid[None, :], axis=1)
+            acc += rw * e_acc
+
+    tl.store(out_ptr + row * HIDDEN + h_offs, acc.to(tl.bfloat16), mask=h_mask)
+
+
+@triton.jit
+def _qwen4_moe_ep_count_kernel(
+    topk_ids_ptr,
+    expert_to_local_ptr,
+    counts_ptr,
+    num_pairs,
+    BLOCK_P: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_P + tl.arange(0, BLOCK_P)
+    mask = offs < num_pairs
+    e_global = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int64)
+    e_loc = tl.load(expert_to_local_ptr + e_global, mask=mask, other=-1)
+    is_loc = mask & (e_loc >= 0)
+    safe_loc = tl.where(is_loc, e_loc, 0)
+    tl.atomic_add(counts_ptr + safe_loc, 1, mask=is_loc)
+
+
+@triton.jit
+def _qwen4_moe_ep_scatter_pairs_kernel(
+    topk_ids_ptr,
+    expert_to_local_ptr,
+    tile_beg_ptr,
+    cursor_ptr,
+    sorted_pair_ids_ptr,
+    pair_to_slot_ptr,
+    num_pairs,
+    BLOCK_M: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_P + tl.arange(0, BLOCK_P)
+    mask = offs < num_pairs
+    e_global = tl.load(topk_ids_ptr + offs, mask=mask, other=0).to(tl.int64)
+    e_loc = tl.load(expert_to_local_ptr + e_global, mask=mask, other=-1)
+    is_loc = mask & (e_loc >= 0)
+    safe_loc = tl.where(is_loc, e_loc, 0).to(tl.int64)
+    pos = tl.atomic_add(cursor_ptr + safe_loc, 1, mask=is_loc).to(tl.int64)
+    tb = tl.load(tile_beg_ptr + safe_loc, mask=is_loc, other=0).to(tl.int64)
+    slot = tb * BLOCK_M + pos
+    tl.store(sorted_pair_ids_ptr + slot, offs.to(tl.int32), mask=is_loc)
+    out_slot = tl.where(is_loc, slot.to(tl.int32), -1)
+    tl.store(pair_to_slot_ptr + offs, out_slot, mask=mask)
+
+
+@triton.jit
+def _qwen4_moe_ep_grouped_gate_up_silu_kernel(
+    x_ptr,
+    w_gu_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    moe_inter_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    TOP_K: tl.constexpr,
+    INTER: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    slot_ids = tile_id * BLOCK_M + offs_m
+    pair_ids = tl.load(sorted_pair_ids_ptr + slot_ids).to(tl.int64)
+    valid_m = pair_ids >= 0
+    safe_pairs = tl.where(valid_m, pair_ids, 0)
+    tok_ids = safe_pairs // TOP_K
+
+    offs_n = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_n = offs_n < INTER
+    safe_n = tl.where(valid_n, offs_n, 0)
+    w_base = w_gu_ptr + expert_id * stride_we
+
+    acc_g = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    acc_u = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k0 in range(0, HIDDEN, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        x_tile = tl.load(
+            x_ptr + tok_ids[:, None] * stride_x_row + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wg = tl.load(
+            w_base + safe_n[:, None] * stride_wn + offs_k[None, :],
+            mask=valid_n[:, None],
+            other=0.0,
+        )
+        wu = tl.load(
+            w_base + (INTER + safe_n[:, None]) * stride_wn + offs_k[None, :],
+            mask=valid_n[:, None],
+            other=0.0,
+        )
+        acc_g += tl.dot(x_tile, tl.trans(wg))
+        acc_u += tl.dot(x_tile, tl.trans(wu))
+
+    act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+    tl.store(
+        moe_inter_ptr + slot_ids[:, None] * INTER + safe_n[None, :],
+        act.to(tl.bfloat16),
+        mask=valid_m[:, None] & valid_n[None, :],
+    )
+
+
+@triton.jit
+def _qwen4_moe_ep_grouped_down_kernel(
+    moe_inter_ptr,
+    w_down_ptr,
+    topk_weights_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    pair_out_ptr,
+    stride_we,
+    stride_wn,
+    INTER: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    slot_ids = tile_id * BLOCK_M + offs_m
+    pair_ids = tl.load(sorted_pair_ids_ptr + slot_ids).to(tl.int64)
+    valid_m = pair_ids >= 0
+    safe_pairs = tl.where(valid_m, pair_ids, 0)
+
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    w_base = w_down_ptr + expert_id * stride_we
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k0 in range(0, INTER, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        inter_t = tl.load(
+            moe_inter_ptr + slot_ids[:, None] * INTER + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wd = tl.load(w_base + offs_n[:, None] * stride_wn + offs_k[None, :])
+        acc += tl.dot(inter_t, tl.trans(wd))
+
+    weights = tl.load(topk_weights_ptr + safe_pairs, mask=valid_m, other=0.0).to(tl.float32)
+    out_tile = acc * weights[:, None]
+    tl.store(
+        pair_out_ptr + slot_ids[:, None] * HIDDEN + offs_n[None, :],
+        out_tile.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
+def _qwen4_moe_ep_combine_top10_and_shared_kernel(
+    pair_out_ptr,
+    pair_to_slot_ptr,
+    shared_out_ptr,
+    shared_gate_ptr,
+    out_ptr,
+    TOP_K: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_COL: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK_COL + tl.arange(0, BLOCK_COL)
+    s_gate = tl.load(shared_gate_ptr + row).to(tl.float32)
+    acc = tl.load(shared_out_ptr + row * HIDDEN + cols).to(tl.float32) * s_gate
+    p_base = row * TOP_K
+    for k in tl.static_range(0, TOP_K):
+        slot = tl.load(pair_to_slot_ptr + p_base + k).to(tl.int64)
+        if slot >= 0:
+            acc += tl.load(pair_out_ptr + slot * HIDDEN + cols).to(tl.float32)
+    tl.store(out_ptr + row * HIDDEN + cols, acc.to(tl.bfloat16))
+
+
+def qwen4_bf16_moe_ep8_forward(
+    x: torch.Tensor,
+    w_router_shared_gu: torch.Tensor,
+    w_shared_down: torch.Tensor,
+    w_experts_gu: torch.Tensor,
+    w_experts_down: torch.Tensor,
+    *,
+    expert_to_local: torch.Tensor,
+    num_global_experts: int = 512,
+    top_k: int = 10,
+    mid_buf: torch.Tensor | None = None,
+    out_buf: torch.Tensor | None = None,
+    moe_ws: dict[str, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Zero-AllToAll EP=8 BF16 MoE (64 full experts/rank, INTER=640) + TP=8 shared expert."""
+    rows, hidden = x.shape
+    num_local_experts = w_experts_down.shape[0]
+    inter = w_experts_down.shape[2]
+    shared_inter_local = w_shared_down.shape[1]
+    dev = x.device
+
+    rsgu = F.linear(x, w_router_shared_gu)
+    if moe_ws is not None and "topk_w_f32" in moe_ws:
+        topk_w_f32 = moe_ws["topk_w_f32"][:rows]
+        topk_ids_i32 = moe_ws["topk_ids_i32"][:rows]
+        shared_mid = moe_ws["shared_mid"][:rows]
+        shared_gate = moe_ws["shared_gate"][:rows]
+    else:
+        topk_w_f32 = torch.empty((rows, top_k), dtype=torch.float32, device=dev)
+        topk_ids_i32 = torch.empty((rows, top_k), dtype=torch.int32, device=dev)
+        shared_mid = torch.empty((rows, shared_inter_local), dtype=x.dtype, device=dev)
+        shared_gate = torch.empty((rows,), dtype=torch.float32, device=dev)
+
+    _qwen4_moe_router_shared_prep_kernel[(rows,)](
+        rsgu,
+        topk_w_f32,
+        topk_ids_i32,
+        shared_mid,
+        shared_gate,
+        rsgu.stride(0),
+        NUM_EXPERTS=num_global_experts,
+        TOP_K=top_k,
+        INTER_LOCAL=shared_inter_local,
+        BLOCK_I=triton.next_power_of_2(shared_inter_local),
+        num_warps=4,
+    )
+    shared_out = F.linear(shared_mid, w_shared_down)
+
+    out = torch.empty_like(x) if out_buf is None else out_buf[:rows]
+    num_pairs = rows * top_k
+
+    # Decode / small batch (rows <= 16): CUDA-Graph-safe EP GEMV (zero A2A)
+    if rows <= 16:
+        mid = (
+            torch.empty((num_pairs, inter), dtype=x.dtype, device=dev)
+            if (mid_buf is None or mid_buf.shape[0] < num_pairs or mid_buf.shape[1] != inter)
+            else mid_buf[:num_pairs]
+        )
+        block_n = 16 if rows <= 4 else 32
+        _qwen4_moe_ep_gate_up_silu_gemv_kernel[(num_pairs, triton.cdiv(inter, block_n))](
+            x,
+            w_experts_gu,
+            topk_ids_i32.reshape(-1),
+            expert_to_local,
+            mid,
+            x.stride(0),
+            w_experts_gu.stride(0),
+            w_experts_gu.stride(1),
+            TOP_K=top_k,
+            INTER=inter,
+            HIDDEN=hidden,
+            BLOCK_N=block_n,
+            BLOCK_K=256,
+            num_warps=4,
+        )
+        block_h = 64
+        _qwen4_moe_ep_down_combine_gemv_kernel[(rows, triton.cdiv(hidden, block_h))](
+            mid,
+            w_experts_down,
+            topk_ids_i32.reshape(-1),
+            topk_w_f32.reshape(-1),
+            expert_to_local,
+            shared_out,
+            shared_gate,
+            out,
+            w_experts_down.stride(0),
+            w_experts_down.stride(1),
+            TOP_K=top_k,
+            INTER=inter,
+            HIDDEN=hidden,
+            BLOCK_H=block_h,
+            BLOCK_I=128,
+            num_warps=4,
+        )
+        return out
+
+    # Batched decode & prefill (rows > 16): zero-sync EP=8 persistent grouped MoE GEMM
+    if rows >= 1536:
+        block_m, gu_warps = 64, 8
+    elif rows >= 512:
+        block_m, gu_warps = 32, 4
+    else:
+        block_m, gu_warps = 16, 4
+    max_tiles = max_qwen4_moe_tiles(
+        rows, top_k=top_k, num_experts=num_local_experts, block_m=block_m
+    )
+    assert moe_ws is not None
+    counts = moe_ws["counts"][:num_local_experts]
+    tile_beg = moe_ws["tile_beg"][:num_local_experts]
+    tile_cnt = moe_ws["tile_cnt"][:num_local_experts]
+    cursor = moe_ws["cursor"][:num_local_experts]
+    num_valid_tiles = moe_ws["num_valid_tiles"]
+    sorted_pair_ids = moe_ws["sorted_pair_ids"]
+    expert_ids_per_tile = moe_ws["expert_ids_per_tile"]
+    pair_to_slot = moe_ws["pair_to_slot"]
+    moe_inter = moe_ws["moe_inter"]
+    pair_out = moe_ws["pair_out"]
+
+    flat_ids = topk_ids_i32.reshape(-1)
+    counts.zero_()
+    _qwen4_moe_ep_count_kernel[(triton.cdiv(num_pairs, 256),)](
+        flat_ids,
+        expert_to_local,
+        counts,
+        num_pairs,
+        BLOCK_P=256,
+        num_warps=4,
+    )
+    _qwen4_moe_prefix_tiles_kernel[(1,)](
+        counts,
+        tile_beg,
+        tile_cnt,
+        cursor,
+        num_valid_tiles,
+        NUM_EXPERTS=num_local_experts,
+        BLOCK_M=block_m,
+        num_warps=4,
+    )
+    _qwen4_moe_fill_tiles_kernel[(num_local_experts,)](
+        tile_beg,
+        tile_cnt,
+        sorted_pair_ids,
+        expert_ids_per_tile,
+        BLOCK_M=block_m,
+        num_warps=2,
+    )
+    _qwen4_moe_ep_scatter_pairs_kernel[(triton.cdiv(num_pairs, 256),)](
+        flat_ids,
+        expert_to_local,
+        tile_beg,
+        cursor,
+        sorted_pair_ids,
+        pair_to_slot,
+        num_pairs,
+        BLOCK_M=block_m,
+        BLOCK_P=256,
+        num_warps=4,
+    )
+    _qwen4_moe_ep_grouped_gate_up_silu_kernel[(max_tiles, triton.cdiv(inter, 128))](
+        x,
+        w_experts_gu,
+        sorted_pair_ids,
+        expert_ids_per_tile,
+        num_valid_tiles,
+        moe_inter,
+        x.stride(0),
+        w_experts_gu.stride(0),
+        w_experts_gu.stride(1),
+        TOP_K=top_k,
+        INTER=inter,
+        HIDDEN=hidden,
+        BLOCK_M=block_m,
+        BLOCK_N=128,
+        BLOCK_K=64,
+        num_warps=gu_warps,
+        num_stages=3,
+    )
+    dn_bn = 256 if (rows >= 1536 and hidden % 256 == 0) else 128
+    dn_warps = 8 if dn_bn == 256 else 4
+    _qwen4_moe_ep_grouped_down_kernel[(max_tiles, hidden // dn_bn)](
+        moe_inter,
+        w_experts_down,
+        topk_w_f32.reshape(-1),
+        sorted_pair_ids,
+        expert_ids_per_tile,
+        num_valid_tiles,
+        pair_out,
+        w_experts_down.stride(0),
+        w_experts_down.stride(1),
+        INTER=inter,
+        HIDDEN=hidden,
+        BLOCK_M=block_m,
+        BLOCK_N=dn_bn,
+        BLOCK_K=64,
+        num_warps=dn_warps,
+        num_stages=3,
+    )
+    comb_bc = 512 if (rows >= 1536 and hidden % 512 == 0) else 128
+    comb_warps = 8 if comb_bc == 512 else 4
+    _qwen4_moe_ep_combine_top10_and_shared_kernel[(rows, hidden // comb_bc)](
+        pair_out,
+        pair_to_slot,
+        shared_out,
+        shared_gate,
+        out,
+        TOP_K=top_k,
+        HIDDEN=hidden,
+        BLOCK_COL=comb_bc,
+        num_warps=comb_warps,
+    )
+    return out

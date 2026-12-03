@@ -46,7 +46,7 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     max_qwen4_moe_tiles,
     qwen4_attn_prologue,
     qwen4_attn_prologue_with_idx_decode,
-    qwen4_bf16_moe_tp8_forward,
+    qwen4_bf16_moe_ep8_forward,
     qwen4_linear_attn_decode,
     qwen4_linear_attn_prefill_varlen,
     qwen4_local_gumbel_top2,
@@ -214,8 +214,9 @@ class _PleWeights:
 class _MoeWeights:
     w_router_shared_gu: torch.Tensor  # [512 + 1 + 160 = 673, 2560]
     w_shared_down: torch.Tensor  # [2560, 80]
-    w_experts_gu: torch.Tensor  # [512, 160, 2560]
-    w_experts_down: torch.Tensor  # [512, 2560, 80]
+    w_experts_gu: torch.Tensor  # [64, 1280, 2560] (EP=8)
+    w_experts_down: torch.Tensor  # [64, 2560, 640] (EP=8)
+    expert_to_local: torch.Tensor  # [512] int32 (-1 if remote, 0..63 if local)
 
 
 @dataclass
@@ -403,6 +404,7 @@ class Qwen4ExpSailStepRunner:
         dist.barrier(group=self.exchange_group)
         if self.rank != 0:
             self._warmup_prefill_kernels()
+        self._calibrate_eplb()
 
         # Capture decode CUDA Graphs across power-of-two buckets (short-ctx dense + long-ctx QSA sparse)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -488,7 +490,8 @@ class Qwen4ExpSailStepRunner:
 
         r = self.rank
         kv_head_idx = r // 4  # 2 KV heads across 8 ranks
-        inter_local = self.cfg.moe_intermediate_size // self.world_size  # 80
+        self.experts_per_rank = self.cfg.num_experts // self.world_size  # 64 (EP=8)
+        self.expert_start = r * self.experts_per_rank
         shared_local = self.cfg.shared_expert_intermediate_size // self.world_size  # 80
 
         self.embed_tokens_w = load_full("model.language_model.embed_tokens.weight")
@@ -582,25 +585,26 @@ class Qwen4ExpSailStepRunner:
                     :, r * shared_local : (r + 1) * shared_local
                 ].to(torch.bfloat16)
             )
-            e_gu_s = get_slice(f"{mpfx}.experts.gate_up_proj")
-            e_g = e_gu_s[:, r * inter_local : (r + 1) * inter_local, :]
-            e_u = e_gu_s[
-                :,
-                self.cfg.moe_intermediate_size + r * inter_local : self.cfg.moe_intermediate_size
-                + (r + 1) * inter_local,
-                :,
-            ]
-            w_experts_gu = self._pinned_to_gpu(torch.cat([e_g, e_u], dim=1).to(torch.bfloat16))
+            e_start = self.expert_start
+            e_end = e_start + self.experts_per_rank
+            w_experts_gu = self._pinned_to_gpu(
+                get_slice(f"{mpfx}.experts.gate_up_proj")[e_start:e_end].to(torch.bfloat16)
+            )
             w_experts_down = self._pinned_to_gpu(
-                get_slice(f"{mpfx}.experts.down_proj")[
-                    :, :, r * inter_local : (r + 1) * inter_local
-                ].to(torch.bfloat16)
+                get_slice(f"{mpfx}.experts.down_proj")[e_start:e_end].to(torch.bfloat16)
+            )
+            e2l = torch.full(
+                (self.cfg.num_experts,), -1, dtype=torch.int32, device=self.device
+            )
+            e2l[e_start:e_end] = torch.arange(
+                self.experts_per_rank, dtype=torch.int32, device=self.device
             )
             moe = _MoeWeights(
                 w_router_shared_gu=w_router_shared_gu,
                 w_shared_down=w_shared_down,
                 w_experts_gu=w_experts_gu,
                 w_experts_down=w_experts_down,
+                expert_to_local=e2l,
             )
 
             if self.cfg.layer_types[lidx] == "linear_attention":
@@ -795,50 +799,56 @@ class Qwen4ExpSailStepRunner:
         self.gqa_partial_out = torch.empty((max_b, 3, 8, 256), dtype=torch.float32, device=dev)
         self.gqa_partial_lse = torch.empty((max_b, 3, 8), dtype=torch.float32, device=dev)
         self.moe_mid_buf = torch.empty(
-            (max_b * self.cfg.num_experts_per_tok, self.cfg.moe_intermediate_size // 8),
+            (max_b * self.cfg.num_experts_per_tok, self.cfg.moe_intermediate_size),
             dtype=torch.bfloat16,
             device=dev,
         )
         self.moe_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
+        experts_per_rank = self.cfg.num_experts // self.world_size
         max_tiles_cap = max_qwen4_moe_tiles(
-            max_t, top_k=self.cfg.num_experts_per_tok, num_experts=self.cfg.num_experts, block_m=16
+            max_t, top_k=self.cfg.num_experts_per_tok, num_experts=experts_per_rank, block_m=16
         )
         max_bmm_slots = max(
             max_qwen4_moe_tiles(
                 max_t,
                 top_k=self.cfg.num_experts_per_tok,
-                num_experts=self.cfg.num_experts,
+                num_experts=experts_per_rank,
                 block_m=32,
             )
             * 32,
             max_qwen4_moe_tiles(
                 max_t,
                 top_k=self.cfg.num_experts_per_tok,
-                num_experts=self.cfg.num_experts,
+                num_experts=experts_per_rank,
                 block_m=64,
             )
             * 64,
         )
         max_sorted_slots = max(max_tiles_cap * 16, max_bmm_slots)
         max_pairs_cap = max_t * self.cfg.num_experts_per_tok
-        inter_local = self.cfg.moe_intermediate_size // 8
+        shared_inter_local = self.cfg.shared_expert_intermediate_size // self.world_size
         self.moe_ws: dict[str, torch.Tensor] = {
-            "counts": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
-            "tile_beg": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
-            "tile_cnt": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
-            "cursor": torch.zeros(self.cfg.num_experts, dtype=torch.int32, device=dev),
+            "counts": torch.zeros(experts_per_rank, dtype=torch.int32, device=dev),
+            "tile_beg": torch.zeros(experts_per_rank, dtype=torch.int32, device=dev),
+            "tile_cnt": torch.zeros(experts_per_rank, dtype=torch.int32, device=dev),
+            "cursor": torch.zeros(experts_per_rank, dtype=torch.int32, device=dev),
             "num_valid_tiles": torch.zeros(1, dtype=torch.int32, device=dev),
             "sorted_pair_ids": torch.empty(max_sorted_slots, dtype=torch.int32, device=dev),
             "expert_ids_per_tile": torch.empty(max_tiles_cap, dtype=torch.int32, device=dev),
-            "moe_inter": torch.empty((max_pairs_cap, inter_local), dtype=torch.bfloat16, device=dev),
-            "pair_out": torch.empty((max_pairs_cap, h), dtype=torch.bfloat16, device=dev),
+            "pair_to_slot": torch.empty(max_pairs_cap, dtype=torch.int32, device=dev),
+            "moe_inter": torch.empty(
+                (max_sorted_slots, self.cfg.moe_intermediate_size),
+                dtype=torch.bfloat16,
+                device=dev,
+            ),
+            "pair_out": torch.empty((max_sorted_slots, h), dtype=torch.bfloat16, device=dev),
             "topk_w_f32": torch.empty(
                 (max_t, self.cfg.num_experts_per_tok), dtype=torch.float32, device=dev
             ),
             "topk_ids_i32": torch.empty(
                 (max_t, self.cfg.num_experts_per_tok), dtype=torch.int32, device=dev
             ),
-            "shared_mid": torch.empty((max_t, inter_local), dtype=torch.bfloat16, device=dev),
+            "shared_mid": torch.empty((max_t, shared_inter_local), dtype=torch.bfloat16, device=dev),
             "shared_gate": torch.empty((max_t,), dtype=torch.float32, device=dev),
         }
         self.ple_emb_buf = torch.empty((max_t, self.cfg.ple_embed_dim), dtype=torch.bfloat16, device=dev)
@@ -1148,6 +1158,7 @@ class Qwen4ExpSailStepRunner:
         slot_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
         tok_np: np.ndarray | None = None,
+        eplb_counts: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         tok_ids = self.token_ids_gpu[:rows]
         positions = self.positions_gpu[:rows]
@@ -1450,17 +1461,26 @@ class Qwen4ExpSailStepRunner:
                 if sp_active
                 else mx_hc
             )
-            moe_partial = qwen4_bf16_moe_tp8_forward(
+            moe_partial = qwen4_bf16_moe_ep8_forward(
                 mx,
                 layer.moe.w_router_shared_gu,
                 layer.moe.w_shared_down,
                 layer.moe.w_experts_gu,
                 layer.moe.w_experts_down,
+                expert_to_local=layer.moe.expert_to_local,
+                num_global_experts=self.cfg.num_experts,
                 top_k=self.cfg.num_experts_per_tok,
                 mid_buf=self.moe_mid_buf,
                 out_buf=self.sp_partial_buf if sp_active else self.moe_out_buf,
                 moe_ws=self.moe_ws,
             )
+            if eplb_counts is not None:
+                eplb_counts.append(
+                    torch.bincount(
+                        self.moe_ws["topk_ids_i32"][:rows].reshape(-1).to(torch.int64),
+                        minlength=self.cfg.num_experts,
+                    )
+                )
             if sp_active:
                 if rows_pad > rows:
                     self.sp_partial_buf[rows:rows_pad].zero_()
@@ -1588,12 +1608,14 @@ class Qwen4ExpSailStepRunner:
                         gdn_wy_ws=self.gdn_wy_ws,
                     )
                     _ = F.linear(attn_n, lin_layer.w_out_proj)
-                    qwen4_bf16_moe_tp8_forward(
+                    qwen4_bf16_moe_ep8_forward(
                         x_dummy,
                         lin_layer.moe.w_router_shared_gu,
                         lin_layer.moe.w_shared_down,
                         lin_layer.moe.w_experts_gu,
                         lin_layer.moe.w_experts_down,
+                        expert_to_local=lin_layer.moe.expert_to_local,
+                        num_global_experts=self.cfg.num_experts,
                         top_k=self.cfg.num_experts_per_tok,
                         mid_buf=self.moe_mid_buf,
                         out_buf=self.moe_out_buf,
@@ -1737,6 +1759,170 @@ class Qwen4ExpSailStepRunner:
             self.idx_k_raw_tail.zero_()
             self.idx_hist_buf.zero_()
             torch.cuda.synchronize(self.device)
+
+    def _calibrate_eplb(self) -> None:
+        """One-time startup EPLB (Expert Parallelism Load Balancer) for Zero-A2A EP=8.
+
+        Runs a deterministic 1024-token calibration pass through all 48 layers to
+        measure each layer's natural router distribution, computes an identical
+        LPT-balanced 64-expert-per-rank assignment on every rank, and migrates
+        expert weights in-place via PCCL ``all_to_all_single``. Runs strictly
+        outside the per-step hot path and resets all transient caches afterward.
+        """
+        if self.world_size <= 1 or self.pccl_group is None:
+            return
+        cal_rows = min(4096, self.max_step_tokens, self.num_kv_pages * self.page_block_tokens)
+        if cal_rows < 128:
+            return
+        t0 = time.monotonic()
+        n_pages = (cal_rows + self.page_block_tokens - 1) // self.page_block_tokens
+        vocab_cap = min(self.cfg.vocab_size, 100000)
+        tok_np = (
+            ((np.arange(cal_rows, dtype=np.uint64) * np.uint64(2654435761)) & np.uint64(0x7FFFFFFF))
+            % np.uint64(vocab_cap)
+        ).astype(np.int32)
+        pos_np = np.arange(cal_rows, dtype=np.int32)
+        slot_np = np.zeros(cal_rows, dtype=np.int32)
+        q_start_np = np.array([0, cal_rows], dtype=np.int32)
+
+        with torch.inference_mode():
+            self.token_ids_gpu[:cal_rows].copy_(torch.from_numpy(tok_np), non_blocking=True)
+            self.positions_gpu[:cal_rows].copy_(torch.from_numpy(pos_np), non_blocking=True)
+            self.req_slots_gpu[:cal_rows].zero_()
+            self.slot_mapping_gpu[:cal_rows].copy_(
+                torch.arange(cal_rows, dtype=torch.int32, device=self.device)
+            )
+            self.block_table_gpu[0].zero_()
+            self.block_table_gpu[0, :n_pages].copy_(
+                torch.arange(n_pages, dtype=torch.int32, device=self.device)
+            )
+            self.row_seq_ids_gpu[:cal_rows].zero_()
+            self.query_start_loc_gpu[0] = 0
+            self.query_start_loc_gpu[1] = cal_rows
+
+            eplb_counts: list[torch.Tensor] = []
+            _ = self._forward_backbone(
+                rows=cal_rows,
+                num_active_rows=cal_rows,
+                is_decode=False,
+                num_seqs=1,
+                q_start_np=q_start_np,
+                slot_np=slot_np,
+                pos_np=pos_np,
+                tok_np=tok_np,
+                eplb_counts=eplb_counts,
+            )
+            torch.cuda.synchronize(self.device)
+
+            # Reset all KV/GDN/conv/PLE caches touched by the calibration pass
+            self.conv_states.zero_()
+            self.ssm_states.zero_()
+            self.k_cache[:, :n_pages].zero_()
+            self.v_cache[:, :n_pages].zero_()
+            self.idx_k_comp_cache[:, :n_pages].zero_()
+            self.idx_k_raw_tail.zero_()
+            self.ple_conv_state.zero_()
+
+            num_e = self.cfg.num_experts
+            e_per_rank = self.experts_per_rank
+            ws = self.world_size
+            my_r = self.rank
+            my_start = my_r * e_per_rank
+            my_end = my_start + e_per_rank
+
+            rebalanced = 0
+            before_skews: list[float] = []
+            after_skews: list[float] = []
+            counts_stage = torch.empty((num_e,), dtype=torch.int64, device="cpu")
+            for idx, layer in enumerate(self.layers):
+                counts_stage.copy_(eplb_counts[idx])
+                bc = [int(counts_stage[e]) for e in range(num_e)]
+                mean_load = max(sum(bc) / float(ws), 1.0)
+                contig_loads = [sum(bc[r * e_per_rank : (r + 1) * e_per_rank]) for r in range(ws)]
+                before_skew = max(contig_loads) / mean_load
+                before_skews.append(before_skew)
+                if before_skew <= 1.10:
+                    after_skews.append(before_skew)
+                    continue
+
+                # Deterministic LPT bin-packing (identical across all 8 ranks)
+                order = sorted(range(num_e), key=lambda e: (-bc[e], e))
+                loads = [0] * ws
+                cnts = [0] * ws
+                new_owner = [0] * num_e
+                new_slot = [0] * num_e
+                for e in order:
+                    dst = min((r for r in range(ws) if cnts[r] < e_per_rank), key=lambda r: (loads[r], r))
+                    new_owner[e] = dst
+                    new_slot[e] = cnts[dst]
+                    loads[dst] += bc[e]
+                    cnts[dst] += 1
+                after_skews.append(max(loads) / mean_load)
+
+                # Pack outgoing experts grouped by destination rank
+                send_by_dst: list[list[int]] = [[] for _ in range(ws)]
+                for e in range(my_start, my_end):
+                    send_by_dst[new_owner[e]].append(e - my_start)
+                send_splits = [len(v) for v in send_by_dst]
+                send_local_idx = [loc for v in send_by_dst for loc in v]
+
+                # Compute incoming expert order grouped by source rank
+                recv_by_src: list[list[int]] = [[] for _ in range(ws)]
+                for src in range(ws):
+                    for e in range(src * e_per_rank, (src + 1) * e_per_rank):
+                        if new_owner[e] == my_r:
+                            recv_by_src[src].append(new_slot[e])
+                recv_splits = [len(v) for v in recv_by_src]
+                recv_dst_slots = [sl for v in recv_by_src for sl in v]
+
+                send_idx_t = torch.tensor(send_local_idx, dtype=torch.long, device=self.device)
+                recv_dst_t = torch.tensor(recv_dst_slots, dtype=torch.long, device=self.device)
+
+                # Exchange w_experts_gu in-place
+                send_gu = layer.moe.w_experts_gu.index_select(0, send_idx_t).contiguous()
+                recv_gu = torch.empty_like(send_gu)
+                dist.all_to_all_single(
+                    recv_gu,
+                    send_gu,
+                    output_split_sizes=recv_splits,
+                    input_split_sizes=send_splits,
+                    group=self.pccl_group,
+                )
+                layer.moe.w_experts_gu.index_copy_(0, recv_dst_t, recv_gu)
+                del send_gu, recv_gu
+
+                # Exchange w_experts_down in-place
+                send_dn = layer.moe.w_experts_down.index_select(0, send_idx_t).contiguous()
+                recv_dn = torch.empty_like(send_dn)
+                dist.all_to_all_single(
+                    recv_dn,
+                    send_dn,
+                    output_split_sizes=recv_splits,
+                    input_split_sizes=send_splits,
+                    group=self.pccl_group,
+                )
+                layer.moe.w_experts_down.index_copy_(0, recv_dst_t, recv_dn)
+                del send_dn, recv_dn
+
+                # Update expert_to_local lookup table in-place
+                e2l_list = [new_slot[e] if new_owner[e] == my_r else -1 for e in range(num_e)]
+                layer.moe.expert_to_local.copy_(
+                    torch.tensor(e2l_list, dtype=torch.int32, device=self.device)
+                )
+                rebalanced += 1
+
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+            dist.barrier(group=self.exchange_group)
+            if self.rank == 0 and before_skews:
+                b_mean = sum(before_skews) / len(before_skews)
+                a_mean = sum(after_skews) / len(after_skews)
+                print(
+                    f"[EPLB] rebalanced {rebalanced}/{len(self.layers)} layers in "
+                    f"{time.monotonic() - t0:.2f}s (cal_rows={cal_rows}, "
+                    f"mean_skew {b_mean:.2f}x -> {a_mean:.2f}x)",
+                    flush=True,
+                )
 
     def _capture_decode_graphs(self) -> None:
         capture_stream = torch.cuda.Stream(device=self.device)
