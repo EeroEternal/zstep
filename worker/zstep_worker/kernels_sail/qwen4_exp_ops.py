@@ -3605,6 +3605,79 @@ def _qwen4_moe_grouped_gate_up_silu_kernel(
 
 
 @triton.jit
+def _qwen4_moe_grouped_gate_up_silu_split80_kernel(
+    x_ptr,
+    w_gu_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    moe_inter_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    TOP_K: tl.constexpr,
+    INTER_LOCAL: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Exact 64+16 split-N Gate/Up+SiLU grouped GEMM for INTER_LOCAL=80.
+
+    Eliminates the 37.5% padded Tensor-Core waste of BLOCK_N=128 while still
+    loading each ``x_tile`` once per K step.
+    """
+    tile_id = tl.program_id(0).to(tl.int64)
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    pair_ids = tl.load(sorted_pair_ids_ptr + tile_id * BLOCK_M + offs_m).to(tl.int64)
+    valid_m = pair_ids >= 0
+    safe_pairs = tl.where(valid_m, pair_ids, 0)
+    tok_ids = safe_pairs // TOP_K
+
+    n0 = tl.arange(0, 64)
+    n1 = 64 + tl.arange(0, 16)
+    w_base = w_gu_ptr + expert_id * stride_we
+
+    acc_g0 = tl.zeros([BLOCK_M, 64], dtype=tl.float32)
+    acc_u0 = tl.zeros([BLOCK_M, 64], dtype=tl.float32)
+    acc_g1 = tl.zeros([BLOCK_M, 16], dtype=tl.float32)
+    acc_u1 = tl.zeros([BLOCK_M, 16], dtype=tl.float32)
+
+    for k0 in range(0, HIDDEN, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        x_tile = tl.load(
+            x_ptr + tok_ids[:, None] * stride_x_row + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wg0 = tl.load(w_base + n0[:, None] * stride_wn + offs_k[None, :])
+        wu0 = tl.load(w_base + (INTER_LOCAL + n0[:, None]) * stride_wn + offs_k[None, :])
+        wg1 = tl.load(w_base + n1[:, None] * stride_wn + offs_k[None, :])
+        wu1 = tl.load(w_base + (INTER_LOCAL + n1[:, None]) * stride_wn + offs_k[None, :])
+        acc_g0 += tl.dot(x_tile, tl.trans(wg0))
+        acc_u0 += tl.dot(x_tile, tl.trans(wu0))
+        acc_g1 += tl.dot(x_tile, tl.trans(wg1))
+        acc_u1 += tl.dot(x_tile, tl.trans(wu1))
+
+    act0 = (acc_g0 * tl.sigmoid(acc_g0)) * acc_u0
+    act1 = (acc_g1 * tl.sigmoid(acc_g1)) * acc_u1
+    tl.store(
+        moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + n0[None, :],
+        act0.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+    tl.store(
+        moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + n1[None, :],
+        act1.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
 def _qwen4_moe_grouped_down_kernel(
     moe_inter_ptr,
     w_down_ptr,
@@ -3832,25 +3905,49 @@ def qwen4_bf16_moe_tp8_forward(
         BLOCK_P=256,
         num_warps=4,
     )
-    _qwen4_moe_grouped_gate_up_silu_kernel[(max_tiles, triton.cdiv(inter_local, block_n_gu))](
-        x,
-        w_experts_gu,
-        sorted_pair_ids,
-        expert_ids_per_tile,
-        num_valid_tiles,
-        moe_inter,
-        x.stride(0),
-        w_experts_gu.stride(0),
-        w_experts_gu.stride(1),
-        TOP_K=top_k,
-        INTER_LOCAL=inter_local,
-        HIDDEN=hidden,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n_gu,
-        BLOCK_K=64,
-        num_warps=gu_warps,
-    )
-    _qwen4_moe_grouped_down_kernel[(max_tiles, hidden // block_n_dn)](
+    if rows >= 1536 and inter_local == 80:
+        _qwen4_moe_grouped_gate_up_silu_split80_kernel[(max_tiles,)](
+            x,
+            w_experts_gu,
+            sorted_pair_ids,
+            expert_ids_per_tile,
+            num_valid_tiles,
+            moe_inter,
+            x.stride(0),
+            w_experts_gu.stride(0),
+            w_experts_gu.stride(1),
+            TOP_K=top_k,
+            INTER_LOCAL=inter_local,
+            HIDDEN=hidden,
+            BLOCK_M=block_m,
+            BLOCK_K=64,
+            num_warps=4,
+            num_stages=3,
+        )
+    else:
+        _qwen4_moe_grouped_gate_up_silu_kernel[(max_tiles, triton.cdiv(inter_local, block_n_gu))](
+            x,
+            w_experts_gu,
+            sorted_pair_ids,
+            expert_ids_per_tile,
+            num_valid_tiles,
+            moe_inter,
+            x.stride(0),
+            w_experts_gu.stride(0),
+            w_experts_gu.stride(1),
+            TOP_K=top_k,
+            INTER_LOCAL=inter_local,
+            HIDDEN=hidden,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n_gu,
+            BLOCK_K=64,
+            num_warps=gu_warps,
+        )
+    if rows >= 1536 and hidden % 256 == 0:
+        dn_bn, dn_warps, dn_stages = 256, 8, 3
+    else:
+        dn_bn, dn_warps, dn_stages = block_n_dn, 4, 2
+    _qwen4_moe_grouped_down_kernel[(max_tiles, hidden // dn_bn)](
         moe_inter,
         w_experts_down,
         topk_w_f32.reshape(-1),
@@ -3863,17 +3960,22 @@ def qwen4_bf16_moe_tp8_forward(
         INTER_LOCAL=inter_local,
         HIDDEN=hidden,
         BLOCK_M=block_m,
-        BLOCK_N=block_n_dn,
-        num_warps=4,
+        BLOCK_N=dn_bn,
+        num_warps=dn_warps,
+        num_stages=dn_stages,
     )
-    _qwen4_moe_combine_top10_and_shared_kernel[(rows, hidden // 64)](
+    if rows >= 1536 and hidden % 512 == 0:
+        comb_bc, comb_warps = 512, 8
+    else:
+        comb_bc, comb_warps = 64, 4
+    _qwen4_moe_combine_top10_and_shared_kernel[(rows, hidden // comb_bc)](
         pair_out,
         shared_out,
         shared_gate,
         out,
         TOP_K=top_k,
         HIDDEN=hidden,
-        BLOCK_COL=64,
-        num_warps=4,
+        BLOCK_COL=comb_bc,
+        num_warps=comb_warps,
     )
     return out
