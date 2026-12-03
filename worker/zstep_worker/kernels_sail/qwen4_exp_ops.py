@@ -490,6 +490,153 @@ def _qwen4_causal_conv1d_prefill_varlen_kernel(
 
 
 @triton.jit
+def _qwen4_causal_conv1d_prefill_tiled_kernel(
+    qkvzba_ptr,
+    conv_state_ptr,
+    conv_w_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    qkv_out_ptr,
+    stride_in_row,
+    stride_state_slot,
+    CONV_DIM: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """2D-parallel 4-tap causal conv1d + SiLU over (seq, token_tile, channel_block).
+
+    Reads pre-chunk ``conv_state`` read-only for the first 3 tokens of each
+    sequence so all token tiles execute in parallel with zero race conditions.
+    ``_qwen4_causal_conv1d_state_update_kernel`` commits the final 3 tokens to
+    ``conv_state`` afterward.
+    """
+    seq_idx = tl.program_id(0).to(tl.int64)
+    t_blk = tl.program_id(1).to(tl.int64)
+    c_blk = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    seq_len = q_end - q_start
+    t_base = t_blk * BLOCK_T
+    if t_base >= seq_len:
+        return
+
+    c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_mask = c < CONV_DIM
+    t_rel = t_base + tl.arange(0, BLOCK_T)
+    t_mask = t_rel < seq_len
+    valid = t_mask[:, None] & c_mask[None, :]
+
+    w0 = tl.load(conv_w_ptr + c * 4 + 0, mask=c_mask, other=0.0).to(tl.float32)
+    w1 = tl.load(conv_w_ptr + c * 4 + 1, mask=c_mask, other=0.0).to(tl.float32)
+    w2 = tl.load(conv_w_ptr + c * 4 + 2, mask=c_mask, other=0.0).to(tl.float32)
+    w3 = tl.load(conv_w_ptr + c * 4 + 3, mask=c_mask, other=0.0).to(tl.float32)
+
+    rows = q_start + t_rel
+    x3 = tl.load(
+        qkvzba_ptr + rows[:, None] * stride_in_row + c[None, :],
+        mask=valid,
+        other=0.0,
+    ).to(tl.float32)
+
+    # Shift-1, Shift-2, Shift-3 inputs from qkvzba (in-chunk) or conv_state (t_rel < k)
+    r2_in = t_rel >= 1
+    r1_in = t_rel >= 2
+    r0_in = t_rel >= 3
+    x2 = tl.load(
+        qkvzba_ptr + (rows[:, None] - 1) * stride_in_row + c[None, :],
+        mask=(t_mask & r2_in)[:, None] & c_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x1 = tl.load(
+        qkvzba_ptr + (rows[:, None] - 2) * stride_in_row + c[None, :],
+        mask=(t_mask & r1_in)[:, None] & c_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    x0 = tl.load(
+        qkvzba_ptr + (rows[:, None] - 3) * stride_in_row + c[None, :],
+        mask=(t_mask & r0_in)[:, None] & c_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+
+    if t_blk == 0:
+        start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+        if start_pos != 0:
+            slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+            state_base = conv_state_ptr + slot * stride_state_slot + c * 3
+            s0 = tl.load(state_base + 0, mask=c_mask, other=0.0).to(tl.float32)
+            s1 = tl.load(state_base + 1, mask=c_mask, other=0.0).to(tl.float32)
+            s2 = tl.load(state_base + 2, mask=c_mask, other=0.0).to(tl.float32)
+            # t_rel == 0: (s0, s1, s2, x[0])
+            # t_rel == 1: (s1, s2, x[0], x[1])
+            # t_rel == 2: (s2, x[0], x[1], x[2])
+            x2 = tl.where((t_rel == 0)[:, None], s2[None, :], x2)
+            x1 = tl.where((t_rel == 0)[:, None], s1[None, :], x1)
+            x1 = tl.where((t_rel == 1)[:, None], s2[None, :], x1)
+            x0 = tl.where((t_rel == 0)[:, None], s0[None, :], x0)
+            x0 = tl.where((t_rel == 1)[:, None], s1[None, :], x0)
+            x0 = tl.where((t_rel == 2)[:, None], s2[None, :], x0)
+
+    acc = w0[None, :] * x0 + w1[None, :] * x1 + w2[None, :] * x2 + w3[None, :] * x3
+    y = acc * tl.sigmoid(acc)
+    tl.store(qkv_out_ptr + rows[:, None] * CONV_DIM + c[None, :], y.to(tl.bfloat16), mask=valid)
+
+
+@triton.jit
+def _qwen4_causal_conv1d_state_update_kernel(
+    qkvzba_ptr,
+    conv_state_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    stride_in_row,
+    stride_state_slot,
+    CONV_DIM: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Commit the final 3 raw tokens of each prefill chunk into ``conv_state``."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    c_blk = tl.program_id(1).to(tl.int64)
+    c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = c < CONV_DIM
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    seq_len = q_end - q_start
+    if seq_len <= 0:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    state_base = conv_state_ptr + slot * stride_state_slot + c * 3
+
+    if seq_len >= 3:
+        n0 = tl.load(qkvzba_ptr + (q_end - 3) * stride_in_row + c, mask=mask, other=0.0)
+        n1 = tl.load(qkvzba_ptr + (q_end - 2) * stride_in_row + c, mask=mask, other=0.0)
+        n2 = tl.load(qkvzba_ptr + (q_end - 1) * stride_in_row + c, mask=mask, other=0.0)
+    else:
+        start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+        if start_pos == 0:
+            s1 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+            s2 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+        else:
+            s1 = tl.load(state_base + 1, mask=mask, other=0.0)
+            s2 = tl.load(state_base + 2, mask=mask, other=0.0)
+        if seq_len == 2:
+            n0 = s2
+            n1 = tl.load(qkvzba_ptr + (q_end - 2) * stride_in_row + c, mask=mask, other=0.0)
+            n2 = tl.load(qkvzba_ptr + (q_end - 1) * stride_in_row + c, mask=mask, other=0.0)
+        else:
+            n0 = s1
+            n1 = s2
+            n2 = tl.load(qkvzba_ptr + (q_end - 1) * stride_in_row + c, mask=mask, other=0.0)
+
+    tl.store(state_base + 0, n0, mask=mask)
+    tl.store(state_base + 1, n1, mask=mask)
+    tl.store(state_base + 2, n2, mask=mask)
+
+
+@triton.jit
 def _qwen4_gated_delta_decode_kernel(
     qkv_conv_ptr,
     qkvzba_ptr,
@@ -967,21 +1114,52 @@ def qwen4_linear_attn_prefill_varlen(
     gdn_wy_ws: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     rows = qkvzba.shape[0]
-    _qwen4_causal_conv1d_prefill_varlen_kernel[(num_seqs, 10)](
-        qkvzba,
-        conv_state,
-        conv_w,
-        query_start_loc,
-        positions,
-        req_slot_ids,
-        qkv_conv_buf,
-        qkvzba.stride(0),
-        conv_state.stride(0),
-        CONV_DIM=1280,
-        BLOCK_C=128,
-        num_warps=4,
-    )
     eff_max_len = max_seq_len if max_seq_len > 0 else rows
+    if eff_max_len >= 64:
+        _qwen4_causal_conv1d_prefill_tiled_kernel[
+            (num_seqs, triton.cdiv(eff_max_len, 64), 10)
+        ](
+            qkvzba,
+            conv_state,
+            conv_w,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            qkv_conv_buf,
+            qkvzba.stride(0),
+            conv_state.stride(0),
+            CONV_DIM=1280,
+            BLOCK_T=64,
+            BLOCK_C=128,
+            num_warps=4,
+        )
+        _qwen4_causal_conv1d_state_update_kernel[(num_seqs, 10)](
+            qkvzba,
+            conv_state,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            qkvzba.stride(0),
+            conv_state.stride(0),
+            CONV_DIM=1280,
+            BLOCK_C=128,
+            num_warps=4,
+        )
+    else:
+        _qwen4_causal_conv1d_prefill_varlen_kernel[(num_seqs, 10)](
+            qkvzba,
+            conv_state,
+            conv_w,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            qkv_conv_buf,
+            qkvzba.stride(0),
+            conv_state.stride(0),
+            CONV_DIM=1280,
+            BLOCK_C=128,
+            num_warps=4,
+        )
     if gdn_wy_ws is not None and eff_max_len >= 64:
         max_chunks = triton.cdiv(eff_max_len, 64)
         _qwen4_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, 6)](
@@ -1000,7 +1178,7 @@ def qwen4_linear_attn_prefill_varlen(
             CHUNK=64,
             num_warps=4,
         )
-        _qwen4_gdn_chunk_recurrence_kernel[(num_seqs, 6 * 2)](
+        _qwen4_gdn_chunk_recurrence_kernel[(num_seqs, 6 * 4)](
             gdn_wy_ws["q_norm"],
             gdn_wy_ws["k_norm"],
             gdn_wy_ws["g_cum"],
@@ -1014,7 +1192,7 @@ def qwen4_linear_attn_prefill_varlen(
             ssm_state.stride(0),
             ssm_state.stride(1),
             CHUNK=64,
-            BLOCK_V=64,
+            BLOCK_V=32,
             num_warps=4,
         )
     else:

@@ -769,6 +769,13 @@ class Qwen4ExpSailStepRunner:
         )
         self.hc_mixed_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
         self.ar_out_buf = torch.empty((max_t, h), dtype=torch.bfloat16, device=dev)
+        # Sequence-parallel Hyper-Connection staging buffers (prefill SP=world_size)
+        max_t_pad = ((max_t + self.world_size - 1) // self.world_size) * self.world_size
+        max_sp_rows = max(1, max_t_pad // self.world_size)
+        self.hyper_sp_buf = torch.empty((max_sp_rows, hc_h), dtype=torch.bfloat16, device=dev)
+        self.sp_partial_buf = torch.zeros((max_t_pad, h), dtype=torch.bfloat16, device=dev)
+        self.sp_gathered_buf = torch.empty((max_t_pad, h), dtype=torch.bfloat16, device=dev)
+        self.sp_local_out_buf = torch.empty((max_sp_rows, h), dtype=torch.bfloat16, device=dev)
         self.qkv_conv_buf = torch.empty((max_t, 1280), dtype=torch.bfloat16, device=dev)
         self.lin_raw_buf = torch.empty((max_t, 768), dtype=torch.bfloat16, device=dev)
         self.lin_normed_buf = torch.empty((max_t, 768), dtype=torch.bfloat16, device=dev)
@@ -1163,7 +1170,32 @@ class Qwen4ExpSailStepRunner:
         )
         ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
         num_layers = len(self.layers)
+        enable_sp_hc = (
+            (not is_decode)
+            and self.world_size > 1
+            and rows >= 128
+            and (self.pccl_group is not None)
+        )
+        rows_pad = ((rows + self.world_size - 1) // self.world_size) * self.world_size
+        local_rows = rows_pad // self.world_size
+        sp_active = False
         pre_normed: torch.Tensor | None = None
+
+        def _enter_sp_hc(h_full: torch.Tensor) -> torch.Tensor:
+            r_start = self.rank * local_rows
+            r_end = min(r_start + local_rows, rows)
+            h_sp = self.hyper_sp_buf[:local_rows]
+            valid_n = max(0, r_end - r_start)
+            if valid_n > 0:
+                h_sp[:valid_n].copy_(h_full[r_start:r_end])
+            if valid_n < local_rows:
+                h_sp[valid_n:].zero_()
+            return h_sp
+
+        if enable_sp_hc and self.ple is None:
+            hyper = _enter_sp_hc(hyper)
+            sp_active = True
+
         for idx, layer in enumerate(self.layers):
             if self.ple is not None and layer.layer_idx == ple_layer_idx:
                 if is_decode:
@@ -1180,13 +1212,25 @@ class Qwen4ExpSailStepRunner:
                     hyper = self._run_ple_prefill(
                         hyper, tok_ids, positions, req_slots, q_start_np, slot_np, pos_np, tok_np
                     )
+                    if enable_sp_hc:
+                        hyper = _enter_sp_hc(hyper)
+                        sp_active = True
                 pre_normed = None
 
-            # 1. Attention GatedResidual pre-mix
-            x, attn_inj = self._run_gated_residual_pre(
+            hc_rows = local_rows if sp_active else rows
+
+            # 1. Attention GatedResidual pre-mix (sequence-parallel when sp_active)
+            x_hc, attn_inj = self._run_gated_residual_pre(
                 hyper, layer.attn_hc, pre_normed=pre_normed
             )
             assert attn_inj is not None
+            x = (
+                self.icn_comm.all_gather_bf16(
+                    x_hc, dim=0, output=self.sp_gathered_buf[:rows_pad]
+                )[:rows]
+                if sp_active
+                else x_hc
+            )
 
             if isinstance(layer, _LinearLayerWeights):
                 qkvzba = F.linear(x, layer.w_qkvzba)
@@ -1227,7 +1271,12 @@ class Qwen4ExpSailStepRunner:
                         max_seq_len=max_seq_len,
                         gdn_wy_ws=self.gdn_wy_ws,
                     )
-                sub_partial = F.linear(attn_normed, layer.w_out_proj)
+                if sp_active:
+                    sub_partial = torch.mm(
+                        attn_normed, layer.w_out_proj.T, out=self.sp_partial_buf[:rows]
+                    )
+                else:
+                    sub_partial = F.linear(attn_normed, layer.w_out_proj)
             else:
                 qkv_idx = F.linear(x, layer.w_qkv_idx)
                 if is_decode:
@@ -1361,23 +1410,45 @@ class Qwen4ExpSailStepRunner:
                             num_seqs=num_seqs,
                             max_seq_len=max_seq_len,
                         )
-                sub_partial = F.linear(attn_out.reshape(rows, 768), layer.w_o_proj)
+                if sp_active:
+                    sub_partial = torch.mm(
+                        attn_out.reshape(rows, 768),
+                        layer.w_o_proj.T,
+                        out=self.sp_partial_buf[:rows],
+                    )
+                else:
+                    sub_partial = F.linear(attn_out.reshape(rows, 768), layer.w_o_proj)
 
-            sub_out = self.icn_comm.all_reduce_bf16(sub_partial, output=self.ar_out_buf[:rows])
+            if sp_active:
+                if rows_pad > rows:
+                    self.sp_partial_buf[rows:rows_pad].zero_()
+                sub_out = self.icn_comm.reduce_scatter_bf16(
+                    self.sp_partial_buf[:rows_pad],
+                    output=self.sp_local_out_buf[:local_rows],
+                )
+            else:
+                sub_out = self.icn_comm.all_reduce_bf16(sub_partial, output=self.ar_out_buf[:rows])
             hyper, mlp_normed = gated_residual_inject_and_rmsnorm(
                 hyper,
                 sub_out,
                 attn_inj,
                 layer.mlp_hc.hc_norm_w,
                 eps=self.cfg.rms_norm_eps,
-                normed_out=self.hc_norm_buf[:rows],
+                normed_out=self.hc_norm_buf[:hc_rows],
             )
 
             # 2. MLP GatedResidual pre-mix + BF16 512-expert MoE
-            mx, mlp_inj = self._run_gated_residual_pre(
+            mx_hc, mlp_inj = self._run_gated_residual_pre(
                 hyper, layer.mlp_hc, pre_normed=mlp_normed
             )
             assert mlp_inj is not None
+            mx = (
+                self.icn_comm.all_gather_bf16(
+                    mx_hc, dim=0, output=self.sp_gathered_buf[:rows_pad]
+                )[:rows]
+                if sp_active
+                else mx_hc
+            )
             moe_partial = qwen4_bf16_moe_tp8_forward(
                 mx,
                 layer.moe.w_router_shared_gu,
@@ -1386,10 +1457,18 @@ class Qwen4ExpSailStepRunner:
                 layer.moe.w_experts_down,
                 top_k=self.cfg.num_experts_per_tok,
                 mid_buf=self.moe_mid_buf,
-                out_buf=self.moe_out_buf,
+                out_buf=self.sp_partial_buf if sp_active else self.moe_out_buf,
                 moe_ws=self.moe_ws,
             )
-            moe_out = self.icn_comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+            if sp_active:
+                if rows_pad > rows:
+                    self.sp_partial_buf[rows:rows_pad].zero_()
+                moe_out = self.icn_comm.reduce_scatter_bf16(
+                    self.sp_partial_buf[:rows_pad],
+                    output=self.sp_local_out_buf[:local_rows],
+                )
+            else:
+                moe_out = self.icn_comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
             next_layer = self.layers[idx + 1] if (idx + 1) < num_layers else None
             if next_layer is not None and next_layer.layer_idx == ple_layer_idx:
                 hyper = gated_residual_inject(hyper, moe_out, mlp_inj, out=hyper)
@@ -1406,12 +1485,19 @@ class Qwen4ExpSailStepRunner:
                     mlp_inj,
                     next_norm_w,
                     eps=self.cfg.rms_norm_eps,
-                    normed_out=self.hc_norm_buf[:rows],
+                    normed_out=self.hc_norm_buf[:hc_rows],
                 )
 
         # Final hyper_connection_mixer (use_combine=False) -> [rows, 2560]
-        final_hidden, _ = self._run_gated_residual_pre(
+        final_hidden_hc, _ = self._run_gated_residual_pre(
             hyper, self.final_hc, pre_normed=pre_normed
+        )
+        final_hidden = (
+            self.icn_comm.all_gather_bf16(
+                final_hidden_hc, dim=0, output=self.sp_gathered_buf[:rows_pad]
+            )[:rows]
+            if sp_active
+            else final_hidden_hc
         )
         return final_hidden
 
