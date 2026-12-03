@@ -845,6 +845,43 @@ class PpuIcnCollectives:
             stream_handle,
         )
 
+    def gather_top2_from_local_pairs(
+        self,
+        *,
+        local_top2_vals_buf: torch.Tensor,
+        local_top2_ids_buf: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprob_bits: torch.Tensor,
+        vocab_per_rank: int,
+    ) -> None:
+        """Reduce precomputed per-rank Top-2 `(val, local_id)` pairs across TP ranks."""
+        if self._closed:
+            raise RuntimeError("PpuIcnCollectives is closed")
+        rows = local_top2_vals_buf.shape[0]
+        if rows <= 0:
+            return
+        if rows > self.max_top2_rows:
+            raise ValueError(
+                f"gather_top2_from_local_pairs rows={rows} exceeds max_top2_rows={self.max_top2_rows}"
+            )
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        self._ext.launch_icn_tp8_top2_gather(
+            local_top2_vals_buf,
+            local_top2_ids_buf,
+            out_tokens,
+            out_logprob_bits,
+            self.top2_step_counter,
+            self.base_peer_ptrs,
+            self._abort_dev_ptr,
+            self.top2_region_off,
+            rows,
+            self.max_top2_rows,
+            self.rank,
+            self.world_size,
+            vocab_per_rank,
+            stream_handle,
+        )
+
     def signal_abort(self) -> None:
         mm = self._abort_mm
         if mm is not None and not mm.closed and len(mm) >= 8:

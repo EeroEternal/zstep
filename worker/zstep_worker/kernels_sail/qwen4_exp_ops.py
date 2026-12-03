@@ -3979,3 +3979,107 @@ def qwen4_bf16_moe_tp8_forward(
         num_warps=comb_warps,
     )
     return out
+
+@triton.jit
+def _qwen4_local_gumbel_top2_kernel(
+    logits_ptr,
+    temps_ptr,
+    seeds_ptr,
+    vals_out_ptr,
+    ids_out_ptr,
+    stride_row,
+    local_v,
+    vocab_offset,
+    vocab_size,
+    BLOCK_V: tl.constexpr,
+):
+    """Per-rank fused Gumbel-Max Top-2 over sharded `[rows, local_v]` BF16 logits.
+
+    Exact distributed categorical sampling for `top_k <= 0, top_p >= 1.0` without
+    AllGathering the full vocabulary. Rows with `temp <= 0.0` evaluate raw logits
+    so mixed greedy + stochastic batches work identically.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    temp = tl.load(temps_ptr + row).to(tl.float32)
+    seed_i64 = tl.load(seeds_ptr + row).to(tl.int64)
+    # Mix both 32-bit halves of the 64-bit step seed for Philox.
+    seed_u32 = ((seed_i64 & 0xFFFFFFFF) ^ ((seed_i64 >> 32) & 0xFFFFFFFF)).to(tl.uint32)
+    is_stoch = temp > 0.0
+    inv_temp = tl.where(is_stoch, 1.0 / tl.maximum(temp, 1.0e-6), 1.0)
+
+    best_v = -1.0e30
+    best_i = 0
+    sec_v = -1.0e30
+    sec_i = 0
+
+    offs_base = tl.arange(0, BLOCK_V)
+    row_base = logits_ptr + row * stride_row
+    n_tiles = tl.cdiv(local_v, BLOCK_V)
+    for t in range(0, n_tiles):
+        cols = t * BLOCK_V + offs_base
+        g_cols = vocab_offset + cols
+        valid = (cols < local_v) & (g_cols < vocab_size)
+        x = tl.load(row_base + cols, mask=valid, other=-1.0e30).to(tl.float32)
+        if is_stoch:
+            u = tl.rand(seed_u32, g_cols.to(tl.uint32))
+            u = tl.minimum(tl.maximum(u, 1.0e-7), 1.0 - 1.0e-7)
+            gumbel = -tl.log(-tl.log(u))
+            score = x * inv_temp + gumbel
+        else:
+            score = x
+        score = tl.where(valid, score, -1.0e30)
+
+        t_max_v, t_max_rel = tl.max(score, axis=0, return_indices=True)
+        t_max_i = t * BLOCK_V + t_max_rel.to(tl.int32)
+        score_no_max = tl.where(offs_base == t_max_rel, -1.0e30, score)
+        t_sec_v, t_sec_rel = tl.max(score_no_max, axis=0, return_indices=True)
+        t_sec_i = t * BLOCK_V + t_sec_rel.to(tl.int32)
+
+        # Merge (t_max_v, t_max_i) into running (best, sec)
+        if t_max_v > best_v:
+            sec_v = best_v
+            sec_i = best_i
+            best_v = t_max_v
+            best_i = t_max_i
+        elif t_max_v > sec_v:
+            sec_v = t_max_v
+            sec_i = t_max_i
+
+        # Merge (t_sec_v, t_sec_i) into running sec
+        if t_sec_v > sec_v:
+            sec_v = t_sec_v
+            sec_i = t_sec_i
+
+    tl.store(vals_out_ptr + row * 2 + 0, best_v)
+    tl.store(vals_out_ptr + row * 2 + 1, sec_v)
+    tl.store(ids_out_ptr + row * 2 + 0, best_i)
+    tl.store(ids_out_ptr + row * 2 + 1, sec_i)
+
+
+def qwen4_local_gumbel_top2(
+    local_logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    rng_seeds: torch.Tensor,
+    *,
+    local_top2_vals_buf: torch.Tensor,
+    local_top2_ids_buf: torch.Tensor,
+    vocab_offset: int,
+    vocab_size: int,
+) -> None:
+    """Compute per-rank Gumbel-Max Top-2 pairs for distributed categorical sampling."""
+    rows, local_v = local_logits.shape
+    if rows <= 0:
+        return
+    _qwen4_local_gumbel_top2_kernel[(rows,)](
+        local_logits,
+        temperatures,
+        rng_seeds,
+        local_top2_vals_buf,
+        local_top2_ids_buf,
+        local_logits.stride(0),
+        local_v,
+        vocab_offset,
+        vocab_size,
+        BLOCK_V=1024,
+        num_warps=8,
+    )

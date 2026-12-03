@@ -162,8 +162,14 @@ def stage_and_sample_stochastic_logits(
         ).to(logits.device, non_blocking=True)
 
     active_tk = top_k_np[:count]
+    active_tp = top_p_np[:count]
     max_top_k_hint = (
         int(active_tk.max()) if count > 0 and bool((active_tk > 0).all()) else 0
+    )
+    no_truncation_hint = (
+        count > 0
+        and bool((active_tk <= 0).all())
+        and bool((active_tp >= 1.0).all())
     )
 
     sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
@@ -184,6 +190,7 @@ def stage_and_sample_stochastic_logits(
         logit_mask_bits=mask_bits_t,
         return_top2=True,
         max_top_k_hint=max_top_k_hint,
+        no_truncation_hint=no_truncation_hint,
     )
     out_tokens_gpu[:count, 0].copy_(sampled)
     out_tokens_gpu[:count, 1].copy_(ru_toks)
