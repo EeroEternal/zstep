@@ -49,6 +49,7 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     qwen4_bf16_moe_tp8_forward,
     qwen4_linear_attn_decode,
     qwen4_linear_attn_prefill_varlen,
+    qwen4_local_gumbel_top2,
     qwen4_paged_gqa_decode_gated,
     qwen4_paged_gqa_decode_sparse_gated,
     qwen4_paged_gqa_prefill_sparse_varlen_gated,
@@ -1718,10 +1719,23 @@ class Qwen4ExpSailStepRunner:
                         self.attn_out_buf[:n_rows].zero_().reshape(n_rows, 768),
                         full_layer.w_o_proj,
                     )
+            # Pre-compile distributed Gumbel-Max sampling kernel
+            self.samp_temps_gpu[:1].fill_(1.0)
+            self.samp_seeds_gpu[:1].fill_(1)
+            qwen4_local_gumbel_top2(
+                self.local_logits_buf[:1].zero_(),
+                self.samp_temps_gpu[:1],
+                self.samp_seeds_gpu[:1],
+                local_top2_vals_buf=self.local_top2_vals_buf[:1],
+                local_top2_ids_buf=self.local_top2_ids_buf[:1],
+                vocab_offset=self.rank * self.vocab_per_rank,
+                vocab_size=self.cfg.vocab_size,
+            )
             self.conv_states.zero_()
             self.ssm_states.zero_()
             self.idx_k_comp_cache.zero_()
             self.idx_k_raw_tail.zero_()
+            self.idx_hist_buf.zero_()
             torch.cuda.synchronize(self.device)
 
     def _capture_decode_graphs(self) -> None:
@@ -1806,6 +1820,48 @@ class Qwen4ExpSailStepRunner:
         use_logit_mask: bool = False,
         sample_slots_np: np.ndarray,
     ) -> None:
+        if (
+            not use_penalty
+            and not use_logit_mask
+            and num_sample > 0
+            and num_sample <= self.icn_comm.max_top2_rows
+            and num_sample <= self.samp_temps_cpu.shape[0]
+        ):
+            tk_np = plan.top_k(num_sample)
+            tp_np = plan.top_p(num_sample)
+            if bool((tk_np <= 0).all()) and bool((tp_np >= 1.0).all()):
+                np.copyto(
+                    self.samp_temps_cpu.numpy()[:num_sample],
+                    plan.temperatures(num_sample),
+                )
+                np.copyto(
+                    self.samp_seeds_cpu.numpy()[:num_sample],
+                    plan.rng_seeds(num_sample).view(np.int64),
+                )
+                self.samp_temps_gpu[:num_sample].copy_(
+                    self.samp_temps_cpu[:num_sample], non_blocking=True
+                )
+                self.samp_seeds_gpu[:num_sample].copy_(
+                    self.samp_seeds_cpu[:num_sample], non_blocking=True
+                )
+                qwen4_local_gumbel_top2(
+                    local_logits,
+                    self.samp_temps_gpu[:num_sample],
+                    self.samp_seeds_gpu[:num_sample],
+                    local_top2_vals_buf=self.local_top2_vals_buf[:num_sample],
+                    local_top2_ids_buf=self.local_top2_ids_buf[:num_sample],
+                    vocab_offset=self.rank * self.vocab_per_rank,
+                    vocab_size=self.cfg.vocab_size,
+                )
+                self.icn_comm.gather_top2_from_local_pairs(
+                    local_top2_vals_buf=self.local_top2_vals_buf[:num_sample],
+                    local_top2_ids_buf=self.local_top2_ids_buf[:num_sample],
+                    out_tokens=self.out_tokens_gpu[:num_sample],
+                    out_logprob_bits=self.out_logprobs_gpu[:num_sample],
+                    vocab_per_rank=self.vocab_per_rank,
+                )
+                return
+
         full_ag = (
             self.full_logits_ag_buf[:num_sample]
             if num_sample <= self.full_logits_ag_buf.shape[0]
