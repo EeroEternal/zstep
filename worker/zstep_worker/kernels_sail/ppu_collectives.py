@@ -727,6 +727,15 @@ class PpuIcnCollectives:
         numel = input_.numel()
         if numel == 0:
             return out
+        nbytes_out = numel * self.world_size * 2
+        if (
+            dim == 0
+            and self.pccl_group is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and (numel > self.max_bf16_ag_input_elements or nbytes_out >= 512 * 1024)
+        ):
+            dist.all_gather_into_tensor(out, input_, group=self.pccl_group)
+            return out
         if numel > self.max_bf16_ag_input_elements:
             if self.pccl_group is not None and not torch.cuda.is_current_stream_capturing():
                 gathered = torch.empty(
@@ -757,6 +766,39 @@ class PpuIcnCollectives:
             self.threads,
             stream_handle,
         )
+        return out
+
+    def reduce_scatter_bf16(
+        self,
+        input_: torch.Tensor,
+        *,
+        output: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Reduce-scatter BF16 `input_` along dim 0 into `[rows // world_size, ...]`."""
+        if self._closed:
+            raise RuntimeError("PpuIcnCollectives is closed")
+        if input_.shape[0] % self.world_size != 0:
+            raise ValueError(
+                f"reduce_scatter_bf16 requires dim-0 ({input_.shape[0]}) divisible by "
+                f"world_size ({self.world_size})"
+            )
+        if not input_.is_contiguous():
+            input_ = input_.contiguous()
+        local_rows = input_.shape[0] // self.world_size
+        out_shape = (local_rows, *input_.shape[1:])
+        out = (
+            torch.empty(out_shape, dtype=input_.dtype, device=input_.device)
+            if output is None
+            else output
+        )
+        if input_.numel() == 0:
+            return out
+        if self.pccl_group is not None and not torch.cuda.is_current_stream_capturing():
+            dist.reduce_scatter_tensor(out, input_, group=self.pccl_group)
+            return out
+        reduced = self.all_reduce_bf16(input_)
+        r_start = self.rank * local_rows
+        out.copy_(reduced[r_start : r_start + local_rows])
         return out
 
     def gather_top2_from_logits(
