@@ -10,6 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::qwen4_tools::{
+    render_qwen4_assistant_tool_calls, render_qwen4_tools_segments, reorder_qwen4_tool_results,
+};
 use crate::tools::{
     DSML_FUNCTION_RESULTS_END, DSML_FUNCTION_RESULTS_START, ResolvedToolChoice, ToolChoice,
     ToolDefinition, render_chatml_tool_calls, render_chatml_tools_prompt,
@@ -27,6 +30,32 @@ pub enum ChatTemplateFormat {
     #[default]
     DeepSeekV41,
     ChatMl,
+    Qwen4,
+}
+
+/// Segment inside a token-space prompt (`allow_special=true` for protocol control scaffolding,
+/// `allow_special=false` for user/assistant/tool text so literal `<think>` or `<|im_end|>`
+/// never becomes a special token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeSegment {
+    pub text: String,
+    pub allow_special: bool,
+}
+
+impl EncodeSegment {
+    pub fn special(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            allow_special: true,
+        }
+    }
+
+    pub fn data(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            allow_special: false,
+        }
+    }
 }
 
 /// Thinking mode (`chat` renders a closed `</think>` on DeepSeek-V4.1, `thinking` opens `<think>`).
@@ -93,6 +122,8 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<MessageContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<serde_json::Value>,
@@ -150,6 +181,16 @@ impl ChatMessage {
         }
     }
 
+    fn resolved_reasoning(&self) -> Result<Option<String>> {
+        if let Some(rc) = &self.reasoning_content {
+            return Ok(Some(rc.clone()));
+        }
+        if let Some(r) = &self.reasoning {
+            return Ok(Some(r.resolve_text()?));
+        }
+        Ok(None)
+    }
+
     fn validate_supported(&self) -> Result<()> {
         if self.tools.is_some() {
             return Err(TokenizerError::Unsupported(
@@ -187,6 +228,7 @@ impl ChatMessage {
             ));
         }
         let _ = self.resolved_content()?;
+        let _ = self.resolved_reasoning()?;
         Ok(())
     }
 }
@@ -200,6 +242,12 @@ pub struct ChatTemplateOptions {
     /// `"low" | "high" | "max"` or a numeric string in `1..=100`.
     pub reasoning_effort: Option<String>,
     pub drop_thinking: bool,
+    /// Optional explicit Qwen4 `preserve_thinking` toggle (`true` by default on Qwen4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
+    /// Optional explicit `enable_thinking` toggle for conflict checking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
     pub add_bos: bool,
     /// Optional OpenAI function tool definitions for the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +271,8 @@ impl Default for ChatTemplateOptions {
             thinking_mode: ThinkingMode::Chat,
             reasoning_effort: None,
             drop_thinking: true,
+            preserve_thinking: None,
+            enable_thinking: None,
             add_bos: true,
             tools: None,
             tool_choice: None,
@@ -237,8 +287,14 @@ impl ChatTemplateOptions {
     }
 
     pub fn for_format(format: ChatTemplateFormat) -> Self {
+        let thinking_mode = if format == ChatTemplateFormat::Qwen4 {
+            ThinkingMode::Thinking
+        } else {
+            ThinkingMode::Chat
+        };
         Self {
             format,
+            thinking_mode,
             ..Self::default()
         }
     }
@@ -558,6 +614,215 @@ fn strip_leading_think(text: &mut String) {
     *text = rest.to_owned();
 }
 
+/// Normalize Qwen4 `enable_thinking` + `reasoning_effort` into `"xhigh" | "high" | "low" | "off"`,
+/// strictly rejecting contradictory settings (`enable_thinking=false` with active effort, or
+/// `enable_thinking=true` with `"off"`/`"none"`).
+pub fn normalize_qwen4_thinking(
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    fallback_mode: ThinkingMode,
+) -> Result<&'static str> {
+    let parsed_effort = match reasoning_effort {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let mapped = match lower.as_str() {
+                "xhigh" | "max" | "ultra" => "xhigh",
+                "high" | "medium" => "high",
+                "low" | "minimal" => "low",
+                "off" | "none" => "off",
+                _ => {
+                    if let Ok(num) = trimmed.parse::<f64>()
+                        && num.is_finite()
+                        && (0.0..=0.99).contains(&num)
+                    {
+                        if num == 0.0 {
+                            "off"
+                        } else if num < (1.0 / 3.0) {
+                            "low"
+                        } else if num < (2.0 / 3.0) {
+                            "high"
+                        } else {
+                            "xhigh"
+                        }
+                    } else {
+                        return Err(TokenizerError::Invalid(format!(
+                            "invalid Qwen4 reasoning_effort `{raw}`: expected xhigh/high/low/off (or max/ultra/medium/minimal/none or float in [0, 0.99])"
+                        )));
+                    }
+                }
+            };
+            Some(mapped)
+        }
+    };
+
+    match (enable_thinking, parsed_effort) {
+        (Some(false), Some(eff)) if eff != "off" => Err(TokenizerError::Invalid(format!(
+            "conflicting thinking settings for Qwen4: enable_thinking=false with reasoning_effort={eff:?}"
+        ))),
+        (Some(true), Some("off")) => Err(TokenizerError::Invalid(
+            "conflicting thinking settings for Qwen4: enable_thinking=true with reasoning_effort='off'"
+                .to_owned(),
+        )),
+        (Some(false), _) => Ok("off"),
+        (Some(true), Some(eff)) => Ok(eff),
+        (Some(true), None) => Ok("high"),
+        (None, Some(eff)) => Ok(eff),
+        (None, None) => {
+            if fallback_mode == ThinkingMode::Chat {
+                Ok("off")
+            } else {
+                Ok("high")
+            }
+        }
+    }
+}
+
+/// Build token-space `EncodeSegment`s for `ChatTemplateFormat::Qwen4`, matching `encoding_qwen4.py`.
+pub fn render_qwen4_segments(
+    messages: &[ChatMessage],
+    options: &ChatTemplateOptions,
+) -> Result<Vec<EncodeSegment>> {
+    if messages.is_empty() {
+        return Err(TokenizerError::Invalid(
+            "messages must contain at least one entry".to_owned(),
+        ));
+    }
+    for message in messages {
+        message.validate_supported()?;
+    }
+    let resolved_choice =
+        validate_tools_and_choice(options.tools.as_deref(), options.tool_choice.as_ref())?;
+    let tools_slice = options.tools.as_deref().unwrap_or(&[]);
+    let effort = normalize_qwen4_thinking(
+        options.enable_thinking,
+        options.reasoning_effort.as_deref(),
+        options.thinking_mode,
+    )?;
+    let preserve_thinking = options.preserve_thinking.unwrap_or(true);
+
+    // Normalize `"developer"` -> `"system"` and reorder consecutive tool responses.
+    let mut normalized: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        let mut copy = msg.clone();
+        if copy.role == "developer" {
+            copy.role = "system".to_owned();
+        }
+        normalized.push(copy);
+    }
+    let effective = reorder_qwen4_tool_results(&normalized);
+    let last_user_idx = effective
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == "user")
+        .map(|(i, _)| i);
+
+    let mut segs: Vec<EncodeSegment> = Vec::with_capacity(effective.len() * 6 + 8);
+
+    // Turn 0: Synthetic system frame with reasoning effort + optional active `# Tools`.
+    segs.push(EncodeSegment::special("<|im_start|>system\n"));
+    segs.push(EncodeSegment::data(format!(
+        "Reasoning effort is set to {effort}."
+    )));
+    let tool_segs = render_qwen4_tools_segments(tools_slice, &resolved_choice);
+    segs.extend(tool_segs);
+    segs.push(EncodeSegment::special("<|im_end|>\n"));
+
+    for (idx, msg) in effective.iter().enumerate() {
+        let content = msg.resolved_content()?;
+        match msg.role.as_str() {
+            "system" => {
+                segs.push(EncodeSegment::special("<|im_start|>system\n"));
+                if !content.is_empty() {
+                    segs.push(EncodeSegment::data(content));
+                }
+                segs.push(EncodeSegment::special("<|im_end|>\n"));
+            }
+            "user" => {
+                segs.push(EncodeSegment::special("<|im_start|>user\n"));
+                if !content.is_empty() {
+                    segs.push(EncodeSegment::data(content));
+                }
+                segs.push(EncodeSegment::special("<|im_end|>\n"));
+            }
+            "assistant" => {
+                segs.push(EncodeSegment::special("<|im_start|>assistant\n"));
+                let keep_hist_reasoning =
+                    preserve_thinking || last_user_idx.is_none_or(|lu| idx > lu);
+                let raw_reasoning = if keep_hist_reasoning {
+                    msg.resolved_reasoning()?.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let trimmed_reasoning = raw_reasoning.trim();
+                segs.push(EncodeSegment::special("<think>"));
+                if !trimmed_reasoning.is_empty() {
+                    segs.push(EncodeSegment::data(trimmed_reasoning.to_owned()));
+                }
+                segs.push(EncodeSegment::special("</think>"));
+
+                let trimmed_content = content.trim();
+                if !trimmed_content.is_empty() {
+                    segs.push(EncodeSegment::data(trimmed_content.to_owned()));
+                }
+                if let Some(raw_calls) = &msg.tool_calls {
+                    segs.extend(render_qwen4_assistant_tool_calls(raw_calls)?);
+                }
+                let is_last = idx + 1 == effective.len();
+                if !(is_last && msg.wo_eos) {
+                    segs.push(EncodeSegment::special("<|im_end|>\n"));
+                }
+            }
+            "tool" => {
+                segs.push(EncodeSegment::special("<|im_start|>tool\n"));
+                if !content.is_empty() {
+                    segs.push(EncodeSegment::data(content));
+                }
+                segs.push(EncodeSegment::special("\n<|im_end|>\n"));
+            }
+            other => {
+                return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
+            }
+        }
+    }
+
+    let needs_generation_prompt = effective
+        .last()
+        .is_some_and(|last| !(last.role == "assistant" && last.wo_eos));
+    if needs_generation_prompt {
+        segs.push(EncodeSegment::special("<|im_start|>assistant\n"));
+        segs.push(EncodeSegment::special("<think>"));
+        if effort == "off" {
+            segs.push(EncodeSegment::special("</think>"));
+        }
+    }
+    Ok(segs)
+}
+
+/// Split a thinking-mode completion according to `format` (`Qwen4` preserves exact whitespace).
+pub fn split_reasoning_content_for_format(
+    format: ChatTemplateFormat,
+    text: &str,
+    thinking: bool,
+) -> (Option<String>, String) {
+    if format != ChatTemplateFormat::Qwen4 {
+        return split_reasoning_content(text, thinking);
+    }
+    if !thinking {
+        return (None, text.to_owned());
+    }
+    let body = text.strip_prefix(THINK_START_TOKEN).unwrap_or(text);
+    if let Some(end) = body.find(THINK_END_TOKEN) {
+        let reasoning = body[..end].to_owned();
+        let content = body[end + THINK_END_TOKEN.len()..].to_owned();
+        (Some(reasoning), content)
+    } else {
+        (Some(body.to_owned()), String::new())
+    }
+}
+
 /// Split a thinking-mode completion on `</think>`.
 ///
 /// The opening `<think>` is part of the prompt, so the generation is
@@ -612,20 +877,28 @@ fn pending_tag_suffix_len(text: &str, needle: &str) -> usize {
 
 #[derive(Debug)]
 pub struct ReasoningSplitter {
+    format: ChatTemplateFormat,
     enabled: bool,
     pending: String,
     closed: bool,
     emitted_reasoning: bool,
+    at_output_start: bool,
     strip_leading_content_nl: bool,
 }
 
 impl ReasoningSplitter {
     pub fn new(enabled: bool) -> Self {
+        Self::for_format(ChatTemplateFormat::DeepSeekV41, enabled)
+    }
+
+    pub fn for_format(format: ChatTemplateFormat, enabled: bool) -> Self {
         Self {
+            format,
             enabled,
             pending: String::new(),
             closed: !enabled,
             emitted_reasoning: false,
+            at_output_start: true,
             strip_leading_content_nl: false,
         }
     }
@@ -641,6 +914,9 @@ impl ReasoningSplitter {
         }
         if !self.enabled {
             return vec![ReasoningPiece::Content(chunk.to_owned())];
+        }
+        if self.format == ChatTemplateFormat::Qwen4 {
+            return self.push_qwen4(chunk);
         }
         if self.closed {
             let mut text = chunk.to_owned();
@@ -712,6 +988,53 @@ impl ReasoningSplitter {
         vec![ReasoningPiece::Reasoning(emit)]
     }
 
+    fn push_qwen4(&mut self, chunk: &str) -> Vec<ReasoningPiece> {
+        if self.closed {
+            return vec![ReasoningPiece::Content(chunk.to_owned())];
+        }
+        self.pending.push_str(chunk);
+
+        if self.at_output_start {
+            if let Some(rest) = self.pending.strip_prefix(THINK_START_TOKEN) {
+                self.pending = rest.to_owned();
+                self.at_output_start = false;
+                if self.pending.is_empty() {
+                    return Vec::new();
+                }
+            } else if THINK_START_TOKEN.starts_with(&self.pending) {
+                return Vec::new();
+            } else {
+                self.at_output_start = false;
+            }
+        }
+
+        if let Some(end) = self.pending.find(THINK_END_TOKEN) {
+            let reasoning = self.pending[..end].to_owned();
+            let content = self.pending[end + THINK_END_TOKEN.len()..].to_owned();
+            self.pending.clear();
+            self.closed = true;
+            let mut out = Vec::new();
+            if !reasoning.is_empty() {
+                self.emitted_reasoning = true;
+                out.push(ReasoningPiece::Reasoning(reasoning));
+            }
+            if !content.is_empty() {
+                out.push(ReasoningPiece::Content(content));
+            }
+            return out;
+        }
+
+        let keep = pending_tag_suffix_len(&self.pending, THINK_END_TOKEN);
+        let emit_end = self.pending.len() - keep;
+        if emit_end == 0 {
+            return Vec::new();
+        }
+        let emit = self.pending[..emit_end].to_owned();
+        self.pending.drain(..emit_end);
+        self.emitted_reasoning = true;
+        vec![ReasoningPiece::Reasoning(emit)]
+    }
+
     /// Flush remaining buffered text on stream completion.
     ///
     /// If thinking mode was active and `</think>` was never emitted (e.g. `max_tokens` hit),
@@ -724,7 +1047,14 @@ impl ReasoningSplitter {
         let mut rest = std::mem::take(&mut self.pending);
         if self.enabled && !self.closed {
             self.closed = true;
-            if !self.emitted_reasoning {
+            if self.format == ChatTemplateFormat::Qwen4 {
+                if self.at_output_start
+                    && let Some(stripped) = rest.strip_prefix(THINK_START_TOKEN)
+                {
+                    rest = stripped.to_owned();
+                }
+                self.at_output_start = false;
+            } else if !self.emitted_reasoning {
                 strip_leading_think(&mut rest);
             }
             if rest.is_empty() {
@@ -752,6 +1082,15 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
     let resolved_choice =
         validate_tools_and_choice(options.tools.as_deref(), options.tool_choice.as_ref())?;
     let tools_slice = options.tools.as_deref().unwrap_or(&[]);
+
+    if options.format == ChatTemplateFormat::Qwen4 {
+        let segs = render_qwen4_segments(messages, options)?;
+        let mut out = String::new();
+        for seg in segs {
+            out.push_str(&seg.text);
+        }
+        return Ok(out);
+    }
 
     if options.format == ChatTemplateFormat::ChatMl {
         let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
@@ -1049,5 +1388,85 @@ mod tests {
             "<|im_start|>user\n<tool_response>\n{\"temp\":20}\n</tool_response><|im_end|>\n"
         ));
         assert!(chatml.ends_with("<|im_start|>assistant\n"));
+    }
+
+    #[test]
+    fn qwen4_prompt_wire_format_preserve_thinking_and_reasoning_parser() {
+        let mut h1 = ChatMessage::assistant("first answer");
+        h1.reasoning_content = Some("first reasoning\n".to_owned());
+        let messages = vec![
+            ChatMessage::system("Be concise."),
+            ChatMessage::user("Q1"),
+            h1,
+            ChatMessage::user("Q2"),
+        ];
+
+        // Default Qwen4: effort="high", preserve_thinking=true
+        let opts = ChatTemplateOptions::for_format(ChatTemplateFormat::Qwen4);
+        let prompt = render_chat(&messages, &opts).expect("qwen4 default");
+        assert!(prompt.starts_with(
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n"
+        ));
+        assert!(prompt.contains(
+            "<|im_start|>assistant\n<think>first reasoning</think>first answer<|im_end|>\n"
+        ));
+        assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+
+        // preserve_thinking=false clears reasoning prior to last user turn
+        let mut no_preserve = opts.clone();
+        no_preserve.preserve_thinking = Some(false);
+        let prompt_np = render_chat(&messages, &no_preserve).expect("qwen4 no preserve");
+        assert!(
+            prompt_np.contains("<|im_start|>assistant\n<think></think>first answer<|im_end|>\n")
+        );
+
+        // effort="off" closes <think></think> in generation prompt
+        let mut off_opts = opts.clone();
+        off_opts.reasoning_effort = Some("off".to_owned());
+        let prompt_off = render_chat(&messages, &off_opts).expect("qwen4 off");
+        assert!(
+            prompt_off
+                .starts_with("<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n")
+        );
+        assert!(prompt_off.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        // Contradictory enable_thinking=false + reasoning_effort="high" -> Invalid
+        let mut conflict = opts;
+        conflict.enable_thinking = Some(false);
+        conflict.reasoning_effort = Some("high".to_owned());
+        assert!(matches!(
+            render_chat(&messages, &conflict),
+            Err(TokenizerError::Invalid(_))
+        ));
+
+        // Qwen4 reasoning parser keeps exact whitespace and keeps <tool_call> / <think> inside reasoning
+        let raw_gen = "I mentioned <tool_call> and <think> here.\n</think>\n\nThe answer is 4.";
+        let (rc, c) = split_reasoning_content_for_format(ChatTemplateFormat::Qwen4, raw_gen, true);
+        assert_eq!(
+            rc.as_deref(),
+            Some("I mentioned <tool_call> and <think> here.\n")
+        );
+        assert_eq!(c, "\n\nThe answer is 4.");
+
+        let mut sp = ReasoningSplitter::for_format(ChatTemplateFormat::Qwen4, true);
+        let mut s_rc = String::new();
+        let mut s_c = String::new();
+        for ch in raw_gen.chars() {
+            let mut b = [0u8; 4];
+            for p in sp.push(ch.encode_utf8(&mut b)) {
+                match p {
+                    ReasoningPiece::Reasoning(t) => s_rc.push_str(&t),
+                    ReasoningPiece::Content(t) => s_c.push_str(&t),
+                }
+            }
+        }
+        for p in sp.finish() {
+            match p {
+                ReasoningPiece::Reasoning(t) => s_rc.push_str(&t),
+                ReasoningPiece::Content(t) => s_c.push_str(&t),
+            }
+        }
+        assert_eq!(s_rc, "I mentioned <tool_call> and <think> here.\n");
+        assert_eq!(s_c, "\n\nThe answer is 4.");
     }
 }

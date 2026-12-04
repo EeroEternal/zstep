@@ -42,6 +42,7 @@ __all__ = [
     "DeepSeekV41StepRunner",
     "Qwen35MoeStepRunner",
     "Qwen4ExpSailStepRunner",
+    "Qwen4StepRunner",
     "SUPPORTED_MODEL_BACKENDS",
     "UnsupportedCombinationError",
     "instantiate_step_runner",
@@ -120,4 +121,8 @@ def __getattr__(name: str):
         from zstep_worker.models.qwen4_exp_sail import Qwen4ExpSailStepRunner
 
         return Qwen4ExpSailStepRunner
+    if name == "Qwen4StepRunner":
+        from zstep_worker.models.qwen4_sm120 import Qwen4StepRunner
+
+        return Qwen4StepRunner
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

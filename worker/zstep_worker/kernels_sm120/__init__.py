@@ -45,6 +45,7 @@ _SUBMODULES: frozenset[str] = frozenset(
         "norm_quant",
         "nvfp4_attn_preprocess",
         "qwen35_ops",
+        "qwen4_ops",
         "shm_allreduce",
         "sm_h2d",
         "topk_canon",
@@ -61,6 +62,7 @@ __all__ = [
     "norm_quant",
     "nvfp4_attn_preprocess",
     "qwen35_ops",
+    "qwen4_ops",
     "shm_allreduce",
     "sm_h2d",
     "topk_canon",
@@ -119,6 +121,42 @@ def watched_sm120_triton_kernels(
                 ("skinny_linear", qwen35_ops._skinny_linear_kernel),
             ]
         )
+        if model_type in {"qwen4_moe", "qwen4_moe_text"}:
+            from zstep_worker.kernels_sm120 import qwen4_ops
+
+            watched.extend(
+                [
+                    ("q4_widen_4x", qwen4_ops._widen_streams_4x_kernel),
+                    ("q4_grouped_rmsnorm", qwen4_ops._grouped_zero_centered_rmsnorm_kernel),
+                    (
+                        "q4_ungrouped_rmsnorm_8192",
+                        qwen4_ops._ungrouped_zero_centered_rmsnorm_8192_kernel,
+                    ),
+                    ("q4_hc_down_silu", qwen4_ops._hc_down_silu_split_kernel),
+                    ("q4_hc_up_gate_mean", qwen4_ops._hc_up_gate_mean_kernel),
+                    ("q4_hc_combine", qwen4_ops._hc_combine_kernel),
+                    (
+                        "q4_hc_combine_rmsnorm",
+                        qwen4_ops._hc_combine_and_grouped_rmsnorm_kernel,
+                    ),
+                    ("q4_mtp_fuse_res", qwen4_ops._mtp_fuse_residual_broadcast_kernel),
+                    ("q4_ple_lookup_decode", qwen4_ops._ple_ngram_lookup_decode_kernel),
+                    ("q4_ple_lookup_varlen", qwen4_ops._ple_ngram_lookup_varlen_kernel),
+                    ("q4_ple_ssqrt_gate", qwen4_ops._ple_signed_sqrt_gate_kernel),
+                    ("q4_ple_conv_decode", qwen4_ops._ple_dilated_conv1d_decode_kernel),
+                    ("q4_ple_conv_varlen", qwen4_ops._ple_dilated_conv1d_varlen_kernel),
+                    ("q4_copy_idxk_tail", qwen4_ops._copy_slot_idx_k_tail_kernel),
+                    ("q4_qsa_qkv_prologue", qwen4_ops._qwen4_qsa_qkv_and_idxq_prologue_kernel),
+                    ("q4_qsa_idxk_decode", qwen4_ops._qwen4_qsa_idxk_decode_kernel),
+                    ("q4_qsa_idxk_varlen", qwen4_ops._qwen4_qsa_idxk_varlen_kernel),
+                    ("q4_qsa_top512_mask", qwen4_ops._qsa_score_and_top512_mask_kernel),
+                    ("q4_qsa_decode_splitk", qwen4_ops._qwen4_paged_qsa_decode_splitk_kernel),
+                    (
+                        "q4_qsa_prefill_varlen",
+                        qwen4_ops._qwen4_paged_qsa_prefill_varlen_gated_kernel,
+                    ),
+                ]
+            )
     return watched
 
 

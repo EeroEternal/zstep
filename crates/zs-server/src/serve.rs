@@ -34,10 +34,11 @@ use zs_scheduler::{
 };
 use zs_tokenizer::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, FinishReason as TokenizerFinishReason,
-    ReasoningPiece, ReasoningSplitter, ResolvedToolChoice, StreamDecoder, StreamToolEvent,
-    StructuredOutputConstraint, ThinkingMode, Tokenizer, TokenizerError, ToolCallStreamParser,
-    ToolChoice, ToolDefinition, parse_response_format, parse_tool_calls, split_reasoning_content,
-    validate_tools_and_choice,
+    Qwen4ToolChoiceConstraint, Qwen4ToolError, ReasoningPiece, ReasoningSplitter,
+    ResolvedToolChoice, StreamDecoder, StreamToolEvent, StructuredOutputConstraint, ThinkingMode,
+    Tokenizer, TokenizerError, ToolCallStreamParser, ToolChoice, ToolDefinition,
+    normalize_qwen4_thinking, parse_response_format, parse_tool_calls_with_tools,
+    split_reasoning_content_for_format, validate_tools_and_choice,
 };
 use zs_wire::{MAX_DECODE_GRAPH_SEQS, ShmGeometry};
 
@@ -106,6 +107,7 @@ impl AppState {
         match self.tokenizer_mode.as_str() {
             "deepseek_v41" => ChatTemplateFormat::DeepSeekV41,
             "chatml" => ChatTemplateFormat::ChatMl,
+            "qwen4" => ChatTemplateFormat::Qwen4,
             _ => self.tokenizer.default_template_format(),
         }
     }
@@ -316,11 +318,15 @@ struct StreamOptions {
 #[derive(Debug, Default, Deserialize)]
 struct ChatTemplateKwargs {
     #[serde(default)]
-    enable_thinking: Option<bool>,
+    enable_thinking: Option<Value>,
     #[serde(default)]
     thinking_mode: Option<String>,
     #[serde(default)]
     drop_thinking: Option<bool>,
+    #[serde(default)]
+    preserve_thinking: Option<Value>,
+    #[serde(default)]
+    reasoning_effort: Option<Value>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -385,7 +391,13 @@ struct ChatRequest {
     #[serde(default)]
     frequency_penalty: Option<f64>,
     #[serde(default)]
-    reasoning_effort: Option<String>,
+    repetition_penalty: Option<f64>,
+    #[serde(default)]
+    min_p: Option<f64>,
+    #[serde(default)]
+    reasoning_effort: Option<Value>,
+    #[serde(default)]
+    thinking: Option<Value>,
     #[serde(default)]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(default)]
@@ -422,6 +434,18 @@ fn extract_traceparent(headers: &HeaderMap) -> Option<&str> {
 struct StructuredTokenConstraint(StructuredOutputConstraint);
 
 impl TokenConstraint for StructuredTokenConstraint {
+    fn fill_allowed_mask(&self, bitmask: &mut [u32]) -> bool {
+        self.0.fill_allowed_mask(bitmask)
+    }
+
+    fn advance(&mut self, token_id: u32) {
+        self.0.advance_token(token_id);
+    }
+}
+
+struct Qwen4ToolTokenConstraint(Qwen4ToolChoiceConstraint);
+
+impl TokenConstraint for Qwen4ToolTokenConstraint {
     fn fill_allowed_mask(&self, bitmask: &mut [u32]) -> bool {
         self.0.fill_allowed_mask(bitmask)
     }
@@ -486,7 +510,8 @@ fn resolve_sampling_params(
     request: &ChatRequest,
     state: &AppState,
 ) -> Result<SamplingParams, Response> {
-    let temperature = request.temperature.unwrap_or(0.0);
+    let gen_defaults = state.tokenizer.generation_defaults();
+    let temperature = request.temperature.unwrap_or(gen_defaults.temperature);
     if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -495,7 +520,7 @@ fn resolve_sampling_params(
             "temperature must be finite and within [0.0, 2.0]",
         ));
     }
-    let top_p = request.top_p.unwrap_or(1.0);
+    let top_p = request.top_p.unwrap_or(gen_defaults.top_p);
     let top_p_f32 = top_p as f32;
     if !top_p.is_finite() || !top_p_f32.is_finite() || top_p_f32 <= 0.0 || top_p_f32 > 1.0 {
         return Err(error_response(
@@ -505,7 +530,7 @@ fn resolve_sampling_params(
             "top_p must be finite and within (0.0, 1.0]",
         ));
     }
-    let raw_top_k = request.top_k.unwrap_or(0);
+    let raw_top_k = request.top_k.unwrap_or(gen_defaults.top_k);
     if raw_top_k < -1 {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -531,6 +556,26 @@ fn resolve_sampling_params(
             "invalid_request_error",
             "invalid_parameter",
             "frequency_penalty must be finite and within [-2.0, 2.0]",
+        ));
+    }
+    if let Some(rp) = request.repetition_penalty
+        && (!rp.is_finite() || rp <= 0.0)
+    {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_parameter",
+            "repetition_penalty must be finite and > 0.0",
+        ));
+    }
+    if let Some(mp) = request.min_p
+        && (!mp.is_finite() || !(0.0..=1.0).contains(&mp))
+    {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_parameter",
+            "min_p must be finite and within [0.0, 1.0]",
         ));
     }
     let ignore_eos = request.ignore_eos.unwrap_or(false);
@@ -765,33 +810,222 @@ impl Drop for CancelGuard {
     }
 }
 
-fn resolve_thinking_mode(request: &ChatRequest) -> Result<ThinkingMode, String> {
-    if let Some(kwargs) = &request.chat_template_kwargs {
-        if let Some(mode_str) = kwargs.thinking_mode.as_deref() {
-            return match mode_str {
-                "thinking" => Ok(ThinkingMode::Thinking),
-                "chat" => Ok(ThinkingMode::Chat),
-                other => Err(format!(
-                    "invalid chat_template_kwargs.thinking_mode `{other}`"
-                )),
+#[derive(Debug, Clone)]
+struct ResolvedThinkingControls {
+    mode: ThinkingMode,
+    effort: Option<String>,
+    enable_thinking: Option<bool>,
+    preserve_thinking: Option<bool>,
+}
+
+fn parse_bool_field(val: &Value, name: &str) -> Result<bool, String> {
+    val.as_bool()
+        .ok_or_else(|| format!("`{name}` must be a boolean (`true` or `false`)"))
+}
+
+fn parse_effort_value(val: &Value, name: &str) -> Result<String, String> {
+    match val {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        _ => Err(format!("`{name}` must be a string or number")),
+    }
+}
+
+fn parse_top_thinking_param(val: &Value) -> Result<bool, String> {
+    let Some(obj) = val.as_object() else {
+        return Err(
+            "`thinking` must be an object like `{\"type\": \"enabled\" | \"disabled\"}`".to_owned(),
+        );
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("enabled") => Ok(true),
+        Some("disabled") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid `thinking.type` `{other}`: expected `enabled` or `disabled`"
+        )),
+        None => Err("`thinking.type` is required when `thinking` is provided".to_owned()),
+    }
+}
+
+fn resolve_thinking_controls(
+    request: &ChatRequest,
+    format: ChatTemplateFormat,
+) -> Result<ResolvedThinkingControls, String> {
+    let top_thinking = match &request.thinking {
+        Some(v) if !v.is_null() => Some(parse_top_thinking_param(v)?),
+        _ => None,
+    };
+    let top_effort = match &request.reasoning_effort {
+        Some(v) if !v.is_null() => Some(parse_effort_value(v, "reasoning_effort")?),
+        _ => None,
+    };
+    let (kw_enable, kw_mode, kw_preserve, kw_effort) =
+        if let Some(kwargs) = &request.chat_template_kwargs {
+            let en = match &kwargs.enable_thinking {
+                Some(v) if !v.is_null() => {
+                    Some(parse_bool_field(v, "chat_template_kwargs.enable_thinking")?)
+                }
+                _ => None,
             };
+            let pres = match &kwargs.preserve_thinking {
+                Some(v) if !v.is_null() => Some(parse_bool_field(
+                    v,
+                    "chat_template_kwargs.preserve_thinking",
+                )?),
+                _ => None,
+            };
+            let eff = match &kwargs.reasoning_effort {
+                Some(v) if !v.is_null() => Some(parse_effort_value(
+                    v,
+                    "chat_template_kwargs.reasoning_effort",
+                )?),
+                _ => None,
+            };
+            (en, kwargs.thinking_mode.as_deref(), pres, eff)
+        } else {
+            (None, None, None, None)
+        };
+
+    if format == ChatTemplateFormat::Qwen4 {
+        let mode_toggle = match kw_mode {
+            Some("thinking") => Some(true),
+            Some("chat") => Some(false),
+            Some(other) => {
+                return Err(format!(
+                    "invalid chat_template_kwargs.thinking_mode `{other}`"
+                ));
+            }
+            None => None,
+        };
+        let resolved_enable = kw_enable.or(mode_toggle).or(top_thinking);
+        // Check resolved `enable_thinking` strictly against `chat_template_kwargs.reasoning_effort`.
+        if kw_effort.is_some() {
+            let eff = normalize_qwen4_thinking(
+                resolved_enable,
+                kw_effort.as_deref(),
+                ThinkingMode::Thinking,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(ResolvedThinkingControls {
+                mode: if eff == "off" {
+                    ThinkingMode::Chat
+                } else {
+                    ThinkingMode::Thinking
+                },
+                effort: Some(eff.to_owned()),
+                enable_thinking: resolved_enable,
+                preserve_thinking: Some(kw_preserve.unwrap_or_else(|| {
+                    request
+                        .chat_template_kwargs
+                        .as_ref()
+                        .and_then(|k| k.drop_thinking.map(|d| !d))
+                        .unwrap_or(true)
+                })),
+            });
         }
-        if let Some(enable) = kwargs.enable_thinking {
-            return Ok(if enable {
+        // Validate top-level `reasoning_effort` if provided.
+        let validated_top = match top_effort.as_deref() {
+            Some(raw) => Some(
+                normalize_qwen4_thinking(None, Some(raw), ThinkingMode::Thinking)
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let final_effort = match (resolved_enable, validated_top) {
+            (Some(false), Some(eff)) if eff != "off" => {
+                if top_thinking == Some(false) && kw_enable.is_none() {
+                    // Top-level `thinking={"type":"disabled"}` with no `chat_template_kwargs.reasoning_effort`
+                    // disables thinking cleanly per SGLang Qwen4 cookbook §3.1.
+                    "off"
+                } else {
+                    return Err(format!(
+                        "conflicting thinking settings for Qwen4: enable_thinking=false with reasoning_effort={eff:?}"
+                    ));
+                }
+            }
+            (Some(true), Some("off")) => {
+                return Err(
+                    "conflicting thinking settings for Qwen4: enable_thinking=true with reasoning_effort='off'"
+                        .to_owned(),
+                );
+            }
+            (Some(false), _) => "off",
+            (Some(true), Some(eff)) => eff,
+            (Some(true), None) => "high",
+            (None, Some(eff)) => eff,
+            (None, None) => "high",
+        };
+        let preserve = kw_preserve.unwrap_or_else(|| {
+            request
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.drop_thinking.map(|d| !d))
+                .unwrap_or(true)
+        });
+        return Ok(ResolvedThinkingControls {
+            mode: if final_effort == "off" {
+                ThinkingMode::Chat
+            } else {
+                ThinkingMode::Thinking
+            },
+            effort: Some(final_effort.to_owned()),
+            enable_thinking: Some(final_effort != "off"),
+            preserve_thinking: Some(preserve),
+        });
+    }
+
+    if let Some(mode_str) = kw_mode {
+        let mode = match mode_str {
+            "thinking" => ThinkingMode::Thinking,
+            "chat" => ThinkingMode::Chat,
+            other => {
+                return Err(format!(
+                    "invalid chat_template_kwargs.thinking_mode `{other}`"
+                ));
+            }
+        };
+        return Ok(ResolvedThinkingControls {
+            mode,
+            effort: top_effort.or(kw_effort),
+            enable_thinking: kw_enable.or(top_thinking),
+            preserve_thinking: kw_preserve,
+        });
+    }
+    if let Some(enable) = kw_enable.or(top_thinking) {
+        return Ok(ResolvedThinkingControls {
+            mode: if enable {
                 ThinkingMode::Thinking
             } else {
                 ThinkingMode::Chat
+            },
+            effort: top_effort.or(kw_effort),
+            enable_thinking: Some(enable),
+            preserve_thinking: kw_preserve,
+        });
+    }
+    let merged_effort = top_effort.or(kw_effort);
+    if let Some(ref effort) = merged_effort {
+        if matches!(effort.trim().to_ascii_lowercase().as_str(), "none" | "off") {
+            return Ok(ResolvedThinkingControls {
+                mode: ThinkingMode::Chat,
+                effort: merged_effort,
+                enable_thinking: None,
+                preserve_thinking: kw_preserve,
             });
         }
+        return Ok(ResolvedThinkingControls {
+            mode: ThinkingMode::Thinking,
+            effort: merged_effort,
+            enable_thinking: None,
+            preserve_thinking: kw_preserve,
+        });
     }
-    if let Some(effort) = request.reasoning_effort.as_deref() {
-        let trimmed = effort.trim();
-        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
-            return Ok(ThinkingMode::Chat);
-        }
-        return Ok(ThinkingMode::Thinking);
-    }
-    Ok(ThinkingMode::Chat)
+    Ok(ResolvedThinkingControls {
+        mode: ThinkingMode::Chat,
+        effort: None,
+        enable_thinking: None,
+        preserve_thinking: kw_preserve,
+    })
 }
 
 async fn chat_completions(
@@ -875,8 +1109,9 @@ async fn chat_completions(
             &request_id,
         );
     }
-    let thinking_mode = match resolve_thinking_mode(&request) {
-        Ok(mode) => mode,
+    let template_format = state.template_format();
+    let thinking_controls = match resolve_thinking_controls(&request, template_format) {
+        Ok(ctrl) => ctrl,
         Err(message) => {
             return with_request_id(
                 error_response(
@@ -889,6 +1124,7 @@ async fn chat_completions(
             );
         }
     };
+    let thinking_mode = thinking_controls.mode;
     let allow_parallel = request.parallel_tool_calls.unwrap_or(true);
     let split_thinking = thinking_mode == ThinkingMode::Thinking;
     let resolved_tool_choice =
@@ -936,15 +1172,35 @@ async fn chat_completions(
             &request_id,
         );
     }
-    let constraint: Option<Box<dyn TokenConstraint>> = compiled_schema.map(|compiled| {
+    let constraint: Option<Box<dyn TokenConstraint>> = if let Some(compiled) = compiled_schema {
         let vocab = state.tokenizer.constraint_index();
-        Box::new(StructuredTokenConstraint(StructuredOutputConstraint::new(
-            Arc::new(compiled),
-            vocab,
+        Some(
+            Box::new(StructuredTokenConstraint(StructuredOutputConstraint::new(
+                Arc::new(compiled),
+                vocab,
+                split_thinking,
+            ))) as Box<dyn TokenConstraint>,
+        )
+    } else if template_format == ChatTemplateFormat::Qwen4
+        && matches!(
+            resolved_tool_choice,
+            ResolvedToolChoice::Required | ResolvedToolChoice::Function(_)
+        )
+    {
+        let vocab = state.tokenizer.constraint_index();
+        let tools_slice = request.tools.as_deref().unwrap_or(&[]);
+        Qwen4ToolChoiceConstraint::build(
+            &state.tokenizer,
+            &vocab,
+            tools_slice,
+            &resolved_tool_choice,
             split_thinking,
-        ))) as Box<dyn TokenConstraint>
-    });
-    let template_format = state.template_format();
+            allow_parallel,
+        )
+        .map(|c| Box::new(Qwen4ToolTokenConstraint(c)) as Box<dyn TokenConstraint>)
+    } else {
+        None
+    };
     let drop_thinking = request
         .chat_template_kwargs
         .as_ref()
@@ -953,8 +1209,10 @@ async fn chat_completions(
     let options = ChatTemplateOptions {
         format: template_format,
         thinking_mode,
-        reasoning_effort: request.reasoning_effort.clone(),
+        reasoning_effort: thinking_controls.effort,
         drop_thinking,
+        preserve_thinking: thinking_controls.preserve_thinking,
+        enable_thinking: thinking_controls.enable_thinking,
         tools: request.tools.clone(),
         tool_choice: request.tool_choice.clone(),
         parallel_tool_calls: allow_parallel,
@@ -1102,13 +1360,14 @@ async fn chat_completions(
             top_logprobs_requested: request.top_logprobs.is_some(),
             buffered_logprobs: Vec::new(),
             tool_parser: tool_calling_active.then(|| {
-                let mut parser = ToolCallStreamParser::new(template_format);
+                let mut parser =
+                    ToolCallStreamParser::new_with_tools(template_format, request.tools.clone());
                 if !allow_parallel {
                     parser.set_max_calls(1);
                 }
                 parser
             }),
-            reasoning: ReasoningSplitter::new(split_thinking),
+            reasoning: ReasoningSplitter::for_format(template_format, split_thinking),
             track_reasoning_tokens: split_thinking,
             reasoning_tokens: 0,
             sent_role: false,
@@ -1215,7 +1474,27 @@ async fn chat_completions(
                         emit_generated_text(&mut s, &tail.text, &mut payloads);
                     }
                     flush_reasoning_and_tools(&mut s, &mut payloads);
-                    let base_reason = if tail.finished == Some(TokenizerFinishReason::StopString) {
+                    let stopped_by_stop_str =
+                        tail.finished == Some(TokenizerFinishReason::StopString);
+                    if !stopped_by_stop_str
+                        && reason == LoopFinishReason::StopToken
+                        && let Some(err) = s.tool_parser.as_ref().and_then(|p| p.qwen4_error())
+                    {
+                        payloads.push(format!(
+                            "data: {}\n\n",
+                            json!({
+                                "error": {
+                                    "message": err.message(),
+                                    "type": err.code(),
+                                    "code": 500,
+                                }
+                            })
+                        ));
+                        payloads.push("data: [DONE]\n\n".to_owned());
+                        s.sent_done = true;
+                        return Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s));
+                    }
+                    let base_reason = if stopped_by_stop_str {
                         "stop"
                     } else {
                         finish_reason_text(reason)
@@ -1320,9 +1599,10 @@ async fn chat_completions(
     let top_logprobs_requested = request.top_logprobs.is_some();
     let mut logprobs_content = Vec::new();
     let mut text = String::new();
-    let mut reasoning_tracker = ReasoningSplitter::new(split_thinking);
+    let mut reasoning_tracker = ReasoningSplitter::for_format(template_format, split_thinking);
     let mut reasoning_tokens = 0usize;
     let mut finish_reason_str = "length";
+    let mut stopped_by_stop_string = false;
     let mut failure: Option<String> = None;
 
     while let Some(event) = rx.recv().await {
@@ -1349,6 +1629,7 @@ async fn chat_completions(
                     guard.armed = false;
                     handle.complete_stop(loop_request_id);
                     finish_reason_str = "stop";
+                    stopped_by_stop_string = true;
                     break;
                 }
             }
@@ -1358,11 +1639,12 @@ async fn chat_completions(
                 guard.armed = false;
                 let tail = decoder.finish(finish_reason_to_tokenizer(finished));
                 text.push_str(&tail.text);
-                finish_reason_str = if tail.finished == Some(TokenizerFinishReason::StopString) {
-                    "stop"
+                if tail.finished == Some(TokenizerFinishReason::StopString) {
+                    stopped_by_stop_string = true;
+                    finish_reason_str = "stop";
                 } else {
-                    finish_reason_text(finished)
-                };
+                    finish_reason_str = finish_reason_text(finished);
+                }
                 break;
             }
             LoopEvent::Failed { message, .. } => {
@@ -1392,14 +1674,29 @@ async fn chat_completions(
     } else {
         None
     };
-    let (message_payload, finish_reason_str) = assistant_message(
+    let (message_payload, finish_reason_str, tool_parse_err) = assistant_message(
         &text,
         split_thinking,
         tool_calling_active,
         allow_parallel,
         template_format,
+        request.tools.as_deref(),
         finish_reason_str,
     );
+    if !stopped_by_stop_string
+        && finish_reason_str == "stop"
+        && let Some(err) = tool_parse_err
+    {
+        return with_request_id(
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                err.code(),
+                err.code(),
+                &err.message(),
+            ),
+            &request_id,
+        );
+    }
     let body = json!({
         "id": request_id,
         "object": "chat.completion",
@@ -1426,18 +1723,19 @@ fn assistant_message(
     tool_calling_active: bool,
     allow_parallel: bool,
     template_format: ChatTemplateFormat,
+    tools: Option<&[ToolDefinition]>,
     finish_reason: &str,
-) -> (Value, String) {
-    let (reasoning, visible) = split_reasoning_content(text, thinking);
-    let (content_text, calls) = if tool_calling_active {
-        let parsed = parse_tool_calls(template_format, &visible);
+) -> (Value, String, Option<Qwen4ToolError>) {
+    let (reasoning, visible) = split_reasoning_content_for_format(template_format, text, thinking);
+    let (content_text, calls, tool_err) = if tool_calling_active {
+        let (parsed, q4_err) = parse_tool_calls_with_tools(template_format, &visible, tools);
         let mut calls = parsed.tool_calls;
         if !allow_parallel {
             calls.truncate(1);
         }
-        (parsed.content, calls)
+        (parsed.content, calls, q4_err)
     } else {
-        (visible, Vec::new())
+        (visible, Vec::new(), None)
     };
     let finish_reason =
         if !calls.is_empty() && !matches!(finish_reason, "length" | "cancelled" | "failed") {
@@ -1460,7 +1758,7 @@ fn assistant_message(
     if !calls.is_empty() {
         message["tool_calls"] = json!(calls);
     }
-    (message, finish_reason)
+    (message, finish_reason, tool_err)
 }
 
 fn take_logprobs(s: &mut StreamState) -> Option<Value> {

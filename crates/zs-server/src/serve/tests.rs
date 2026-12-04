@@ -790,14 +790,21 @@ fn speculative_cli_validation_rejects_mismatched_knobs() {
             .as_nanos()
     ));
     let qwen_dir = tmp.join("qwen35");
+    let qwen4_dir = tmp.join("qwen4");
     let ds_dir = tmp.join("deepseek_v41");
     std::fs::create_dir_all(&qwen_dir).expect("mkdir qwen");
+    std::fs::create_dir_all(&qwen4_dir).expect("mkdir qwen4");
     std::fs::create_dir_all(&ds_dir).expect("mkdir ds");
     std::fs::write(
         qwen_dir.join("config.json"),
         r#"{"model_type":"qwen3_5_moe"}"#,
     )
     .expect("write qwen config");
+    std::fs::write(
+        qwen4_dir.join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .expect("write qwen4 config");
     std::fs::write(
         ds_dir.join("config.json"),
         r#"{"model_type":"deepseek_v41"}"#,
@@ -857,8 +864,10 @@ fn speculative_cli_validation_rejects_mismatched_knobs() {
     assert!(
         parse(&ds_dir, &["--speculative-method", "mtp"])
             .unwrap_err()
-            .contains("requires the Qwen3.5 runner")
+            .contains("requires a Qwen3.5 or Qwen4 runner")
     );
+    let qwen4_mtp = parse(&qwen4_dir, &["--speculative-method", "mtp"]).expect("valid qwen4 mtp");
+    assert_eq!(qwen4_mtp.speculative.num_speculative_tokens, 3);
 
     // Valid configurations parse cleanly with expected defaults and overrides.
     let mtp = parse(

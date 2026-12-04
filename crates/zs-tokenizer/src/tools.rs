@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::qwen4_tools::{Qwen4ToolError, Qwen4ToolStreamScanner, parse_qwen4_tool_calls};
 use crate::{ChatTemplateFormat, Result, TokenizerError};
 
 /// DeepSeek-V4.1 DSML tags (`encoding.py`: leading space in the tag name).
@@ -512,11 +513,27 @@ fn find_next_dsml_open(text: &str) -> Option<(usize, &'static str, &'static str)
     }
 }
 
+/// Parse all tool calls from a complete assistant generation (with optional tool schemas).
+pub fn parse_tool_calls_with_tools(
+    format: ChatTemplateFormat,
+    text: &str,
+    tools: Option<&[ToolDefinition]>,
+) -> (ParsedToolOutput, Option<Qwen4ToolError>) {
+    if format == ChatTemplateFormat::Qwen4 {
+        return parse_qwen4_tool_calls(text, tools);
+    }
+    (parse_tool_calls(format, text), None)
+}
+
 /// Parse all tool calls from a complete assistant generation.
 ///
 /// Any text outside valid tool call blocks is preserved in `content`. Malformed or
-/// unclosed blocks are left verbatim in `content` rather than dropped.
+/// unclosed blocks are left verbatim in `content` rather than dropped (except on Qwen4,
+/// which is fail-closed).
 pub fn parse_tool_calls(format: ChatTemplateFormat, text: &str) -> ParsedToolOutput {
+    if format == ChatTemplateFormat::Qwen4 {
+        return parse_qwen4_tool_calls(text, None).0;
+    }
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     let mut cursor = text;
@@ -565,6 +582,7 @@ pub fn parse_tool_calls(format: ChatTemplateFormat, text: &str) -> ParsedToolOut
             }
             content.push_str(cursor);
         }
+        ChatTemplateFormat::Qwen4 => unreachable!("handled above"),
     }
 
     ParsedToolOutput {
@@ -601,8 +619,8 @@ fn trailing_partial_prefix_len(haystack: &str, tags: &[&str]) -> usize {
     best
 }
 
-/// Incremental SSE parser that splits normal assistant content from DSML / ChatML tool calls
-/// without leaking partial opening tags across chunk boundaries.
+/// Incremental SSE parser that splits normal assistant content from DSML / ChatML / Qwen4
+/// tool calls without leaking partial opening tags across chunk boundaries.
 #[derive(Debug)]
 pub struct ToolCallStreamParser {
     format: ChatTemplateFormat,
@@ -610,39 +628,58 @@ pub struct ToolCallStreamParser {
     active_block: Option<(&'static str, &'static str)>,
     next_index: usize,
     max_calls: usize,
+    qwen4_scanner: Option<Qwen4ToolStreamScanner>,
 }
 
 impl ToolCallStreamParser {
     pub fn new(format: ChatTemplateFormat) -> Self {
+        Self::new_with_tools(format, None)
+    }
+
+    pub fn new_with_tools(format: ChatTemplateFormat, tools: Option<Vec<ToolDefinition>>) -> Self {
+        let qwen4_scanner =
+            (format == ChatTemplateFormat::Qwen4).then(|| Qwen4ToolStreamScanner::new(tools));
         Self {
             format,
             pending: String::new(),
             active_block: None,
             next_index: 0,
             max_calls: usize::MAX,
+            qwen4_scanner,
         }
     }
 
     /// Keep at most `max_calls` parsed calls. Later calls in the same generation are dropped.
     pub fn set_max_calls(&mut self, max_calls: usize) {
         self.max_calls = max_calls;
+        if let Some(scanner) = &mut self.qwen4_scanner {
+            scanner.set_max_calls(max_calls);
+        }
     }
 
     pub fn emitted_tool_calls(&self) -> usize {
-        self.next_index
+        if let Some(scanner) = &self.qwen4_scanner {
+            scanner.emitted_tool_calls()
+        } else {
+            self.next_index
+        }
+    }
+
+    pub fn qwen4_error(&self) -> Option<&Qwen4ToolError> {
+        self.qwen4_scanner.as_ref().and_then(|s| s.error())
     }
 
     fn open_tags(&self) -> &'static [&'static str] {
         match self.format {
             ChatTemplateFormat::DeepSeekV41 => &[DSML_FUNCTION_CALLS_START, DSML_TOOL_CALLS_START],
-            ChatTemplateFormat::ChatMl => &[CHATML_TOOL_CALL_START],
+            ChatTemplateFormat::ChatMl | ChatTemplateFormat::Qwen4 => &[CHATML_TOOL_CALL_START],
         }
     }
 
     fn find_open(&self, text: &str) -> Option<(usize, &'static str, &'static str)> {
         match self.format {
             ChatTemplateFormat::DeepSeekV41 => find_next_dsml_open(text),
-            ChatTemplateFormat::ChatMl => text
+            ChatTemplateFormat::ChatMl | ChatTemplateFormat::Qwen4 => text
                 .find(CHATML_TOOL_CALL_START)
                 .map(|idx| (idx, CHATML_TOOL_CALL_START, CHATML_TOOL_CALL_END)),
         }
@@ -650,6 +687,9 @@ impl ToolCallStreamParser {
 
     /// Push the next decoded UTF-8 text delta and return ready content / tool-call events.
     pub fn push(&mut self, chunk: &str) -> Vec<StreamToolEvent> {
+        if let Some(scanner) = &mut self.qwen4_scanner {
+            return scanner.push(chunk);
+        }
         if chunk.is_empty() {
             return Vec::new();
         }
@@ -667,7 +707,7 @@ impl ToolCallStreamParser {
 
                 let parsed_calls = match self.format {
                     ChatTemplateFormat::DeepSeekV41 => parse_dsml_block(&body),
-                    ChatTemplateFormat::ChatMl => {
+                    ChatTemplateFormat::ChatMl | ChatTemplateFormat::Qwen4 => {
                         parse_chatml_tool_call_body(&body).into_iter().collect()
                     }
                 };
@@ -712,6 +752,9 @@ impl ToolCallStreamParser {
 
     /// Flush any remaining buffered text when the stream finishes.
     pub fn finish(&mut self) -> Vec<StreamToolEvent> {
+        if let Some(scanner) = &mut self.qwen4_scanner {
+            return scanner.finish();
+        }
         let mut events = Vec::new();
         if let Some((open_tag, _)) = self.active_block.take() {
             let mut raw = String::with_capacity(open_tag.len() + self.pending.len());

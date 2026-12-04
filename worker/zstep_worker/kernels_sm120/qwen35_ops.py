@@ -58,7 +58,7 @@ def get_qwen35_cuda_ext():
     if _QWEN35_EXT is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _QWEN35_EXT = load_inline(
-            name="zstep_qwen35_ops_sm120_v12_ext",
+            name="zstep_qwen35_ops_sm120_v13_ext",
             cpp_sources=[_MOE_ALIGN_CPP],
             cuda_sources=[_MOE_ALIGN_CUDA],
             functions=[
@@ -916,6 +916,7 @@ def _rmsnorm_gated_silu_kernel(
     stride_qkvzba_row,
     eps,
     num_active_rows,
+    USE_SIGMOID: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     v_head = tl.program_id(1).to(tl.int64)
@@ -931,8 +932,8 @@ def _rmsnorm_gated_silu_kernel(
 
     inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / 128.0) + eps)
     normed = (x * inv_rms).to(tl.bfloat16).to(tl.float32) * w
-    silu_z = z * tl.sigmoid(z)
-    tl.store(out_ptr + row * 512 + v_head * 128 + d, (normed * silu_z).to(tl.bfloat16))
+    gate = tl.sigmoid(z) if USE_SIGMOID else (z * tl.sigmoid(z))
+    tl.store(out_ptr + row * 512 + v_head * 128 + d, (normed * gate).to(tl.bfloat16))
 
 
 def linear_attn_decode_step(
@@ -952,11 +953,13 @@ def linear_attn_decode_step(
     num_active_rows: int,
     eps: float,
     qk_norm_buf: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
 ) -> torch.Tensor:
-    """Fused decode step for Qwen3_5MoeGatedDeltaNet (TP=8: 2 K-heads, 4 V-heads)."""
+    """Fused decode step for Qwen3_5 / Qwen4 GatedDeltaNet (TP=8: 2 K-heads, 4 V-heads)."""
     batch_rows = qkvzba.shape[0]
     if batch_rows == 0:
         return gated_out_buf
+    gate_mode = 1 if use_sigmoid_gate else 0
     if parse_qwen_fused_gdn_enabled():
         ext = get_qwen35_cuda_ext()
         stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
@@ -976,6 +979,7 @@ def linear_attn_decode_step(
                 num_active_rows,
                 float(eps),
                 stream_handle,
+                gate_mode,
             )
             return gated_out_buf
 
@@ -1004,6 +1008,7 @@ def linear_attn_decode_step(
             float(eps),
             split_mode,
             stream_handle,
+            gate_mode,
         )
         return gated_out_buf
 
@@ -1044,6 +1049,7 @@ def linear_attn_decode_step(
         qkvzba.stride(0),
         eps,
         num_active_rows,
+        USE_SIGMOID=use_sigmoid_gate,
         num_warps=4,
     )
     return gated_out_buf
@@ -1071,11 +1077,13 @@ def linear_attn_prefill_varlen(
     cached_ssm_state: torch.Tensor | None = None,
     restore_slot_ids: torch.Tensor | None = None,
     save_slot_ids: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
 ) -> torch.Tensor:
-    """Varlen prefill for Qwen3_5MoeGatedDeltaNet keeping SSM tiles in registers across tokens."""
+    """Varlen prefill for Qwen3_5 / Qwen4 GatedDeltaNet keeping SSM tiles in registers across tokens."""
     total_rows = qkvzba.shape[0]
     if total_rows == 0 or num_seqs == 0:
         return gated_out_buf
+    gate_mode = 1 if use_sigmoid_gate else 0
     if parse_qwen_fused_gdn_enabled():
         ext = get_qwen35_cuda_ext()
         stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
@@ -1106,6 +1114,7 @@ def linear_attn_prefill_varlen(
             num_seqs,
             float(eps),
             stream_handle,
+            gate_mode,
         )
         return gated_out_buf
 
@@ -1151,6 +1160,7 @@ def linear_attn_prefill_varlen(
         qkvzba.stride(0),
         eps,
         total_rows,
+        USE_SIGMOID=use_sigmoid_gate,
         num_warps=4,
     )
     return gated_out_buf

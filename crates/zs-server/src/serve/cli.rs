@@ -22,7 +22,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --page-block-tokens N          Physical KV page size (default: 128 on deepseek_v41, 16 otherwise)\n\
   --num-kv-pages N               Explicit physical KV pages per GPU (overrides calibration)\n\
   --kv-cache-dtype DTYPE         KV dtype auto|fp8|bf16 (default: auto)\n\
-  --tokenizer-mode MODE          auto | deepseek_v41 | chatml (default: auto)\n\
+  --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 (default: auto)\n\
   --enable-prefix-caching        Enable Automatic Prefix Caching (APC, default: enabled)\n\
   --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n\
   --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64 | 128 (default: 128)\n\
@@ -378,7 +378,10 @@ impl ServeArgs {
             .get("--tokenizer-mode")
             .cloned()
             .unwrap_or_else(|| "auto".to_owned());
-        if !matches!(tokenizer_mode.as_str(), "auto" | "deepseek_v41" | "chatml") {
+        if !matches!(
+            tokenizer_mode.as_str(),
+            "auto" | "deepseek_v41" | "chatml" | "qwen4"
+        ) {
             return Err(format!("unsupported --tokenizer-mode `{tokenizer_mode}`"));
         }
         let enable_prefix_caching = values
@@ -486,7 +489,13 @@ impl ServeArgs {
             SpeculativeMethod::None => 0,
             SpeculativeMethod::Dspark => 5,
             SpeculativeMethod::Ngram => 3,
-            SpeculativeMethod::Mtp => 1,
+            SpeculativeMethod::Mtp => {
+                if is_qwen4_exp_dir(&model_dir) {
+                    3
+                } else {
+                    1
+                }
+            }
         };
         let speculative = SpeculativeConfig {
             method: speculative_method,
@@ -503,7 +512,7 @@ impl ServeArgs {
             return Err("--speculative-method dspark requires a deepseek_v41 model".to_owned());
         }
         if speculative_method == SpeculativeMethod::Mtp && is_dsv41 {
-            return Err("--speculative-method mtp requires the Qwen3.5 runner".to_owned());
+            return Err("--speculative-method mtp requires a Qwen3.5 or Qwen4 runner".to_owned());
         }
         if speculative.enabled()
             && max_step_tokens < max_seqs * (speculative.num_speculative_tokens as u32 + 1)
@@ -796,12 +805,7 @@ pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
                 .and_then(|kind| kind.as_str())
                 .map(str::to_owned)
         })
-        .is_some_and(|kind| {
-            matches!(
-                kind.as_str(),
-                "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text"
-            )
-        })
+        .is_some_and(|kind| zs_tokenizer::is_qwen4_model_type(&kind))
 }
 
 pub(super) fn unique_shm_name(label: &str) -> String {

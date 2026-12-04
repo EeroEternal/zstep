@@ -91,6 +91,24 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         notes="Standalone PyTorch/CUDA TP=8 runner with zero vLLM runtime dependency.",
     ),
     BackendCapability(
+        backend="sm120",
+        model_types=("qwen4_moe", "qwen4_moe_text"),
+        runner_class="Qwen4StepRunner",
+        hardware_target="NVIDIA SM120 (RTX 6000D, CC 12.0)",
+        supported_precisions=("bf16",),
+        supported_world_sizes=(8,),
+        supported_pp_sizes=(1,),
+        supports_cuda_graph=True,
+        supports_apc=False,
+        supports_spec_methods=("none", "mtp", "ngram"),
+        supports_response_format=True,
+        supports_tool_calling=True,
+        requires_vllm=False,
+        required_page_block_tokens=16,
+        verified_evidence="8x RTX 6000D TP8 (`Qwen4-35B-A3B` BF16 + MTP)",
+        notes="Standalone PyTorch/CUDA/Triton TP=8 runner (4-stream HC + PLE + QSA + GDN + MTP); APC auto-disabled.",
+    ),
+    BackendCapability(
         backend="sail",
         model_types=("deepseek_v41",),
         runner_class="DeepSeekV41SailStepRunner",
@@ -225,7 +243,13 @@ def inspect_model_config(model_dir: Path) -> dict[str, Any]:
             quant_cfg.get("quant_method") or quant_cfg.get("format") or "quantized"
         ).lower()
     else:
-        precision = str(raw.get("torch_dtype") or text_cfg.get("torch_dtype") or "bf16").lower()
+        precision = str(
+            raw.get("torch_dtype")
+            or raw.get("dtype")
+            or text_cfg.get("torch_dtype")
+            or text_cfg.get("dtype")
+            or "bf16"
+        ).lower()
     if precision in ("bfloat16", "bf16"):
         precision = "bf16"
     elif precision in ("float16", "fp16"):
@@ -240,7 +264,10 @@ def inspect_model_config(model_dir: Path) -> dict[str, Any]:
         "precision": precision,
         "num_hidden_layers": raw.get("num_hidden_layers") or text_cfg.get("num_hidden_layers"),
         "vocab_size": raw.get("vocab_size") or text_cfg.get("vocab_size"),
-        "has_tokenizer_json": (model_dir / "tokenizer.json").is_file(),
+        "has_tokenizer_json": (
+            (model_dir / "tokenizer.json").is_file()
+            or (model_dir / "tokenizer-compat" / "tokenizer.json").is_file()
+        ),
     }
 
 

@@ -38,6 +38,8 @@ def test_supported_model_backends_matches_capability_matrix() -> None:
     assert SUPPORTED_MODEL_BACKENDS == expected
     assert lookup_capability("sm120", "deepseek_v41").requires_vllm is True
     assert lookup_capability("sm120", "qwen35_moe").requires_vllm is False
+    assert lookup_capability("sm120", "qwen4_moe").requires_vllm is False
+    assert lookup_capability("sm120", "qwen4_moe").runner_class == "Qwen4StepRunner"
     assert lookup_capability("sail", "deepseek_v41").requires_vllm is False
     assert lookup_capability("sail", "qwen4_exp").requires_vllm is False
 
