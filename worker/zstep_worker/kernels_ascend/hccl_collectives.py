@@ -39,6 +39,7 @@ class AscendHcclCollectives:
         self.hccl_op_expansion_mode = hccl_op_expansion_mode
         if self.world_size > 1:
             os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
+            os.environ.setdefault("HCCL_BUFFSIZE", "16")
 
         # Static NPUGraph-safe staging buffers for distributed Top-2 greedy argmax.
         self._max_top2_rows = int(max_top2_rows)
@@ -109,6 +110,20 @@ class AscendHcclCollectives:
         dist.all_gather_into_tensor(output, local_tensor, group=self.hccl_group)
         return output
 
+    def reduce_scatter_bf16(
+        self,
+        input_tensor: torch.Tensor,
+        *,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.world_size == 1 or self.hccl_group is None:
+            output.copy_(input_tensor[: output.shape[0]])
+            return output
+        dist.reduce_scatter_tensor(
+            output, input_tensor, op=dist.ReduceOp.SUM, group=self.hccl_group
+        )
+        return output
+
     def top2_argmax(
         self,
         local_logits: torch.Tensor,
@@ -172,6 +187,7 @@ def init_hccl_group(
     from datetime import timedelta
 
     os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
+    os.environ.setdefault("HCCL_BUFFSIZE", "16")
     if not dist.is_initialized():
         dist.init_process_group(
             backend="hccl",

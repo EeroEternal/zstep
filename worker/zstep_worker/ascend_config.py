@@ -38,6 +38,23 @@ def _parse_flag(name: str, default: bool, *, environ: Mapping[str, str]) -> bool
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _parse_int_tuple(
+    name: str, default: tuple[int, ...], *, environ: Mapping[str, str]
+) -> tuple[int, ...]:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        values = tuple(sorted({int(part) for part in raw.split(",") if part.strip()}))
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer list for {name}: {raw!r}") from exc
+    if not values or any(v <= 0 for v in values):
+        raise ValueError(
+            f"{name} must be a comma-separated list of positive integers (got {raw!r})"
+        )
+    return values
+
+
 @dataclass(frozen=True)
 class AscendRuntimeConfig:
     """Validated Ascend 910C runtime settings parsed from ``ZSTEP_ASCEND_*``."""
@@ -52,6 +69,7 @@ class AscendRuntimeConfig:
     ep_size: int = 1
     allow_synthetic_weights: bool = False
     observe_path: str = ""
+    graph_tiers: tuple[int, ...] = (512, 2048, 4096, 8192, 16384, 32768, 65536)
 
     @classmethod
     def from_env(
@@ -95,6 +113,11 @@ class AscendRuntimeConfig:
             "ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS", False, environ=env
         )
         observe_path = env.get("ZSTEP_ASCEND_OBSERVE_PATH", "").strip()
+        graph_tiers = _parse_int_tuple(
+            "ZSTEP_ASCEND_GRAPH_TIERS",
+            (512, 2048, 4096, 8192, 16384, 32768, 65536),
+            environ=env,
+        )
 
         return cls(
             enable_npugraph=enable_npugraph,
@@ -107,6 +130,7 @@ class AscendRuntimeConfig:
             ep_size=ep_size,
             allow_synthetic_weights=allow_synthetic_weights,
             observe_path=observe_path,
+            graph_tiers=graph_tiers,
         )
 
     def format_log_fragment(self) -> str:
@@ -118,7 +142,8 @@ class AscendRuntimeConfig:
             f"ascend_nz={int(self.use_nz_weights)} "
             f"ascend_c={int(self.enable_ascendc_ops)} "
             f"ascend_dp_attn={int(self.enable_dp_attn)} "
-            f"ascend_ep={self.ep_size}"
+            f"ascend_ep={self.ep_size} "
+            f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)}"
         )
 
 

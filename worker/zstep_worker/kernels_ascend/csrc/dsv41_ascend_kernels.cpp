@@ -722,6 +722,233 @@ extern "C" __global__ __aicore__ void dsv41_mhc_pre_rmsnorm(
 }
 
 // ============================================================================
+// 5b. Fused 4-Stream mHC Post-Add + Next Sub-Layer Pre-Mix + RMSNorm + L2 rstd
+//     Eliminates a full [num_rows, 4, hidden_size] BF16 HBM roundtrip between
+//     mhc_post and mhc_pre_rmsnorm (bit-exact with separate calls!).
+// ============================================================================
+extern "C" __global__ __aicore__ void dsv41_mhc_post_pre_rmsnorm(
+    GM_ADDR sub_out_gm,
+    GM_ADDR h_in_gm,
+    GM_ADDR post_mix_gm,
+    GM_ADDR comb_mix_gm,
+    GM_ADDR pre_mix_gm,
+    GM_ADDR norm_weight_gm,
+    GM_ADDR h_out_gm,
+    GM_ADDR norm_out_gm,
+    GM_ADDR rstd_out_gm,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps)
+{
+    int32_t bid = AscendC::GetBlockIdx();
+    int32_t nblocks = AscendC::GetBlockNum();
+    if (bid >= num_rows) return;
+
+    int32_t chunks_per_row = (hidden_size + MHC_D_CHUNK - 1) / MHC_D_CHUNK;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 160 * 1024);
+
+    uint32_t off = 0;
+    auto wBf16 = UbAlloc<bfloat16_t>(ub, hidden_size, off);
+    auto wFp32 = UbAlloc<float>(ub, hidden_size, off);
+    auto mixFullFp32 = UbAlloc<float>(ub, hidden_size, off);
+    auto normOutBf16 = UbAlloc<bfloat16_t>(ub, hidden_size, off);
+
+    auto hInBf16 = UbAlloc<bfloat16_t>(ub, 4 * MHC_D_CHUNK, off);
+    auto subBf16 = UbAlloc<bfloat16_t>(ub, MHC_D_CHUNK, off);
+    auto hInFp32 = UbAlloc<float>(ub, 4 * MHC_D_CHUNK, off);  // also reused as sqFullTmp (5120 >= H)
+    auto subFp32 = UbAlloc<float>(ub, MHC_D_CHUNK, off);
+    auto outFp32 = UbAlloc<float>(ub, 4 * MHC_D_CHUNK, off);
+    auto outBf16 = UbAlloc<bfloat16_t>(ub, 4 * MHC_D_CHUNK, off);
+    auto sqChunkFp32 = UbAlloc<float>(ub, MHC_D_CHUNK, off);
+
+    auto postBuf = UbAlloc<float>(ub, 8, off);
+    auto combBuf = UbAlloc<float>(ub, 16, off);
+    auto preBuf = UbAlloc<float>(ub, 8, off);
+    auto rstdBuf = UbAlloc<float>(ub, 8, off);
+    auto redBuf = UbAlloc<float>(ub, 128, off);
+    auto hRedBuf = UbAlloc<float>(ub, 128, off);
+
+    AscendC::GlobalTensor<bfloat16_t> subG, hInG, wG, hOutG, normOutG;
+    AscendC::GlobalTensor<float> postG, combG, preG, rstdG;
+    subG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(sub_out_gm));
+    hInG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(h_in_gm));
+    postG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(post_mix_gm));
+    combG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(comb_mix_gm));
+    preG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(pre_mix_gm));
+    wG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_weight_gm));
+    hOutG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(h_out_gm));
+    normOutG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(norm_out_gm));
+    const bool write_rstd = (rstd_out_gm != nullptr);
+    if (write_rstd) {
+        rstdG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(rstd_out_gm));
+    }
+
+    // Load norm weight once per core
+    AscendC::DataCopy(wBf16, wG, hidden_size);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+    AscendC::Cast(wFp32, wBf16, AscendC::RoundMode::CAST_NONE, hidden_size);
+    AscendC::PipeBarrier<PIPE_V>();
+
+    int32_t n_rep = hidden_size / 64;
+    float inv_hidden = 1.0f / static_cast<float>(hidden_size);
+    float inv_4hidden = inv_hidden * 0.25f;
+
+    for (int32_t r = bid; r < num_rows; r += nblocks) {
+        AscendC::DataCopy(postBuf, postG[static_cast<int64_t>(r) * 4], 8);
+        AscendC::DataCopy(combBuf, combG[static_cast<int64_t>(r) * 16], 16);
+        AscendC::DataCopy(preBuf, preG[static_cast<int64_t>(r) * 4], 8);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+
+        float p_val[4];
+        float pr_val[4];
+        float c_val[16];
+        for (int32_t s = 0; s < 4; ++s) {
+            p_val[s] = postBuf.GetValue(s);
+            pr_val[s] = preBuf.GetValue(s);
+        }
+        for (int32_t k = 0; k < 16; ++k) {
+            c_val[k] = combBuf.GetValue(k);
+        }
+
+        float h_sq_sum = 0.0f;
+
+        for (int32_t c = 0; c < chunks_per_row; ++c) {
+            int32_t d0 = c * MHC_D_CHUNK;
+            int32_t dn = hidden_size - d0;
+            if (dn > MHC_D_CHUNK) dn = MHC_D_CHUNK;
+
+            AscendC::DataCopy(subBf16, subG[static_cast<int64_t>(r) * hidden_size + d0], dn);
+            for (int32_t j = 0; j < 4; ++j) {
+                int64_t h_off = (static_cast<int64_t>(r) * 4 + j) * hidden_size + d0;
+                AscendC::DataCopy(hInBf16[j * MHC_D_CHUNK], hInG[h_off], dn);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
+
+            AscendC::Cast(subFp32, subBf16, AscendC::RoundMode::CAST_NONE, dn);
+            for (int32_t j = 0; j < 4; ++j) {
+                AscendC::Cast(
+                    hInFp32[j * MHC_D_CHUNK],
+                    hInBf16[j * MHC_D_CHUNK],
+                    AscendC::RoundMode::CAST_NONE,
+                    dn);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            for (int32_t s = 0; s < 4; ++s) {
+                AscendC::Muls(outFp32[s * MHC_D_CHUNK], subFp32, p_val[s], dn);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            for (int32_t j = 0; j < 4; ++j) {
+                auto src_j = hInFp32[j * MHC_D_CHUNK];
+                for (int32_t s = 0; s < 4; ++s) {
+                    AscendC::Axpy(outFp32[s * MHC_D_CHUNK], src_j, c_val[s * 4 + j], dn);
+                }
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            for (int32_t s = 0; s < 4; ++s) {
+                AscendC::Cast(
+                    outBf16[s * MHC_D_CHUNK],
+                    outFp32[s * MHC_D_CHUNK],
+                    AscendC::RoundMode::CAST_RINT,
+                    dn);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+            for (int32_t s = 0; s < 4; ++s) {
+                int64_t h_off = (static_cast<int64_t>(r) * 4 + s) * hidden_size + d0;
+                AscendC::DataCopy(hOutG[h_off], outBf16[s * MHC_D_CHUNK], dn);
+            }
+
+            // Cast BF16-rounded h_out back to FP32 in-UB for bit-exact parity with separate
+            // mhc_post -> mhc_pre_rmsnorm, without re-reading h_out from HBM!
+            AscendC::PipeBarrier<PIPE_V>();
+            for (int32_t s = 0; s < 4; ++s) {
+                AscendC::Cast(
+                    hInFp32[s * MHC_D_CHUNK],
+                    outBf16[s * MHC_D_CHUNK],
+                    AscendC::RoundMode::CAST_NONE,
+                    dn);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::Muls(mixFullFp32[d0], hInFp32[0], pr_val[0], dn);
+            if (write_rstd) {
+                AscendC::Mul(sqChunkFp32, hInFp32[0], hInFp32[0], dn);
+            }
+            AscendC::PipeBarrier<PIPE_V>();
+
+            for (int32_t s = 1; s < 4; ++s) {
+                auto hs = hInFp32[s * MHC_D_CHUNK];
+                AscendC::Axpy(mixFullFp32[d0], hs, pr_val[s], dn);
+                if (write_rstd) {
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(subFp32, hs, hs, dn);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add(sqChunkFp32, sqChunkFp32, subFp32, dn);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+            }
+
+            if (write_rstd) {
+                int32_t c_rep = dn / 64;
+                AscendC::WholeReduceSum(hRedBuf, sqChunkFp32, 64, c_rep, 1, 1, 8);
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+                for (int32_t i = 0; i < c_rep; ++i) {
+                    h_sq_sum += hRedBuf.GetValue(i);
+                }
+            }
+
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        }
+
+        // RMSNorm across full hidden_size (reuse hInFp32[0..hidden_size-1] as scratch)
+        AscendC::Mul(hInFp32, mixFullFp32, mixFullFp32, hidden_size);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WholeReduceSum(redBuf, hInFp32, 64, n_rep, 1, 1, 8);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
+
+        float sq_sum = 0.0f;
+        for (int32_t i = 0; i < n_rep; ++i) {
+            sq_sum += redBuf.GetValue(i);
+        }
+        float rrms = 1.0f / sqrt(sq_sum * inv_hidden + eps);
+
+        if (write_rstd) {
+            rstdBuf.SetValue(0, 1.0f / sqrt(h_sq_sum * inv_4hidden + eps));
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
+            AscendC::DataCopy(rstdG[static_cast<int64_t>(r) * 8], rstdBuf, 8);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
+        }
+
+        AscendC::Muls(mixFullFp32, mixFullFp32, rrms, hidden_size);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(mixFullFp32, mixFullFp32, wFp32, hidden_size);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(normOutBf16, mixFullFp32, AscendC::RoundMode::CAST_RINT, hidden_size);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+        AscendC::DataCopy(normOutG[static_cast<int64_t>(r) * hidden_size], normOutBf16, hidden_size);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+    }
+}
+
+// ============================================================================
 // 6. Fused Interleaved YaRN RoPE In-Place (rope_dim=64, forward or inverse)
 //    x: [num_rows, H, D] BF16 (D >= 64, D % 16 == 0)
 //    cos_sin: [max_len, 64] FP32 interleaved [cos_0, sin_0, cos_1, sin_1, ...]
