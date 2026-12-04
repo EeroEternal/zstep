@@ -248,6 +248,12 @@ class DeepSeekV41AscendStepRunner:
         )
         if self.world_size > 1 and self.hccl_group is not None:
             dist.barrier(group=self.hccl_group)
+        if self.ascend_cfg.enable_ascendc_ops and not ascend_ops.is_ascendc_available():
+            raise RuntimeError(
+                "ZSTEP_ASCEND_ASCENDC_OPS is enabled but custom Ascend C kernel library "
+                "failed to load; refusing silent FP32 vector fallback "
+                "(set ZSTEP_ASCEND_ASCENDC_OPS=0 to explicitly opt out)."
+            )
         if self.ep_size > 1 and self.hccl_group is not None:
             tp_groups = [
                 dist.new_group(ranks=list(range(ep_i * self.tp_size, (ep_i + 1) * self.tp_size)))
