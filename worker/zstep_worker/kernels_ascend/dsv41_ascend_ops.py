@@ -527,11 +527,35 @@ def apply_rope_inplace(
     rope_dim: int = 64,
     inverse: bool = False,
     use_ascendc: bool = True,
+    cos_interleave: torch.Tensor | None = None,
+    sin_interleave: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply interleaved YaRN RoPE (`cos_sin: [max_len, rope_dim]` FP32) to `x[..., :rope_dim]`.
 
-    Dispatches to custom Ascend C `dsv41_rope_inplace` when available (1 kernel instead of 8).
+    Uses CANN hardware `npu_rotary_mul` for larger batches (`rows >= 48`, 2-3x faster at
+    rows=64..128) and custom Ascend C `dsv41_rope_inplace` for low-latency small batches.
     """
+    if (
+        x.shape[0] >= 48
+        and rope_dim == 64
+        and x.device.type == "npu"
+        and x.dim() == 3
+        and cos_interleave is not None
+        and sin_interleave is not None
+    ):
+        import torch_npu
+
+        pos_i64 = positions_i32.to(torch.int64)
+        rows = int(x.shape[0])
+        c = cos_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
+        s = sin_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
+        if inverse:
+            s = -s
+        rot = torch_npu.npu_rotary_mul(
+            x[..., -64:].unsqueeze(0), c, s, rotary_mode="interleave"
+        ).squeeze(0)
+        x[..., -64:].copy_(rot)
+        return x
     if (
         use_ascendc
         and rope_dim == 64
@@ -1095,24 +1119,26 @@ def dsv41_moe_forward(
         n_total_exp = int(gate_weight_f32.shape[0])
         ep_lo = int(expert_start_id) if use_ep_slice else 0
         ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
-        expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
-            x_norm,
-            topk_ids,
-            active_num=rows * top_k,
-            expert_capacity=0,
-            expert_num=n_total_exp,
-            drop_pad_mode=0,
-            expert_tokens_num_type=0,
-            expert_tokens_num_flag=True,
-            active_expert_range=[ep_lo, ep_hi],
-            quant_mode=-1,
-            row_idx_type=0,
-        )
-        # Use W8A8 dynamic per-token quant INT8 Cube GMM for large active_num (>= 512):
-        # avoids the CANN 9.0.1 W8A16 6x perf cliff at active_num >= 2048 (330ms -> 53.7ms
-        # across 40 layers at B=256) with cos_sim >= 0.99992 vs BF16.
-        if rows * top_k >= 512 and hasattr(torch_npu, "npu_dynamic_quant"):
-            x_i8, x_sc = torch_npu.npu_dynamic_quant(expanded_x)
+        # Use W8A8 dynamic per-token quant INT8 Cube GMM for all rows >= 4:
+        # beats W8A16 at every batch size >= 4 (e.g. 9.90->6.13ms at rows=4,
+        # 33.69->28.60ms at rows=32) and avoids the CANN 9.0.1 W8A16 6x perf cliff
+        # at active_num >= 2048. Fused quant_mode=1 in npu_moe_init_routing_v2
+        # eliminates the separate input npu_dynamic_quant kernel (cos_sim=0.99999).
+        use_w8a8 = rows >= 4 and hasattr(torch_npu, "npu_dynamic_quant")
+        if use_w8a8:
+            x_i8, expanded_row_idx, group_list, x_sc = torch_npu.npu_moe_init_routing_v2(
+                x_norm,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=0,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=1,
+                row_idx_type=0,
+            )
             gu = torch_npu.npu_grouped_matmul(
                 [x_i8],
                 [experts_w13_i8],
@@ -1138,6 +1164,19 @@ def dsv41_moe_forward(
                 output_dtype=x_norm.dtype,
             )[0]
         else:
+            expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+                x_norm,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=0,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
+            )
             gu = torch_npu.npu_grouped_matmul(
                 [expanded_x],
                 [experts_w13_i8],
@@ -1167,21 +1206,26 @@ def dsv41_moe_forward(
             # 100% NPUGraph-safe, and 6.8x faster than index_select + where + sum.
             zero_row = torch.zeros((1, hidden), dtype=y_sorted.dtype, device=y_sorted.device)
             y_pad = torch.cat((y_sorted, zero_row), dim=0)
-            sentinel = torch.full_like(expanded_row_idx, rows * top_k)
-            safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, sentinel)
+            safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, rows * top_k)
             y_routed = torch_npu.npu_moe_token_unpermute(
                 y_pad,
                 safe_eri,
                 probs=local_topk_w.to(x_norm.dtype),
             )
-            out.copy_((acc + y_routed.float()).to(x_norm.dtype))
+            if run_shared:
+                torch.add(acc.to(x_norm.dtype), y_routed, out=out)
+            else:
+                out.copy_(y_routed)
         else:
             y_routed = torch_npu.npu_moe_token_unpermute(
                 y_sorted,
                 expanded_row_idx,
                 probs=topk_w.to(x_norm.dtype),
             )
-            out.copy_((acc + y_routed.float()).to(x_norm.dtype))
+            if run_shared:
+                torch.add(acc.to(x_norm.dtype), y_routed, out=out)
+            else:
+                out.copy_(y_routed)
         return out
 
     flat_ids = local_topk_ids.reshape(-1).to(torch.int64)  # [rows * top_k]
