@@ -73,6 +73,7 @@ from zstep_worker.shm_bridge import (
     StepPlanView,
     select_decode_bucket,
 )
+from zstep_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
 
 QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (*DECODE_GRAPH_BUCKETS, 160, 192, 256)
 
@@ -250,6 +251,13 @@ class _Qwen4LaunchedStep:
     parity: int
     num_out: int
     sample_slots_out: list[int]
+    is_speculative: bool = False
+    sample_rows_np: np.ndarray | None = None
+    slot_np: np.ndarray | None = None
+    tok_np: np.ndarray | None = None
+    pos_np: np.ndarray | None = None
+    q_start_np: np.ndarray | None = None
+    pt_np: np.ndarray | None = None
 
 
 def _build_rope_cos_sin(
@@ -412,6 +420,22 @@ class Qwen4ExpSailStepRunner:
         self._load_all_weights()
         self._allocate_caches_and_workspaces()
 
+        # Initialize speculative state holders before warmup/EPLB/graph capture
+        self.spec_method: str = self.runtime_config.spec_method
+        self.num_spec_tokens: int = int(self.runtime_config.num_spec_tokens)
+        self.mtp_drafter: Any = None
+        self._verify_conv_scratch: torch.Tensor | None = None
+        self._verify_ssm_scratch: torch.Tensor | None = None
+        self._verify_ple_conv_scratch: torch.Tensor | None = None
+        self._verify_ple_hist_snap: torch.Tensor | None = None
+        self._verify_save_slot_ids_cpu: torch.Tensor | None = None
+        self._verify_save_slot_ids_gpu: torch.Tensor | None = None
+        self.target_multi_hidden_buf: torch.Tensor | None = None
+        self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self._mtp_verify_steps: int = 0
+        self._mtp_accepted_tokens: int = 0
+        self._mtp_total_us: int = 0
+
         # Double-buffered events & host staging
         self.start_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
@@ -432,6 +456,56 @@ class Qwen4ExpSailStepRunner:
         self.decode_graph_enabled = True
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
+
+        # Optional MTP-K speculative drafter + recurrent state rollback scratch buffers
+        if self.spec_method == "mtp" and self.num_spec_tokens > 0:
+            from zstep_worker.models.qwen4_mtp_sail import Qwen4MtpSailDrafter
+
+            max_scratch = self.max_seqs * 8
+            self._verify_conv_scratch = torch.empty(
+                (
+                    self.num_linear_layers,
+                    max_scratch,
+                    self.gdn_conv_dim_local,
+                    self.cfg.linear_conv_kernel_dim - 1,
+                ),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self._verify_ssm_scratch = torch.empty(
+                (
+                    self.num_linear_layers,
+                    max_scratch,
+                    self.n_v_heads_local,
+                    128,
+                    128,
+                ),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            if self.ple is not None:
+                self._verify_ple_conv_scratch = torch.empty(
+                    (max_scratch, self.cfg.hc_count * self.cfg.hidden_size, 9),
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                )
+                self._verify_ple_hist_snap = torch.empty(
+                    (self.max_seqs, 2), dtype=torch.int64, device=self.device
+                )
+            self._verify_save_slot_ids_cpu = torch.full(
+                (self.max_step_tokens,), -1, dtype=torch.int32, pin_memory=True
+            )
+            self._verify_save_slot_ids_gpu = torch.full(
+                (self.max_step_tokens,), -1, dtype=torch.int32, device=self.device
+            )
+            self.target_multi_hidden_buf = torch.empty(
+                (self.max_step_tokens, self.cfg.hc_count * self.cfg.hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            self.mtp_drafter = Qwen4MtpSailDrafter(self)
+            if self.decode_graph_enabled:
+                self._capture_verify_and_mtp_graphs()
 
         self.exec_auditor = ExecutionPathAuditor(
             out_path=self.runtime_config.exec_audit_path,
@@ -1121,6 +1195,8 @@ class Qwen4ExpSailStepRunner:
         slot_np: np.ndarray,
         pos_np: np.ndarray,
         tok_np: np.ndarray,
+        *,
+        save_slot_ids_gpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ple = self.ple
         assert ple is not None
@@ -1221,6 +1297,102 @@ class Qwen4ExpSailStepRunner:
             num_active_rows=rows,
             query_start_loc=self.query_start_loc_gpu,
             num_seqs=num_seqs,
+            save_conv_state=self._verify_ple_conv_scratch,
+            save_slot_ids=save_slot_ids_gpu,
+        )
+        return hyper + ple_out
+
+    def _run_ple_verify_graph(
+        self,
+        hyper: torch.Tensor,
+        tok_ids: torch.Tensor,
+        positions: torch.Tensor,
+        req_slots: torch.Tensor,
+        *,
+        num_seqs: int,
+        width: int,
+        save_slot_ids_gpu: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """CUDA-Graph-safe fixed-width PLE prefill for speculative verification."""
+        ple = self.ple
+        assert ple is not None
+        rows = num_seqs * width
+        eos_id = self.cfg.eos_token_id
+        tok_2d = tok_ids.view(num_seqs, width)
+        pos_2d = positions.view(num_seqs, width)
+        slots_seq = req_slots.view(num_seqs, width)[:, 0].to(torch.int64)
+        is_pos0 = pos_2d[:, 0] == 0
+
+        hist = self.ple_tok_hist.index_select(0, slots_seq)  # [num_seqs, 2]
+        prev_ctx = torch.where(is_pos0.unsqueeze(-1), eos_id, hist)
+        full = torch.cat([prev_ctx, tok_2d], dim=1)  # [num_seqs, 2 + width]
+        self.ple_tok_hist.index_copy_(0, slots_seq, full[:, -2:])
+
+        cur = full[:, 2:]
+        p1 = full[:, 1:-1]
+        p2 = full[:, :-2]
+        t0 = cur.reshape(rows)
+        t1 = torch.where(cur == eos_id, eos_id, p1).reshape(rows)
+        t2 = torch.where((cur == eos_id) | (p1 == eos_id), eos_id, p2).reshape(rows)
+
+        m = ple.layer_multipliers
+        mix2 = (t0 * m[0]) ^ (t1 * m[1])
+        mix3 = mix2 ^ (t2 * m[2])
+        ids2 = torch.remainder(mix2.unsqueeze(-1), ple.head_vocab_sizes[:8]) + ple.head_offsets[:8]
+        ids3 = torch.remainder(mix3.unsqueeze(-1), ple.head_vocab_sizes[8:]) + ple.head_offsets[8:]
+        ngram_ids = torch.cat([ids2, ids3], dim=-1)
+
+        if self._ple_offload:
+            local_emb = qwen4_ple_masked_embed(
+                ple.ngram_shard,
+                ngram_ids,
+                out=self.ple_local_emb_buf[:rows],
+                row_start=ple.row_start,
+                row_end=ple.row_end,
+            )
+        else:
+            in_range = (ngram_ids >= ple.row_start) & (ngram_ids < ple.row_end)
+            local_ids = torch.where(in_range, ngram_ids - ple.row_start, 0)
+            local_emb = (
+                F.embedding(local_ids, ple.ngram_shard) * in_range.unsqueeze(-1)
+            ).reshape(rows, self.cfg.ple_embed_dim)
+        emb = self.icn_comm.all_reduce_bf16(local_emb, output=self.ple_emb_buf[:rows])
+
+        key = group_zero_centered_rmsnorm(
+            F.linear(emb, ple.w_key),
+            ple.norm_key_w,
+            group_size=self.cfg.hidden_size,
+            eps=self.cfg.rms_norm_eps,
+        ).view(rows, self.cfg.hc_count, self.cfg.hidden_size)
+        val = F.linear(emb, ple.w_value)
+        qry = group_zero_centered_rmsnorm(
+            hyper,
+            ple.norm_query_w,
+            group_size=self.cfg.hidden_size,
+            eps=self.cfg.rms_norm_eps,
+        ).view(rows, self.cfg.hc_count, self.cfg.hidden_size)
+        gate = (key * qry).sum(dim=-1, keepdim=True) * (1.0 / math.sqrt(self.cfg.hidden_size))
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated_val = (torch.sigmoid(gate) * val.unsqueeze(1)).reshape(rows, -1)
+        gated_norm = group_zero_centered_rmsnorm(
+            gated_val,
+            ple.norm_conv_w,
+            group_size=self.cfg.hidden_size,
+            eps=self.cfg.rms_norm_eps,
+        )
+        ple_out = qwen4_ple_dilated_conv(
+            gated_norm,
+            gated_val,
+            self.ple_conv_state,
+            ple.conv_w,
+            positions,
+            req_slots,
+            is_decode=False,
+            num_active_rows=rows,
+            query_start_loc=self.query_start_loc_gpu,
+            num_seqs=num_seqs,
+            save_conv_state=self._verify_ple_conv_scratch,
+            save_slot_ids=save_slot_ids_gpu,
         )
         return hyper + ple_out
 
@@ -1238,6 +1410,9 @@ class Qwen4ExpSailStepRunner:
         pos_np: np.ndarray | None = None,
         tok_np: np.ndarray | None = None,
         eplb_counts: list[torch.Tensor] | None = None,
+        save_slot_ids_gpu: torch.Tensor | None = None,
+        capture_multi_hidden: bool = False,
+        verify_width: int = 0,
     ) -> torch.Tensor:
         tok_ids = self.token_ids_gpu[:rows]
         positions = self.positions_gpu[:rows]
@@ -1250,19 +1425,28 @@ class Qwen4ExpSailStepRunner:
         hyper.copy_(emb.repeat(1, self.cfg.hc_count))
 
         max_seq_len = (
-            int(np.diff(q_start_np).max())
-            if (not is_decode and q_start_np is not None and len(q_start_np) > 1)
-            else rows
+            verify_width
+            if verify_width > 0
+            else (
+                int(np.diff(q_start_np).max())
+                if (not is_decode and q_start_np is not None and len(q_start_np) > 1)
+                else rows
+            )
         )
         max_kv_pos = (
-            int(pos_np.max())
-            if (not is_decode and pos_np is not None and len(pos_np) > 0)
-            else max_seq_len - 1
+            0
+            if verify_width > 0
+            else (
+                int(pos_np.max())
+                if (not is_decode and pos_np is not None and len(pos_np) > 0)
+                else max_seq_len - 1
+            )
         )
         ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
         num_layers = len(self.layers)
         enable_sp_hc = (
             (not is_decode)
+            and (not capture_multi_hidden)
             and self.world_size > 1
             and rows >= 128
             and (self.pccl_group is not None)
@@ -1293,6 +1477,16 @@ class Qwen4ExpSailStepRunner:
                     hyper = self._run_ple_decode(
                         hyper, tok_ids, positions, req_slots, num_active_rows
                     )
+                elif verify_width > 0:
+                    hyper = self._run_ple_verify_graph(
+                        hyper,
+                        tok_ids,
+                        positions,
+                        req_slots,
+                        num_seqs=num_seqs,
+                        width=verify_width,
+                        save_slot_ids_gpu=save_slot_ids_gpu,
+                    )
                 else:
                     assert (
                         q_start_np is not None
@@ -1301,7 +1495,15 @@ class Qwen4ExpSailStepRunner:
                         and tok_np is not None
                     )
                     hyper = self._run_ple_prefill(
-                        hyper, tok_ids, positions, req_slots, q_start_np, slot_np, pos_np, tok_np
+                        hyper,
+                        tok_ids,
+                        positions,
+                        req_slots,
+                        q_start_np,
+                        slot_np,
+                        pos_np,
+                        tok_np,
+                        save_slot_ids_gpu=save_slot_ids_gpu,
                     )
                     if enable_sp_hc:
                         hyper = _enter_sp_hc(hyper)
@@ -1365,6 +1567,23 @@ class Qwen4ExpSailStepRunner:
                         gdn_wy_ws=self.gdn_wy_ws,
                         n_k_heads=self.n_k_heads_local,
                         n_v_heads=self.n_v_heads_local,
+                        save_conv_state=(
+                            self._verify_conv_scratch[layer.state_idx]
+                            if (
+                                save_slot_ids_gpu is not None
+                                and self._verify_conv_scratch is not None
+                            )
+                            else None
+                        ),
+                        save_ssm_state=(
+                            self._verify_ssm_scratch[layer.state_idx]
+                            if (
+                                save_slot_ids_gpu is not None
+                                and self._verify_ssm_scratch is not None
+                            )
+                            else None
+                        ),
+                        save_slot_ids=save_slot_ids_gpu,
                     )
                 if sp_active:
                     sub_partial = torch.mm(
@@ -1601,7 +1820,11 @@ class Qwen4ExpSailStepRunner:
                     normed_out=self.hc_norm_buf[:hc_rows],
                 )
 
-        # Final hyper_connection_mixer (use_combine=False) -> [rows, 2560]
+        # Capture pre-final-mixer multi-stream hidden states for MTP drafter
+        if capture_multi_hidden and self.target_multi_hidden_buf is not None:
+            self.target_multi_hidden_buf[:rows].copy_(hyper)
+
+        # Final hyper_connection_mixer (use_combine=False) -> [rows, hidden_size]
         final_hidden_hc, _ = self._run_gated_residual_pre(
             hyper, self.final_hc, pre_normed=pre_normed
         )
@@ -2095,6 +2318,91 @@ class Qwen4ExpSailStepRunner:
         self.ple_conv_state.zero_()
         torch.cuda.synchronize(self.device)
 
+    def _capture_verify_and_mtp_graphs(self) -> None:
+        """Capture CUDA Graphs for target verify (M = b * (1 + K)) and MTP-K draft."""
+        if self._verify_save_slot_ids_gpu is None:
+            return
+        width = self.num_spec_tokens + 1
+        capture_stream = torch.cuda.Stream(device=self.device)
+        graph_pool = torch.cuda.graph_pool_handle()
+        for b in (1, 2, 4, 8):
+            rows = b * width
+            if b > self.max_seqs or rows > self.max_step_tokens:
+                continue
+            self.token_ids_gpu[:rows].zero_()
+            self.positions_gpu[:rows].copy_(
+                torch.arange(1, width + 1, dtype=torch.int32, device=self.device).repeat(b)
+            )
+            self.req_slots_gpu[:rows].copy_(
+                torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+            )
+            self.row_seq_ids_gpu[:rows].copy_(
+                torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+            )
+            self.query_start_loc_gpu[: b + 1].copy_(
+                torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
+            )
+            self.seq_lens_gpu[:b].fill_(width + 1)
+            self.block_table_gpu[:b].zero_()
+            self.slot_mapping_gpu[:rows].copy_(
+                torch.arange(1, width + 1, dtype=torch.int64, device=self.device).repeat(b)
+            )
+            save_slots = torch.full((rows,), -1, dtype=torch.int32, device=self.device)
+            for s_i in range(b):
+                for j in range(width - 1):
+                    save_slots[s_i * width + j] = s_i * 8 + j
+            self._verify_save_slot_ids_gpu[:rows].copy_(save_slots)
+
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
+                    h = self._forward_backbone(
+                        rows=rows,
+                        num_active_rows=rows,
+                        is_decode=False,
+                        num_seqs=b,
+                        save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
+                        capture_multi_hidden=True,
+                        verify_width=width,
+                    )
+                    self._sample_rows_into_argmax(h, None, rows, all_ranks=True)
+            capture_stream.synchronize()
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
+                h = self._forward_backbone(
+                    rows=rows,
+                    num_active_rows=rows,
+                    is_decode=False,
+                    num_seqs=b,
+                    save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
+                    capture_multi_hidden=True,
+                    verify_width=width,
+                )
+                self._sample_rows_into_argmax(h, None, rows, all_ranks=True)
+            capture_stream.synchronize()
+            self.verify_graphs[b] = g
+
+        if self.mtp_drafter is not None:
+            self.mtp_drafter.capture_graphs(graph_pool, capture_stream)
+
+        # Reset all states polluted by verify/MTP warmup & capture
+        self.conv_states.zero_()
+        self.ssm_states.zero_()
+        self.k_cache.zero_()
+        self.v_cache.zero_()
+        self.idx_k_comp_cache.zero_()
+        self.idx_k_raw_tail.zero_()
+        self.idx_hist_buf.zero_()
+        self.ple_tok_hist.fill_(self.cfg.eos_token_id)
+        self.ple_conv_state.zero_()
+        torch.cuda.synchronize(self.device)
+        if self.rank == 0:
+            print(
+                f"[MTP] captured verify_graphs={sorted(self.verify_graphs.keys())} "
+                f"(width={width})",
+                flush=True,
+            )
+
     def _apply_stochastic_sampling(
         self,
         plan: StepPlanView,
@@ -2224,6 +2532,9 @@ class Qwen4ExpSailStepRunner:
         max_slot_end = min(self.max_seqs, int(slot_np.max()) + 1)
         pt_np = plan.global_kv_page_table(max_slot_end)[:, : self.max_pages_per_seq]
 
+        is_speculative = (
+            self.mtp_drafter is not None or int(getattr(header, "is_dspark_verify", 0)) != 0
+        )
         max_decode_seq_len = int(seq_lens_np.max()) if is_decode else 0
         is_longctx = (
             is_decode
@@ -2236,6 +2547,7 @@ class Qwen4ExpSailStepRunner:
             is_decode
             and self.decode_graph_enabled
             and bucket in active_graphs
+            and not is_speculative
         )
 
         if use_decode_graph:
@@ -2440,38 +2752,73 @@ class Qwen4ExpSailStepRunner:
                     self.sample_rows_cpu[:num_sample], non_blocking=True
                 )
 
-            hidden = self._forward_backbone(
-                rows=total_tokens,
-                num_active_rows=total_tokens,
-                is_decode=is_decode,
-                num_seqs=num_seqs,
-                is_longctx=is_longctx,
-                max_decode_seq_len=max_decode_seq_len,
-                q_start_np=q_start_np,
-                slot_np=slot_np,
-                pos_np=pos_np,
-                tok_np=tok_np,
+            is_spec_verify = (
+                is_speculative
+                and not is_decode
+                and num_sample == total_tokens
+                and total_tokens > num_seqs
             )
-
-            if num_sample > 0:
-                local_logits = self._sample_rows_into_argmax(
-                    hidden,
-                    None if is_decode else self.sample_rows_gpu[:num_sample],
-                    num_sample,
-                    all_ranks=is_decode,
-                    return_local_logits=need_stochastic_path,
-                    skip_argmax=need_stochastic_path,
+            save_slot_ids_gpu: torch.Tensor | None = None
+            if is_spec_verify and self._verify_save_slot_ids_cpu is not None and self._verify_save_slot_ids_gpu is not None:
+                save_np = self._verify_save_slot_ids_cpu[:total_tokens].numpy()
+                save_np.fill(-1)
+                for seq_idx in range(num_seqs):
+                    beg = int(q_start_np[seq_idx])
+                    end = int(q_start_np[seq_idx + 1])
+                    for row in range(beg, end - 1):
+                        save_np[row] = seq_idx * 8 + (row - beg)
+                self._verify_save_slot_ids_gpu[:total_tokens].copy_(
+                    self._verify_save_slot_ids_cpu[:total_tokens], non_blocking=True
                 )
-                if need_stochastic_path and local_logits is not None:
-                    sample_slots_arr = seq_slots_np if is_decode else slot_np[sample_rows_np]
-                    self._apply_stochastic_sampling(
-                        plan,
-                        local_logits,
+                save_slot_ids_gpu = self._verify_save_slot_ids_gpu[:total_tokens]
+                if self.ple is not None and self._verify_ple_hist_snap is not None:
+                    self._verify_ple_hist_snap.copy_(self.ple_tok_hist[: self.max_seqs])
+
+            use_verify_graph = (
+                is_spec_verify
+                and not need_stochastic_path
+                and num_seqs in self.verify_graphs
+                and int(q_lens.min()) == self.num_spec_tokens + 1
+                and int(q_lens.max()) == self.num_spec_tokens + 1
+                and int(pos_np.max()) < self.cfg.indexer_budget
+            )
+            if use_verify_graph:
+                self.verify_graphs[num_seqs].replay()
+            else:
+                hidden = self._forward_backbone(
+                    rows=total_tokens,
+                    num_active_rows=total_tokens,
+                    is_decode=is_decode,
+                    num_seqs=num_seqs,
+                    is_longctx=is_longctx,
+                    max_decode_seq_len=max_decode_seq_len,
+                    q_start_np=q_start_np,
+                    slot_np=slot_np,
+                    pos_np=pos_np,
+                    tok_np=tok_np,
+                    save_slot_ids_gpu=save_slot_ids_gpu,
+                    capture_multi_hidden=(self.mtp_drafter is not None),
+                )
+
+                if num_sample > 0:
+                    local_logits = self._sample_rows_into_argmax(
+                        hidden,
+                        None if is_decode else self.sample_rows_gpu[:num_sample],
                         num_sample,
-                        use_penalty=is_penalty,
-                        use_logit_mask=is_logit_mask,
-                        sample_slots_np=sample_slots_arr,
+                        all_ranks=(is_decode or is_speculative),
+                        return_local_logits=need_stochastic_path,
+                        skip_argmax=need_stochastic_path,
                     )
+                    if need_stochastic_path and local_logits is not None:
+                        sample_slots_arr = seq_slots_np if is_decode else slot_np[sample_rows_np]
+                        self._apply_stochastic_sampling(
+                            plan,
+                            local_logits,
+                            num_sample,
+                            use_penalty=is_penalty,
+                            use_logit_mask=is_logit_mask,
+                            sample_slots_np=sample_slots_arr,
+                        )
 
             if is_decode:
                 self.slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
@@ -2493,7 +2840,7 @@ class Qwen4ExpSailStepRunner:
                     self.out_tokens_gpu[:num_sample, 0].to(torch.int64),
                 )
 
-            if self.is_result_rank and num_sample > 0:
+            if (self.is_result_rank or is_speculative) and num_sample > 0:
                 self.out_tokens_cpu[parity, :num_sample].copy_(
                     self.out_tokens_gpu[:num_sample], non_blocking=True
                 )
@@ -2512,7 +2859,50 @@ class Qwen4ExpSailStepRunner:
             parity=parity,
             num_out=num_out,
             sample_slots_out=sample_slots_out,
+            is_speculative=is_speculative,
+            sample_rows_np=sample_rows_np.copy() if is_speculative else None,
+            slot_np=slot_np.copy() if is_speculative else None,
+            tok_np=tok_np.copy() if is_speculative else None,
+            pos_np=pos_np.copy() if is_speculative else None,
+            q_start_np=q_start_np.copy() if is_speculative else None,
+            pt_np=pt_np.copy() if is_speculative else None,
         )
+
+    def _rollback_recurrent_states(
+        self, verified: list[VerifiedSequence], step: _Qwen4LaunchedStep
+    ) -> None:
+        if self._verify_conv_scratch is None or self._verify_ssm_scratch is None:
+            return
+        assert step.tok_np is not None and step.pos_np is not None
+        eos_id = self.cfg.eos_token_id
+        for sequence in verified:
+            num_drafts = len(sequence.rows) - 1
+            num_accepted = len(sequence.accepted_tokens)
+            if num_drafts <= 0 or num_accepted > num_drafts:
+                continue
+            scratch_slot = sequence.batch_index * 8 + num_accepted - 1
+            self.conv_states[:, sequence.req_slot].copy_(
+                self._verify_conv_scratch[:, scratch_slot]
+            )
+            self.ssm_states[:, sequence.req_slot].copy_(
+                self._verify_ssm_scratch[:, scratch_slot]
+            )
+            if self.ple is not None and self._verify_ple_conv_scratch is not None:
+                self.ple_conv_state[sequence.req_slot].copy_(
+                    self._verify_ple_conv_scratch[scratch_slot]
+                )
+                if self._verify_ple_hist_snap is not None:
+                    r0 = sequence.rows[0]
+                    acc_toks = [int(step.tok_np[r0 + i]) for i in range(num_accepted)]
+                    if int(step.pos_np[r0]) == 0:
+                        prev_ctx = torch.full(
+                            (2,), eos_id, dtype=torch.int64, device=self.device
+                        )
+                    else:
+                        prev_ctx = self._verify_ple_hist_snap[sequence.req_slot]
+                    acc_t = torch.tensor(acc_toks, dtype=torch.int64, device=self.device)
+                    full = torch.cat([prev_ctx, acc_t], dim=0)
+                    self.ple_tok_hist[sequence.req_slot].copy_(full[-2:])
 
     @torch.inference_mode()
     def finish(
@@ -2522,7 +2912,51 @@ class Qwen4ExpSailStepRunner:
             return [], 1
         p = step.parity
         self.end_events[p].synchronize()
-        outputs: list[SeqResult] = []
+        if step.is_speculative:
+            assert (
+                step.tok_np is not None
+                and step.sample_rows_np is not None
+                and step.q_start_np is not None
+                and step.slot_np is not None
+                and step.pos_np is not None
+                and step.pt_np is not None
+            )
+            toks_np = self._out_tokens_np[p]
+            lps_np = self._out_logprobs_np[p]
+            verified = verify_batch(
+                predictions=toks_np[: step.num_out, 0],
+                logprob_bits=lps_np[: step.num_out, 0],
+                token_ids=step.tok_np,
+                sample_rows=step.sample_rows_np,
+                query_start_loc=step.q_start_np,
+                req_slot_ids=step.slot_np,
+            )
+            self._rollback_recurrent_states(verified, step)
+            drafts: dict[int, list[int]] = {}
+            if self.mtp_drafter is not None and self.target_multi_hidden_buf is not None:
+                drafts = self.mtp_drafter.draft(
+                    verified,
+                    token_ids=step.tok_np,
+                    positions=step.pos_np,
+                    req_slot_ids=step.slot_np,
+                    query_start_loc=step.q_start_np,
+                    page_table_np=step.pt_np,
+                    target_multi_hidden=self.target_multi_hidden_buf,
+                )
+            self.end_events[p].record()
+            self.end_events[p].synchronize()
+            outputs = seq_results(verified, drafts) if self.is_result_rank else []
+            gpu_exec_us = max(
+                1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+            )
+            if self.is_result_rank and verified:
+                has_verify = any(len(s.rows) > 1 for s in verified)
+                if has_verify:
+                    self._mtp_verify_steps += 1
+                    self._mtp_accepted_tokens += sum(len(s.accepted_tokens) for s in verified)
+                    self._mtp_total_us += gpu_exec_us
+            return outputs, gpu_exec_us
+        outputs = []
         if self.is_result_rank and step.num_out > 0:
             toks_np = self._out_tokens_np[p]
             lps_np = self._out_logprobs_np[p]
@@ -2555,6 +2989,21 @@ class Qwen4ExpSailStepRunner:
         if abort:
             self.signal_abort()
         else:
+            if self.is_result_rank and self._mtp_verify_steps > 0:
+                mean_acc = self._mtp_accepted_tokens / float(self._mtp_verify_steps)
+                eff_tpot_ms = (self._mtp_total_us / 1000.0) / max(1, self._mtp_accepted_tokens)
+                eff_tps = (
+                    self._mtp_accepted_tokens / (self._mtp_total_us / 1e6)
+                    if self._mtp_total_us > 0
+                    else 0.0
+                )
+                print(
+                    f"[MTP] summary: verify_steps={self._mtp_verify_steps}, "
+                    f"accepted_tokens={self._mtp_accepted_tokens}, "
+                    f"mean_accept={mean_acc:.2f}/{self.num_spec_tokens + 1}, "
+                    f"eff_tpot={eff_tpot_ms:.2f}ms ({eff_tps:.1f} tok/s)",
+                    flush=True,
+                )
             self.exec_auditor.flush_json()
         if self.icn_comm is not None:
             self.icn_comm.close()

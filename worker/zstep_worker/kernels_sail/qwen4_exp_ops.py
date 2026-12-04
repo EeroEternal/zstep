@@ -442,10 +442,13 @@ def _qwen4_causal_conv1d_prefill_varlen_kernel(
     positions_ptr,
     req_slot_ids_ptr,
     qkv_out_ptr,
+    save_conv_state_ptr,
+    save_slot_ids_ptr,
     stride_in_row,
     stride_state_slot,
     CONV_DIM: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    HAS_SAVE_STATES: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     c_blk = tl.program_id(1).to(tl.int64)
@@ -483,6 +486,13 @@ def _qwen4_causal_conv1d_prefill_varlen_kernel(
         s0 = s1
         s1 = s2
         s2 = x
+        if HAS_SAVE_STATES:
+            save_slot = tl.load(save_slot_ids_ptr + row).to(tl.int64)
+            if save_slot >= 0:
+                save_base = save_conv_state_ptr + save_slot * stride_state_slot + c * 3
+                tl.store(save_base + 0, s0.to(tl.bfloat16), mask=mask)
+                tl.store(save_base + 1, s1.to(tl.bfloat16), mask=mask)
+                tl.store(save_base + 2, s2.to(tl.bfloat16), mask=mask)
 
     tl.store(state_base + 0, s0.to(tl.bfloat16), mask=mask)
     tl.store(state_base + 1, s1.to(tl.bfloat16), mask=mask)
@@ -730,12 +740,15 @@ def _qwen4_gated_delta_prefill_varlen_kernel(
     positions_ptr,
     req_slot_ids_ptr,
     attn_out_ptr,
+    save_ssm_state_ptr,
+    save_slot_ids_ptr,
     stride_qkvzba_row,
     stride_ssm_slot,
     stride_ssm_head,
     BLOCK_V: tl.constexpr,
     N_K_HEADS: tl.constexpr = 2,
     N_V_HEADS: tl.constexpr = 6,
+    HAS_SAVE_STATES: tl.constexpr = False,
 ):
     V_PER_K: tl.constexpr = N_V_HEADS // N_K_HEADS
     Q_DIM: tl.constexpr = N_K_HEADS * 128
@@ -798,6 +811,17 @@ def _qwen4_gated_delta_prefill_varlen_kernel(
         state = state + k[:, None] * delta[None, :]
         out_v = tl.sum(state * q[:, None], axis=0)
         tl.store(attn_out_ptr + row * V_DIM + v_head * 128 + offs_v, out_v.to(tl.bfloat16))
+        if HAS_SAVE_STATES:
+            save_slot = tl.load(save_slot_ids_ptr + row).to(tl.int64)
+            if save_slot >= 0:
+                save_ptrs = (
+                    save_ssm_state_ptr
+                    + save_slot * stride_ssm_slot
+                    + v_head * stride_ssm_head
+                    + offs_v[None, :] * 128
+                    + offs_k[:, None]
+                )
+                tl.store(save_ptrs, state)
 
     tl.store(ssm_ptrs, state)
 
@@ -1156,13 +1180,17 @@ def qwen4_linear_attn_prefill_varlen(
     gdn_wy_ws: dict[str, torch.Tensor] | None = None,
     n_k_heads: int = 2,
     n_v_heads: int = 6,
+    save_conv_state: torch.Tensor | None = None,
+    save_ssm_state: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows = qkvzba.shape[0]
     eff_max_len = max_seq_len if max_seq_len > 0 else rows
     v_dim = n_v_heads * 128
     conv_dim = (n_k_heads * 2 + n_v_heads) * 128
     conv_blks = conv_dim // 128
-    if eff_max_len >= 64:
+    has_save = save_slot_ids is not None and save_conv_state is not None and save_ssm_state is not None
+    if eff_max_len >= 64 and not has_save:
         _qwen4_causal_conv1d_prefill_tiled_kernel[
             (num_seqs, triton.cdiv(eff_max_len, 64), conv_blks)
         ](
@@ -1201,13 +1229,16 @@ def qwen4_linear_attn_prefill_varlen(
             positions,
             req_slot_ids,
             qkv_conv_buf,
+            save_conv_state if has_save else conv_state,
+            save_slot_ids if has_save else req_slot_ids,
             qkvzba.stride(0),
             conv_state.stride(0),
             CONV_DIM=conv_dim,
             BLOCK_C=128,
+            HAS_SAVE_STATES=has_save,
             num_warps=4,
         )
-    if gdn_wy_ws is not None and eff_max_len >= 64:
+    if gdn_wy_ws is not None and eff_max_len >= 64 and not has_save:
         max_chunks = triton.cdiv(eff_max_len, 64)
         _qwen4_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, n_v_heads)](
             qkv_conv_buf,
@@ -1256,12 +1287,15 @@ def qwen4_linear_attn_prefill_varlen(
             positions,
             req_slot_ids,
             attn_raw_buf,
+            save_ssm_state if has_save else ssm_state,
+            save_slot_ids if has_save else req_slot_ids,
             qkvzba.stride(0),
             ssm_state.stride(0),
             ssm_state.stride(1),
             BLOCK_V=32,
             N_K_HEADS=n_k_heads,
             N_V_HEADS=n_v_heads,
+            HAS_SAVE_STATES=has_save,
             num_warps=4,
         )
     _qwen4_rmsnorm_gated_sigmoid_kernel[(rows, n_v_heads)](
@@ -1363,9 +1397,12 @@ def _qwen4_ple_dilated_conv_prefill_kernel(
     positions_ptr,
     req_slot_ids_ptr,
     out_ptr,
+    save_conv_state_ptr,
+    save_slot_ids_ptr,
     stride_state_slot,
     CHANNELS: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    HAS_SAVE_STATES: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     c_blk = tl.program_id(1).to(tl.int64)
@@ -1422,6 +1459,19 @@ def _qwen4_ple_dilated_conv_prefill_kernel(
         s6 = s7
         s7 = s8
         s8 = x
+        if HAS_SAVE_STATES:
+            save_slot = tl.load(save_slot_ids_ptr + row).to(tl.int64)
+            if save_slot >= 0:
+                sv = save_conv_state_ptr + save_slot * stride_state_slot + c * 9
+                tl.store(sv + 0, s0.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 1, s1.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 2, s2.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 3, s3.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 4, s4.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 5, s5.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 6, s6.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 7, s7.to(tl.bfloat16), mask=mask)
+                tl.store(sv + 8, s8.to(tl.bfloat16), mask=mask)
 
     tl.store(st + 0, s0.to(tl.bfloat16), mask=mask)
     tl.store(st + 1, s1.to(tl.bfloat16), mask=mask)
@@ -1447,6 +1497,8 @@ def qwen4_ple_dilated_conv(
     query_start_loc: torch.Tensor | None = None,
     num_seqs: int = 0,
     out: torch.Tensor | None = None,
+    save_conv_state: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows, channels = x_norm.shape
     if out is None:
@@ -1470,6 +1522,7 @@ def qwen4_ple_dilated_conv(
         )
     else:
         assert query_start_loc is not None
+        has_save = save_slot_ids is not None and save_conv_state is not None
         _qwen4_ple_dilated_conv_prefill_kernel[(num_seqs, n_blks)](
             x_norm,
             res,
@@ -1479,9 +1532,12 @@ def qwen4_ple_dilated_conv(
             positions,
             req_slot_ids,
             out,
+            save_conv_state if has_save else conv_state,
+            save_slot_ids if has_save else req_slot_ids,
             conv_state.stride(0),
             CHANNELS=channels,
             BLOCK_C=block_c,
+            HAS_SAVE_STATES=has_save,
             num_warps=4,
         )
     return out
