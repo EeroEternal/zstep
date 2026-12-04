@@ -144,12 +144,15 @@ impl Tokenizer {
     /// for `model_type` and `eos_token_id`.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let model_dir = model_dir.as_ref().to_path_buf();
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        if !tokenizer_path.is_file() {
-            return Err(TokenizerError::MissingTokenizerJson {
-                path: tokenizer_path,
-            });
-        }
+        let primary_path = model_dir.join("tokenizer.json");
+        let compat_path = model_dir.join("tokenizer-compat").join("tokenizer.json");
+        let tokenizer_path = if primary_path.is_file() {
+            primary_path
+        } else if compat_path.is_file() {
+            compat_path
+        } else {
+            return Err(TokenizerError::MissingTokenizerJson { path: primary_path });
+        };
         let inner = tokenizers::Tokenizer::from_file(&tokenizer_path)
             .map_err(|error| TokenizerError::Load(error.to_string()))?;
 
