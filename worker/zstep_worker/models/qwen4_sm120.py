@@ -1,0 +1,2455 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Explicit TP=8 BF16 SM120 runner for Qwen/Qwen4-35B-A3B (`qwen4_moe`) in zstep.
+
+Architecture (`Qwen4MoeForConditionalGeneration` text backbone, `TP=8`, `sm_120`):
+- 40 layers: 10 x (3 x GatedDeltaNet with `output_gate_type="sigmoid"` + 1 x Qwen Sparse
+  Attention (`QSA`, Block-4 compressed-K indexer, Top-512 block budget)), each with 256-expert
+  Top-8 BF16 MoE + sigmoid-gated shared expert
+- 4-stream Hyper-Connections (`hc_count=4`, `hc_lowrank=256`, `hc_hidden=8192`) with mandatory
+  post-combine BF16 rounding before the next `GroupedGemmaRMSNorm`, plus final
+  `hyper_connection_mixer` (`[T, 8192] -> [T, 2048]`, no `model.norm`)
+- Layer-1 Per-Layer Embedding (`PLE`, `ple_layer_ids=[2]`): 16 SplitMix64 n-gram heads across
+  128 pre-sharded embedding tables (`16` shards/rank, `~4.8 GiB/GPU`), signed-sqrt sigmoid
+  gating, and 9-frame dilated (`k=4, d=3`) depthwise causal conv1d
+- Full-40-layer CUDA Graphs across decode buckets and speculative verify buckets (`W = k + 1`),
+  preserving pre-mixer `hyper_buf [T, 8192]` for `Qwen4MtpDrafter`
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import timedelta
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from safetensors import safe_open
+
+from zstep_worker.exec_audit import ExecutionPathAuditor
+from zstep_worker.kernels_sm120.qwen35_ops import (
+    get_qwen35_cuda_ext,
+    linear_attn_decode_step,
+    linear_attn_prefill_varlen,
+    max_moe_tiles_for_rows,
+    skinny_linear,
+    sparse_moe_tp8_forward,
+)
+from zstep_worker.kernels_sm120.qwen4_ops import (
+    grouped_zero_centered_rmsnorm,
+    hc_combine,
+    hc_combine_and_grouped_rmsnorm,
+    hc_mix_from_normed,
+    paged_qsa_decode_gated,
+    paged_qsa_prefill_varlen_gated,
+    ple_gate_and_conv_decode,
+    ple_gate_and_conv_varlen,
+    ple_ngram_lookup_decode,
+    ple_ngram_lookup_varlen,
+    qwen4_qsa_prologue_decode,
+    qwen4_qsa_prologue_varlen,
+    widen_streams_4x,
+)
+from zstep_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+from zstep_worker.models.qwen35_moe import (
+    _LaunchedStep,
+    _Tp8ArgmaxShmChannel,
+    _build_rope_caches,
+)
+from zstep_worker.p2p_probe import P2pTopologyReport, configure_adaptive_p2p_env
+from zstep_worker.sampler import SlotPenaltyState, sample_tp8_logits
+from zstep_worker.shm_bridge import (
+    DECODE_GRAPH_BUCKETS,
+    STEP_FLAG_DECODE_ONLY,
+    STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_PENALTY,
+    STEP_FLAG_SAMPLING,
+    SeqResult,
+    ShmBridge,
+    StepHeader,
+    StepPlanView,
+    select_decode_bucket,
+)
+from zstep_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
+
+
+@dataclass(frozen=True)
+class Qwen4MoeTextConfig:
+    """Validated architectural constants for Qwen4-35B-A3B (`qwen4_moe`) text backbone."""
+
+    vocab_size: int
+    hidden_size: int
+    num_hidden_layers: int
+    layer_types: tuple[str, ...]
+    rms_norm_eps: float
+    hc_count: int
+    hc_lowrank: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    rope_theta: float
+    partial_rotary_factor: float
+    indexer_n_heads: int
+    indexer_kv_heads: int
+    indexer_head_dim: int
+    indexer_budget: int
+    indexer_compress_ratio: int
+    linear_num_key_heads: int
+    linear_key_head_dim: int
+    linear_num_value_heads: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int
+    output_gate_type: str
+    num_experts: int
+    num_experts_per_tok: int
+    moe_intermediate_size: int
+    shared_expert_intermediate_size: int
+    ple_layer_ids: tuple[int, ...]
+    ple_embed_dim: int
+    ple_conv_kernel_size: int
+    ngram_size: int
+    heads_per_ngram: int
+    split_ngram_parts: int
+    eos_token_id: int
+    max_position_embeddings: int
+
+    @property
+    def use_sigmoid_gate(self) -> bool:
+        return self.output_gate_type == "sigmoid"
+
+    @property
+    def ple_layer_idx(self) -> int:
+        return (self.ple_layer_ids[0] - 1) if self.ple_layer_ids else -1
+
+    @classmethod
+    def from_model_dir(cls, model_dir: Path) -> Qwen4MoeTextConfig:
+        raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+        tc: dict[str, Any] = raw.get("text_config", raw)
+        rope = tc.get("rope_parameters", {})
+        eos_raw = tc.get("eos_token_id", 248044)
+        eos_id = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
+        layer_types = tuple(tc["layer_types"])
+        cfg = cls(
+            vocab_size=int(tc["vocab_size"]),
+            hidden_size=int(tc["hidden_size"]),
+            num_hidden_layers=int(tc["num_hidden_layers"]),
+            layer_types=layer_types,
+            rms_norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
+            hc_count=int(tc.get("hc_count", 4)),
+            hc_lowrank=int(tc.get("hc_lowrank", 256)),
+            num_attention_heads=int(tc["num_attention_heads"]),
+            num_key_value_heads=int(tc["num_key_value_heads"]),
+            head_dim=int(tc["head_dim"]),
+            rope_theta=float(rope.get("rope_theta", tc.get("rope_theta", 10_000_000.0))),
+            partial_rotary_factor=float(
+                rope.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25))
+            ),
+            indexer_n_heads=int(tc.get("indexer_n_heads", 4)),
+            indexer_kv_heads=int(tc.get("indexer_kv_heads", 1)),
+            indexer_head_dim=int(tc.get("indexer_head_dim", 128)),
+            indexer_budget=int(tc.get("indexer_budget", 2048)),
+            indexer_compress_ratio=int(tc.get("indexer_compress_ratio", 4)),
+            linear_num_key_heads=int(tc["linear_num_key_heads"]),
+            linear_key_head_dim=int(tc["linear_key_head_dim"]),
+            linear_num_value_heads=int(tc["linear_num_value_heads"]),
+            linear_value_head_dim=int(tc["linear_value_head_dim"]),
+            linear_conv_kernel_dim=int(tc["linear_conv_kernel_dim"]),
+            output_gate_type=str(tc.get("output_gate_type", "sigmoid")).lower(),
+            num_experts=int(tc["num_experts"]),
+            num_experts_per_tok=int(tc["num_experts_per_tok"]),
+            moe_intermediate_size=int(tc["moe_intermediate_size"]),
+            shared_expert_intermediate_size=int(tc["shared_expert_intermediate_size"]),
+            ple_layer_ids=tuple(int(x) for x in tc.get("ple_layer_ids", [])),
+            ple_embed_dim=int(tc.get("ple_embed_dim", tc["hidden_size"])),
+            ple_conv_kernel_size=int(tc.get("ple_conv_kernel_size", 4)),
+            ngram_size=int(tc.get("ngram_size", 3)),
+            heads_per_ngram=int(tc.get("heads_per_ngram", 8)),
+            split_ngram_parts=int(tc.get("split_ngram_parts", 128)),
+            eos_token_id=eos_id,
+            max_position_embeddings=int(tc.get("max_position_embeddings", 262144)),
+        )
+        if (
+            cfg.hidden_size != 2048
+            or cfg.hc_count != 4
+            or cfg.hc_lowrank != 256
+            or len(cfg.layer_types) != cfg.num_hidden_layers
+            or cfg.num_attention_heads != 16
+            or cfg.num_key_value_heads != 2
+            or cfg.head_dim != 256
+            or cfg.indexer_n_heads != 4
+            or cfg.indexer_kv_heads != 1
+            or cfg.indexer_head_dim != 128
+            or cfg.indexer_budget != 2048
+            or cfg.indexer_compress_ratio != 4
+            or cfg.linear_num_key_heads != 16
+            or cfg.linear_key_head_dim != 128
+            or cfg.linear_num_value_heads != 32
+            or cfg.linear_value_head_dim != 128
+            or cfg.linear_conv_kernel_dim != 4
+            or cfg.output_gate_type not in {"sigmoid", "silu"}
+            or cfg.num_experts != 256
+            or cfg.num_experts_per_tok != 8
+            or cfg.moe_intermediate_size != 512
+            or cfg.shared_expert_intermediate_size != 512
+            or cfg.vocab_size % 8 != 0
+            or len(cfg.ple_layer_ids) > 1
+        ):
+            raise ValueError(f"Unsupported Qwen4 MoE TP=8 SM120 shape profile: {cfg}")
+        return cfg
+
+
+@dataclass
+class Qwen4HcWeights:
+    hc_norm_w: torch.Tensor  # [8192] bf16
+    w_down_inj: torch.Tensor  # [260, 8192] or [256, 8192] bf16
+    w_up: torch.Tensor  # [8192, 256] bf16
+    has_inject: bool
+
+
+@dataclass
+class Qwen4PleWeights:
+    layer_idx: int
+    ngram_shard: torch.Tensor  # [local_rows, 128] bf16
+    row_start: int
+    row_end: int
+    layer_multipliers: torch.Tensor  # [3] int64
+    head_vocab_sizes: torch.Tensor  # [16] int64
+    head_offsets: torch.Tensor  # [16] int64
+    w_ple_kv: torch.Tensor  # [10240, 2048] bf16 (key_proj 8192 + value_proj 2048)
+    norm_key_w: torch.Tensor  # [8192] bf16
+    norm_query_w: torch.Tensor  # [8192] bf16
+    norm_conv_w: torch.Tensor  # [8192] bf16
+    conv_w: torch.Tensor  # [8192, 4] bf16
+
+
+@dataclass
+class Qwen4LinearLayerWeights:
+    attn_hc: Qwen4HcWeights
+    mlp_hc: Qwen4HcWeights
+    w_qkvzba: torch.Tensor
+    conv_w: torch.Tensor
+    a_log: torch.Tensor
+    dt_bias: torch.Tensor
+    gated_norm_w: torch.Tensor
+    w_out_proj: torch.Tensor
+    w_router_shared_gu: torch.Tensor
+    w_shared_down: torch.Tensor
+    w_experts_gate_up: torch.Tensor
+    w_experts_down: torch.Tensor
+    state_layer_idx: int
+
+
+@dataclass
+class Qwen4QsaLayerWeights:
+    attn_hc: Qwen4HcWeights
+    mlp_hc: Qwen4HcWeights
+    w_qkv_idx: torch.Tensor  # [2176, 2048] bf16
+    q_norm_w: torch.Tensor  # [256] bf16
+    k_norm_w: torch.Tensor  # [256] bf16
+    idx_q_norm_w: torch.Tensor  # [128] bf16
+    idx_k_norm_w: torch.Tensor  # [128] bf16
+    w_o_proj: torch.Tensor  # [2048, 512] bf16
+    w_router_shared_gu: torch.Tensor  # [392, 2048] bf16
+    w_shared_down: torch.Tensor  # [2048, 64] bf16
+    w_experts_gate_up: torch.Tensor  # [256, 128, 2048] bf16
+    w_experts_down: torch.Tensor  # [256, 2048, 64] bf16
+    kv_layer_idx: int
+
+
+class _Qwen4SafetensorReader:
+    """Lazy safetensors slice reader supporting both sharded and single-file checkpoints."""
+
+    def __init__(self, model_dir: Path) -> None:
+        self.model_dir: Path = model_dir
+        index_path = model_dir / "model.safetensors.index.json"
+        if index_path.is_file():
+            raw_map: dict[str, str] = json.loads(index_path.read_text(encoding="utf-8"))[
+                "weight_map"
+            ]
+        else:
+            single = model_dir / "model.safetensors"
+            with safe_open(str(single), framework="pt", device="cpu") as h:
+                raw_map = {k: "model.safetensors" for k in h.keys()}
+        self.weight_map: dict[str, str] = raw_map
+        self.prefix: str = (
+            "model.language_model."
+            if "model.language_model.embed_tokens.weight" in raw_map
+            else "model."
+        )
+        self._handles: dict[str, Any] = {}
+
+    def get_slice(self, key: str) -> Any:
+        shard_name = self.weight_map[key]
+        handle = self._handles.get(shard_name)
+        if handle is None:
+            handle = safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu")
+            self._handles[shard_name] = handle
+        return handle.get_slice(key)
+
+    def close(self) -> None:
+        self._handles.clear()
+
+
+def load_qwen4_hc_weights(
+    reader: _Qwen4SafetensorReader,
+    hc_prefix: str,
+    device: torch.device,
+    *,
+    has_inject: bool,
+) -> Qwen4HcWeights:
+    hc_norm_w = (
+        reader.get_slice(f"{hc_prefix}hc_norm.weight")[:]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    w_down = reader.get_slice(f"{hc_prefix}input_mix_weight_down.weight")[:].to(
+        device=device, dtype=torch.bfloat16, non_blocking=True
+    )
+    if has_inject:
+        w_inj = reader.get_slice(f"{hc_prefix}block_inject_weight.weight")[:].to(
+            device=device, dtype=torch.bfloat16, non_blocking=True
+        )
+        w_down_inj = torch.cat([w_down, w_inj], dim=0).contiguous()
+    else:
+        w_down_inj = w_down.contiguous()
+    w_up = (
+        reader.get_slice(f"{hc_prefix}input_mix_weight_up.weight")[:]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    return Qwen4HcWeights(
+        hc_norm_w=hc_norm_w,
+        w_down_inj=w_down_inj,
+        w_up=w_up,
+        has_inject=has_inject,
+    )
+
+
+def load_qwen4_moe_tp8_weights(
+    reader: _Qwen4SafetensorReader,
+    mlp_prefix: str,
+    rank: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    router_w = reader.get_slice(f"{mlp_prefix}gate.weight")[:].to(
+        device=device, dtype=torch.bfloat16, non_blocking=True
+    )
+    sh_gate_w = reader.get_slice(f"{mlp_prefix}shared_expert_gate.weight")[:].to(
+        device=device, dtype=torch.bfloat16, non_blocking=True
+    )
+    sh_gate_pad = torch.zeros((8, 2048), dtype=torch.bfloat16, device=device)
+    sh_gate_pad[0:1].copy_(sh_gate_w)
+    sh_gp = reader.get_slice(f"{mlp_prefix}shared_expert.gate_proj.weight")[
+        rank * 64 : (rank + 1) * 64, :
+    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    sh_up = reader.get_slice(f"{mlp_prefix}shared_expert.up_proj.weight")[
+        rank * 64 : (rank + 1) * 64, :
+    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    w_router_shared_gu = torch.cat([router_w, sh_gate_pad, sh_gp, sh_up], dim=0).contiguous()
+
+    w_shared_down = (
+        reader.get_slice(f"{mlp_prefix}shared_expert.down_proj.weight")[
+            :, rank * 64 : (rank + 1) * 64
+        ]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+
+    gu_key = f"{mlp_prefix}experts.gate_up_proj"
+    if gu_key in reader.weight_map:
+        gu_sl = reader.get_slice(gu_key)
+        eg = gu_sl[:, rank * 64 : (rank + 1) * 64, :].to(
+            device=device, dtype=torch.bfloat16, non_blocking=True
+        )
+        eu = gu_sl[:, 512 + rank * 64 : 512 + (rank + 1) * 64, :].to(
+            device=device, dtype=torch.bfloat16, non_blocking=True
+        )
+        w_experts_gate_up = torch.cat([eg, eu], dim=1).contiguous()
+        del eg, eu
+        w_experts_down = (
+            reader.get_slice(f"{mlp_prefix}experts.down_proj")[
+                :, :, rank * 64 : (rank + 1) * 64
+            ]
+            .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+    else:
+        gu_parts = []
+        down_parts = []
+        for e_idx in range(256):
+            ep = f"{mlp_prefix}experts.{e_idx}."
+            eg = reader.get_slice(f"{ep}gate_proj.weight")[rank * 64 : (rank + 1) * 64, :].to(
+                device=device, dtype=torch.bfloat16, non_blocking=True
+            )
+            eu = reader.get_slice(f"{ep}up_proj.weight")[rank * 64 : (rank + 1) * 64, :].to(
+                device=device, dtype=torch.bfloat16, non_blocking=True
+            )
+            gu_parts.append(torch.cat([eg, eu], dim=0))
+            down_parts.append(
+                reader.get_slice(f"{ep}down_proj.weight")[:, rank * 64 : (rank + 1) * 64].to(
+                    device=device, dtype=torch.bfloat16, non_blocking=True
+                )
+            )
+        w_experts_gate_up = torch.stack(gu_parts, dim=0).contiguous()
+        w_experts_down = torch.stack(down_parts, dim=0).contiguous()
+
+    return w_router_shared_gu, w_shared_down, w_experts_gate_up, w_experts_down
+
+
+def load_qwen4_qsa_layer_weights(
+    reader: _Qwen4SafetensorReader,
+    layer_prefix: str,
+    rank: int,
+    kv_layer_idx: int,
+    device: torch.device,
+) -> Qwen4QsaLayerWeights:
+    attn_hc = load_qwen4_hc_weights(
+        reader, f"{layer_prefix}attn_hyper_connection.", device, has_inject=True
+    )
+    mlp_hc = load_qwen4_hc_weights(
+        reader, f"{layer_prefix}mlp_hyper_connection.", device, has_inject=True
+    )
+    (
+        w_router_shared_gu,
+        w_shared_down,
+        w_experts_gate_up,
+        w_experts_down,
+    ) = load_qwen4_moe_tp8_weights(reader, f"{layer_prefix}mlp.", rank, device)
+
+    kv_head = rank // 4
+    qp = reader.get_slice(f"{layer_prefix}self_attn.q_proj.weight")[
+        rank * 1024 : (rank + 1) * 1024, :
+    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    kp = reader.get_slice(f"{layer_prefix}self_attn.k_proj.weight")[
+        kv_head * 256 : (kv_head + 1) * 256, :
+    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    vp = reader.get_slice(f"{layer_prefix}self_attn.v_proj.weight")[
+        kv_head * 256 : (kv_head + 1) * 256, :
+    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    idx_qk = reader.get_slice(f"{layer_prefix}self_attn.indexer.index_qk_proj.weight")[:].to(
+        device=device, dtype=torch.bfloat16, non_blocking=True
+    )
+    w_qkv_idx = torch.cat([qp, kp, vp, idx_qk], dim=0).contiguous()
+
+    qn = (
+        reader.get_slice(f"{layer_prefix}self_attn.q_norm.weight")[:]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    kn = (
+        reader.get_slice(f"{layer_prefix}self_attn.k_norm.weight")[:]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    iqn = (
+        reader.get_slice(f"{layer_prefix}self_attn.indexer.q_layernorm.weight")[:]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    ikn = (
+        reader.get_slice(f"{layer_prefix}self_attn.indexer.k_layernorm.weight")[:]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    wo = (
+        reader.get_slice(f"{layer_prefix}self_attn.o_proj.weight")[
+            :, rank * 512 : (rank + 1) * 512
+        ]
+        .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        .contiguous()
+    )
+    return Qwen4QsaLayerWeights(
+        attn_hc=attn_hc,
+        mlp_hc=mlp_hc,
+        w_qkv_idx=w_qkv_idx,
+        q_norm_w=qn,
+        k_norm_w=kn,
+        idx_q_norm_w=iqn,
+        idx_k_norm_w=ikn,
+        w_o_proj=wo,
+        w_router_shared_gu=w_router_shared_gu,
+        w_shared_down=w_shared_down,
+        w_experts_gate_up=w_experts_gate_up,
+        w_experts_down=w_experts_down,
+        kv_layer_idx=kv_layer_idx,
+    )
+
+
+class Qwen4StepRunner:
+    """Explicit GPU step runner for Qwen/Qwen4-35B-A3B (`TP=8`, `bfloat16`, `sm_120`)."""
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path,
+        rank: int,
+        bridge: ShmBridge,
+        dist_init_file: str,
+        allreduce_name: str,
+        allreduce_blocks: int,
+        allreduce_threads: int,
+        num_kv_pages: int,
+        runtime_config: Any | None = None,
+    ) -> None:
+        self.model_dir: Path = model_dir
+        self.rank: int = rank
+        self.bridge: ShmBridge = bridge
+        self.geometry = bridge.superblock.geometry
+        self.world_size: int = self.geometry.world_size
+        if self.world_size != 8:
+            raise ValueError(f"Qwen4StepRunner requires TP=8, got world_size={self.world_size}")
+        if self.geometry.page_block_tokens != 16:
+            raise ValueError(
+                f"Qwen4StepRunner requires page_block_tokens=16, got {self.geometry.page_block_tokens}"
+            )
+
+        torch.cuda.set_device(rank)
+        self.device: torch.device = torch.device("cuda", rank)
+        self.config: Qwen4MoeTextConfig = Qwen4MoeTextConfig.from_model_dir(model_dir)
+        self.vocab_per_rank: int = self.config.vocab_size // 8
+        self.max_seqs: int = self.geometry.max_seqs
+        self.dummy_slot: int = self.max_seqs
+        self.max_step_tokens: int = self.geometry.max_step_tokens
+        self.max_pages_per_seq: int = self.geometry.max_pages_per_seq
+        self.num_kv_pages: int = num_kv_pages
+        self.dummy_page: int = num_kv_pages
+        from zstep_worker.env_config import WorkerRuntimeConfig
+
+        self.runtime_config: WorkerRuntimeConfig = (
+            runtime_config if runtime_config is not None else WorkerRuntimeConfig.from_env()
+        )
+        self.max_model_len: int = min(
+            int(self.runtime_config.max_model_len),
+            self.config.max_position_embeddings,
+            self.max_pages_per_seq * 16,
+        )
+        self.exec_auditor = ExecutionPathAuditor(
+            out_path=self.runtime_config.exec_audit_path,
+            rank=rank,
+            world_size=self.world_size,
+            policy_result=self.runtime_config.sm120_policy_load_result,
+        )
+        self.spec_method: str = self.runtime_config.spec_method
+        self.num_spec_tokens: int = self.runtime_config.num_spec_tokens
+        if self.spec_method not in {"none", "ngram", "mtp"}:
+            raise ValueError(f"Qwen4StepRunner does not support speculative method {self.spec_method}")
+        self.mtp_drafter: Any = None
+
+        self.p2p_report: P2pTopologyReport = configure_adaptive_p2p_env(
+            rank=rank,
+            world_size=self.world_size,
+            device_index=rank,
+            dist_init_file=dist_init_file,
+        )
+        dist.init_process_group(
+            backend="gloo",
+            init_method=f"file://{dist_init_file}",
+            rank=rank,
+            world_size=self.world_size,
+            timeout=timedelta(seconds=300),
+        )
+        self.exchange_group = dist.group.WORLD
+        self.nccl_group: dist.ProcessGroup | None = (
+            dist.new_group(backend="nccl") if dist.is_nccl_available() else None
+        )
+        self.shm_ar_calls: int = 0
+        self.nccl_eager_large_calls: int = 0
+        self.communicator: HostMappedShmAllReduce = HostMappedShmAllReduce(
+            name=allreduce_name,
+            rank=rank,
+            world_size=self.world_size,
+            capacity_elements=self.max_step_tokens * self.config.hidden_size,
+            blocks=allreduce_blocks,
+            threads=allreduce_threads,
+            exchange_group=self.exchange_group,
+            enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
+        )
+        default_ar_rows = 512 if self.communicator.pxb_enabled else 384
+        self.shm_max_ar_numel: int = self.runtime_config.effective_shm_max_ar_numel(
+            default_ar_rows * 5120
+        )
+        self.argmax_channel: _Tp8ArgmaxShmChannel = _Tp8ArgmaxShmChannel(
+            name=f"{allreduce_name}_argmax",
+            rank=rank,
+            world_size=self.world_size,
+            device=self.device,
+            exchange_group=self.exchange_group,
+            max_rows_per_step=max(512, self.max_step_tokens, self.max_seqs),
+        )
+
+        self.embed_weight: torch.Tensor
+        self.final_hc: Qwen4HcWeights
+        self.lm_head_weight: torch.Tensor
+        self.ple: Qwen4PleWeights | None = None
+        self.layers: list[Qwen4LinearLayerWeights | Qwen4QsaLayerWeights] = []
+        self._load_tp8_weights()
+
+        self.num_linear_layers: int = sum(
+            1 for lw in self.layers if isinstance(lw, Qwen4LinearLayerWeights)
+        )
+        self.num_qsa_layers: int = sum(
+            1 for lw in self.layers if isinstance(lw, Qwen4QsaLayerWeights)
+        )
+
+        max_pos = max(65536, self.max_pages_per_seq * 16 + 16)
+        self.cos_cache, self.sin_cache = _build_rope_caches(
+            max_positions=max_pos,
+            rotary_dim=64,
+            rope_theta=self.config.rope_theta,
+            device=self.device,
+        )
+
+        total_slots = self.max_seqs + 1
+        n_lin = max(1, self.num_linear_layers)
+        n_qsa = max(1, self.num_qsa_layers)
+
+        self.conv_states: torch.Tensor = torch.zeros(
+            (n_lin, total_slots, 1024, 3), dtype=torch.bfloat16, device=self.device
+        )
+        self.ssm_states: torch.Tensor = torch.zeros(
+            (n_lin, total_slots, 4, 128, 128), dtype=torch.float32, device=self.device
+        )
+        self.ple_tok_hist: torch.Tensor = torch.full(
+            (total_slots, 2), self.config.eos_token_id, dtype=torch.int64, device=self.device
+        )
+        self.ple_conv_state: torch.Tensor = torch.zeros(
+            (total_slots, 8192, 9), dtype=torch.bfloat16, device=self.device
+        )
+        self.idx_k_tails: torch.Tensor = torch.zeros(
+            (n_qsa, total_slots, 3, 128), dtype=torch.bfloat16, device=self.device
+        )
+
+        self.num_recurrent_checkpoints: int = self.runtime_config.num_recurrent_checkpoints
+        self.num_cached_recurrent_slots: int = self.num_recurrent_checkpoints + (
+            self.max_seqs * 8 if self.spec_method != "none" else 0
+        )
+        n_ckpt = self.num_cached_recurrent_slots
+        self.cached_conv_states: torch.Tensor | None = (
+            torch.zeros((n_lin, n_ckpt, 1024, 3), dtype=torch.bfloat16, device=self.device)
+            if n_ckpt > 0
+            else None
+        )
+        self.cached_ssm_states: torch.Tensor | None = (
+            torch.zeros((n_lin, n_ckpt, 4, 128, 128), dtype=torch.float32, device=self.device)
+            if n_ckpt > 0
+            else None
+        )
+        self.cached_ple_tok_hist: torch.Tensor | None = (
+            torch.full((n_ckpt, 2), self.config.eos_token_id, dtype=torch.int64, device=self.device)
+            if n_ckpt > 0 and self.ple is not None
+            else None
+        )
+        self.cached_ple_conv_state: torch.Tensor | None = (
+            torch.zeros((n_ckpt, 8192, 9), dtype=torch.bfloat16, device=self.device)
+            if n_ckpt > 0 and self.ple is not None
+            else None
+        )
+        self.cached_idx_k_tails: torch.Tensor | None = (
+            torch.zeros((n_qsa, n_ckpt, 3, 128), dtype=torch.bfloat16, device=self.device)
+            if n_ckpt > 0
+            else None
+        )
+
+        # Paged QSA KV caches (+1 dummy page) and Block-4 compressed-K cache (4 blocks per 16-tok page)
+        self.k_caches: torch.Tensor = torch.zeros(
+            (n_qsa, self.num_kv_pages + 1, 16, 256), dtype=torch.bfloat16, device=self.device
+        )
+        self.v_caches: torch.Tensor = torch.zeros(
+            (n_qsa, self.num_kv_pages + 1, 16, 256), dtype=torch.bfloat16, device=self.device
+        )
+        self.idx_k_comp_caches: torch.Tensor = torch.zeros(
+            (n_qsa, self.num_kv_pages + 1, 4, 128), dtype=torch.bfloat16, device=self.device
+        )
+
+        mt = self.max_step_tokens
+        ms = total_slots
+        sc = (
+            ms
+            if self.spec_method == "none"
+            else max(ms, min(mt, self.max_seqs * (self.num_spec_tokens + 1)))
+        )
+        max_tiles = max_moe_tiles_for_rows(mt)
+
+        self.token_ids_gpu: torch.Tensor = torch.zeros(mt, dtype=torch.int32, device=self.device)
+        self.positions_gpu: torch.Tensor = torch.zeros(mt, dtype=torch.int32, device=self.device)
+        self.req_slot_ids_gpu: torch.Tensor = torch.full(
+            (mt,), self.dummy_slot, dtype=torch.int32, device=self.device
+        )
+        self.seq_lens_gpu: torch.Tensor = torch.zeros(ms, dtype=torch.int32, device=self.device)
+        self.query_start_loc_gpu: torch.Tensor = torch.zeros(
+            ms + 1, dtype=torch.int32, device=self.device
+        )
+        self.sample_rows_gpu: torch.Tensor = torch.zeros(sc, dtype=torch.int64, device=self.device)
+        self.restore_slot_ids_gpu: torch.Tensor | None = (
+            torch.full((ms,), -1, dtype=torch.int32, device=self.device)
+            if n_ckpt > 0
+            else None
+        )
+        self.save_slot_ids_gpu: torch.Tensor | None = (
+            torch.full((mt,), -1, dtype=torch.int32, device=self.device)
+            if n_ckpt > 0
+            else None
+        )
+
+        self.max_graph_bucket: int = min(self.max_seqs, 128)
+        db = self.max_graph_bucket
+        self._dec_mode_offset: int = 4 * db
+        self._dec_pt_offset: int = 4 * db + 4
+        io_numel = self._dec_pt_offset + ms * self.max_pages_per_seq
+        self.dec_io_gpu: torch.Tensor = torch.zeros(io_numel, dtype=torch.int32, device=self.device)
+        self.dec_io_cpu: torch.Tensor = torch.zeros(
+            (2, io_numel), dtype=torch.int32, pin_memory=True
+        )
+        self.dec_token_ids_gpu: torch.Tensor = self.dec_io_gpu[0:db]
+        self.dec_positions_gpu: torch.Tensor = self.dec_io_gpu[db : 2 * db]
+        self.dec_req_slot_ids_gpu: torch.Tensor = self.dec_io_gpu[2 * db : 3 * db]
+        self.dec_seq_lens_gpu: torch.Tensor = self.dec_io_gpu[3 * db : 4 * db]
+        self.dec_mode_gpu: torch.Tensor = self.dec_io_gpu[
+            self._dec_mode_offset : self._dec_mode_offset + 1
+        ]
+        self.page_table_gpu: torch.Tensor = self.dec_io_gpu[self._dec_pt_offset :].view(
+            ms, self.max_pages_per_seq
+        )
+        self.dec_req_slot_ids_gpu.fill_(self.dummy_slot)
+        self.page_table_gpu.fill_(self.dummy_page)
+        self._dec_io_np: np.ndarray = self.dec_io_cpu.numpy()
+        self.last_token_gpu: torch.Tensor = torch.zeros(ms, dtype=torch.int32, device=self.device)
+
+        self.token_ids_cpu: torch.Tensor = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        self.positions_cpu: torch.Tensor = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        self.req_slot_ids_cpu: torch.Tensor = torch.full(
+            (mt,), self.dummy_slot, dtype=torch.int32, pin_memory=True
+        )
+        self.seq_lens_cpu: torch.Tensor = torch.zeros(ms, dtype=torch.int32, pin_memory=True)
+        self.query_start_loc_cpu: torch.Tensor = torch.zeros(
+            ms + 1, dtype=torch.int32, pin_memory=True
+        )
+        self.sample_rows_cpu: torch.Tensor = torch.zeros(sc, dtype=torch.int64, pin_memory=True)
+        self.page_table_cpu: list[torch.Tensor] = [
+            self.dec_io_cpu[p, self._dec_pt_offset :].view(ms, self.max_pages_per_seq)
+            for p in range(2)
+        ]
+        self.dec_io_cpu[:, self._dec_pt_offset :].fill_(self.dummy_page)
+        self._page_table_np: list[np.ndarray] = [t.numpy() for t in self.page_table_cpu]
+        self._token_ids_np: np.ndarray = self.token_ids_cpu.numpy()
+        self._positions_np: np.ndarray = self.positions_cpu.numpy()
+        self._req_slot_ids_np: np.ndarray = self.req_slot_ids_cpu.numpy()
+        self._seq_lens_np: np.ndarray = self.seq_lens_cpu.numpy()
+        self._query_start_loc_np: np.ndarray = self.query_start_loc_cpu.numpy()
+        self.restore_slot_ids_cpu: torch.Tensor | None = (
+            torch.full((2, ms), -1, dtype=torch.int32, pin_memory=True)
+            if n_ckpt > 0
+            else None
+        )
+        self.save_slot_ids_cpu: torch.Tensor | None = (
+            torch.full((2, mt), -1, dtype=torch.int32, pin_memory=True)
+            if n_ckpt > 0
+            else None
+        )
+        self._restore_slot_ids_np: list[np.ndarray] | None = (
+            [self.restore_slot_ids_cpu[p].numpy() for p in range(2)]
+            if self.restore_slot_ids_cpu is not None
+            else None
+        )
+        self._save_slot_ids_np: list[np.ndarray] | None = (
+            [self.save_slot_ids_cpu[p].numpy() for p in range(2)]
+            if self.save_slot_ids_cpu is not None
+            else None
+        )
+        self.out_io_cpu: torch.Tensor = torch.zeros(
+            (2, 2, sc, 2), dtype=torch.int32, pin_memory=True
+        )
+
+        # 4-stream HC + PLE + GDN + QSA + MoE workspaces
+        self.embed_buf: torch.Tensor = torch.empty(
+            (mt, 2048), dtype=torch.bfloat16, device=self.device
+        )
+        self.hyper_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+        self.h_norm_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+        self.hc_down_inj_buf: torch.Tensor = torch.empty(
+            (mt, 260), dtype=torch.bfloat16, device=self.device
+        )
+        self.hc_low_buf: torch.Tensor = torch.empty(
+            (mt, 256), dtype=torch.bfloat16, device=self.device
+        )
+        self.hc_up_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+        self.hc_inj_buf: torch.Tensor = torch.empty(
+            (mt, 4), dtype=torch.bfloat16, device=self.device
+        )
+        self.mixed_buf: torch.Tensor = torch.empty(
+            (mt, 2048), dtype=torch.bfloat16, device=self.device
+        )
+        self.proj_local_buf: torch.Tensor = torch.empty(
+            (mt, 2048), dtype=torch.bfloat16, device=self.device
+        )
+        self.reduced_buf: torch.Tensor = torch.empty(
+            (mt, 2048), dtype=torch.bfloat16, device=self.device
+        )
+
+        # PLE scratch
+        self.ple_kv_buf: torch.Tensor = torch.empty(
+            (mt, 10240), dtype=torch.bfloat16, device=self.device
+        )
+        self.ple_kn_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+        self.ple_qn_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+        self.ple_gv_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+        self.ple_gvn_buf: torch.Tensor = torch.empty(
+            (mt, 8192), dtype=torch.bfloat16, device=self.device
+        )
+
+        # GDN scratch
+        self.qkvzba_buf: torch.Tensor = torch.empty(
+            (mt, 1544), dtype=torch.bfloat16, device=self.device
+        )
+        self.qkv_conv_buf: torch.Tensor = torch.empty(
+            (mt, 1024), dtype=torch.bfloat16, device=self.device
+        )
+        self.lin_raw_out_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.lin_gated_out_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.lin_qk_norm_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.float32, device=self.device
+        )
+
+        # QSA scratch
+        max_blocks_per_seq = max(1, self.max_pages_per_seq * 4)
+        self.qkv_idx_buf: torch.Tensor = torch.empty(
+            (mt, 2176), dtype=torch.bfloat16, device=self.device
+        )
+        self.q_attn_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.gate_attn_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.idx_q_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.attn_out_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.qsa_scores_buf: torch.Tensor = torch.empty(
+            (mt, max_blocks_per_seq), dtype=torch.float32, device=self.device
+        )
+        self.qsa_page_mask_buf: torch.Tensor = torch.zeros(
+            (mt, self.max_pages_per_seq), dtype=torch.uint8, device=self.device
+        )
+        self.partial_acc_buf: torch.Tensor = torch.empty(
+            (ms, 16, 512), dtype=torch.float32, device=self.device
+        )
+        self.partial_m_buf: torch.Tensor = torch.empty(
+            (ms, 16, 2), dtype=torch.float32, device=self.device
+        )
+        self.partial_l_buf: torch.Tensor = torch.empty(
+            (ms, 16, 2), dtype=torch.float32, device=self.device
+        )
+
+        # MoE scratch
+        self.router_shared_buf: torch.Tensor = torch.empty(
+            (mt, 392), dtype=torch.bfloat16, device=self.device
+        )
+        self.topk_ids_buf: torch.Tensor = torch.empty(
+            mt * 8, dtype=torch.int32, device=self.device
+        )
+        self.topk_weights_buf: torch.Tensor = torch.empty(
+            mt * 8, dtype=torch.bfloat16, device=self.device
+        )
+        self.shared_gate_scale_buf: torch.Tensor = torch.empty(
+            mt, dtype=torch.float32, device=self.device
+        )
+        self.shared_inter_buf: torch.Tensor = torch.empty(
+            (mt, 64), dtype=torch.bfloat16, device=self.device
+        )
+        self.shared_out_buf: torch.Tensor = torch.empty(
+            (mt, 2048), dtype=torch.bfloat16, device=self.device
+        )
+        self.sorted_pair_ids_buf: torch.Tensor = torch.empty(
+            max_tiles * 16, dtype=torch.int32, device=self.device
+        )
+        self.expert_ids_per_tile_buf: torch.Tensor = torch.empty(
+            max_tiles, dtype=torch.int32, device=self.device
+        )
+        self.num_valid_tiles_buf: torch.Tensor = torch.zeros(
+            1, dtype=torch.int32, device=self.device
+        )
+        self.moe_inter_buf: torch.Tensor = torch.empty(
+            (mt * 8, 64), dtype=torch.bfloat16, device=self.device
+        )
+        self.pair_out_buf: torch.Tensor = torch.empty(
+            (mt * 8, 2048), dtype=torch.bfloat16, device=self.device
+        )
+        self.moe_out_buf: torch.Tensor = torch.empty(
+            (mt, 2048), dtype=torch.bfloat16, device=self.device
+        )
+
+        # LM head + sampling buffers
+        self.sample_hidden_buf: torch.Tensor = torch.empty(
+            (sc, 2048), dtype=torch.bfloat16, device=self.device
+        )
+        self.logits_local_buf: torch.Tensor = torch.empty(
+            (sc, self.vocab_per_rank), dtype=torch.bfloat16, device=self.device
+        )
+        self.local_max_vals_buf: torch.Tensor = torch.empty(
+            (sc, 2), dtype=torch.float32, device=self.device
+        )
+        self.local_max_ids_buf: torch.Tensor = torch.empty(
+            (sc, 2), dtype=torch.int32, device=self.device
+        )
+        self.out_io_gpu: torch.Tensor = torch.zeros(
+            (2, sc, 2), dtype=torch.int32, device=self.device
+        )
+        self.out_tokens_gpu: torch.Tensor = self.out_io_gpu[0]
+        self.out_logprobs_gpu: torch.Tensor = self.out_io_gpu[1]
+        self.sample_temp_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.float32, pin_memory=True
+        )
+        self.sample_top_p_cpu: torch.Tensor = torch.ones(
+            (2, ms), dtype=torch.float32, pin_memory=True
+        )
+        self.sample_top_k_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.int32, pin_memory=True
+        )
+        self.sample_seed_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.int64, pin_memory=True
+        )
+        self._sample_temp_np: list[np.ndarray] = [
+            self.sample_temp_cpu[0].numpy(),
+            self.sample_temp_cpu[1].numpy(),
+        ]
+        self._sample_top_p_np: list[np.ndarray] = [
+            self.sample_top_p_cpu[0].numpy(),
+            self.sample_top_p_cpu[1].numpy(),
+        ]
+        self._sample_top_k_np: list[np.ndarray] = [
+            self.sample_top_k_cpu[0].numpy(),
+            self.sample_top_k_cpu[1].numpy(),
+        ]
+        self._sample_seed_np: list[np.ndarray] = [
+            self.sample_seed_cpu[0].numpy(),
+            self.sample_seed_cpu[1].numpy(),
+        ]
+        self.sample_temp_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.float32, device=self.device
+        )
+        self.sample_top_p_gpu: torch.Tensor = torch.ones(
+            ms, dtype=torch.float32, device=self.device
+        )
+        self.sample_top_k_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.int32, device=self.device
+        )
+        self.sample_seed_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.int64, device=self.device
+        )
+        self.sample_pres_pen_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.float32, pin_memory=True
+        )
+        self.sample_freq_pen_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.float32, pin_memory=True
+        )
+        self.sample_reset_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.uint8, pin_memory=True
+        )
+        self.sample_slots_cpu: torch.Tensor = torch.zeros(
+            (2, ms), dtype=torch.int64, pin_memory=True
+        )
+        self._sample_pres_pen_np: list[np.ndarray] = [
+            self.sample_pres_pen_cpu[0].numpy(),
+            self.sample_pres_pen_cpu[1].numpy(),
+        ]
+        self._sample_freq_pen_np: list[np.ndarray] = [
+            self.sample_freq_pen_cpu[0].numpy(),
+            self.sample_freq_pen_cpu[1].numpy(),
+        ]
+        self._sample_reset_np: list[np.ndarray] = [
+            self.sample_reset_cpu[0].numpy(),
+            self.sample_reset_cpu[1].numpy(),
+        ]
+        self._sample_slots_np: list[np.ndarray] = [
+            self.sample_slots_cpu[0].numpy(),
+            self.sample_slots_cpu[1].numpy(),
+        ]
+        self.sample_pres_pen_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.float32, device=self.device
+        )
+        self.sample_freq_pen_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.float32, device=self.device
+        )
+        self.sample_reset_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.uint8, device=self.device
+        )
+        self.sample_slots_gpu: torch.Tensor = torch.zeros(
+            ms, dtype=torch.int64, device=self.device
+        )
+        self._penalty_state: SlotPenaltyState | None = None
+
+        self.start_events: list[torch.cuda.Event] = [
+            torch.cuda.Event(enable_timing=True) for _ in range(2)
+        ]
+        self.end_events: list[torch.cuda.Event] = [
+            torch.cuda.Event(enable_timing=True) for _ in range(2)
+        ]
+        self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        verify_width = self.num_spec_tokens + 1
+        self.verify_qsl_gpu: torch.Tensor = (
+            torch.arange(ms + 1, dtype=torch.int32, device=self.device) * verify_width
+        )
+        max_verify_rows = min(320, self.max_step_tokens, sc)
+        self.verify_buckets: list[int] = (
+            [
+                b
+                for b in DECODE_GRAPH_BUCKETS
+                if b <= self.max_graph_bucket and b * verify_width <= max_verify_rows
+            ]
+            if self.spec_method != "none"
+            else []
+        )
+        if self.spec_method == "mtp":
+            from zstep_worker.models.qwen4_mtp import Qwen4MtpDrafter
+
+            self.mtp_drafter = Qwen4MtpDrafter(self)
+        self._warmup_and_capture_decode_graphs()
+        self._register_static_audit_routes()
+
+    def _load_tp8_weights(self) -> None:
+        r = self.rank
+        reader = _Qwen4SafetensorReader(self.model_dir)
+        pfx = reader.prefix
+
+        self.embed_weight = (
+            reader.get_slice(f"{pfx}embed_tokens.weight")[:]
+            .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+        self.final_hc = load_qwen4_hc_weights(
+            reader, f"{pfx}hyper_connection_mixer.", self.device, has_inject=False
+        )
+        lm_key = "lm_head.weight" if "lm_head.weight" in reader.weight_map else f"{pfx}lm_head.weight"
+        self.lm_head_weight = (
+            reader.get_slice(lm_key)[r * self.vocab_per_rank : (r + 1) * self.vocab_per_rank, :]
+            .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+
+        lin_idx = 0
+        kv_idx = 0
+        ple_target_idx = self.config.ple_layer_idx
+        for layer_i in range(self.config.num_hidden_layers):
+            lp = f"{pfx}layers.{layer_i}."
+            if layer_i == ple_target_idx:
+                self.ple = self._load_ple_weights(reader, f"{lp}ple.", layer_i)
+
+            ltype = self.config.layer_types[layer_i]
+            if ltype == "linear_attention":
+                attn_hc = load_qwen4_hc_weights(
+                    reader, f"{lp}attn_hyper_connection.", self.device, has_inject=True
+                )
+                mlp_hc = load_qwen4_hc_weights(
+                    reader, f"{lp}mlp_hyper_connection.", self.device, has_inject=True
+                )
+                (
+                    w_router_shared_gu,
+                    w_shared_down,
+                    w_experts_gate_up,
+                    w_experts_down,
+                ) = load_qwen4_moe_tp8_weights(reader, f"{lp}mlp.", r, self.device)
+
+                qkv_sl = reader.get_slice(f"{lp}linear_attn.in_proj_qkv.weight")
+                lq = qkv_sl[r * 256 : (r + 1) * 256, :].to(self.device, dtype=torch.bfloat16)
+                lk = qkv_sl[2048 + r * 256 : 2048 + (r + 1) * 256, :].to(
+                    self.device, dtype=torch.bfloat16
+                )
+                lv = qkv_sl[4096 + r * 512 : 4096 + (r + 1) * 512, :].to(
+                    self.device, dtype=torch.bfloat16
+                )
+                lz = reader.get_slice(f"{lp}linear_attn.in_proj_z.weight")[
+                    r * 512 : (r + 1) * 512, :
+                ].to(self.device, dtype=torch.bfloat16)
+                lb = reader.get_slice(f"{lp}linear_attn.in_proj_b.weight")[
+                    r * 4 : (r + 1) * 4, :
+                ].to(self.device, dtype=torch.bfloat16)
+                la = reader.get_slice(f"{lp}linear_attn.in_proj_a.weight")[
+                    r * 4 : (r + 1) * 4, :
+                ].to(self.device, dtype=torch.bfloat16)
+                w_qkvzba = torch.cat([lq, lk, lv, lz, lb, la], dim=0).contiguous()
+
+                cw_sl = reader.get_slice(f"{lp}linear_attn.conv1d.weight")
+                cq = cw_sl[r * 256 : (r + 1) * 256, 0, :].to(self.device, dtype=torch.bfloat16)
+                ck = cw_sl[2048 + r * 256 : 2048 + (r + 1) * 256, 0, :].to(
+                    self.device, dtype=torch.bfloat16
+                )
+                cv = cw_sl[4096 + r * 512 : 4096 + (r + 1) * 512, 0, :].to(
+                    self.device, dtype=torch.bfloat16
+                )
+                conv_w = torch.cat([cq, ck, cv], dim=0).contiguous()
+
+                a_log = (
+                    reader.get_slice(f"{lp}linear_attn.A_log")[r * 4 : (r + 1) * 4]
+                    .to(self.device, dtype=torch.float32)
+                    .contiguous()
+                )
+                dt_bias = (
+                    reader.get_slice(f"{lp}linear_attn.dt_bias")[r * 4 : (r + 1) * 4]
+                    .to(self.device, dtype=torch.bfloat16)
+                    .contiguous()
+                )
+                gated_norm_w = (
+                    reader.get_slice(f"{lp}linear_attn.norm.weight")[:]
+                    .to(self.device, dtype=torch.float32)
+                    .contiguous()
+                )
+                w_out = (
+                    reader.get_slice(f"{lp}linear_attn.out_proj.weight")[
+                        :, r * 512 : (r + 1) * 512
+                    ]
+                    .to(self.device, dtype=torch.bfloat16)
+                    .contiguous()
+                )
+                self.layers.append(
+                    Qwen4LinearLayerWeights(
+                        attn_hc=attn_hc,
+                        mlp_hc=mlp_hc,
+                        w_qkvzba=w_qkvzba,
+                        conv_w=conv_w,
+                        a_log=a_log,
+                        dt_bias=dt_bias,
+                        gated_norm_w=gated_norm_w,
+                        w_out_proj=w_out,
+                        w_router_shared_gu=w_router_shared_gu,
+                        w_shared_down=w_shared_down,
+                        w_experts_gate_up=w_experts_gate_up,
+                        w_experts_down=w_experts_down,
+                        state_layer_idx=lin_idx,
+                    )
+                )
+                lin_idx += 1
+            else:
+                self.layers.append(
+                    load_qwen4_qsa_layer_weights(reader, lp, r, kv_idx, self.device)
+                )
+                kv_idx += 1
+
+        reader.close()
+        torch.cuda.synchronize(self.device)
+
+    def _load_ple_weights(
+        self,
+        reader: _Qwen4SafetensorReader,
+        ple_prefix: str,
+        layer_idx: int,
+    ) -> Qwen4PleWeights:
+        r = self.rank
+        total_shards = self.config.split_ngram_parts
+        if total_shards % 8 != 0:
+            raise ValueError(f"split_ngram_parts={total_shards} must be divisible by 8")
+        per_rank = total_shards // 8
+        start_shard = r * per_rank
+        end_shard = (r + 1) * per_rank
+
+        row_start = 0
+        for s_idx in range(start_shard):
+            s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
+            row_start += int(reader.get_slice(s_key).get_shape()[0])
+
+        shard_tensors = []
+        for s_idx in range(start_shard, end_shard):
+            s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
+            shard_tensors.append(
+                reader.get_slice(s_key)[:].to(
+                    device=self.device, dtype=torch.bfloat16, non_blocking=True
+                )
+            )
+        ngram_shard = torch.cat(shard_tensors, dim=0).contiguous()
+        del shard_tensors
+        row_end = row_start + int(ngram_shard.shape[0])
+
+        multipliers = (
+            reader.get_slice(f"{ple_prefix}ple_embedding.layer_multipliers")[:]
+            .reshape(-1)
+            .to(device=self.device, dtype=torch.int64)
+            .contiguous()
+        )
+        vocab_sizes = (
+            reader.get_slice(f"{ple_prefix}ple_embedding.ngram_heads_vocab_sizes")[:]
+            .reshape(-1)
+            .to(device=self.device, dtype=torch.int64)
+            .contiguous()
+        )
+        offsets = (
+            reader.get_slice(f"{ple_prefix}ple_embedding.ngram_heads_offsets")[:]
+            .reshape(-1)
+            .to(device=self.device, dtype=torch.int64)
+            .contiguous()
+        )
+        w_key = reader.get_slice(f"{ple_prefix}key_proj.weight")[:].to(
+            device=self.device, dtype=torch.bfloat16, non_blocking=True
+        )
+        w_val = reader.get_slice(f"{ple_prefix}value_proj.weight")[:].to(
+            device=self.device, dtype=torch.bfloat16, non_blocking=True
+        )
+        w_ple_kv = torch.cat([w_key, w_val], dim=0).contiguous()
+        del w_key, w_val
+
+        norm_key_w = (
+            reader.get_slice(f"{ple_prefix}norm_key.weight")[:]
+            .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+        norm_query_w = (
+            reader.get_slice(f"{ple_prefix}norm_query.weight")[:]
+            .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+        norm_conv_w = (
+            reader.get_slice(f"{ple_prefix}norm_conv.weight")[:]
+            .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+        conv_w = (
+            reader.get_slice(f"{ple_prefix}conv1d.weight")[:]
+            .squeeze(1)
+            .to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+            .contiguous()
+        )
+        return Qwen4PleWeights(
+            layer_idx=layer_idx,
+            ngram_shard=ngram_shard,
+            row_start=row_start,
+            row_end=row_end,
+            layer_multipliers=multipliers,
+            head_vocab_sizes=vocab_sizes,
+            head_offsets=offsets,
+            w_ple_kv=w_ple_kv,
+            norm_key_w=norm_key_w,
+            norm_query_w=norm_query_w,
+            norm_conv_w=norm_conv_w,
+            conv_w=conv_w,
+        )
+
+    def _all_reduce_decode(self, input_: torch.Tensor, *, output: torch.Tensor) -> None:
+        self.communicator.all_reduce(input_, output=output)
+
+    def _all_reduce_prefill(self, input_: torch.Tensor, *, output: torch.Tensor) -> None:
+        if (
+            self.nccl_group is not None
+            and not torch.cuda.is_current_stream_capturing()
+            and input_.numel() > self.shm_max_ar_numel
+        ):
+            if output.data_ptr() != input_.data_ptr():
+                output.copy_(input_)
+            dist.all_reduce(output, group=self.nccl_group)
+            self.nccl_eager_large_calls += 1
+            return
+        self.communicator.all_reduce(input_, output=output)
+        self.shm_ar_calls += 1
+
+    def _run_decode_bucket_forward(self, bucket: int) -> None:
+        eps = self.config.rms_norm_eps
+        sm_scale = self.config.head_dim**-0.5
+        sig_gate = self.config.use_sigmoid_gate
+
+        embed = self.embed_buf[:bucket]
+        hyper = self.hyper_buf[:bucket]
+        h_norm = self.h_norm_buf[:bucket]
+        mixed = self.mixed_buf[:bucket]
+        inj = self.hc_inj_buf[:bucket]
+        proj_local = self.proj_local_buf[:bucket]
+        reduced = self.reduced_buf[:bucket]
+
+        ext = get_qwen35_cuda_ext()
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        ext.launch_decode_select_tokens(
+            self.dec_token_ids_gpu,
+            self.last_token_gpu,
+            self.dec_req_slot_ids_gpu,
+            self.dec_mode_gpu,
+            bucket,
+            self.max_seqs,
+            stream_handle,
+        )
+        torch.index_select(
+            self.embed_weight, 0, self.dec_token_ids_gpu[:bucket], out=embed
+        )
+        widen_streams_4x(embed, out=hyper)
+        grouped_zero_centered_rmsnorm(
+            hyper, self.layers[0].attn_hc.hc_norm_w, out=h_norm, eps=eps
+        )
+
+        num_layers = len(self.layers)
+        ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
+
+        for idx, lw in enumerate(self.layers):
+            if idx == ple_layer_idx and self.ple is not None:
+                ple_ngram_lookup_decode(
+                    self.dec_token_ids_gpu[:bucket],
+                    self.dec_positions_gpu[:bucket],
+                    self.dec_req_slot_ids_gpu[:bucket],
+                    self.ple_tok_hist,
+                    self.ple.layer_multipliers,
+                    self.ple.head_vocab_sizes,
+                    self.ple.head_offsets,
+                    self.ple.ngram_shard,
+                    local_embed_out=proj_local,
+                    row_start=self.ple.row_start,
+                    row_end=self.ple.row_end,
+                    eos_token_id=self.config.eos_token_id,
+                    num_active_rows=bucket,
+                )
+                self._all_reduce_decode(proj_local, output=reduced)
+                ple_gate_and_conv_decode(
+                    reduced,
+                    hyper,
+                    self.ple.w_ple_kv,
+                    self.ple.norm_key_w,
+                    self.ple.norm_query_w,
+                    self.ple.norm_conv_w,
+                    self.ple.conv_w,
+                    self.ple_conv_state,
+                    self.dec_positions_gpu[:bucket],
+                    self.dec_req_slot_ids_gpu[:bucket],
+                    ple_kv_buf=self.ple_kv_buf,
+                    key_normed_buf=self.ple_kn_buf,
+                    query_normed_buf=self.ple_qn_buf,
+                    gated_value_buf=self.ple_gv_buf,
+                    gv_normed_buf=self.ple_gvn_buf,
+                    num_active_rows=bucket,
+                    eps=eps,
+                )
+                grouped_zero_centered_rmsnorm(
+                    hyper, lw.attn_hc.hc_norm_w, out=h_norm, eps=eps
+                )
+
+            hc_mix_from_normed(
+                h_norm,
+                lw.attn_hc.w_down_inj,
+                lw.attn_hc.w_up,
+                down_inj_buf=self.hc_down_inj_buf,
+                low_buf=self.hc_low_buf,
+                up_buf=self.hc_up_buf,
+                mixed_out=mixed,
+                inj_out=inj,
+            )
+
+            if isinstance(lw, Qwen4LinearLayerWeights):
+                qkvzba = self.qkvzba_buf[:bucket]
+                skinny_linear(mixed, lw.w_qkvzba, out=qkvzba)
+                gated = linear_attn_decode_step(
+                    qkvzba,
+                    self.conv_states[lw.state_layer_idx],
+                    lw.conv_w,
+                    lw.a_log,
+                    lw.dt_bias,
+                    self.ssm_states[lw.state_layer_idx],
+                    lw.gated_norm_w,
+                    self.dec_positions_gpu[:bucket],
+                    self.dec_req_slot_ids_gpu[:bucket],
+                    qkv_conv_buf=self.qkv_conv_buf[:bucket],
+                    raw_out_buf=self.lin_raw_out_buf[:bucket],
+                    gated_out_buf=self.lin_gated_out_buf[:bucket],
+                    num_active_rows=bucket,
+                    eps=eps,
+                    qk_norm_buf=self.lin_qk_norm_buf[:bucket],
+                    use_sigmoid_gate=sig_gate,
+                )
+                torch.matmul(gated, lw.w_out_proj.t(), out=proj_local)
+            else:
+                qkv_idx = self.qkv_idx_buf[:bucket]
+                q_out = self.q_attn_buf[:bucket]
+                gate_out = self.gate_attn_buf[:bucket]
+                idx_q = self.idx_q_buf[:bucket]
+                attn_out = self.attn_out_buf[:bucket]
+                skinny_linear(mixed, lw.w_qkv_idx, out=qkv_idx)
+                qwen4_qsa_prologue_decode(
+                    qkv_idx,
+                    self.dec_positions_gpu[:bucket],
+                    self.dec_req_slot_ids_gpu[:bucket],
+                    self.page_table_gpu,
+                    lw.q_norm_w,
+                    lw.k_norm_w,
+                    lw.idx_q_norm_w,
+                    lw.idx_k_norm_w,
+                    self.cos_cache,
+                    self.sin_cache,
+                    q_out=q_out,
+                    gate_out=gate_out,
+                    idx_q_out=idx_q,
+                    k_cache=self.k_caches[lw.kv_layer_idx],
+                    v_cache=self.v_caches[lw.kv_layer_idx],
+                    idx_k_tail=self.idx_k_tails[lw.kv_layer_idx],
+                    idx_k_comp_cache=self.idx_k_comp_caches[lw.kv_layer_idx],
+                    num_active_rows=bucket,
+                    eps=eps,
+                )
+                paged_qsa_decode_gated(
+                    q_out,
+                    gate_out,
+                    idx_q,
+                    self.k_caches[lw.kv_layer_idx],
+                    self.v_caches[lw.kv_layer_idx],
+                    self.idx_k_comp_caches[lw.kv_layer_idx],
+                    self.page_table_gpu,
+                    self.dec_positions_gpu[:bucket],
+                    self.dec_seq_lens_gpu[:bucket],
+                    self.dec_req_slot_ids_gpu[:bucket],
+                    qsa_scores_buf=self.qsa_scores_buf[:bucket],
+                    qsa_page_mask_buf=self.qsa_page_mask_buf[:bucket],
+                    partial_acc=self.partial_acc_buf[:bucket],
+                    partial_m=self.partial_m_buf[:bucket],
+                    partial_l=self.partial_l_buf[:bucket],
+                    out=attn_out,
+                    num_active_seqs=bucket,
+                    sm_scale=sm_scale,
+                )
+                torch.matmul(attn_out, lw.w_o_proj.t(), out=proj_local)
+
+            self._all_reduce_decode(proj_local, output=reduced)
+            hc_combine_and_grouped_rmsnorm(
+                reduced,
+                hyper,
+                inj,
+                lw.mlp_hc.hc_norm_w,
+                next_h_norm_out=h_norm,
+                eps=eps,
+            )
+
+            hc_mix_from_normed(
+                h_norm,
+                lw.mlp_hc.w_down_inj,
+                lw.mlp_hc.w_up,
+                down_inj_buf=self.hc_down_inj_buf,
+                low_buf=self.hc_low_buf,
+                up_buf=self.hc_up_buf,
+                mixed_out=mixed,
+                inj_out=inj,
+            )
+            moe_local = sparse_moe_tp8_forward(
+                mixed,
+                lw.w_router_shared_gu,
+                lw.w_shared_down,
+                lw.w_experts_gate_up,
+                lw.w_experts_down,
+                router_shared_buf=self.router_shared_buf,
+                topk_ids_buf=self.topk_ids_buf,
+                topk_weights_buf=self.topk_weights_buf,
+                shared_gate_scale_buf=self.shared_gate_scale_buf,
+                shared_inter_buf=self.shared_inter_buf,
+                shared_out_buf=self.shared_out_buf,
+                sorted_pair_ids_buf=self.sorted_pair_ids_buf,
+                expert_ids_per_tile_buf=self.expert_ids_per_tile_buf,
+                num_valid_tiles_buf=self.num_valid_tiles_buf,
+                moe_inter_buf=self.moe_inter_buf,
+                pair_out_buf=self.pair_out_buf,
+                moe_out_buf=self.moe_out_buf,
+                num_active_rows=bucket,
+            )
+            self._all_reduce_decode(moe_local, output=reduced)
+
+            # Layer `ple_layer_idx - 1` must NOT fuse next `attn_hc.hc_norm` because PLE mutates
+            # `hyper` first; all other layers fuse `next_layer.attn_hc.hc_norm` or `final_hc.hc_norm`.
+            if idx + 1 == ple_layer_idx:
+                hc_combine(reduced, hyper, inj)
+            else:
+                next_hc_norm_w = (
+                    self.layers[idx + 1].attn_hc.hc_norm_w
+                    if idx + 1 < num_layers
+                    else self.final_hc.hc_norm_w
+                )
+                hc_combine_and_grouped_rmsnorm(
+                    reduced,
+                    hyper,
+                    inj,
+                    next_hc_norm_w,
+                    next_h_norm_out=h_norm,
+                    eps=eps,
+                )
+
+        hc_mix_from_normed(
+            h_norm,
+            self.final_hc.w_down_inj,
+            self.final_hc.w_up,
+            down_inj_buf=self.hc_down_inj_buf,
+            low_buf=self.hc_low_buf,
+            up_buf=self.hc_up_buf,
+            mixed_out=mixed,
+            inj_out=None,
+        )
+        logits = self.logits_local_buf[:bucket]
+        torch.matmul(mixed, self.lm_head_weight.t(), out=logits)
+        self.argmax_channel.gather_argmax(
+            logits,
+            local_top2_vals=self.local_max_vals_buf[:bucket],
+            local_top2_ids=self.local_max_ids_buf[:bucket],
+            out_tokens=self.out_tokens_gpu[:bucket],
+            out_logprob_bits=self.out_logprobs_gpu[:bucket],
+            vocab_per_rank=self.vocab_per_rank,
+        )
+        ext.launch_decode_publish_tokens(
+            self.last_token_gpu,
+            self.dec_req_slot_ids_gpu,
+            self.out_tokens_gpu,
+            bucket,
+            self.max_seqs,
+            stream_handle,
+        )
+
+    def _run_prefill_varlen_forward(
+        self,
+        *,
+        total_tokens: int,
+        num_seqs: int,
+        num_sample_rows: int,
+        max_q_len: int,
+        qsl_gpu: torch.Tensor | None = None,
+        sample_all_rows_direct: bool = False,
+    ) -> None:
+        eps = self.config.rms_norm_eps
+        sm_scale = self.config.head_dim**-0.5
+        sig_gate = self.config.use_sigmoid_gate
+
+        embed = self.embed_buf[:total_tokens]
+        hyper = self.hyper_buf[:total_tokens]
+        h_norm = self.h_norm_buf[:total_tokens]
+        mixed = self.mixed_buf[:total_tokens]
+        inj = self.hc_inj_buf[:total_tokens]
+        proj_local = self.proj_local_buf[:total_tokens]
+        reduced = self.reduced_buf[:total_tokens]
+        qsl = qsl_gpu if qsl_gpu is not None else self.query_start_loc_gpu[: num_seqs + 1]
+        restore_ids = (
+            self.restore_slot_ids_gpu[:num_seqs]
+            if self.restore_slot_ids_gpu is not None
+            else None
+        )
+        save_ids = (
+            self.save_slot_ids_gpu[:total_tokens]
+            if self.save_slot_ids_gpu is not None
+            else None
+        )
+
+        torch.index_select(
+            self.embed_weight, 0, self.token_ids_gpu[:total_tokens], out=embed
+        )
+        widen_streams_4x(embed, out=hyper)
+        grouped_zero_centered_rmsnorm(
+            hyper, self.layers[0].attn_hc.hc_norm_w, out=h_norm, eps=eps
+        )
+
+        num_layers = len(self.layers)
+        ple_layer_idx = self.ple.layer_idx if self.ple is not None else -1
+
+        for idx, lw in enumerate(self.layers):
+            if idx == ple_layer_idx and self.ple is not None:
+                ple_ngram_lookup_varlen(
+                    self.token_ids_gpu[:total_tokens],
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    self.ple_tok_hist,
+                    self.ple.layer_multipliers,
+                    self.ple.head_vocab_sizes,
+                    self.ple.head_offsets,
+                    self.ple.ngram_shard,
+                    local_embed_out=proj_local,
+                    row_start=self.ple.row_start,
+                    row_end=self.ple.row_end,
+                    eos_token_id=self.config.eos_token_id,
+                    num_seqs=num_seqs,
+                    cached_ple_hist=self.cached_ple_tok_hist,
+                    restore_slot_ids=restore_ids,
+                    save_slot_ids=save_ids,
+                )
+                self._all_reduce_prefill(proj_local, output=reduced)
+                ple_gate_and_conv_varlen(
+                    reduced,
+                    hyper,
+                    self.ple.w_ple_kv,
+                    self.ple.norm_key_w,
+                    self.ple.norm_query_w,
+                    self.ple.norm_conv_w,
+                    self.ple.conv_w,
+                    self.ple_conv_state,
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    ple_kv_buf=self.ple_kv_buf,
+                    key_normed_buf=self.ple_kn_buf,
+                    query_normed_buf=self.ple_qn_buf,
+                    gated_value_buf=self.ple_gv_buf,
+                    gv_normed_buf=self.ple_gvn_buf,
+                    num_seqs=num_seqs,
+                    eps=eps,
+                    cached_ple_conv=self.cached_ple_conv_state,
+                    restore_slot_ids=restore_ids,
+                    save_slot_ids=save_ids,
+                )
+                grouped_zero_centered_rmsnorm(
+                    hyper, lw.attn_hc.hc_norm_w, out=h_norm, eps=eps
+                )
+
+            hc_mix_from_normed(
+                h_norm,
+                lw.attn_hc.w_down_inj,
+                lw.attn_hc.w_up,
+                down_inj_buf=self.hc_down_inj_buf,
+                low_buf=self.hc_low_buf,
+                up_buf=self.hc_up_buf,
+                mixed_out=mixed,
+                inj_out=inj,
+            )
+
+            if isinstance(lw, Qwen4LinearLayerWeights):
+                qkvzba = self.qkvzba_buf[:total_tokens]
+                skinny_linear(mixed, lw.w_qkvzba, out=qkvzba)
+                gated = linear_attn_prefill_varlen(
+                    qkvzba,
+                    self.conv_states[lw.state_layer_idx],
+                    lw.conv_w,
+                    lw.a_log,
+                    lw.dt_bias,
+                    self.ssm_states[lw.state_layer_idx],
+                    lw.gated_norm_w,
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
+                    raw_out_buf=self.lin_raw_out_buf[:total_tokens],
+                    gated_out_buf=self.lin_gated_out_buf[:total_tokens],
+                    num_seqs=num_seqs,
+                    eps=eps,
+                    qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
+                    cached_conv_state=(
+                        self.cached_conv_states[lw.state_layer_idx]
+                        if self.cached_conv_states is not None
+                        else None
+                    ),
+                    cached_ssm_state=(
+                        self.cached_ssm_states[lw.state_layer_idx]
+                        if self.cached_ssm_states is not None
+                        else None
+                    ),
+                    restore_slot_ids=restore_ids,
+                    save_slot_ids=save_ids,
+                    use_sigmoid_gate=sig_gate,
+                )
+                torch.matmul(gated, lw.w_out_proj.t(), out=proj_local)
+            else:
+                qkv_idx = self.qkv_idx_buf[:total_tokens]
+                q_out = self.q_attn_buf[:total_tokens]
+                gate_out = self.gate_attn_buf[:total_tokens]
+                idx_q = self.idx_q_buf[:total_tokens]
+                attn_out = self.attn_out_buf[:total_tokens]
+                skinny_linear(mixed, lw.w_qkv_idx, out=qkv_idx)
+                qwen4_qsa_prologue_varlen(
+                    qkv_idx,
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    self.page_table_gpu,
+                    lw.q_norm_w,
+                    lw.k_norm_w,
+                    lw.idx_q_norm_w,
+                    lw.idx_k_norm_w,
+                    self.cos_cache,
+                    self.sin_cache,
+                    q_out=q_out,
+                    gate_out=gate_out,
+                    idx_q_out=idx_q,
+                    k_cache=self.k_caches[lw.kv_layer_idx],
+                    v_cache=self.v_caches[lw.kv_layer_idx],
+                    idx_k_tail=self.idx_k_tails[lw.kv_layer_idx],
+                    idx_k_comp_cache=self.idx_k_comp_caches[lw.kv_layer_idx],
+                    num_seqs=num_seqs,
+                    eps=eps,
+                    cached_idx_k_tail=(
+                        self.cached_idx_k_tails[lw.kv_layer_idx]
+                        if self.cached_idx_k_tails is not None
+                        else None
+                    ),
+                    restore_slot_ids=restore_ids,
+                    save_slot_ids=save_ids,
+                )
+                paged_qsa_prefill_varlen_gated(
+                    q_out,
+                    gate_out,
+                    idx_q,
+                    self.k_caches[lw.kv_layer_idx],
+                    self.v_caches[lw.kv_layer_idx],
+                    self.idx_k_comp_caches[lw.kv_layer_idx],
+                    self.page_table_gpu,
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    qsa_scores_buf=self.qsa_scores_buf[:total_tokens],
+                    qsa_page_mask_buf=self.qsa_page_mask_buf[:total_tokens],
+                    out=attn_out,
+                    num_seqs=num_seqs,
+                    max_q_len=max_q_len,
+                    sm_scale=sm_scale,
+                )
+                torch.matmul(attn_out, lw.w_o_proj.t(), out=proj_local)
+
+            self._all_reduce_prefill(proj_local, output=reduced)
+            hc_combine_and_grouped_rmsnorm(
+                reduced,
+                hyper,
+                inj,
+                lw.mlp_hc.hc_norm_w,
+                next_h_norm_out=h_norm,
+                eps=eps,
+            )
+
+            hc_mix_from_normed(
+                h_norm,
+                lw.mlp_hc.w_down_inj,
+                lw.mlp_hc.w_up,
+                down_inj_buf=self.hc_down_inj_buf,
+                low_buf=self.hc_low_buf,
+                up_buf=self.hc_up_buf,
+                mixed_out=mixed,
+                inj_out=inj,
+            )
+            moe_local = sparse_moe_tp8_forward(
+                mixed,
+                lw.w_router_shared_gu,
+                lw.w_shared_down,
+                lw.w_experts_gate_up,
+                lw.w_experts_down,
+                router_shared_buf=self.router_shared_buf,
+                topk_ids_buf=self.topk_ids_buf,
+                topk_weights_buf=self.topk_weights_buf,
+                shared_gate_scale_buf=self.shared_gate_scale_buf,
+                shared_inter_buf=self.shared_inter_buf,
+                shared_out_buf=self.shared_out_buf,
+                sorted_pair_ids_buf=self.sorted_pair_ids_buf,
+                expert_ids_per_tile_buf=self.expert_ids_per_tile_buf,
+                num_valid_tiles_buf=self.num_valid_tiles_buf,
+                moe_inter_buf=self.moe_inter_buf,
+                pair_out_buf=self.pair_out_buf,
+                moe_out_buf=self.moe_out_buf,
+                num_active_rows=total_tokens,
+            )
+            self._all_reduce_prefill(moe_local, output=reduced)
+
+            if idx + 1 == ple_layer_idx:
+                hc_combine(reduced, hyper, inj)
+            else:
+                next_hc_norm_w = (
+                    self.layers[idx + 1].attn_hc.hc_norm_w
+                    if idx + 1 < num_layers
+                    else self.final_hc.hc_norm_w
+                )
+                hc_combine_and_grouped_rmsnorm(
+                    reduced,
+                    hyper,
+                    inj,
+                    next_hc_norm_w,
+                    next_h_norm_out=h_norm,
+                    eps=eps,
+                )
+
+        # `self.hyper_buf[:total_tokens]` now holds post-Layer-39 BF16 `hc_hidden_states` (`[T, 8192]`)
+        # for `Qwen4MtpDrafter.draft(...)`, while `final_hc` writes `[T, 2048]` into `mixed`.
+        hc_mix_from_normed(
+            h_norm,
+            self.final_hc.w_down_inj,
+            self.final_hc.w_up,
+            down_inj_buf=self.hc_down_inj_buf,
+            low_buf=self.hc_low_buf,
+            up_buf=self.hc_up_buf,
+            mixed_out=mixed,
+            inj_out=None,
+        )
+
+        if num_sample_rows > 0:
+            if sample_all_rows_direct:
+                sampled_hidden = mixed
+            else:
+                sampled_hidden = self.sample_hidden_buf[:num_sample_rows]
+                torch.index_select(
+                    mixed, 0, self.sample_rows_gpu[:num_sample_rows], out=sampled_hidden
+                )
+            logits = self.logits_local_buf[:num_sample_rows]
+            torch.matmul(sampled_hidden, self.lm_head_weight.t(), out=logits)
+            self.argmax_channel.gather_argmax(
+                logits,
+                local_top2_vals=self.local_max_vals_buf[:num_sample_rows],
+                local_top2_ids=self.local_max_ids_buf[:num_sample_rows],
+                out_tokens=self.out_tokens_gpu[:num_sample_rows],
+                out_logprob_bits=self.out_logprobs_gpu[:num_sample_rows],
+                vocab_per_rank=self.vocab_per_rank,
+            )
+
+    def _reset_runtime_states(self) -> None:
+        self.conv_states.zero_()
+        self.ssm_states.zero_()
+        self.ple_tok_hist.fill_(self.config.eos_token_id)
+        self.ple_conv_state.zero_()
+        self.idx_k_tails.zero_()
+        if self.cached_conv_states is not None:
+            self.cached_conv_states.zero_()
+        if self.cached_ssm_states is not None:
+            self.cached_ssm_states.zero_()
+        if self.cached_ple_tok_hist is not None:
+            self.cached_ple_tok_hist.fill_(self.config.eos_token_id)
+        if self.cached_ple_conv_state is not None:
+            self.cached_ple_conv_state.zero_()
+        if self.cached_idx_k_tails is not None:
+            self.cached_idx_k_tails.zero_()
+        self.k_caches.zero_()
+        self.v_caches.zero_()
+        self.idx_k_comp_caches.zero_()
+
+    def _warmup_and_capture_decode_graphs(self) -> None:
+        # Warm up all Triton integer-specialization buckets (`1`, `2`, `5`, `16`) across
+        # prefill varlen, skinny_linear, MoE GEMV, and tiled MoE before RuntimeLoop starts.
+        self.page_table_gpu.fill_(self.dummy_page)
+        warm_sizes = [w for w in (1, 2, 5, 16) if w <= self.max_step_tokens]
+        if self.spec_method != "none":
+            verify_w = self.num_spec_tokens + 1
+            if verify_w <= self.max_step_tokens and verify_w not in warm_sizes:
+                warm_sizes.append(verify_w)
+        for warm_tokens in warm_sizes:
+            self.token_ids_gpu[:warm_tokens].zero_()
+            self.positions_gpu[:warm_tokens].copy_(
+                torch.arange(warm_tokens, dtype=torch.int32, device=self.device)
+            )
+            self.req_slot_ids_gpu[:warm_tokens].fill_(self.dummy_slot)
+            self.seq_lens_gpu[0] = warm_tokens
+            self.query_start_loc_gpu[0] = 0
+            self.query_start_loc_gpu[1] = warm_tokens
+            self.sample_rows_gpu[0] = warm_tokens - 1
+            if self.restore_slot_ids_gpu is not None:
+                self.restore_slot_ids_gpu[0] = -1
+            if self.save_slot_ids_gpu is not None:
+                self.save_slot_ids_gpu[:warm_tokens].fill_(-1)
+            self._run_prefill_varlen_forward(
+                total_tokens=warm_tokens,
+                num_seqs=1,
+                num_sample_rows=1,
+                max_q_len=warm_tokens,
+            )
+            torch.cuda.synchronize(self.device)
+            dist.barrier(group=self.exchange_group)
+
+        if self.nccl_group is not None:
+            self.reduced_buf[:1].zero_()
+            dist.all_reduce(self.reduced_buf[:1], group=self.nccl_group)
+            torch.cuda.synchronize(self.device)
+            dist.barrier(group=self.exchange_group)
+
+        buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
+        if not buckets or buckets[-1] != self.max_graph_bucket:
+            buckets.append(self.max_graph_bucket)
+
+        graph_pool = torch.cuda.graph_pool_handle()
+        capture_stream = torch.cuda.Stream(device=self.device)
+        for b in buckets:
+            self.dec_token_ids_gpu[:b].zero_()
+            self.dec_positions_gpu[:b].zero_()
+            self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
+            self.dec_seq_lens_gpu[:b].zero_()
+            with torch.cuda.stream(capture_stream):
+                for _ in range(2):
+                    self._run_decode_bucket_forward(b)
+            capture_stream.synchronize()
+            dist.barrier(group=self.exchange_group)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
+                self._run_decode_bucket_forward(b)
+            capture_stream.synchronize()
+            dist.barrier(group=self.exchange_group)
+            self.decode_graphs[b] = g
+
+        if self.verify_buckets and not self.runtime_config.disable_verify_graphs:
+            width = self.num_spec_tokens + 1
+            for b in self.verify_buckets:
+                rows = b * width
+                self.token_ids_gpu[:rows].zero_()
+                self.positions_gpu[:rows].copy_(
+                    torch.arange(rows, dtype=torch.int32, device=self.device) % width
+                )
+                self.req_slot_ids_gpu[:rows].fill_(self.dummy_slot)
+                self.seq_lens_gpu[:b].fill_(width)
+                if self.restore_slot_ids_gpu is not None:
+                    self.restore_slot_ids_gpu[:b].fill_(-1)
+                if self.save_slot_ids_gpu is not None:
+                    self.save_slot_ids_gpu[:rows].fill_(-1)
+                qsl_b = self.verify_qsl_gpu[: b + 1]
+                with torch.cuda.stream(capture_stream):
+                    for _ in range(2):
+                        self._run_prefill_varlen_forward(
+                            total_tokens=rows,
+                            num_seqs=b,
+                            num_sample_rows=rows,
+                            max_q_len=width,
+                            qsl_gpu=qsl_b,
+                            sample_all_rows_direct=True,
+                        )
+                capture_stream.synchronize()
+                dist.barrier(group=self.exchange_group)
+
+                vg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(vg, pool=graph_pool, stream=capture_stream):
+                    self._run_prefill_varlen_forward(
+                        total_tokens=rows,
+                        num_seqs=b,
+                        num_sample_rows=rows,
+                        max_q_len=width,
+                        qsl_gpu=qsl_b,
+                        sample_all_rows_direct=True,
+                    )
+                capture_stream.synchronize()
+                dist.barrier(group=self.exchange_group)
+                self.verify_graphs[b] = vg
+
+        if self.mtp_drafter is not None:
+            self.mtp_drafter.capture_graphs(graph_pool, capture_stream)
+
+        self._reset_runtime_states()
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.exchange_group)
+
+    def _copy_out_io_to_host(self, rows: int, parity: int) -> None:
+        n = self.out_tokens_gpu.numel() + 2 * rows
+        self.out_io_cpu[parity].view(-1)[:n].copy_(
+            self.out_io_gpu.view(-1)[:n], non_blocking=True
+        )
+
+    def _apply_stochastic_sampling(
+        self,
+        plan: StepPlanView,
+        count: int,
+        parity: int,
+        *,
+        use_penalty: bool = False,
+        use_logit_mask: bool = False,
+        sample_slots_np: np.ndarray | None = None,
+    ) -> None:
+        np.copyto(self._sample_temp_np[parity][:count], plan.temperatures(count))
+        np.copyto(self._sample_top_p_np[parity][:count], plan.top_p(count))
+        np.copyto(self._sample_top_k_np[parity][:count], plan.top_k(count))
+        np.copyto(self._sample_seed_np[parity][:count], plan.rng_seeds(count).view(np.int64))
+        self.sample_temp_gpu[:count].copy_(
+            self.sample_temp_cpu[parity, :count], non_blocking=True
+        )
+        self.sample_top_p_gpu[:count].copy_(
+            self.sample_top_p_cpu[parity, :count], non_blocking=True
+        )
+        self.sample_top_k_gpu[:count].copy_(
+            self.sample_top_k_cpu[parity, :count], non_blocking=True
+        )
+        self.sample_seed_gpu[:count].copy_(
+            self.sample_seed_cpu[parity, :count], non_blocking=True
+        )
+        penalty_state: SlotPenaltyState | None = None
+        slots_gpu: torch.Tensor | None = None
+        reset_gpu: torch.Tensor | None = None
+        pres_gpu: torch.Tensor | None = None
+        freq_gpu: torch.Tensor | None = None
+        if use_penalty and sample_slots_np is not None:
+            if self._penalty_state is None:
+                self._penalty_state = SlotPenaltyState(self.max_seqs, device=self.device)
+            penalty_state = self._penalty_state
+            np.copyto(self._sample_pres_pen_np[parity][:count], plan.presence_penalties(count))
+            np.copyto(self._sample_freq_pen_np[parity][:count], plan.frequency_penalties(count))
+            np.copyto(self._sample_reset_np[parity][:count], plan.penalty_reset_mask(count))
+            self._sample_slots_np[parity][:count] = sample_slots_np
+            self.sample_pres_pen_gpu[:count].copy_(
+                self.sample_pres_pen_cpu[parity, :count], non_blocking=True
+            )
+            self.sample_freq_pen_gpu[:count].copy_(
+                self.sample_freq_pen_cpu[parity, :count], non_blocking=True
+            )
+            self.sample_reset_gpu[:count].copy_(
+                self.sample_reset_cpu[parity, :count], non_blocking=True
+            )
+            self.sample_slots_gpu[:count].copy_(
+                self.sample_slots_cpu[parity, :count], non_blocking=True
+            )
+            slots_gpu = self.sample_slots_gpu[:count]
+            reset_gpu = self.sample_reset_gpu[:count]
+            pres_gpu = self.sample_pres_pen_gpu[:count]
+            freq_gpu = self.sample_freq_pen_gpu[:count]
+        mask_flags_gpu: torch.Tensor | None = None
+        mask_bits_gpu: torch.Tensor | None = None
+        if use_logit_mask:
+            mask_flags_gpu = torch.from_numpy(plan.logit_mask_row_flags(count).copy()).to(
+                self.device, non_blocking=True
+            )
+            mask_bits_gpu = torch.from_numpy(
+                plan.logit_mask_bits(count).view(np.int32).copy()
+            ).to(self.device, non_blocking=True)
+        sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
+            self.logits_local_buf[:count],
+            temperatures=self.sample_temp_gpu[:count],
+            top_p=self.sample_top_p_gpu[:count],
+            top_k=self.sample_top_k_gpu[:count],
+            rng_seeds=self.sample_seed_gpu[:count],
+            tp_group=self.nccl_group,
+            world_size=self.world_size,
+            vocab_size=self.config.vocab_size,
+            penalty_state=penalty_state,
+            slots=slots_gpu,
+            reset_mask=reset_gpu,
+            presence_penalties=pres_gpu,
+            frequency_penalties=freq_gpu,
+            logit_mask_row_flags=mask_flags_gpu,
+            logit_mask_bits=mask_bits_gpu,
+            return_top2=True,
+        )
+        self.out_tokens_gpu[:count, 0].copy_(sampled)
+        self.out_tokens_gpu[:count, 1].copy_(ru_toks)
+        self.out_logprobs_gpu[:count, 0].copy_(sampled_lps.view(torch.int32))
+        self.out_logprobs_gpu[:count, 1].copy_(ru_lps.view(torch.int32))
+
+    def execute(self, plan: StepPlanView, header: StepHeader) -> tuple[list[SeqResult], int]:
+        return self.finish(self.launch(plan, header))
+
+    def launch(self, plan: StepPlanView, header: StepHeader) -> _LaunchedStep | None:
+        num_seqs = header.num_seqs
+        total_tokens = header.num_encoder_tokens
+        num_sample = header.num_sample_rows
+        if total_tokens == 0 or num_seqs == 0:
+            return None
+        parity = header.step_id & 1
+
+        tok_np = plan.token_ids(total_tokens)
+        pos_np = plan.positions(total_tokens)
+        slot_np = plan.req_slot_ids(total_tokens)
+        seq_lens_np = plan.seq_lens(num_seqs)
+        q_start_np = plan.query_start_loc(num_seqs + 1)
+        max_slot_end = min(self.max_seqs, int(slot_np.max()) + 1)
+        pt_np = plan.global_kv_page_table(max_slot_end)
+        sample_rows_np = plan.sample_row_indices(num_sample)
+
+        is_decode = (header.flags & STEP_FLAG_DECODE_ONLY) != 0
+        is_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
+        is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
+        is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+        restored_seq_indices: frozenset[int] = frozenset()
+        pt_end = max_slot_end * self.max_pages_per_seq
+        np.copyto(self._page_table_np[parity][:max_slot_end], pt_np)
+
+        self.start_events[parity].record()
+        if is_decode:
+            bucket = select_decode_bucket(num_seqs, self.max_graph_bucket)
+            db = self.max_graph_bucket
+            io = self._dec_io_np[parity]
+            io[0:num_seqs] = tok_np
+            io[db : db + num_seqs] = pos_np
+            io[2 * db : 2 * db + num_seqs] = slot_np
+            io[3 * db : 3 * db + num_seqs] = seq_lens_np
+            if bucket > num_seqs:
+                io[num_seqs:bucket] = 0
+                io[db + num_seqs : db + bucket] = 0
+                io[2 * db + num_seqs : 2 * db + bucket] = self.dummy_slot
+                io[3 * db + num_seqs : 3 * db + bucket] = 0
+            io[self._dec_mode_offset] = 1 if header.flags & STEP_FLAG_DEVICE_TOKENS else 0
+            io_end = self._dec_pt_offset + pt_end
+            self.dec_io_gpu[:io_end].copy_(self.dec_io_cpu[parity, :io_end], non_blocking=True)
+
+            self.decode_graphs[bucket].replay()
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="decode",
+                    num_tokens=num_seqs,
+                    bucket=bucket,
+                    used_graph=True,
+                )
+                ar_algo = "shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5"
+                self.exec_auditor.record_collective(
+                    op_name="all_reduce_decode",
+                    algo_configured="shm_v5_pxb",
+                    algo_executed=ar_algo,
+                    payload_bytes=bucket * self.config.hidden_size * 2,
+                    is_fallback=False,
+                )
+            if is_sampling:
+                self._apply_stochastic_sampling(
+                    plan,
+                    num_seqs,
+                    parity,
+                    use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
+                    sample_slots_np=slot_np,
+                )
+                ext = get_qwen35_cuda_ext()
+                stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+                ext.launch_decode_publish_tokens(
+                    self.last_token_gpu,
+                    self.dec_req_slot_ids_gpu,
+                    self.out_tokens_gpu,
+                    num_seqs,
+                    self.max_seqs,
+                    stream_handle,
+                )
+            if self.rank == 0:
+                self._copy_out_io_to_host(num_seqs, parity)
+        else:
+            self.page_table_gpu[:max_slot_end].copy_(
+                self.page_table_cpu[parity][:max_slot_end], non_blocking=True
+            )
+            q_lens = q_start_np[1:] - q_start_np[:-1]
+            width = self.num_spec_tokens + 1
+            v_bucket = (
+                select_decode_bucket(num_seqs, self.verify_buckets[-1])
+                if (
+                    header.is_dspark_verify != 0
+                    and self.verify_graphs
+                    and num_seqs <= self.verify_buckets[-1]
+                    and num_sample == total_tokens
+                    and total_tokens == num_seqs * width
+                    and bool(np.all(q_lens == width))
+                )
+                else 0
+            )
+            if v_bucket in self.verify_graphs:
+                rows = v_bucket * width
+                np.copyto(self._token_ids_np[:total_tokens], tok_np)
+                np.copyto(self._positions_np[:total_tokens], pos_np)
+                np.copyto(self._req_slot_ids_np[:total_tokens], slot_np)
+                np.copyto(self._seq_lens_np[:num_seqs], seq_lens_np)
+                if rows > total_tokens:
+                    self._token_ids_np[total_tokens:rows] = 0
+                    self._positions_np[total_tokens:rows] = (
+                        np.arange(rows - total_tokens, dtype=np.int32) % width
+                    )
+                    self._req_slot_ids_np[total_tokens:rows] = self.dummy_slot
+                    self._seq_lens_np[num_seqs:v_bucket] = width
+                self.token_ids_gpu[:rows].copy_(self.token_ids_cpu[:rows], non_blocking=True)
+                self.positions_gpu[:rows].copy_(self.positions_cpu[:rows], non_blocking=True)
+                self.req_slot_ids_gpu[:rows].copy_(
+                    self.req_slot_ids_cpu[:rows], non_blocking=True
+                )
+                self.seq_lens_gpu[:v_bucket].copy_(
+                    self.seq_lens_cpu[:v_bucket], non_blocking=True
+                )
+                if (
+                    self.num_cached_recurrent_slots > 0
+                    and self.restore_slot_ids_cpu is not None
+                    and self.save_slot_ids_cpu is not None
+                    and self.restore_slot_ids_gpu is not None
+                    and self.save_slot_ids_gpu is not None
+                    and self._restore_slot_ids_np is not None
+                    and self._save_slot_ids_np is not None
+                ):
+                    self._restore_slot_ids_np[parity][:v_bucket].fill(-1)
+                    save_dest = self._save_slot_ids_np[parity][:rows]
+                    save_dest.fill(-1)
+                    for seq_idx in range(num_seqs):
+                        begin = seq_idx * width
+                        for rel in range(width - 1):
+                            save_dest[begin + rel] = (
+                                self.num_recurrent_checkpoints + seq_idx * 8 + rel
+                            )
+                    self.restore_slot_ids_gpu[:v_bucket].copy_(
+                        self.restore_slot_ids_cpu[parity, :v_bucket], non_blocking=True
+                    )
+                    self.save_slot_ids_gpu[:rows].copy_(
+                        self.save_slot_ids_cpu[parity, :rows], non_blocking=True
+                    )
+                self.verify_graphs[v_bucket].replay()
+                if self.exec_auditor.enabled:
+                    self.exec_auditor.record_graph_step(
+                        phase="verify",
+                        num_tokens=total_tokens,
+                        bucket=v_bucket,
+                        used_graph=True,
+                    )
+                    ar_algo = "shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5"
+                    self.exec_auditor.record_collective(
+                        op_name="all_reduce_verify",
+                        algo_configured="shm_v5_pxb",
+                        algo_executed=ar_algo,
+                        payload_bytes=rows * self.config.hidden_size * 2,
+                        is_fallback=False,
+                    )
+                self._copy_out_io_to_host(num_sample, parity)
+            else:
+                np.copyto(self._token_ids_np[:total_tokens], tok_np)
+                np.copyto(self._positions_np[:total_tokens], pos_np)
+                np.copyto(self._req_slot_ids_np[:total_tokens], slot_np)
+                np.copyto(self._seq_lens_np[:num_seqs], seq_lens_np)
+                np.copyto(self._query_start_loc_np[: num_seqs + 1], q_start_np)
+                if num_sample > 0:
+                    self.sample_rows_cpu[:num_sample].copy_(
+                        torch.from_numpy(sample_rows_np.astype(np.int64))
+                    )
+
+                self.token_ids_gpu[:total_tokens].copy_(
+                    self.token_ids_cpu[:total_tokens], non_blocking=True
+                )
+                self.positions_gpu[:total_tokens].copy_(
+                    self.positions_cpu[:total_tokens], non_blocking=True
+                )
+                self.req_slot_ids_gpu[:total_tokens].copy_(
+                    self.req_slot_ids_cpu[:total_tokens], non_blocking=True
+                )
+                self.seq_lens_gpu[:num_seqs].copy_(
+                    self.seq_lens_cpu[:num_seqs], non_blocking=True
+                )
+                self.query_start_loc_gpu[: num_seqs + 1].copy_(
+                    self.query_start_loc_cpu[: num_seqs + 1], non_blocking=True
+                )
+                if num_sample > 0:
+                    self.sample_rows_gpu[:num_sample].copy_(
+                        self.sample_rows_cpu[:num_sample], non_blocking=True
+                    )
+                is_spec_verify = (
+                    header.is_dspark_verify != 0
+                    and num_sample == total_tokens
+                    and total_tokens > num_seqs
+                )
+                if (
+                    self.num_cached_recurrent_slots > 0
+                    and self.restore_slot_ids_cpu is not None
+                    and self.save_slot_ids_cpu is not None
+                    and self.restore_slot_ids_gpu is not None
+                    and self.save_slot_ids_gpu is not None
+                    and self._restore_slot_ids_np is not None
+                    and self._save_slot_ids_np is not None
+                ):
+                    save_dest = self._save_slot_ids_np[parity][:total_tokens]
+                    if is_spec_verify:
+                        save_dest.fill(-1)
+                        self._restore_slot_ids_np[parity][:num_seqs].fill(-1)
+                        for seq_idx in range(num_seqs):
+                            begin = int(q_start_np[seq_idx])
+                            end = int(q_start_np[seq_idx + 1])
+                            for row in range(begin, end - 1):
+                                save_dest[row] = (
+                                    self.num_recurrent_checkpoints + seq_idx * 8 + row - begin
+                                )
+                    elif self.num_recurrent_checkpoints > 0:
+                        restore_np = plan.compressor_slot_ids(num_seqs)
+                        np.copyto(self._restore_slot_ids_np[parity][:num_seqs], restore_np)
+                        restored_seq_indices = frozenset(
+                            int(i) for i in np.flatnonzero(restore_np >= 0)
+                        )
+                        save_np = plan.replay_mask(total_tokens).astype(np.int32)
+                        save_dest[:] = np.where(save_np == 0xFF, -1, save_np)
+                    else:
+                        self._restore_slot_ids_np[parity][:num_seqs].fill(-1)
+                        save_dest.fill(-1)
+                    self.restore_slot_ids_gpu[:num_seqs].copy_(
+                        self.restore_slot_ids_cpu[parity, :num_seqs], non_blocking=True
+                    )
+                    self.save_slot_ids_gpu[:total_tokens].copy_(
+                        self.save_slot_ids_cpu[parity, :total_tokens], non_blocking=True
+                    )
+
+                max_q_len = int(q_lens.max()) if num_seqs > 0 else 1
+                if self.exec_auditor.enabled:
+                    ph = "verify" if is_spec_verify else "prefill"
+                    fb_reason = (
+                        f"spec_verify_eager_seqs_{num_seqs}_tokens_{total_tokens}"
+                        if is_spec_verify
+                        else f"prefill_eager_tokens_{total_tokens}"
+                    )
+                    self.exec_auditor.record_graph_step(
+                        phase=ph,
+                        num_tokens=total_tokens,
+                        bucket=0,
+                        used_graph=False,
+                        fallback_reason=fb_reason,
+                    )
+                    step_numel = total_tokens * self.config.hidden_size
+                    used_shm = step_numel <= self.shm_max_ar_numel
+                    ar_algo = (
+                        ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
+                        if used_shm
+                        else "nccl"
+                    )
+                    self.exec_auditor.record_collective(
+                        op_name="all_reduce_prefill",
+                        algo_configured="shm_v5_pxb",
+                        algo_executed=ar_algo,
+                        payload_bytes=step_numel * 2,
+                        is_fallback=False,
+                        fallback_reason="payload_exceeds_shm_cap" if ar_algo == "nccl" else "",
+                    )
+                self._run_prefill_varlen_forward(
+                    total_tokens=total_tokens,
+                    num_seqs=num_seqs,
+                    num_sample_rows=num_sample,
+                    max_q_len=max_q_len,
+                )
+                if is_sampling and num_sample > 0:
+                    self._apply_stochastic_sampling(
+                        plan,
+                        num_sample,
+                        parity,
+                        use_penalty=is_penalty,
+                        use_logit_mask=is_logit_mask,
+                        sample_slots_np=slot_np[sample_rows_np],
+                    )
+                if (self.rank == 0 or header.is_dspark_verify != 0) and num_sample > 0:
+                    self._copy_out_io_to_host(num_sample, parity)
+
+        self.end_events[parity].record()
+        return _LaunchedStep(
+            parity=parity,
+            num_sample=num_sample,
+            sample_rows_np=sample_rows_np,
+            slot_np=slot_np,
+            token_ids_np=tok_np,
+            positions_np=pos_np,
+            query_start_np=q_start_np,
+            is_speculative=header.is_dspark_verify != 0,
+            restored_seq_indices=restored_seq_indices,
+        )
+
+    def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
+        if (
+            self.cached_conv_states is None
+            or self.cached_ssm_states is None
+            or self.cached_idx_k_tails is None
+        ):
+            raise RuntimeError("speculative verification requires recurrent scratch states")
+        for sequence in verified:
+            num_drafts = len(sequence.rows) - 1
+            num_accepted = len(sequence.accepted_tokens)
+            if num_drafts <= 0 or num_accepted > num_drafts:
+                continue
+            scratch_slot = (
+                self.num_recurrent_checkpoints
+                + sequence.batch_index * 8
+                + num_accepted
+                - 1
+            )
+            self.conv_states[:, sequence.req_slot].copy_(
+                self.cached_conv_states[:, scratch_slot]
+            )
+            self.ssm_states[:, sequence.req_slot].copy_(
+                self.cached_ssm_states[:, scratch_slot]
+            )
+            self.idx_k_tails[:, sequence.req_slot].copy_(
+                self.cached_idx_k_tails[:, scratch_slot]
+            )
+            if self.cached_ple_tok_hist is not None and self.cached_ple_conv_state is not None:
+                self.ple_tok_hist[sequence.req_slot].copy_(
+                    self.cached_ple_tok_hist[scratch_slot]
+                )
+                self.ple_conv_state[sequence.req_slot].copy_(
+                    self.cached_ple_conv_state[scratch_slot]
+                )
+
+    def _speculative_results(self, step: _LaunchedStep) -> list[SeqResult]:
+        sampled = self.out_io_cpu[step.parity, :, : step.num_sample].numpy()
+        verified = verify_batch(
+            predictions=sampled[0, :, 0],
+            logprob_bits=sampled[1, :, 0],
+            token_ids=step.token_ids_np,
+            sample_rows=step.sample_rows_np,
+            query_start_loc=step.query_start_np,
+            req_slot_ids=step.slot_np,
+        )
+        self._rollback_recurrent_states(verified)
+        drafts: dict[int, list[int]] = {}
+        if self.mtp_drafter is not None:
+            drafts = self.mtp_drafter.draft(
+                verified,
+                token_ids=step.token_ids_np,
+                positions=step.positions_np,
+                req_slot_ids=step.slot_np,
+                query_start_loc=step.query_start_np,
+                target_hidden=self.hyper_buf,
+                apc_restored_seq_indices=step.restored_seq_indices,
+            )
+        return seq_results(verified, drafts) if self.rank == 0 else []
+
+    def finish(self, step: _LaunchedStep | None) -> tuple[list[SeqResult], int]:
+        if step is None:
+            return [], 1
+        parity = step.parity
+        num_sample = step.num_sample
+        sample_rows_np = step.sample_rows_np
+        slot_np = step.slot_np
+        self.end_events[parity].synchronize()
+        outputs: list[SeqResult] = []
+        if step.is_speculative:
+            outputs = self._speculative_results(step)
+            self.end_events[parity].record()
+            self.end_events[parity].synchronize()
+        elif self.rank == 0 and num_sample > 0:
+            toks_out = self.out_io_cpu[parity, 0, :num_sample].tolist()
+            lps_out = self.out_io_cpu[parity, 1, :num_sample].tolist()
+            for i in range(num_sample):
+                row_idx = int(sample_rows_np[i])
+                req_slot = int(slot_np[row_idx])
+                outputs.append(
+                    SeqResult(
+                        req_slot=req_slot,
+                        accepted_token=int(toks_out[i][0]),
+                        accepted_logprob_bits=int(lps_out[i][0]) & 0xFFFF_FFFF,
+                        runner_up_token=int(toks_out[i][1]),
+                        runner_up_logprob_bits=int(lps_out[i][1]) & 0xFFFF_FFFF,
+                    )
+                )
+        gpu_exec_us = max(
+            1, int(self.start_events[parity].elapsed_time(self.end_events[parity]) * 1000.0)
+        )
+        return outputs, gpu_exec_us
+
+    def signal_abort(self) -> None:
+        self.argmax_channel.signal_abort()
+        self.communicator.signal_abort()
+
+    def _register_static_audit_routes(self) -> None:
+        if not self.exec_auditor.enabled:
+            return
+        sm120 = self.runtime_config.sm120
+        self.exec_auditor.record_route(
+            "qwen_fused_gdn",
+            "fused_gdn" if sm120.qwen_enable_fused_gdn else "unfused",
+            "fused_gdn" if sm120.qwen_enable_fused_gdn else "unfused",
+            phase="decode",
+            is_fallback=not sm120.qwen_enable_fused_gdn,
+            fallback_reason="" if sm120.qwen_enable_fused_gdn else "fused_gdn_disabled",
+        )
+        self.exec_auditor.record_route(
+            "qwen4_qsa_attention",
+            "block4_top512_qsa",
+            "block4_top512_qsa",
+            phase="decode",
+            is_fallback=False,
+            fallback_reason="",
+        )
+        self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+
+    def close(self, *, abort: bool = False) -> None:
+        if abort:
+            self.signal_abort()
+        elif self.exec_auditor.enabled:
+            self.exec_auditor.set_captured_buckets(sorted(self.decode_graphs.keys()))
+            self.exec_auditor.flush_json()
+        self.decode_graphs.clear()
+        self.verify_graphs.clear()
+        if self.mtp_drafter is not None:
+            self.mtp_drafter.close()
+            self.mtp_drafter = None
+        self.argmax_channel.close(abort=abort)
+        self.communicator.close(abort=abort)
+        self.nccl_group = None
+        if not abort and dist.is_initialized():
+            dist.destroy_process_group()

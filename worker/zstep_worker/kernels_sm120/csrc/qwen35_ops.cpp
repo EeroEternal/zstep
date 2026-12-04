@@ -221,6 +221,7 @@ void launch_gdn_decode_cluster2_vk_cuda(
     int num_rows,
     int num_active_rows,
     float eps,
+    int gate_mode,
     std::uintptr_t stream_handle);
 
 void launch_gdn_decode_split_vk_cuda(
@@ -245,6 +246,7 @@ void launch_gdn_decode_split_vk_cuda(
     int num_active_rows,
     float eps,
     int mode,
+    int gate_mode,
     std::uintptr_t stream_handle);
 
 void launch_gdn_prefill_vk_cuda(
@@ -277,6 +279,7 @@ void launch_gdn_prefill_vk_cuda(
     int num_seqs,
     int total_rows,
     float eps,
+    int gate_mode,
     std::uintptr_t stream_handle);
 
 static void check_gdn_common_tensors(
@@ -359,7 +362,8 @@ void launch_gdn_decode_cluster2_vk(
     torch::Tensor gated_out,
     int64_t num_active_rows,
     double eps,
-    std::uintptr_t stream_handle) {
+    std::uintptr_t stream_handle,
+    int64_t gate_mode = 0) {
     check_gdn_common_tensors(
         qkvzba, conv_state, conv_w, a_log, dt_bias, ssm_state_vk,
         norm_w, positions, req_slot_ids, gated_out);
@@ -381,6 +385,7 @@ void launch_gdn_decode_cluster2_vk(
         static_cast<int>(qkvzba.size(0)),
         static_cast<int>(num_active_rows),
         static_cast<float>(eps),
+        static_cast<int>(gate_mode),
         stream_handle);
 }
 
@@ -401,7 +406,8 @@ void launch_gdn_decode_split_vk(
     int64_t num_active_rows,
     double eps,
     int64_t mode,
-    std::uintptr_t stream_handle) {
+    std::uintptr_t stream_handle,
+    int64_t gate_mode = 0) {
     check_gdn_common_tensors(
         qkvzba, conv_state, conv_w, a_log, dt_bias, ssm_state_vk,
         norm_w, positions, req_slot_ids, gated_out);
@@ -444,6 +450,7 @@ void launch_gdn_decode_split_vk(
         static_cast<int>(num_active_rows),
         static_cast<float>(eps),
         static_cast<int>(mode),
+        static_cast<int>(gate_mode),
         stream_handle);
 }
 
@@ -468,7 +475,8 @@ void launch_gdn_prefill_vk(
     std::optional<torch::Tensor> save_slot_ids,
     int64_t num_seqs,
     double eps,
-    std::uintptr_t stream_handle) {
+    std::uintptr_t stream_handle,
+    int64_t gate_mode = 0) {
     check_gdn_common_tensors(
         qkvzba, conv_state, conv_w, a_log, dt_bias, ssm_state_vk,
         norm_w, positions, req_slot_ids, gated_out);
@@ -572,5 +580,6 @@ void launch_gdn_prefill_vk(
         static_cast<int>(num_seqs),
         static_cast<int>(rows),
         static_cast<float>(eps),
+        static_cast<int>(gate_mode),
         stream_handle);
 }

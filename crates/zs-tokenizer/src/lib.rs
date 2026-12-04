@@ -14,14 +14,17 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 
 pub mod chat;
+pub mod qwen4_tools;
 pub mod stream;
 pub mod structured;
 pub mod tools;
 
 pub use chat::{
-    ChatMessage, ChatTemplateFormat, ChatTemplateOptions, MessageContent, ReasoningPiece,
-    ReasoningSplitter, ThinkingMode, split_reasoning_content,
+    ChatMessage, ChatTemplateFormat, ChatTemplateOptions, EncodeSegment, MessageContent,
+    ReasoningPiece, ReasoningSplitter, ThinkingMode, normalize_qwen4_thinking,
+    render_qwen4_segments, split_reasoning_content, split_reasoning_content_for_format,
 };
+pub use qwen4_tools::{Qwen4ToolChoiceConstraint, Qwen4ToolError, parse_qwen4_tool_calls};
 pub use stream::{FinishReason, StreamDecoder, StreamDelta};
 pub use structured::{
     CompiledJsonSchema, JsonSchemaConfig, MASK_WORDS, MAX_MASK_VOCAB, ResponseFormat,
@@ -30,7 +33,7 @@ pub use structured::{
 pub use tools::{
     FunctionDefinition, NamedFunctionChoice, NamedToolChoice, ParsedToolOutput, ResolvedToolChoice,
     StreamToolEvent, ToolCall, ToolCallFunction, ToolCallStreamParser, ToolChoice, ToolDefinition,
-    parse_tool_calls, validate_tools_and_choice,
+    parse_tool_calls, parse_tool_calls_with_tools, validate_tools_and_choice,
 };
 
 /// Errors surfaced by the tokenizer layer. The HTTP layer maps
@@ -81,6 +84,8 @@ pub struct EncodedChat {
 #[derive(Debug, Default, Deserialize)]
 struct ModelConfigTextEosProbe {
     #[serde(default)]
+    model_type: Option<String>,
+    #[serde(default)]
     eos_token_id: Option<serde_json::Value>,
 }
 
@@ -92,6 +97,45 @@ struct ModelConfigEosProbe {
     eos_token_id: Option<serde_json::Value>,
     #[serde(default)]
     text_config: Option<ModelConfigTextEosProbe>,
+    #[serde(default)]
+    do_sample: Option<bool>,
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
+    #[serde(default)]
+    top_k: Option<i32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenizerConfigClassProbe {
+    #[serde(default)]
+    tokenizer_class: Option<String>,
+}
+
+/// Default sampling parameters loaded from `generation_config.json` (when `do_sample != false`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GenerationDefaults {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: i32,
+}
+
+impl Default for GenerationDefaults {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+        }
+    }
+}
+
+pub fn is_qwen4_model_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "qwen4" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text"
+    )
 }
 
 fn push_unique_id(dst: &mut Vec<u32>, id: u32) {
@@ -122,8 +166,12 @@ fn collect_eos_from_json_value(dst: &mut Vec<u32>, value: &serde_json::Value) {
 #[derive(Clone)]
 pub struct Tokenizer {
     inner: Arc<tokenizers::Tokenizer>,
+    plain_inner: Option<Arc<tokenizers::Tokenizer>>,
+    decode_inner: Arc<tokenizers::Tokenizer>,
     eos_ids: Vec<u32>,
     model_type: Option<String>,
+    is_qwen4: bool,
+    generation_defaults: GenerationDefaults,
     pub model_dir: PathBuf,
     constraint_index: Arc<OnceLock<Arc<VocabConstraintIndex>>>,
 }
@@ -140,24 +188,29 @@ impl std::fmt::Debug for Tokenizer {
 }
 
 impl Tokenizer {
-    /// Load `<model_dir>/tokenizer.json` and inspect `config.json` / `generation_config.json`
-    /// for `model_type` and `eos_token_id`.
+    /// Load `<model_dir>/tokenizer.json` (falling back to `<model_dir>/tokenizer-compat/tokenizer.json`
+    /// for read-only Qwen4 checkpoints) and inspect `config.json` / `generation_config.json`.
     pub fn from_model_dir(model_dir: impl AsRef<Path>) -> Result<Self> {
         let model_dir = model_dir.as_ref().to_path_buf();
-        let primary_path = model_dir.join("tokenizer.json");
-        let compat_path = model_dir.join("tokenizer-compat").join("tokenizer.json");
-        let tokenizer_path = if primary_path.is_file() {
-            primary_path
-        } else if compat_path.is_file() {
-            compat_path
+        let root_tokenizer_path = model_dir.join("tokenizer.json");
+        let compat_tokenizer_path = model_dir.join("tokenizer-compat").join("tokenizer.json");
+        let tokenizer_path = if root_tokenizer_path.is_file() {
+            root_tokenizer_path
+        } else if compat_tokenizer_path.is_file() {
+            compat_tokenizer_path
         } else {
-            return Err(TokenizerError::MissingTokenizerJson { path: primary_path });
+            return Err(TokenizerError::MissingTokenizerJson {
+                path: root_tokenizer_path,
+            });
         };
-        let inner = tokenizers::Tokenizer::from_file(&tokenizer_path)
+        let raw_tok_bytes = std::fs::read(&tokenizer_path)
+            .map_err(|error| TokenizerError::Load(error.to_string()))?;
+        let inner = tokenizers::Tokenizer::from_bytes(&raw_tok_bytes)
             .map_err(|error| TokenizerError::Load(error.to_string()))?;
 
         let mut eos_ids = Vec::new();
         let mut model_type = None;
+        let mut generation_defaults = GenerationDefaults::default();
 
         for filename in ["config.json", "generation_config.json"] {
             let path = model_dir.join(filename);
@@ -165,7 +218,13 @@ impl Tokenizer {
                 && let Ok(probe) = serde_json::from_str::<ModelConfigEosProbe>(&raw)
             {
                 if model_type.is_none() {
-                    model_type = probe.model_type.filter(|s| !s.is_empty());
+                    model_type = probe.model_type.filter(|s| !s.is_empty()).or_else(|| {
+                        probe
+                            .text_config
+                            .as_ref()
+                            .and_then(|tc| tc.model_type.clone())
+                            .filter(|s| !s.is_empty())
+                    });
                 }
                 if let Some(eos_val) = &probe.eos_token_id {
                     collect_eos_from_json_value(&mut eos_ids, eos_val);
@@ -175,6 +234,28 @@ impl Tokenizer {
                 {
                     collect_eos_from_json_value(&mut eos_ids, eos_val);
                 }
+                if filename == "generation_config.json" && probe.do_sample != Some(false) {
+                    if let Some(temp) = probe.temperature {
+                        generation_defaults.temperature = temp;
+                    }
+                    if let Some(tp) = probe.top_p {
+                        generation_defaults.top_p = tp;
+                    }
+                    if let Some(tk) = probe.top_k {
+                        generation_defaults.top_k = tk;
+                    }
+                }
+            }
+        }
+
+        let mut is_qwen4 = model_type.as_deref().is_some_and(is_qwen4_model_type);
+        if !is_qwen4 {
+            let tok_cfg_path = model_dir.join("tokenizer_config.json");
+            if let Ok(raw) = std::fs::read_to_string(&tok_cfg_path)
+                && let Ok(probe) = serde_json::from_str::<TokenizerConfigClassProbe>(&raw)
+                && probe.tokenizer_class.as_deref() == Some("Qwen4Tokenizer")
+            {
+                is_qwen4 = true;
             }
         }
 
@@ -184,13 +265,55 @@ impl Tokenizer {
             }
         }
 
+        let inner = Arc::new(inner);
+        let (plain_inner, decode_inner) = if is_qwen4 {
+            let mut plain_json: serde_json::Value = serde_json::from_slice(&raw_tok_bytes)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            let mut decode_json = plain_json.clone();
+            plain_json["added_tokens"] = serde_json::json!([]);
+            if let Some(arr) = decode_json
+                .get_mut("added_tokens")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for entry in arr {
+                    if let Some(content) = entry.get("content").and_then(serde_json::Value::as_str)
+                        && matches!(
+                            content,
+                            "<think>" | "</think>" | "<tool_call>" | "</tool_call>"
+                        )
+                    {
+                        entry["special"] = serde_json::Value::Bool(false);
+                    }
+                }
+            }
+            let plain_bytes = serde_json::to_vec(&plain_json)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            let decode_bytes = serde_json::to_vec(&decode_json)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            let p_tok = tokenizers::Tokenizer::from_bytes(&plain_bytes)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            let d_tok = tokenizers::Tokenizer::from_bytes(&decode_bytes)
+                .map_err(|err| TokenizerError::Load(err.to_string()))?;
+            (Some(Arc::new(p_tok)), Arc::new(d_tok))
+        } else {
+            (None, Arc::clone(&inner))
+        };
+
         Ok(Self {
-            inner: Arc::new(inner),
+            inner,
+            plain_inner,
+            decode_inner,
             eos_ids,
             model_type,
+            is_qwen4,
+            generation_defaults,
             model_dir,
             constraint_index: Arc::new(OnceLock::new()),
         })
+    }
+
+    pub fn generation_defaults(&self) -> GenerationDefaults {
+        self.generation_defaults
     }
 
     pub fn eos_token_ids(&self) -> &[u32] {
@@ -207,6 +330,9 @@ impl Tokenizer {
 
     /// Infer the chat template format when `--tokenizer-mode auto` is active.
     pub fn default_template_format(&self) -> ChatTemplateFormat {
+        if self.is_qwen4 {
+            return ChatTemplateFormat::Qwen4;
+        }
         if self.model_type.as_deref() == Some("deepseek_v41") {
             return ChatTemplateFormat::DeepSeekV41;
         }
@@ -220,12 +346,17 @@ impl Tokenizer {
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.inner.get_vocab_size(true)
+        if self.is_qwen4 {
+            self.inner.get_vocab_size(true).max(248_320)
+        } else {
+            self.inner.get_vocab_size(true)
+        }
     }
 
     /// Returns `true` if `token_id` is an EOS or special control token.
     pub fn is_special_token(&self, token_id: u32) -> bool {
-        self.eos_ids.contains(&token_id)
+        (self.is_qwen4 && token_id >= 248_044)
+            || self.eos_ids.contains(&token_id)
             || self
                 .inner
                 .get_added_tokens_decoder()
@@ -241,7 +372,7 @@ impl Tokenizer {
         )
     }
 
-    /// Encode raw text (no special tokens added; the chat renderer emits them itself).
+    /// Encode raw text with added/special tokens enabled in the vocabulary trie.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let encoding = self
             .inner
@@ -250,9 +381,33 @@ impl Tokenizer {
         Ok(encoding.get_ids().to_vec())
     }
 
-    /// Decode a token sequence with special tokens filtered out.
+    /// Encode plain data text without matching any `added_tokens` (prevents control-token
+    /// injection on Qwen4, matching `tiktoken` `disallowed_special=()`).
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
+        let target = self.plain_inner.as_ref().unwrap_or(&self.inner);
+        let encoding = target
+            .encode(text, false)
+            .map_err(|error| TokenizerError::Encode(error.to_string()))?;
+        Ok(encoding.get_ids().to_vec())
+    }
+
+    /// Decode a token sequence with EOS/control tokens filtered out (preserving `<think>`,
+    /// `</think>`, `<tool_call>`, and `</tool_call>` on Qwen4).
     pub fn decode(&self, token_ids: &[u32]) -> String {
-        self.inner.decode(token_ids, true).unwrap_or_default()
+        if self.is_qwen4 && token_ids.iter().any(|id| self.eos_ids.contains(id)) {
+            let filtered: Vec<u32> = token_ids
+                .iter()
+                .copied()
+                .filter(|id| !self.eos_ids.contains(id))
+                .collect();
+            return self
+                .decode_inner
+                .decode(&filtered, true)
+                .unwrap_or_default();
+        }
+        self.decode_inner
+            .decode(token_ids, true)
+            .unwrap_or_default()
     }
 
     /// Decode a single token ID with special tokens preserved (for logprobs formatting).
@@ -287,6 +442,23 @@ impl Tokenizer {
         messages: &[ChatMessage],
         options: &ChatTemplateOptions,
     ) -> Result<EncodedChat> {
+        if options.format == ChatTemplateFormat::Qwen4 {
+            let segs = chat::render_qwen4_segments(messages, options)?;
+            let mut prompt = String::new();
+            let mut token_ids = Vec::new();
+            for seg in segs {
+                if seg.text.is_empty() {
+                    continue;
+                }
+                prompt.push_str(&seg.text);
+                if seg.allow_special {
+                    token_ids.extend(self.encode(&seg.text)?);
+                } else {
+                    token_ids.extend(self.encode_plain(&seg.text)?);
+                }
+            }
+            return Ok(EncodedChat { prompt, token_ids });
+        }
         let prompt = chat::render_chat(messages, options)?;
         let token_ids = self.encode(&prompt)?;
         Ok(EncodedChat { prompt, token_ids })

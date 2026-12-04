@@ -318,6 +318,10 @@ __device__ __forceinline__ float silu_f32(float x) {
     return x / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float gate_act_f32(float x, int gate_mode) {
+    return (gate_mode != 0) ? (1.0f / (1.0f + expf(-x))) : silu_f32(x);
+}
+
 __device__ __forceinline__ float softplus_f32(float x) {
     return (x > 20.0f) ? x : logf(1.0f + expf(x));
 }
@@ -367,7 +371,8 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
     int64_t stride_ssm_slot,
     int64_t stride_ssm_head,
     int num_active_rows,
-    float eps) {
+    float eps,
+    int gate_mode) {
     cg::cluster_group cluster = cg::this_cluster();
     const int cta_rank = cluster.block_rank();
     const int kh = blockIdx.x >> 1;
@@ -505,7 +510,8 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
             const float normed =
                 __bfloat162float(__float2bfloat16_rn(s_out[tid] * inv_rms)) * norm_w[tid];
             const float z = __bfloat162float(row_ptr[1024 + vh * 128 + tid]);
-            gated_out[row * 512 + vh * 128 + tid] = __float2bfloat16_rn(normed * silu_f32(z));
+            gated_out[row * 512 + vh * 128 + tid] =
+                __float2bfloat16_rn(normed * gate_act_f32(z, gate_mode));
         }
     } else {
         if (tid < 128) {
@@ -583,7 +589,8 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
     int64_t stride_ssm_slot,
     int64_t stride_ssm_head,
     int num_active_rows,
-    float eps) {
+    float eps,
+    int gate_mode) {
     const int64_t row = blockIdx.x;
     const int vh = blockIdx.y;
     const int kh = vh >> 1;
@@ -671,7 +678,8 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
         const float normed =
             __bfloat162float(__float2bfloat16_rn(s_out[tid] * s_inv_rms)) * norm_w[tid];
         const float z = __bfloat162float(row_ptr[1024 + vh * 128 + tid]);
-        gated_out[row * 512 + vh * 128 + tid] = __float2bfloat16_rn(normed * silu_f32(z));
+        gated_out[row * 512 + vh * 128 + tid] =
+            __float2bfloat16_rn(normed * gate_act_f32(z, gate_mode));
     }
 }
 
@@ -761,7 +769,8 @@ __global__ void gdn_rmsnorm_gated_silu_decode_cuda_kernel(
     __nv_bfloat16* __restrict__ gated_out,
     int64_t stride_qkvzba_row,
     int num_active_rows,
-    float eps) {
+    float eps,
+    int gate_mode) {
     const int64_t row = blockIdx.x;
     const int tid = threadIdx.x;
     const int v_head = tid >> 5;
@@ -786,9 +795,11 @@ __global__ void gdn_rmsnorm_gated_silu_decode_cuda_kernel(
     const float2 nf23 =
         __bfloat1622float2(__floats2bfloat162_rn(xf23.x * inv_rms, xf23.y * inv_rms));
     const __nv_bfloat162 out01 = __floats2bfloat162_rn(
-        (nf01.x * wf.x) * silu_f32(zf01.x), (nf01.y * wf.y) * silu_f32(zf01.y));
+        (nf01.x * wf.x) * gate_act_f32(zf01.x, gate_mode),
+        (nf01.y * wf.y) * gate_act_f32(zf01.y, gate_mode));
     const __nv_bfloat162 out23 = __floats2bfloat162_rn(
-        (nf23.x * wf.z) * silu_f32(zf23.x), (nf23.y * wf.w) * silu_f32(zf23.y));
+        (nf23.x * wf.z) * gate_act_f32(zf23.x, gate_mode),
+        (nf23.y * wf.w) * gate_act_f32(zf23.y, gate_mode));
     uint2 packed_out;
     packed_out.x = *reinterpret_cast<const uint32_t*>(&out01);
     packed_out.y = *reinterpret_cast<const uint32_t*>(&out23);
@@ -1026,7 +1037,8 @@ __global__ void gdn_rmsnorm_gated_silu_cuda_kernel(
     __nv_bfloat16* __restrict__ gated_out,
     int64_t stride_qkvzba_row,
     int total_rows,
-    float eps) {
+    float eps,
+    int gate_mode) {
     const int64_t row = blockIdx.x;
     if (row >= total_rows) {
         return;
@@ -1056,9 +1068,11 @@ __global__ void gdn_rmsnorm_gated_silu_cuda_kernel(
         __bfloat1622float2(__floats2bfloat162_rn(xf23.x * inv_rms, xf23.y * inv_rms));
 
     const __nv_bfloat162 out01 = __floats2bfloat162_rn(
-        (nf01.x * wf.x) * silu_f32(zf01.x), (nf01.y * wf.y) * silu_f32(zf01.y));
+        (nf01.x * wf.x) * gate_act_f32(zf01.x, gate_mode),
+        (nf01.y * wf.y) * gate_act_f32(zf01.y, gate_mode));
     const __nv_bfloat162 out23 = __floats2bfloat162_rn(
-        (nf23.x * wf.z) * silu_f32(zf23.x), (nf23.y * wf.w) * silu_f32(zf23.y));
+        (nf23.x * wf.z) * gate_act_f32(zf23.x, gate_mode),
+        (nf23.y * wf.w) * gate_act_f32(zf23.y, gate_mode));
 
     uint2 packed_out;
     packed_out.x = *reinterpret_cast<const uint32_t*>(&out01);
@@ -1223,6 +1237,7 @@ void launch_gdn_decode_cluster2_vk_cuda(
     int num_rows,
     int num_active_rows,
     float eps,
+    int gate_mode,
     std::uintptr_t stream_handle) {
     if (num_rows <= 0) {
         return;
@@ -1245,7 +1260,8 @@ void launch_gdn_decode_cluster2_vk_cuda(
         stride_ssm_slot,
         stride_ssm_head,
         num_active_rows,
-        eps);
+        eps,
+        gate_mode);
     ZSTEP_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1271,6 +1287,7 @@ void launch_gdn_decode_split_vk_cuda(
     int num_active_rows,
     float eps,
     int mode,
+    int gate_mode,
     std::uintptr_t stream_handle) {
     if (num_rows <= 0) {
         return;
@@ -1305,7 +1322,8 @@ void launch_gdn_decode_split_vk_cuda(
             stride_ssm_slot,
             stride_ssm_head,
             num_active_rows,
-            eps);
+            eps,
+            gate_mode);
     } else {
         dim3 g_32(static_cast<unsigned int>(num_rows), 32, 1);
         gdn_decode_32tile_vk_kernel<<<g_32, 128, 0, stream>>>(
@@ -1329,7 +1347,8 @@ void launch_gdn_decode_split_vk_cuda(
             reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
             stride_qkvzba_row,
             num_active_rows,
-            eps);
+            eps,
+            gate_mode);
     }
     ZSTEP_CUDA_CHECK(cudaGetLastError());
 }
@@ -1364,6 +1383,7 @@ void launch_gdn_prefill_vk_cuda(
     int num_seqs,
     int total_rows,
     float eps,
+    int gate_mode,
     std::uintptr_t stream_handle) {
     if (total_rows <= 0 || num_seqs <= 0) {
         return;
@@ -1422,7 +1442,8 @@ void launch_gdn_prefill_vk_cuda(
         reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
         stride_qkvzba_row,
         total_rows,
-        eps);
+        eps,
+        gate_mode);
 
     ZSTEP_CUDA_CHECK(cudaGetLastError());
 }

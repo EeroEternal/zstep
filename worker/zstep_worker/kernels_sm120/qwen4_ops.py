@@ -1,0 +1,1958 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Explicit CUDA-Graph-safe SM120 Triton kernels for Qwen4-35B-A3B (TP=8, sm_120).
+
+Implements:
+1. 4-stream Hyper-Connections (`GroupedGemmaRMSNorm`, `GatedResidual` mix, combine, and
+   BF16-rounded fused `combine_and_grouped_rmsnorm`), plus ungrouped 8192-dim `GemmaRMSNorm`
+   for `mtp.pre_fc_norm_hidden`.
+2. Layer-1 Per-Layer Embedding (`PLE`): 16-head SplitMix64 XOR/prime n-gram hashing with
+   exact `prev1 == eos_id` boundary clamping, TP=8 vocab-sharded table lookup, signed-sqrt
+   sigmoid gating, and 9-frame dilated (`k=4, d=3`) depthwise causal conv1d.
+3. Qwen Sparse Attention (`QSA`): fused Q/Gate/K/V + 4-head indexer prologue, Block-4
+   mean -> BF16 -> `GemmaRMSNorm(128)` -> NeoX RoPE(`4*b`) compressed-K cache, exact dense
+   fast-path for `seq_len <= 2051`, and GPU-only Top-512 block + open-tail sparse paged GQA
+   for `seq_len > 2051` (100% CUDA-Graph-safe with zero host syncs).
+
+All runtime row/sequence/block counts are runtime scalar arguments (never `tl.constexpr`)
+so Triton compiles each kernel once at startup with zero runtime JIT recompilations.
+"""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+
+QSA_DENSE_MAX_SEQ_LEN = 2051  # 512 blocks * 4 + 3 open tail tokens
+
+
+# ---------------------------------------------------------------------------
+# 1. Stream Widening, Grouped/Ungrouped GemmaRMSNorm & 4-Stream Hyper-Connections
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _widen_streams_4x_kernel(
+    embed_ptr,
+    out_ptr,
+    stride_in_row,
+    stride_out_row,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, 2048)
+    x = tl.load(embed_ptr + row * stride_in_row + cols)
+    out_base = out_ptr + row * stride_out_row
+    for b in tl.static_range(0, 4):
+        tl.store(out_base + b * 2048 + cols, x)
+
+
+def widen_streams_4x(embed: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
+    """Tile `[rows, 2048]` BF16 token embeddings into `[rows, 8192]` 4-stream HC tensor."""
+    rows = embed.shape[0]
+    if rows > 0:
+        _widen_streams_4x_kernel[(rows,)](
+            embed,
+            out,
+            embed.stride(0),
+            out.stride(0),
+            num_warps=8,
+        )
+    return out
+
+
+@triton.jit
+def _grouped_zero_centered_rmsnorm_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    stride_x_row,
+    stride_out_row,
+    eps,
+):
+    row = tl.program_id(0).to(tl.int64)
+    branch = tl.program_id(1).to(tl.int64)
+    cols = branch * 2048 + tl.arange(0, 2048)
+    x = tl.load(x_ptr + row * stride_x_row + cols).to(tl.float32)
+    w = tl.load(w_ptr + cols).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / 2048.0) + eps)
+    y = (x * inv_rms) * (1.0 + w)
+    tl.store(out_ptr + row * stride_out_row + cols, y.to(tl.bfloat16))
+
+
+def grouped_zero_centered_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """`GroupedGemmaRMSNorm` across 4 independent 2048-dim streams (`[rows, 8192]`)."""
+    rows = x.shape[0]
+    if rows > 0:
+        _grouped_zero_centered_rmsnorm_kernel[(rows, 4)](
+            x,
+            weight,
+            out,
+            x.stride(0),
+            out.stride(0),
+            eps,
+            num_warps=8,
+        )
+    return out
+
+
+@triton.jit
+def _ungrouped_zero_centered_rmsnorm_8192_kernel(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    stride_x_row,
+    stride_out_row,
+    eps,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, 2048)
+    x_base = x_ptr + row * stride_x_row
+    out_base = out_ptr + row * stride_out_row
+
+    sq_sum = 0.0
+    for b in tl.static_range(0, 4):
+        xb = tl.load(x_base + b * 2048 + cols).to(tl.float32)
+        sq_sum += tl.sum(xb * xb, axis=0)
+    inv_rms = tl.rsqrt(sq_sum * (1.0 / 8192.0) + eps)
+
+    for b in tl.static_range(0, 4):
+        xb = tl.load(x_base + b * 2048 + cols).to(tl.float32)
+        wb = tl.load(w_ptr + b * 2048 + cols).to(tl.float32)
+        yb = (xb * inv_rms) * (1.0 + wb)
+        tl.store(out_base + b * 2048 + cols, yb.to(tl.bfloat16))
+
+
+def ungrouped_zero_centered_rmsnorm_8192(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Full-width 8192-dim `GemmaRMSNorm` for `mtp.pre_fc_norm_hidden`."""
+    rows = x.shape[0]
+    if rows > 0:
+        _ungrouped_zero_centered_rmsnorm_8192_kernel[(rows,)](
+            x,
+            weight,
+            out,
+            x.stride(0),
+            out.stride(0),
+            eps,
+            num_warps=8,
+        )
+    return out
+
+
+@triton.jit
+def _hc_down_silu_split_kernel(
+    down_inj_ptr,
+    low_out_ptr,
+    inj_out_ptr,
+    stride_in_row,
+    stride_low_row,
+    stride_inj_row,
+    HAS_INJECT: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    c256 = tl.arange(0, 256)
+    d = tl.load(down_inj_ptr + row * stride_in_row + c256).to(tl.float32)
+    scaled = (d * 0.25).to(tl.bfloat16).to(tl.float32)
+    low = scaled * tl.sigmoid(scaled)
+    tl.store(low_out_ptr + row * stride_low_row + c256, low.to(tl.bfloat16))
+    if HAS_INJECT:
+        c4 = tl.arange(0, 4)
+        inj = tl.load(down_inj_ptr + row * stride_in_row + 256 + c4)
+        tl.store(inj_out_ptr + row * stride_inj_row + c4, inj)
+
+
+@triton.jit
+def _hc_up_gate_mean_kernel(
+    up_ptr,
+    h_norm_ptr,
+    mixed_out_ptr,
+    stride_up_row,
+    stride_hn_row,
+    stride_out_row,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * 512 + tl.arange(0, 512)
+    up_base = up_ptr + row * stride_up_row
+    hn_base = h_norm_ptr + row * stride_hn_row
+
+    acc = tl.zeros([512], dtype=tl.float32)
+    for b in tl.static_range(0, 4):
+        u = tl.load(up_base + b * 2048 + cols).to(tl.float32)
+        h = tl.load(hn_base + b * 2048 + cols).to(tl.float32)
+        gate = tl.sigmoid(u).to(tl.bfloat16).to(tl.float32)
+        prod = (gate * h).to(tl.bfloat16).to(tl.float32)
+        acc += prod
+    tl.store(mixed_out_ptr + row * stride_out_row + cols, (acc * 0.25).to(tl.bfloat16))
+
+
+def hc_mix_from_normed(
+    h_norm: torch.Tensor,
+    w_down_inj: torch.Tensor,
+    w_up: torch.Tensor,
+    *,
+    down_inj_buf: torch.Tensor,
+    low_buf: torch.Tensor,
+    up_buf: torch.Tensor,
+    mixed_out: torch.Tensor,
+    inj_out: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compute `GatedResidual.mix` given pre-normalized `h_norm [rows, 8192]`."""
+    rows = h_norm.shape[0]
+    if rows == 0:
+        return mixed_out
+    has_inject = inj_out is not None
+    di_slice = down_inj_buf[:rows, : w_down_inj.shape[0]]
+    torch.matmul(h_norm, w_down_inj.t(), out=di_slice)
+    dummy_inj = low_buf if inj_out is None else inj_out
+    _hc_down_silu_split_kernel[(rows,)](
+        di_slice,
+        low_buf,
+        dummy_inj,
+        di_slice.stride(0),
+        low_buf.stride(0),
+        dummy_inj.stride(0),
+        HAS_INJECT=has_inject,
+        num_warps=4,
+    )
+    torch.matmul(low_buf[:rows], w_up.t(), out=up_buf[:rows])
+    _hc_up_gate_mean_kernel[(rows, 4)](
+        up_buf,
+        h_norm,
+        mixed_out,
+        up_buf.stride(0),
+        h_norm.stride(0),
+        mixed_out.stride(0),
+        num_warps=4,
+    )
+    return mixed_out
+
+
+@triton.jit
+def _hc_combine_kernel(
+    sub_out_ptr,
+    hyper_ptr,
+    inj_logits_ptr,
+    stride_sub_row,
+    stride_hyper_row,
+    stride_inj_row,
+):
+    row = tl.program_id(0).to(tl.int64)
+    branch = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, 2048)
+    h_off = row * stride_hyper_row + branch * 2048 + cols
+
+    sub = tl.load(sub_out_ptr + row * stride_sub_row + cols).to(tl.float32)
+    hyp = tl.load(hyper_ptr + h_off).to(tl.float32)
+    inj = tl.load(inj_logits_ptr + row * stride_inj_row + branch).to(tl.float32)
+    scale = (2.0 * tl.sigmoid(inj * 0.25)).to(tl.bfloat16).to(tl.float32)
+    combined_bf16 = (hyp + sub * scale).to(tl.bfloat16)
+    tl.store(hyper_ptr + h_off, combined_bf16)
+
+
+@triton.jit
+def _hc_combine_and_grouped_rmsnorm_kernel(
+    sub_out_ptr,
+    hyper_ptr,
+    inj_logits_ptr,
+    next_w_ptr,
+    next_norm_out_ptr,
+    stride_sub_row,
+    stride_hyper_row,
+    stride_inj_row,
+    stride_norm_row,
+    eps,
+):
+    row = tl.program_id(0).to(tl.int64)
+    branch = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, 2048)
+    b_cols = branch * 2048 + cols
+    h_off = row * stride_hyper_row + b_cols
+
+    sub = tl.load(sub_out_ptr + row * stride_sub_row + cols).to(tl.float32)
+    hyp = tl.load(hyper_ptr + h_off).to(tl.float32)
+    inj = tl.load(inj_logits_ptr + row * stride_inj_row + branch).to(tl.float32)
+    scale = (2.0 * tl.sigmoid(inj * 0.25)).to(tl.bfloat16).to(tl.float32)
+
+    # Mandatory Qwen4 rounding rule: round `hyper'` to BF16 BEFORE next GroupedGemmaRMSNorm!
+    combined_bf16 = (hyp + sub * scale).to(tl.bfloat16)
+    tl.store(hyper_ptr + h_off, combined_bf16)
+
+    c_f32 = combined_bf16.to(tl.float32)
+    w = tl.load(next_w_ptr + b_cols).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(c_f32 * c_f32, axis=0) * (1.0 / 2048.0) + eps)
+    normed = (c_f32 * inv_rms) * (1.0 + w)
+    tl.store(next_norm_out_ptr + row * stride_norm_row + b_cols, normed.to(tl.bfloat16))
+
+
+def hc_combine(
+    sub_out: torch.Tensor,
+    hyper: torch.Tensor,
+    inj_logits: torch.Tensor,
+) -> None:
+    """Update `hyper [rows, 8192]` in-place with `GatedResidual.combine`."""
+    rows = sub_out.shape[0]
+    if rows > 0:
+        _hc_combine_kernel[(rows, 4)](
+            sub_out,
+            hyper,
+            inj_logits,
+            sub_out.stride(0),
+            hyper.stride(0),
+            inj_logits.stride(0),
+            num_warps=8,
+        )
+
+
+def hc_combine_and_grouped_rmsnorm(
+    sub_out: torch.Tensor,
+    hyper: torch.Tensor,
+    inj_logits: torch.Tensor,
+    next_hc_norm_w: torch.Tensor,
+    *,
+    next_h_norm_out: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Update `hyper` in-place (rounded to BF16) and write next sublayer's `GroupedGemmaRMSNorm`."""
+    rows = sub_out.shape[0]
+    if rows > 0:
+        _hc_combine_and_grouped_rmsnorm_kernel[(rows, 4)](
+            sub_out,
+            hyper,
+            inj_logits,
+            next_hc_norm_w,
+            next_h_norm_out,
+            sub_out.stride(0),
+            hyper.stride(0),
+            inj_logits.stride(0),
+            next_h_norm_out.stride(0),
+            eps,
+            num_warps=8,
+        )
+    return next_h_norm_out
+
+
+@triton.jit
+def _mtp_fuse_residual_broadcast_kernel(
+    emb_proj_ptr,
+    hid_proj_ptr,
+    out_ptr,
+    stride_emb_row,
+    stride_hid_row,
+    stride_out_row,
+):
+    row = tl.program_id(0).to(tl.int64)
+    branch = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, 2048)
+    emb = tl.load(emb_proj_ptr + row * stride_emb_row + cols).to(tl.float32)
+    hid = tl.load(hid_proj_ptr + row * stride_hid_row + branch * 2048 + cols).to(tl.float32)
+    tl.store(out_ptr + row * stride_out_row + branch * 2048 + cols, (emb + hid).to(tl.bfloat16))
+
+
+def mtp_fuse_residual_broadcast(
+    emb_proj: torch.Tensor,
+    hid_proj: torch.Tensor,
+    *,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Compute `(emb_proj[:, None, :] + hid_proj.view(rows, 4, 2048)).view(rows, 8192)` in BF16."""
+    rows = emb_proj.shape[0]
+    if rows > 0:
+        _mtp_fuse_residual_broadcast_kernel[(rows, 4)](
+            emb_proj,
+            hid_proj,
+            out,
+            emb_proj.stride(0),
+            hid_proj.stride(0),
+            out.stride(0),
+            num_warps=8,
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 2. Layer-1 PLE: 16-Head N-Gram Hash + Sharded Lookup, Signed-Sqrt Gate, Dilated Conv1d
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _ple_ngram_lookup_decode_kernel(
+    tokens_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    ple_hist_ptr,
+    multipliers_ptr,
+    vocab_sizes_ptr,
+    offsets_ptr,
+    ngram_shard_ptr,
+    local_embed_out_ptr,
+    row_start,
+    row_end,
+    eos_token_id,
+    num_active_rows,
+):
+    row = tl.program_id(0).to(tl.int64)
+    d128 = tl.arange(0, 128)
+    if row >= num_active_rows:
+        for h in tl.static_range(0, 16):
+            tl.store(
+                local_embed_out_ptr + row * 2048 + h * 128 + d128,
+                tl.zeros([128], dtype=tl.bfloat16),
+            )
+        return
+
+    slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
+    pos = tl.load(positions_ptr + row).to(tl.int32)
+    t0 = tl.load(tokens_ptr + row).to(tl.int64)
+    eos_i64 = eos_token_id.to(tl.int64)
+
+    hist_base = ple_hist_ptr + slot * 2
+    if pos == 0:
+        prev2 = eos_i64
+        prev1 = eos_i64
+    else:
+        prev2 = tl.load(hist_base + 0).to(tl.int64)
+        prev1 = tl.load(hist_base + 1).to(tl.int64)
+
+    tl.store(hist_base + 0, prev1)
+    tl.store(hist_base + 1, t0)
+
+    # Exact SGLang `_shift_right_ignore_eos`: clamp `t2` iff `prev1 == eos_id` (never on `t0`).
+    t1 = prev1
+    t2 = tl.where(prev1 == eos_i64, eos_i64, prev2)
+
+    m0 = tl.load(multipliers_ptr + 0).to(tl.int64)
+    m1 = tl.load(multipliers_ptr + 1).to(tl.int64)
+    m2 = tl.load(multipliers_ptr + 2).to(tl.int64)
+    mix2 = (t0 * m0) ^ (t1 * m1)
+    mix3 = mix2 ^ (t2 * m2)
+
+    rs = row_start.to(tl.int64)
+    re = row_end.to(tl.int64)
+    for h in tl.static_range(0, 16):
+        vh = tl.load(vocab_sizes_ptr + h).to(tl.int64)
+        off_h = tl.load(offsets_ptr + h).to(tl.int64)
+        mix = mix2 if h < 8 else mix3
+        gid = (mix % vh) + off_h
+        in_shard = (gid >= rs) & (gid < re)
+        local_row = tl.where(in_shard, gid - rs, 0)
+        vec = tl.load(
+            ngram_shard_ptr + local_row * 128 + d128,
+            mask=in_shard,
+            other=0.0,
+        ).to(tl.bfloat16)
+        tl.store(local_embed_out_ptr + row * 2048 + h * 128 + d128, vec)
+
+
+@triton.jit
+def _ple_ngram_lookup_varlen_kernel(
+    tokens_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    ple_hist_ptr,
+    cached_ple_hist_ptr,
+    restore_slot_ids_ptr,
+    save_slot_ids_ptr,
+    multipliers_ptr,
+    vocab_sizes_ptr,
+    offsets_ptr,
+    ngram_shard_ptr,
+    local_embed_out_ptr,
+    row_start,
+    row_end,
+    eos_token_id,
+    num_cached_slots,
+    HAS_CKPT: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    eos_i64 = eos_token_id.to(tl.int64)
+    hist_base = ple_hist_ptr + slot * 2
+
+    restored = False
+    prev2 = eos_i64
+    prev1 = eos_i64
+    if HAS_CKPT:
+        r_slot = tl.load(restore_slot_ids_ptr + seq_idx).to(tl.int32)
+        if (r_slot >= 0) & (r_slot < num_cached_slots):
+            c_base = cached_ple_hist_ptr + r_slot.to(tl.int64) * 2
+            prev2 = tl.load(c_base + 0).to(tl.int64)
+            prev1 = tl.load(c_base + 1).to(tl.int64)
+            restored = True
+    if (not restored) & (start_pos != 0):
+        prev2 = tl.load(hist_base + 0).to(tl.int64)
+        prev1 = tl.load(hist_base + 1).to(tl.int64)
+
+    m0 = tl.load(multipliers_ptr + 0).to(tl.int64)
+    m1 = tl.load(multipliers_ptr + 1).to(tl.int64)
+    m2 = tl.load(multipliers_ptr + 2).to(tl.int64)
+    rs = row_start.to(tl.int64)
+    re = row_end.to(tl.int64)
+    d128 = tl.arange(0, 128)
+
+    for row in range(q_start, q_end):
+        t0 = tl.load(tokens_ptr + row).to(tl.int64)
+        t1 = prev1
+        t2 = tl.where(prev1 == eos_i64, eos_i64, prev2)
+        mix2 = (t0 * m0) ^ (t1 * m1)
+        mix3 = mix2 ^ (t2 * m2)
+        for h in tl.static_range(0, 16):
+            vh = tl.load(vocab_sizes_ptr + h).to(tl.int64)
+            off_h = tl.load(offsets_ptr + h).to(tl.int64)
+            mix = mix2 if h < 8 else mix3
+            gid = (mix % vh) + off_h
+            in_shard = (gid >= rs) & (gid < re)
+            local_row = tl.where(in_shard, gid - rs, 0)
+            vec = tl.load(
+                ngram_shard_ptr + local_row * 128 + d128,
+                mask=in_shard,
+                other=0.0,
+            ).to(tl.bfloat16)
+            tl.store(local_embed_out_ptr + row * 2048 + h * 128 + d128, vec)
+        prev2 = prev1
+        prev1 = t0
+        if HAS_CKPT:
+            s_slot = tl.load(save_slot_ids_ptr + row).to(tl.int32)
+            if (s_slot >= 0) & (s_slot < num_cached_slots):
+                cs_base = cached_ple_hist_ptr + s_slot.to(tl.int64) * 2
+                tl.store(cs_base + 0, prev2)
+                tl.store(cs_base + 1, prev1)
+
+    tl.store(hist_base + 0, prev2)
+    tl.store(hist_base + 1, prev1)
+
+
+@triton.jit
+def _ple_signed_sqrt_gate_kernel(
+    key_normed_ptr,
+    query_normed_ptr,
+    value_ptr,
+    gated_value_out_ptr,
+    stride_kn_row,
+    stride_qn_row,
+    stride_val_row,
+    stride_out_row,
+):
+    row = tl.program_id(0).to(tl.int64)
+    branch = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, 2048)
+    b_cols = branch * 2048 + cols
+
+    kn = tl.load(key_normed_ptr + row * stride_kn_row + b_cols).to(tl.float32)
+    qn = tl.load(query_normed_ptr + row * stride_qn_row + b_cols).to(tl.float32)
+    dot = tl.sum(kn * qn, axis=0) * 0.02209708691207961  # 2048 ** -0.5
+    sign = tl.where(dot > 0.0, 1.0, tl.where(dot < 0.0, -1.0, 0.0))
+    ssqrt = tl.sqrt(tl.maximum(tl.abs(dot), 1.0e-6)) * sign
+    gate = tl.sigmoid(ssqrt)
+
+    val = tl.load(value_ptr + row * stride_val_row + cols).to(tl.float32)
+    tl.store(
+        gated_value_out_ptr + row * stride_out_row + b_cols,
+        (gate * val).to(tl.bfloat16),
+    )
+
+
+@triton.jit
+def _ple_dilated_conv1d_decode_kernel(
+    gv_normed_ptr,
+    gated_value_ptr,
+    hyper_ptr,
+    ple_conv_state_ptr,
+    conv_w_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    stride_gv_row,
+    stride_hyper_row,
+    stride_state_slot,
+    num_active_rows,
+):
+    row = tl.program_id(0).to(tl.int64)
+    c_blk = tl.program_id(1).to(tl.int64)
+    c = c_blk * 256 + tl.arange(0, 256)
+
+    if row >= num_active_rows:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
+    pos = tl.load(positions_ptr + row).to(tl.int32)
+    x = tl.load(gv_normed_ptr + row * stride_gv_row + c).to(tl.float32)
+    gv = tl.load(gated_value_ptr + row * stride_gv_row + c).to(tl.float32)
+    hyp = tl.load(hyper_ptr + row * stride_hyper_row + c).to(tl.float32)
+
+    st_base = ple_conv_state_ptr + slot * stride_state_slot + c * 9
+    if pos == 0:
+        s0 = tl.zeros([256], dtype=tl.float32)
+        s1 = tl.zeros([256], dtype=tl.float32)
+        s2 = tl.zeros([256], dtype=tl.float32)
+        s3 = tl.zeros([256], dtype=tl.float32)
+        s4 = tl.zeros([256], dtype=tl.float32)
+        s5 = tl.zeros([256], dtype=tl.float32)
+        s6 = tl.zeros([256], dtype=tl.float32)
+        s7 = tl.zeros([256], dtype=tl.float32)
+        s8 = tl.zeros([256], dtype=tl.float32)
+    else:
+        s0 = tl.load(st_base + 0).to(tl.float32)
+        s1 = tl.load(st_base + 1).to(tl.float32)
+        s2 = tl.load(st_base + 2).to(tl.float32)
+        s3 = tl.load(st_base + 3).to(tl.float32)
+        s4 = tl.load(st_base + 4).to(tl.float32)
+        s5 = tl.load(st_base + 5).to(tl.float32)
+        s6 = tl.load(st_base + 6).to(tl.float32)
+        s7 = tl.load(st_base + 7).to(tl.float32)
+        s8 = tl.load(st_base + 8).to(tl.float32)
+
+    w0 = tl.load(conv_w_ptr + c * 4 + 0).to(tl.float32)
+    w1 = tl.load(conv_w_ptr + c * 4 + 1).to(tl.float32)
+    w2 = tl.load(conv_w_ptr + c * 4 + 2).to(tl.float32)
+    w3 = tl.load(conv_w_ptr + c * 4 + 3).to(tl.float32)
+
+    acc = (w0 * s0 + w1 * s3 + w2 * s6 + w3 * x).to(tl.bfloat16).to(tl.float32)
+    conv_act = (acc * tl.sigmoid(acc)).to(tl.bfloat16).to(tl.float32)
+    ple_out = (gv + conv_act).to(tl.bfloat16).to(tl.float32)
+    tl.store(hyper_ptr + row * stride_hyper_row + c, (hyp + ple_out).to(tl.bfloat16))
+
+    tl.store(st_base + 0, s1.to(tl.bfloat16))
+    tl.store(st_base + 1, s2.to(tl.bfloat16))
+    tl.store(st_base + 2, s3.to(tl.bfloat16))
+    tl.store(st_base + 3, s4.to(tl.bfloat16))
+    tl.store(st_base + 4, s5.to(tl.bfloat16))
+    tl.store(st_base + 5, s6.to(tl.bfloat16))
+    tl.store(st_base + 6, s7.to(tl.bfloat16))
+    tl.store(st_base + 7, s8.to(tl.bfloat16))
+    tl.store(st_base + 8, x.to(tl.bfloat16))
+
+
+@triton.jit
+def _ple_dilated_conv1d_varlen_kernel(
+    gv_normed_ptr,
+    gated_value_ptr,
+    hyper_ptr,
+    ple_conv_state_ptr,
+    cached_ple_conv_ptr,
+    restore_slot_ids_ptr,
+    save_slot_ids_ptr,
+    conv_w_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    stride_gv_row,
+    stride_hyper_row,
+    stride_state_slot,
+    stride_cached_slot,
+    num_cached_slots,
+    HAS_CKPT: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    c_blk = tl.program_id(1).to(tl.int64)
+    c = c_blk * 128 + tl.arange(0, 128)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    st_base = ple_conv_state_ptr + slot * stride_state_slot + c * 9
+
+    s0 = tl.zeros([128], dtype=tl.float32)
+    s1 = tl.zeros([128], dtype=tl.float32)
+    s2 = tl.zeros([128], dtype=tl.float32)
+    s3 = tl.zeros([128], dtype=tl.float32)
+    s4 = tl.zeros([128], dtype=tl.float32)
+    s5 = tl.zeros([128], dtype=tl.float32)
+    s6 = tl.zeros([128], dtype=tl.float32)
+    s7 = tl.zeros([128], dtype=tl.float32)
+    s8 = tl.zeros([128], dtype=tl.float32)
+    restored = False
+    if HAS_CKPT:
+        r_slot = tl.load(restore_slot_ids_ptr + seq_idx).to(tl.int32)
+        if (r_slot >= 0) & (r_slot < num_cached_slots):
+            c_base = cached_ple_conv_ptr + r_slot.to(tl.int64) * stride_cached_slot + c * 9
+            s0 = tl.load(c_base + 0).to(tl.float32)
+            s1 = tl.load(c_base + 1).to(tl.float32)
+            s2 = tl.load(c_base + 2).to(tl.float32)
+            s3 = tl.load(c_base + 3).to(tl.float32)
+            s4 = tl.load(c_base + 4).to(tl.float32)
+            s5 = tl.load(c_base + 5).to(tl.float32)
+            s6 = tl.load(c_base + 6).to(tl.float32)
+            s7 = tl.load(c_base + 7).to(tl.float32)
+            s8 = tl.load(c_base + 8).to(tl.float32)
+            restored = True
+    if (not restored) & (start_pos != 0):
+        s0 = tl.load(st_base + 0).to(tl.float32)
+        s1 = tl.load(st_base + 1).to(tl.float32)
+        s2 = tl.load(st_base + 2).to(tl.float32)
+        s3 = tl.load(st_base + 3).to(tl.float32)
+        s4 = tl.load(st_base + 4).to(tl.float32)
+        s5 = tl.load(st_base + 5).to(tl.float32)
+        s6 = tl.load(st_base + 6).to(tl.float32)
+        s7 = tl.load(st_base + 7).to(tl.float32)
+        s8 = tl.load(st_base + 8).to(tl.float32)
+
+    w0 = tl.load(conv_w_ptr + c * 4 + 0).to(tl.float32)
+    w1 = tl.load(conv_w_ptr + c * 4 + 1).to(tl.float32)
+    w2 = tl.load(conv_w_ptr + c * 4 + 2).to(tl.float32)
+    w3 = tl.load(conv_w_ptr + c * 4 + 3).to(tl.float32)
+
+    for row in range(q_start, q_end):
+        x = tl.load(gv_normed_ptr + row * stride_gv_row + c).to(tl.float32)
+        gv = tl.load(gated_value_ptr + row * stride_gv_row + c).to(tl.float32)
+        hyp = tl.load(hyper_ptr + row * stride_hyper_row + c).to(tl.float32)
+
+        acc = (w0 * s0 + w1 * s3 + w2 * s6 + w3 * x).to(tl.bfloat16).to(tl.float32)
+        conv_act = (acc * tl.sigmoid(acc)).to(tl.bfloat16).to(tl.float32)
+        ple_out = (gv + conv_act).to(tl.bfloat16).to(tl.float32)
+        tl.store(hyper_ptr + row * stride_hyper_row + c, (hyp + ple_out).to(tl.bfloat16))
+
+        s0 = s1
+        s1 = s2
+        s2 = s3
+        s3 = s4
+        s4 = s5
+        s5 = s6
+        s6 = s7
+        s7 = s8
+        s8 = x
+
+        if HAS_CKPT:
+            s_slot = tl.load(save_slot_ids_ptr + row).to(tl.int32)
+            if (s_slot >= 0) & (s_slot < num_cached_slots):
+                cs_base = cached_ple_conv_ptr + s_slot.to(tl.int64) * stride_cached_slot + c * 9
+                tl.store(cs_base + 0, s0.to(tl.bfloat16))
+                tl.store(cs_base + 1, s1.to(tl.bfloat16))
+                tl.store(cs_base + 2, s2.to(tl.bfloat16))
+                tl.store(cs_base + 3, s3.to(tl.bfloat16))
+                tl.store(cs_base + 4, s4.to(tl.bfloat16))
+                tl.store(cs_base + 5, s5.to(tl.bfloat16))
+                tl.store(cs_base + 6, s6.to(tl.bfloat16))
+                tl.store(cs_base + 7, s7.to(tl.bfloat16))
+                tl.store(cs_base + 8, s8.to(tl.bfloat16))
+
+    tl.store(st_base + 0, s0.to(tl.bfloat16))
+    tl.store(st_base + 1, s1.to(tl.bfloat16))
+    tl.store(st_base + 2, s2.to(tl.bfloat16))
+    tl.store(st_base + 3, s3.to(tl.bfloat16))
+    tl.store(st_base + 4, s4.to(tl.bfloat16))
+    tl.store(st_base + 5, s5.to(tl.bfloat16))
+    tl.store(st_base + 6, s6.to(tl.bfloat16))
+    tl.store(st_base + 7, s7.to(tl.bfloat16))
+    tl.store(st_base + 8, s8.to(tl.bfloat16))
+
+
+def ple_ngram_lookup_decode(
+    tokens: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    ple_hist: torch.Tensor,
+    multipliers: torch.Tensor,
+    vocab_sizes: torch.Tensor,
+    offsets: torch.Tensor,
+    ngram_shard: torch.Tensor,
+    *,
+    local_embed_out: torch.Tensor,
+    row_start: int,
+    row_end: int,
+    eos_token_id: int,
+    num_active_rows: int,
+) -> torch.Tensor:
+    rows = tokens.shape[0]
+    if rows > 0:
+        _ple_ngram_lookup_decode_kernel[(rows,)](
+            tokens,
+            positions,
+            req_slot_ids,
+            ple_hist,
+            multipliers,
+            vocab_sizes,
+            offsets,
+            ngram_shard,
+            local_embed_out,
+            row_start,
+            row_end,
+            eos_token_id,
+            num_active_rows,
+            num_warps=4,
+        )
+    return local_embed_out
+
+
+def ple_ngram_lookup_varlen(
+    tokens: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    ple_hist: torch.Tensor,
+    multipliers: torch.Tensor,
+    vocab_sizes: torch.Tensor,
+    offsets: torch.Tensor,
+    ngram_shard: torch.Tensor,
+    *,
+    local_embed_out: torch.Tensor,
+    row_start: int,
+    row_end: int,
+    eos_token_id: int,
+    num_seqs: int,
+    cached_ple_hist: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    rows = tokens.shape[0]
+    if rows == 0 or num_seqs == 0:
+        return local_embed_out
+    has_ckpt = (
+        cached_ple_hist is not None
+        and restore_slot_ids is not None
+        and save_slot_ids is not None
+    )
+    _ple_ngram_lookup_varlen_kernel[(num_seqs,)](
+        tokens,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        ple_hist,
+        cached_ple_hist if has_ckpt else ple_hist,
+        restore_slot_ids if has_ckpt else positions,
+        save_slot_ids if has_ckpt else positions,
+        multipliers,
+        vocab_sizes,
+        offsets,
+        ngram_shard,
+        local_embed_out,
+        row_start,
+        row_end,
+        eos_token_id,
+        cached_ple_hist.shape[0] if has_ckpt else 0,
+        HAS_CKPT=has_ckpt,
+        num_warps=4,
+    )
+    return local_embed_out
+
+
+def ple_gate_and_conv_decode(
+    ngram_embed: torch.Tensor,
+    hyper: torch.Tensor,
+    w_ple_kv: torch.Tensor,
+    norm_key_w: torch.Tensor,
+    norm_query_w: torch.Tensor,
+    norm_conv_w: torch.Tensor,
+    conv_w: torch.Tensor,
+    ple_conv_state: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    ple_kv_buf: torch.Tensor,
+    key_normed_buf: torch.Tensor,
+    query_normed_buf: torch.Tensor,
+    gated_value_buf: torch.Tensor,
+    gv_normed_buf: torch.Tensor,
+    num_active_rows: int,
+    eps: float,
+) -> None:
+    rows = ngram_embed.shape[0]
+    if rows == 0:
+        return
+    kv = ple_kv_buf[:rows]
+    torch.matmul(ngram_embed, w_ple_kv.t(), out=kv)
+    key = kv[:, :8192]
+    value = kv[:, 8192:]
+    kn = key_normed_buf[:rows]
+    qn = query_normed_buf[:rows]
+    gv = gated_value_buf[:rows]
+    gvn = gv_normed_buf[:rows]
+    grouped_zero_centered_rmsnorm(key, norm_key_w, out=kn, eps=eps)
+    grouped_zero_centered_rmsnorm(hyper, norm_query_w, out=qn, eps=eps)
+    _ple_signed_sqrt_gate_kernel[(rows, 4)](
+        kn,
+        qn,
+        value,
+        gv,
+        kn.stride(0),
+        qn.stride(0),
+        value.stride(0),
+        gv.stride(0),
+        num_warps=8,
+    )
+    grouped_zero_centered_rmsnorm(gv, norm_conv_w, out=gvn, eps=eps)
+    _ple_dilated_conv1d_decode_kernel[(rows, 32)](
+        gvn,
+        gv,
+        hyper,
+        ple_conv_state,
+        conv_w,
+        positions,
+        req_slot_ids,
+        gvn.stride(0),
+        hyper.stride(0),
+        ple_conv_state.stride(0),
+        num_active_rows,
+        num_warps=4,
+    )
+
+
+def ple_gate_and_conv_varlen(
+    ngram_embed: torch.Tensor,
+    hyper: torch.Tensor,
+    w_ple_kv: torch.Tensor,
+    norm_key_w: torch.Tensor,
+    norm_query_w: torch.Tensor,
+    norm_conv_w: torch.Tensor,
+    conv_w: torch.Tensor,
+    ple_conv_state: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    ple_kv_buf: torch.Tensor,
+    key_normed_buf: torch.Tensor,
+    query_normed_buf: torch.Tensor,
+    gated_value_buf: torch.Tensor,
+    gv_normed_buf: torch.Tensor,
+    num_seqs: int,
+    eps: float,
+    cached_ple_conv: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+) -> None:
+    rows = ngram_embed.shape[0]
+    if rows == 0 or num_seqs == 0:
+        return
+    kv = ple_kv_buf[:rows]
+    torch.matmul(ngram_embed, w_ple_kv.t(), out=kv)
+    key = kv[:, :8192]
+    value = kv[:, 8192:]
+    kn = key_normed_buf[:rows]
+    qn = query_normed_buf[:rows]
+    gv = gated_value_buf[:rows]
+    gvn = gv_normed_buf[:rows]
+    grouped_zero_centered_rmsnorm(key, norm_key_w, out=kn, eps=eps)
+    grouped_zero_centered_rmsnorm(hyper, norm_query_w, out=qn, eps=eps)
+    _ple_signed_sqrt_gate_kernel[(rows, 4)](
+        kn,
+        qn,
+        value,
+        gv,
+        kn.stride(0),
+        qn.stride(0),
+        value.stride(0),
+        gv.stride(0),
+        num_warps=8,
+    )
+    grouped_zero_centered_rmsnorm(gv, norm_conv_w, out=gvn, eps=eps)
+    has_ckpt = (
+        cached_ple_conv is not None
+        and restore_slot_ids is not None
+        and save_slot_ids is not None
+    )
+    _ple_dilated_conv1d_varlen_kernel[(num_seqs, 64)](
+        gvn,
+        gv,
+        hyper,
+        ple_conv_state,
+        cached_ple_conv if has_ckpt else ple_conv_state,
+        restore_slot_ids if has_ckpt else positions,
+        save_slot_ids if has_ckpt else positions,
+        conv_w,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        gvn.stride(0),
+        hyper.stride(0),
+        ple_conv_state.stride(0),
+        cached_ple_conv.stride(0) if has_ckpt else ple_conv_state.stride(0),
+        cached_ple_conv.shape[0] if has_ckpt else 0,
+        HAS_CKPT=has_ckpt,
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _copy_slot_idx_k_tail_kernel(
+    idx_k_tail_ptr,
+    saved_buf_ptr,
+    slot_ptr,
+    stride_tail_slot,
+    SAVE: tl.constexpr,
+):
+    slot = tl.load(slot_ptr).to(tl.int64)
+    base = idx_k_tail_ptr + slot * stride_tail_slot
+    d128 = tl.arange(0, 128)
+    for r in tl.static_range(0, 3):
+        off = r * 128 + d128
+        if SAVE:
+            tl.store(saved_buf_ptr + off, tl.load(base + off))
+        else:
+            tl.store(base + off, tl.load(saved_buf_ptr + off))
+
+
+def copy_slot_idx_k_tail(
+    idx_k_tail: torch.Tensor,
+    saved_buf: torch.Tensor,
+    slot_gpu: torch.Tensor,
+    *,
+    save: bool,
+) -> None:
+    """Save or restore one slot's `[3, 128]` QSA `idx_k_tail` on GPU (CUDA-Graph-safe)."""
+    _copy_slot_idx_k_tail_kernel[(1,)](
+        idx_k_tail,
+        saved_buf,
+        slot_gpu,
+        idx_k_tail.stride(0),
+        SAVE=save,
+        num_warps=4,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. QSA Prologue (Q/Gate/K/V + 4-Head Indexer Q + Block-4 Compressed-K Cache)
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
+    qkv_idx_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    page_table_ptr,
+    q_norm_w_ptr,
+    k_norm_w_ptr,
+    idx_q_norm_w_ptr,
+    cos_cache_ptr,
+    sin_cache_ptr,
+    q_out_ptr,
+    gate_out_ptr,
+    idx_q_out_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    stride_in_row,
+    stride_pt_slot,
+    stride_kv_page,
+    eps,
+    PAGE_SIZE: tl.constexpr,
+):
+    # qkv_idx row layout (2176 cols):
+    # [0:256]     Q0, [256:512]   Gate0
+    # [512:768]   Q1, [768:1024]  Gate1
+    # [1024:1280] K0, [1280:1536] V0
+    # [1536:2048] idx_q (4 heads * 128)
+    # [2048:2176] idx_k_raw (128)
+    row = tl.program_id(0).to(tl.int64)
+    pos = tl.load(positions_ptr + row).to(tl.int64)
+    slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
+
+    d_full = tl.arange(0, 256)
+    d128 = tl.arange(0, 128)
+    d_half = tl.arange(0, 32)
+    qw = 1.0 + tl.load(q_norm_w_ptr + d_full).to(tl.float32)
+    kw = 1.0 + tl.load(k_norm_w_ptr + d_full).to(tl.float32)
+    iqw = 1.0 + tl.load(idx_q_norm_w_ptr + d128).to(tl.float32)
+
+    cos_h = tl.load(cos_cache_ptr + pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    sin_h = tl.load(sin_cache_ptr + pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+
+    base = qkv_idx_ptr + row * stride_in_row
+    g0 = tl.load(base + 256 + d_full)
+    g1 = tl.load(base + 768 + d_full)
+    tl.store(gate_out_ptr + row * 512 + d_full, g0)
+    tl.store(gate_out_ptr + row * 512 + 256 + d_full, g1)
+
+    # Q0 + partial RoPE
+    q0 = tl.load(base + d_full).to(tl.float32)
+    q0_inv = tl.rsqrt(tl.sum(q0 * q0, axis=0) * (1.0 / 256.0) + eps)
+    tl.store(q_out_ptr + row * 512 + d_full, (q0 * q0_inv * qw).to(tl.bfloat16))
+    q0_lo = tl.load(q_out_ptr + row * 512 + d_half).to(tl.float32)
+    q0_hi = tl.load(q_out_ptr + row * 512 + 32 + d_half).to(tl.float32)
+    tl.store(q_out_ptr + row * 512 + d_half, (q0_lo * cos_h - q0_hi * sin_h).to(tl.bfloat16))
+    tl.store(
+        q_out_ptr + row * 512 + 32 + d_half, (q0_hi * cos_h + q0_lo * sin_h).to(tl.bfloat16)
+    )
+
+    # Q1 + partial RoPE
+    q1 = tl.load(base + 512 + d_full).to(tl.float32)
+    q1_inv = tl.rsqrt(tl.sum(q1 * q1, axis=0) * (1.0 / 256.0) + eps)
+    tl.store(q_out_ptr + row * 512 + 256 + d_full, (q1 * q1_inv * qw).to(tl.bfloat16))
+    q1_lo = tl.load(q_out_ptr + row * 512 + 256 + d_half).to(tl.float32)
+    q1_hi = tl.load(q_out_ptr + row * 512 + 288 + d_half).to(tl.float32)
+    tl.store(
+        q_out_ptr + row * 512 + 256 + d_half, (q1_lo * cos_h - q1_hi * sin_h).to(tl.bfloat16)
+    )
+    tl.store(
+        q_out_ptr + row * 512 + 288 + d_half, (q1_hi * cos_h + q1_lo * sin_h).to(tl.bfloat16)
+    )
+
+    # K0 + partial RoPE + V0 write to paged cache
+    page_idx = pos // PAGE_SIZE
+    page_off = pos % PAGE_SIZE
+    phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+    kv_dst_off = phys_page * stride_kv_page + page_off * 256
+
+    k0 = tl.load(base + 1024 + d_full).to(tl.float32)
+    k0_inv = tl.rsqrt(tl.sum(k0 * k0, axis=0) * (1.0 / 256.0) + eps)
+    tl.store(k_cache_ptr + kv_dst_off + d_full, (k0 * k0_inv * kw).to(tl.bfloat16))
+    k0_lo = tl.load(k_cache_ptr + kv_dst_off + d_half).to(tl.float32)
+    k0_hi = tl.load(k_cache_ptr + kv_dst_off + 32 + d_half).to(tl.float32)
+    tl.store(k_cache_ptr + kv_dst_off + d_half, (k0_lo * cos_h - k0_hi * sin_h).to(tl.bfloat16))
+    tl.store(
+        k_cache_ptr + kv_dst_off + 32 + d_half, (k0_hi * cos_h + k0_lo * sin_h).to(tl.bfloat16)
+    )
+    v0 = tl.load(base + 1280 + d_full)
+    tl.store(v_cache_ptr + kv_dst_off + d_full, v0)
+
+    # 4-head indexer Q: GemmaRMSNorm(128) + partial NeoX RoPE(64)
+    iq_out_base = idx_q_out_ptr + row * 512
+    for ih in tl.static_range(0, 4):
+        iq = tl.load(base + 1536 + ih * 128 + d128).to(tl.float32)
+        iq_inv = tl.rsqrt(tl.sum(iq * iq, axis=0) * (1.0 / 128.0) + eps)
+        tl.store(iq_out_base + ih * 128 + d128, (iq * iq_inv * iqw).to(tl.bfloat16))
+        iq_lo = tl.load(iq_out_base + ih * 128 + d_half).to(tl.float32)
+        iq_hi = tl.load(iq_out_base + ih * 128 + 32 + d_half).to(tl.float32)
+        tl.store(
+            iq_out_base + ih * 128 + d_half, (iq_lo * cos_h - iq_hi * sin_h).to(tl.bfloat16)
+        )
+        tl.store(
+            iq_out_base + ih * 128 + 32 + d_half,
+            (iq_hi * cos_h + iq_lo * sin_h).to(tl.bfloat16),
+        )
+
+
+@triton.jit
+def _qwen4_qsa_idxk_decode_kernel(
+    qkv_idx_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    page_table_ptr,
+    idx_k_norm_w_ptr,
+    cos_cache_ptr,
+    sin_cache_ptr,
+    idx_k_tail_ptr,
+    idx_k_comp_cache_ptr,
+    stride_in_row,
+    stride_pt_slot,
+    stride_tail_slot,
+    stride_comp_page,
+    eps,
+    num_active_rows,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_active_rows:
+        return
+    pos = tl.load(positions_ptr + row).to(tl.int64)
+    slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
+    d128 = tl.arange(0, 128)
+    d_half = tl.arange(0, 32)
+
+    k_raw = tl.load(qkv_idx_ptr + row * stride_in_row + 2048 + d128)
+    tail_base = idx_k_tail_ptr + slot * stride_tail_slot
+    rem = pos % 4
+    if pos == 0:
+        z = tl.zeros([128], dtype=tl.bfloat16)
+        tl.store(tail_base + 128 + d128, z)
+        tl.store(tail_base + 256 + d128, z)
+
+    if rem < 3:
+        tl.store(tail_base + rem * 128 + d128, k_raw)
+        return
+
+    # `rem == 3`: complete aligned 4-token block `blk = pos // 4` (`block_start = blk * 4`)
+    blk = pos // 4
+    blk_start = blk * 4
+    t0 = tl.load(tail_base + 0 + d128).to(tl.float32)
+    t1 = tl.load(tail_base + 128 + d128).to(tl.float32)
+    t2 = tl.load(tail_base + 256 + d128).to(tl.float32)
+    t3 = k_raw.to(tl.float32)
+    k_mean = ((t0 + t1 + t2 + t3) * 0.25).to(tl.bfloat16).to(tl.float32)
+    ikw = 1.0 + tl.load(idx_k_norm_w_ptr + d128).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + eps)
+
+    page_idx = blk // 4  # 4 compressed blocks per 16-token KV page
+    blk_in_page = blk % 4
+    phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+    dst_ptr = idx_k_comp_cache_ptr + phys_page * stride_comp_page + blk_in_page * 128
+
+    tl.store(dst_ptr + d128, (k_mean * inv_rms * ikw).to(tl.bfloat16))
+    cos_b = tl.load(cos_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    sin_b = tl.load(sin_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    k_lo = tl.load(dst_ptr + d_half).to(tl.float32)
+    k_hi = tl.load(dst_ptr + 32 + d_half).to(tl.float32)
+    tl.store(dst_ptr + d_half, (k_lo * cos_b - k_hi * sin_b).to(tl.bfloat16))
+    tl.store(dst_ptr + 32 + d_half, (k_hi * cos_b + k_lo * sin_b).to(tl.bfloat16))
+
+
+@triton.jit
+def _qwen4_qsa_idxk_varlen_kernel(
+    qkv_idx_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    page_table_ptr,
+    idx_k_norm_w_ptr,
+    cos_cache_ptr,
+    sin_cache_ptr,
+    idx_k_tail_ptr,
+    cached_idx_k_tail_ptr,
+    restore_slot_ids_ptr,
+    save_slot_ids_ptr,
+    idx_k_comp_cache_ptr,
+    stride_in_row,
+    stride_pt_slot,
+    stride_tail_slot,
+    stride_comp_page,
+    eps,
+    num_cached_slots,
+    HAS_CKPT: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    d128 = tl.arange(0, 128)
+    d_half = tl.arange(0, 32)
+    ikw = 1.0 + tl.load(idx_k_norm_w_ptr + d128).to(tl.float32)
+
+    tail_base = idx_k_tail_ptr + slot * stride_tail_slot
+    t0 = tl.zeros([128], dtype=tl.bfloat16)
+    t1 = tl.zeros([128], dtype=tl.bfloat16)
+    t2 = tl.zeros([128], dtype=tl.bfloat16)
+    restored = False
+    if HAS_CKPT:
+        r_slot = tl.load(restore_slot_ids_ptr + seq_idx).to(tl.int32)
+        if (r_slot >= 0) & (r_slot < num_cached_slots):
+            c_base = cached_idx_k_tail_ptr + r_slot.to(tl.int64) * stride_tail_slot
+            t0 = tl.load(c_base + 0 + d128)
+            t1 = tl.load(c_base + 128 + d128)
+            t2 = tl.load(c_base + 256 + d128)
+            restored = True
+    if (not restored) & (start_pos != 0):
+        t0 = tl.load(tail_base + 0 + d128)
+        t1 = tl.load(tail_base + 128 + d128)
+        t2 = tl.load(tail_base + 256 + d128)
+
+    for row in range(q_start, q_end):
+        pos = tl.load(positions_ptr + row).to(tl.int64)
+        k_raw = tl.load(qkv_idx_ptr + row * stride_in_row + 2048 + d128)
+        rem = pos % 4
+        if rem == 0:
+            t0 = k_raw
+        elif rem == 1:
+            t1 = k_raw
+        elif rem == 2:
+            t2 = k_raw
+        else:
+            blk = pos // 4
+            blk_start = blk * 4
+            k_mean = (
+                (t0.to(tl.float32) + t1.to(tl.float32) + t2.to(tl.float32) + k_raw.to(tl.float32))
+                * 0.25
+            ).to(tl.bfloat16).to(tl.float32)
+            inv_rms = tl.rsqrt(tl.sum(k_mean * k_mean, axis=0) * (1.0 / 128.0) + eps)
+            page_idx = blk // 4
+            blk_in_page = blk % 4
+            phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+            dst_ptr = idx_k_comp_cache_ptr + phys_page * stride_comp_page + blk_in_page * 128
+            tl.store(dst_ptr + d128, (k_mean * inv_rms * ikw).to(tl.bfloat16))
+            cos_b = tl.load(cos_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+            sin_b = tl.load(sin_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+            k_lo = tl.load(dst_ptr + d_half).to(tl.float32)
+            k_hi = tl.load(dst_ptr + 32 + d_half).to(tl.float32)
+            tl.store(dst_ptr + d_half, (k_lo * cos_b - k_hi * sin_b).to(tl.bfloat16))
+            tl.store(dst_ptr + 32 + d_half, (k_hi * cos_b + k_lo * sin_b).to(tl.bfloat16))
+
+        if HAS_CKPT:
+            s_slot = tl.load(save_slot_ids_ptr + row).to(tl.int32)
+            if (s_slot >= 0) & (s_slot < num_cached_slots):
+                cs_base = cached_idx_k_tail_ptr + s_slot.to(tl.int64) * stride_tail_slot
+                tl.store(cs_base + 0 + d128, t0)
+                tl.store(cs_base + 128 + d128, t1)
+                tl.store(cs_base + 256 + d128, t2)
+
+    tl.store(tail_base + 0 + d128, t0)
+    tl.store(tail_base + 128 + d128, t1)
+    tl.store(tail_base + 256 + d128, t2)
+
+
+def qwen4_qsa_prologue_decode(
+    qkv_idx: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    page_table: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    idx_q_norm_w: torch.Tensor,
+    idx_k_norm_w: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    *,
+    q_out: torch.Tensor,
+    gate_out: torch.Tensor,
+    idx_q_out: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_tail: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    num_active_rows: int,
+    eps: float,
+) -> None:
+    rows = qkv_idx.shape[0]
+    if rows == 0:
+        return
+    _qwen4_qsa_qkv_and_idxq_prologue_kernel[(rows,)](
+        qkv_idx,
+        positions,
+        req_slot_ids,
+        page_table,
+        q_norm_w,
+        k_norm_w,
+        idx_q_norm_w,
+        cos_cache,
+        sin_cache,
+        q_out,
+        gate_out,
+        idx_q_out,
+        k_cache,
+        v_cache,
+        qkv_idx.stride(0),
+        page_table.stride(0),
+        k_cache.stride(0),
+        eps,
+        PAGE_SIZE=16,
+        num_warps=4,
+    )
+    _qwen4_qsa_idxk_decode_kernel[(rows,)](
+        qkv_idx,
+        positions,
+        req_slot_ids,
+        page_table,
+        idx_k_norm_w,
+        cos_cache,
+        sin_cache,
+        idx_k_tail,
+        idx_k_comp_cache,
+        qkv_idx.stride(0),
+        page_table.stride(0),
+        idx_k_tail.stride(0),
+        idx_k_comp_cache.stride(0),
+        eps,
+        num_active_rows,
+        num_warps=4,
+    )
+
+
+def qwen4_qsa_prologue_varlen(
+    qkv_idx: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    page_table: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    idx_q_norm_w: torch.Tensor,
+    idx_k_norm_w: torch.Tensor,
+    cos_cache: torch.Tensor,
+    sin_cache: torch.Tensor,
+    *,
+    q_out: torch.Tensor,
+    gate_out: torch.Tensor,
+    idx_q_out: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_tail: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    num_seqs: int,
+    eps: float,
+    cached_idx_k_tail: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+) -> None:
+    rows = qkv_idx.shape[0]
+    if rows == 0 or num_seqs == 0:
+        return
+    _qwen4_qsa_qkv_and_idxq_prologue_kernel[(rows,)](
+        qkv_idx,
+        positions,
+        req_slot_ids,
+        page_table,
+        q_norm_w,
+        k_norm_w,
+        idx_q_norm_w,
+        cos_cache,
+        sin_cache,
+        q_out,
+        gate_out,
+        idx_q_out,
+        k_cache,
+        v_cache,
+        qkv_idx.stride(0),
+        page_table.stride(0),
+        k_cache.stride(0),
+        eps,
+        PAGE_SIZE=16,
+        num_warps=4,
+    )
+    has_ckpt = (
+        cached_idx_k_tail is not None
+        and restore_slot_ids is not None
+        and save_slot_ids is not None
+    )
+    dummy_i32 = positions
+    dummy_tail = idx_k_tail
+    _qwen4_qsa_idxk_varlen_kernel[(num_seqs,)](
+        qkv_idx,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        page_table,
+        idx_k_norm_w,
+        cos_cache,
+        sin_cache,
+        idx_k_tail,
+        cached_idx_k_tail if has_ckpt else dummy_tail,
+        restore_slot_ids if has_ckpt else dummy_i32,
+        save_slot_ids if has_ckpt else dummy_i32,
+        idx_k_comp_cache,
+        qkv_idx.stride(0),
+        page_table.stride(0),
+        idx_k_tail.stride(0),
+        idx_k_comp_cache.stride(0),
+        eps,
+        cached_idx_k_tail.shape[0] if has_ckpt else 0,
+        HAS_CKPT=has_ckpt,
+        num_warps=4,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. CUDA-Graph-Safe QSA Block-4 Scorer, Top-512 Mask & Sparse/Dense Paged GQA
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _qsa_score_and_top512_mask_kernel(
+    idx_q_ptr,
+    idx_k_comp_cache_ptr,
+    page_table_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    scores_scratch_ptr,
+    page_mask_out_ptr,
+    stride_iq_row,
+    stride_comp_page,
+    stride_pt_slot,
+    stride_score_row,
+    stride_mask_row,
+    num_active_rows,
+):
+    # Each KV page (16 tokens) holds 4 compressed blocks -> 4 bits (nybble) in `page_mask_out`
+    # (`uint8[rows, max_pages_per_seq]`). For `vis_len <= 2051`, early-exits immediately!
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_active_rows:
+        return
+    q_pos = tl.load(positions_ptr + row).to(tl.int32)
+    vis_len = q_pos + 1
+    if vis_len <= 2051:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
+    num_blocks = vis_len // 4  # > 512
+    num_pages = (num_blocks + 3) // 4
+
+    d128 = tl.arange(0, 128)
+    iq_base = idx_q_ptr + row * stride_iq_row
+    q0 = tl.load(iq_base + 0 * 128 + d128).to(tl.float32)
+    q1 = tl.load(iq_base + 1 * 128 + d128).to(tl.float32)
+    q2 = tl.load(iq_base + 2 * 128 + d128).to(tl.float32)
+    q3 = tl.load(iq_base + 3 * 128 + d128).to(tl.float32)
+
+    score_base = scores_scratch_ptr + row * stride_score_row
+    max_score = 0.0
+    for b in range(0, num_blocks):
+        p_idx = b // 4
+        b_off = b % 4
+        phys_p = tl.load(page_table_ptr + slot * stride_pt_slot + p_idx).to(tl.int64)
+        kc = tl.load(
+            idx_k_comp_cache_ptr + phys_p * stride_comp_page + b_off * 128 + d128
+        ).to(tl.float32)
+        s0 = tl.maximum(tl.sum(q0 * kc, axis=0), 0.0)
+        s1 = tl.maximum(tl.sum(q1 * kc, axis=0), 0.0)
+        s2 = tl.maximum(tl.sum(q2 * kc, axis=0), 0.0)
+        s3 = tl.maximum(tl.sum(q3 * kc, axis=0), 0.0)
+        sc = (s0 + s1 + s2 + s3) * 0.08838834764831845  # 128 ** -0.5
+        tl.store(score_base + b, sc)
+        max_score = tl.maximum(max_score, sc)
+
+    # 30-step FP32 bisection for exact top-512 threshold
+    lo = 0.0
+    hi = max_score
+    for _ in tl.static_range(0, 30):
+        mid = 0.5 * (lo + hi)
+        cnt = 0
+        for b_base in range(0, num_blocks, 256):
+            offs = b_base + tl.arange(0, 256)
+            m = offs < num_blocks
+            sv = tl.load(score_base + offs, mask=m, other=-1.0)
+            cnt += tl.sum((sv > mid).to(tl.int32), axis=0)
+        if cnt >= 512:
+            lo = mid
+        else:
+            hi = mid
+
+    # Count strictly greater than `hi` and fill remaining ties left-to-right
+    strict_cnt = 0
+    for b_base in range(0, num_blocks, 256):
+        offs = b_base + tl.arange(0, 256)
+        m = offs < num_blocks
+        sv = tl.load(score_base + offs, mask=m, other=-1.0)
+        strict_cnt += tl.sum((sv > hi).to(tl.int32), axis=0)
+
+    rem_ties = 512 - strict_cnt
+    mask_base = page_mask_out_ptr + row * stride_mask_row
+    for p_idx in range(0, num_pages):
+        nybble = 0
+        for sub in tl.static_range(0, 4):
+            b = p_idx * 4 + sub
+            take = False
+            if b < num_blocks:
+                sc = tl.load(score_base + b)
+                if sc > hi:
+                    take = True
+                elif (sc >= lo) & (rem_ties > 0):
+                    take = True
+                    rem_ties -= 1
+            if take:
+                nybble = nybble | (1 << sub)
+        tl.store(mask_base + p_idx, nybble.to(tl.uint8))
+
+
+@triton.jit
+def _qwen4_paged_qsa_decode_splitk_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    page_table_ptr,
+    seq_lens_ptr,
+    req_slot_ids_ptr,
+    page_mask_ptr,
+    partial_acc_ptr,
+    partial_m_ptr,
+    partial_l_ptr,
+    stride_q_row,
+    stride_kv_page,
+    stride_pt_slot,
+    stride_mask_row,
+    stride_acc_seq,
+    stride_acc_split,
+    sm_scale,
+    num_active_seqs,
+    NUM_SPLITS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_head = tl.program_id(1).to(tl.int64)
+    split_id = tl.program_id(2).to(tl.int64)
+
+    p_meta_idx = seq_idx * NUM_SPLITS * 2 + split_id * 2 + q_head
+    d = tl.arange(0, 256)
+    p_acc_base = (
+        partial_acc_ptr + seq_idx * stride_acc_seq + split_id * stride_acc_split + q_head * 256
+    )
+
+    if seq_idx >= num_active_seqs:
+        tl.store(partial_m_ptr + p_meta_idx, -float("inf"))
+        tl.store(partial_l_ptr + p_meta_idx, 0.0)
+        tl.store(p_acc_base + d, tl.zeros([256], dtype=tl.float32))
+        return
+
+    seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
+    num_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+    pages_per_split = (num_pages + NUM_SPLITS - 1) // NUM_SPLITS
+    start_page = split_id * pages_per_split
+    end_page = tl.minimum(start_page + pages_per_split, num_pages)
+
+    if start_page >= end_page:
+        tl.store(partial_m_ptr + p_meta_idx, -float("inf"))
+        tl.store(partial_l_ptr + p_meta_idx, 0.0)
+        tl.store(p_acc_base + d, tl.zeros([256], dtype=tl.float32))
+        return
+
+    slot = tl.load(req_slot_ids_ptr + seq_idx).to(tl.int64)
+    q = tl.load(q_ptr + seq_idx * stride_q_row + q_head * 256 + d).to(tl.float32) * sm_scale
+    is_sparse = seq_len > 2051
+    tail_start = (seq_len // 4) * 4
+
+    m_i = -float("inf")
+    l_i = 0.0
+    acc = tl.zeros([256], dtype=tl.float32)
+    offs_t = tl.arange(0, PAGE_SIZE)
+    sub_blk = offs_t // 4
+
+    for page_idx in range(start_page, end_page):
+        tok_pos = page_idx * PAGE_SIZE + offs_t
+        has_tail = tok_pos >= tail_start
+        nybble = 15
+        if is_sparse:
+            nybble = tl.load(
+                page_mask_ptr + seq_idx * stride_mask_row + page_idx
+            ).to(tl.int32)
+        if (nybble != 0) | (page_idx == num_pages - 1):
+            phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+            kv_base = phys_page * stride_kv_page
+            blk_sel = ((nybble >> sub_blk) & 1) != 0
+            valid_t = (tok_pos < seq_len) & (
+                tl.where(is_sparse, blk_sel | has_tail, True)
+            )
+            if tl.sum(valid_t.to(tl.int32), axis=0) > 0:
+                k_tile = tl.load(
+                    k_cache_ptr + kv_base + offs_t[:, None] * 256 + d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                scores = tl.sum(k_tile * q[None, :], axis=1)
+                scores = tl.where(valid_t, scores, -float("inf"))
+
+                block_max = tl.max(scores, axis=0)
+                m_new = tl.maximum(m_i, block_max)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.exp(scores - m_new)
+                l_i = l_i * alpha + tl.sum(p, axis=0)
+
+                v_tile = tl.load(
+                    v_cache_ptr + kv_base + offs_t[:, None] * 256 + d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                acc = acc * alpha + tl.sum(p[:, None] * v_tile, axis=0)
+                m_i = m_new
+
+    tl.store(partial_m_ptr + p_meta_idx, m_i)
+    tl.store(partial_l_ptr + p_meta_idx, l_i)
+    tl.store(p_acc_base + d, acc)
+
+
+@triton.jit
+def _qwen4_paged_qsa_prefill_varlen_gated_kernel(
+    q_ptr,
+    gate_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    page_table_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    page_mask_ptr,
+    out_ptr,
+    stride_q_row,
+    stride_gate_row,
+    stride_kv_page,
+    stride_pt_slot,
+    stride_mask_row,
+    stride_out_row,
+    sm_scale,
+    BLOCK_N: tl.constexpr,
+):
+    q_blk = tl.program_id(0).to(tl.int64)
+    seq_idx = tl.program_id(1).to(tl.int64)
+    q_head = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    q_len = q_end - q_start
+    if q_blk * 16 >= q_len:
+        return
+
+    offs_m = tl.arange(0, 16)
+    row_in_seq = q_blk * 16 + offs_m
+    valid_m = row_in_seq < q_len
+    global_rows = q_start + row_in_seq
+    safe_rows = tl.where(valid_m, global_rows, q_start)
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    q_pos = tl.load(positions_ptr + safe_rows, mask=valid_m, other=-1).to(tl.int32)
+    vis_lens = q_pos + 1
+    max_vis_len = tl.max(vis_lens, axis=0)
+    any_sparse = max_vis_len > 2051
+
+    d_lo = tl.arange(0, 128)
+    d_hi = 128 + tl.arange(0, 128)
+    q_lo = tl.load(
+        q_ptr + global_rows[:, None] * stride_q_row + q_head * 256 + d_lo[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    )
+    q_hi = tl.load(
+        q_ptr + global_rows[:, None] * stride_q_row + q_head * 256 + d_hi[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    )
+
+    m_i = tl.full([16], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([16], dtype=tl.float32)
+    acc_lo = tl.zeros([16, 128], dtype=tl.float32)
+    acc_hi = tl.zeros([16, 128], dtype=tl.float32)
+
+    offs_n = tl.arange(0, BLOCK_N)
+    sub_blk = offs_n // 4
+    tail_starts = (vis_lens // 4) * 4
+
+    for kv_start in range(0, max_vis_len, BLOCK_N):
+        kv_pos = kv_start + offs_n
+        page_idx = kv_start // BLOCK_N
+
+        # Fast union check across the 16 query rows when all rows in this tile are sparse
+        skip_page = False
+        nybbles = tl.full([16], 15, dtype=tl.int32)
+        if any_sparse:
+            is_row_sparse = valid_m & (vis_lens > 2051)
+            raw_nyb = tl.load(
+                page_mask_ptr + safe_rows * stride_mask_row + page_idx,
+                mask=is_row_sparse,
+                other=15,
+            ).to(tl.int32)
+            nybbles = tl.where(is_row_sparse, raw_nyb, 15)
+            all_tail_beyond = kv_start + BLOCK_N <= tl.min(
+                tl.where(valid_m, tail_starts, max_vis_len), axis=0
+            )
+            if (tl.max(nybbles, axis=0) == 0) & all_tail_beyond:
+                skip_page = True
+
+        if not skip_page:
+            phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+            valid_n = kv_pos < max_vis_len
+            kv_offs = phys_page * stride_kv_page + offs_n * 256
+
+            k_lo = tl.load(
+                k_cache_ptr + kv_offs[:, None] + d_lo[None, :],
+                mask=valid_n[:, None],
+                other=0.0,
+            )
+            k_hi = tl.load(
+                k_cache_ptr + kv_offs[:, None] + d_hi[None, :],
+                mask=valid_n[:, None],
+                other=0.0,
+            )
+            scores = (tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi))) * sm_scale
+
+            causal = valid_m[:, None] & (kv_pos[None, :] <= q_pos[:, None])
+            if any_sparse:
+                blk_sel = ((nybbles[:, None] >> sub_blk[None, :]) & 1) != 0
+                in_tail = kv_pos[None, :] >= tail_starts[:, None]
+                causal = causal & (blk_sel | in_tail)
+            scores = tl.where(causal, scores, -float("inf"))
+
+            row_max = tl.max(scores, axis=1)
+            has_any = row_max > -float("inf")
+            m_new = tl.where(has_any, tl.maximum(m_i, row_max), m_i)
+            alpha = tl.where(has_any, tl.exp(m_i - m_new), 1.0)
+            p = tl.where(causal & has_any[:, None], tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+
+            p_bf16 = p.to(tl.bfloat16)
+            v_lo = tl.load(
+                v_cache_ptr + kv_offs[:, None] + d_lo[None, :],
+                mask=valid_n[:, None],
+                other=0.0,
+            )
+            v_hi = tl.load(
+                v_cache_ptr + kv_offs[:, None] + d_hi[None, :],
+                mask=valid_n[:, None],
+                other=0.0,
+            )
+            acc_lo = acc_lo * alpha[:, None] + tl.dot(p_bf16, v_lo)
+            acc_hi = acc_hi * alpha[:, None] + tl.dot(p_bf16, v_hi)
+            m_i = m_new
+
+    inv_l = 1.0 / tl.where(l_i > 0.0, l_i, 1.0)
+    out_lo = (acc_lo * inv_l[:, None]).to(tl.bfloat16).to(tl.float32)
+    out_hi = (acc_hi * inv_l[:, None]).to(tl.bfloat16).to(tl.float32)
+
+    g_lo = tl.load(
+        gate_ptr + global_rows[:, None] * stride_gate_row + q_head * 256 + d_lo[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    g_hi = tl.load(
+        gate_ptr + global_rows[:, None] * stride_gate_row + q_head * 256 + d_hi[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    tl.store(
+        out_ptr + global_rows[:, None] * stride_out_row + q_head * 256 + d_lo[None, :],
+        (out_lo * tl.sigmoid(g_lo)).to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+    tl.store(
+        out_ptr + global_rows[:, None] * stride_out_row + q_head * 256 + d_hi[None, :],
+        (out_hi * tl.sigmoid(g_hi)).to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+def paged_qsa_decode_gated(
+    q: torch.Tensor,
+    gate: torch.Tensor,
+    idx_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    qsa_scores_buf: torch.Tensor,
+    qsa_page_mask_buf: torch.Tensor,
+    partial_acc: torch.Tensor,
+    partial_m: torch.Tensor,
+    partial_l: torch.Tensor,
+    out: torch.Tensor,
+    num_active_seqs: int,
+    sm_scale: float,
+) -> torch.Tensor:
+    """CUDA-Graph-safe QSA decode attention (exact dense <=2051, Block-4 Top-512 >2051)."""
+    from zstep_worker.kernels_sm120.qwen35_ops import (
+        _paged_gqa_decode_reduce_gated_kernel,
+    )
+
+    split_k = 16
+    batch_rows = q.shape[0]
+    if batch_rows == 0:
+        return out
+    _qsa_score_and_top512_mask_kernel[(batch_rows,)](
+        idx_q,
+        idx_k_comp_cache,
+        page_table,
+        positions,
+        req_slot_ids,
+        qsa_scores_buf,
+        qsa_page_mask_buf,
+        idx_q.stride(0),
+        idx_k_comp_cache.stride(0),
+        page_table.stride(0),
+        qsa_scores_buf.stride(0),
+        qsa_page_mask_buf.stride(0),
+        num_active_seqs,
+        num_warps=4,
+    )
+    _qwen4_paged_qsa_decode_splitk_kernel[(batch_rows, 2, split_k)](
+        q,
+        k_cache,
+        v_cache,
+        page_table,
+        seq_lens,
+        req_slot_ids,
+        qsa_page_mask_buf,
+        partial_acc,
+        partial_m,
+        partial_l,
+        q.stride(0),
+        k_cache.stride(0),
+        page_table.stride(0),
+        qsa_page_mask_buf.stride(0),
+        partial_acc.stride(0),
+        partial_acc.stride(1),
+        sm_scale,
+        num_active_seqs,
+        NUM_SPLITS=split_k,
+        PAGE_SIZE=16,
+        num_warps=4,
+    )
+    _paged_gqa_decode_reduce_gated_kernel[(batch_rows, 2)](
+        partial_acc,
+        partial_m,
+        partial_l,
+        gate,
+        out,
+        partial_acc.stride(0),
+        partial_acc.stride(1),
+        num_active_seqs,
+        SPLIT_K=split_k,
+        num_warps=4,
+    )
+    return out
+
+
+def paged_qsa_prefill_varlen_gated(
+    q: torch.Tensor,
+    gate: torch.Tensor,
+    idx_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    qsa_scores_buf: torch.Tensor,
+    qsa_page_mask_buf: torch.Tensor,
+    out: torch.Tensor,
+    num_seqs: int,
+    max_q_len: int,
+    sm_scale: float,
+) -> torch.Tensor:
+    """Varlen causal QSA prefill & speculative verify attention (CUDA-Graph-safe)."""
+    rows = q.shape[0]
+    if rows == 0 or num_seqs == 0:
+        return out
+    _qsa_score_and_top512_mask_kernel[(rows,)](
+        idx_q,
+        idx_k_comp_cache,
+        page_table,
+        positions,
+        req_slot_ids,
+        qsa_scores_buf,
+        qsa_page_mask_buf,
+        idx_q.stride(0),
+        idx_k_comp_cache.stride(0),
+        page_table.stride(0),
+        qsa_scores_buf.stride(0),
+        qsa_page_mask_buf.stride(0),
+        rows,
+        num_warps=4,
+    )
+    grid = (triton.cdiv(max_q_len, 16), num_seqs, 2)
+    _qwen4_paged_qsa_prefill_varlen_gated_kernel[grid](
+        q,
+        gate,
+        k_cache,
+        v_cache,
+        page_table,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        qsa_page_mask_buf,
+        out,
+        q.stride(0),
+        gate.stride(0),
+        k_cache.stride(0),
+        page_table.stride(0),
+        qsa_page_mask_buf.stride(0),
+        out.stride(0),
+        sm_scale,
+        BLOCK_N=16,
+        num_warps=4,
+    )
+    return out
