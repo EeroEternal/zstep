@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = supported_model_backends_map()
 
 __all__ = [
+    "DeepSeekV41AscendStepRunner",
     "DeepSeekV41SailStepRunner",
     "DeepSeekV41StepRunner",
     "Qwen35MoeStepRunner",
@@ -53,10 +54,12 @@ def resolve_step_runner_spec(
     runtime_config: WorkerRuntimeConfig,
     *,
     device_capability: tuple[int, int] | None = None,
+    npu_available: bool | None = None,
 ) -> tuple[str, str]:
     """Resolve `(backend_kind, runner_class_name)` with explicit capability boundaries."""
-    use_sail = runtime_config.is_sail_backend(device_capability)
-    backend_kind = "sail" if use_sail else "sm120"
+    backend_kind = runtime_config.resolve_backend(
+        device_capability, npu_available=npu_available
+    )
     cap = lookup_capability(backend_kind, model_type)
     return (cap.backend, cap.runner_class)
 
@@ -74,9 +77,13 @@ def instantiate_step_runner(
     num_kv_pages: int,
     runtime_config: WorkerRuntimeConfig,
     device_capability: tuple[int, int] | None = None,
+    npu_available: bool | None = None,
 ) -> object:
     backend_kind, cls_name = resolve_step_runner_spec(
-        model_type, runtime_config, device_capability=device_capability
+        model_type,
+        runtime_config,
+        device_capability=device_capability,
+        npu_available=npu_available,
     )
     runner_cls = __getattr__(cls_name)
     common_kwargs = {
@@ -93,6 +100,10 @@ def instantiate_step_runner(
 
 
 def __getattr__(name: str):
+    if name == "DeepSeekV41AscendStepRunner":
+        from zstep_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
+
+        return DeepSeekV41AscendStepRunner
     if name == "DeepSeekV41StepRunner":
         from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
 

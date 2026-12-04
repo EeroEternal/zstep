@@ -1,0 +1,116 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Typed Huawei Ascend 910C (CANN / `torch_npu`) runtime policy configuration.
+
+Single source of truth for ``ZSTEP_ASCEND_*`` environment variables. Mirrors
+``sail_config.py`` so every Ascend 910C runtime knob is centrally parsed,
+range-validated, and logged once at startup without scattered ``os.environ`` reads.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+import os
+
+VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
+VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16"})
+VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST"})
+
+
+def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
+
+
+def _parse_flag(name: str, default: bool, *, environ: Mapping[str, str]) -> bool:
+    raw = environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+@dataclass(frozen=True)
+class AscendRuntimeConfig:
+    """Validated Ascend 910C runtime settings parsed from ``ZSTEP_ASCEND_*``."""
+
+    enable_npugraph: bool = True
+    hccl_op_expansion_mode: str = "AIV"
+    sparse_attn_backend: str = "auto"
+    moe_backend: str = "auto"
+    use_nz_weights: bool = True
+    enable_ascendc_ops: bool = True
+    ep_size: int = 1
+    allow_synthetic_weights: bool = False
+    observe_path: str = ""
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+    ) -> AscendRuntimeConfig:
+        env = os.environ if environ is None else environ
+
+        enable_npugraph = _parse_flag("ZSTEP_ASCEND_ENABLE_NPUGRAPH", True, environ=env)
+        hccl_mode = (
+            env.get("ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE", "AIV").strip().upper() or "AIV"
+        )
+        if hccl_mode not in VALID_ASCEND_HCCL_MODES:
+            raise ValueError(
+                f"Unsupported ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE={hccl_mode!r}; "
+                f"expected one of {sorted(VALID_ASCEND_HCCL_MODES)}"
+            )
+        sparse_attn_backend = (
+            env.get("ZSTEP_ASCEND_SPARSE_ATTN_BACKEND", "auto").strip().lower() or "auto"
+        )
+        if sparse_attn_backend not in VALID_ASCEND_SPARSE_ATTN_BACKENDS:
+            raise ValueError(
+                f"Unsupported ZSTEP_ASCEND_SPARSE_ATTN_BACKEND={sparse_attn_backend!r}; "
+                f"expected one of {sorted(VALID_ASCEND_SPARSE_ATTN_BACKENDS)}"
+            )
+        moe_backend = env.get("ZSTEP_ASCEND_MOE_BACKEND", "auto").strip().lower() or "auto"
+        if moe_backend not in VALID_ASCEND_MOE_BACKENDS:
+            raise ValueError(
+                f"Unsupported ZSTEP_ASCEND_MOE_BACKEND={moe_backend!r}; "
+                f"expected one of {sorted(VALID_ASCEND_MOE_BACKENDS)}"
+            )
+        use_nz_weights = _parse_flag("ZSTEP_ASCEND_USE_NZ_WEIGHTS", True, environ=env)
+        enable_ascendc_ops = _parse_flag("ZSTEP_ASCEND_ENABLE_ASCENDC_OPS", True, environ=env)
+        ep_size = _parse_int("ZSTEP_ASCEND_EP_SIZE", 1, environ=env)
+        if ep_size not in (1, 2, 4, 8, 16):
+            raise ValueError(
+                f"ZSTEP_ASCEND_EP_SIZE must be one of (1, 2, 4, 8, 16) (got {ep_size})"
+            )
+        allow_synthetic_weights = _parse_flag(
+            "ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS", False, environ=env
+        )
+        observe_path = env.get("ZSTEP_ASCEND_OBSERVE_PATH", "").strip()
+
+        return cls(
+            enable_npugraph=enable_npugraph,
+            hccl_op_expansion_mode=hccl_mode,
+            sparse_attn_backend=sparse_attn_backend,
+            moe_backend=moe_backend,
+            use_nz_weights=use_nz_weights,
+            enable_ascendc_ops=enable_ascendc_ops,
+            ep_size=ep_size,
+            allow_synthetic_weights=allow_synthetic_weights,
+            observe_path=observe_path,
+        )
+
+    def format_log_fragment(self) -> str:
+        return (
+            f"ascend_npugraph={int(self.enable_npugraph)} "
+            f"ascend_hccl={self.hccl_op_expansion_mode} "
+            f"ascend_attn={self.sparse_attn_backend} "
+            f"ascend_moe={self.moe_backend} "
+            f"ascend_nz={int(self.use_nz_weights)} "
+            f"ascend_c={int(self.enable_ascendc_ops)} "
+            f"ascend_ep={self.ep_size}"
+        )

@@ -62,6 +62,41 @@ class _TorchEventAdapter:
         self._events[event].synchronize()  # type: ignore[attr-defined]
 
 
+class _TorchNpuEventAdapter:
+    """Event backend using `torch.npu.Event` for Ascend 910C NPU workers."""
+
+    def __init__(self, device: object) -> None:
+        self._device = device
+        self._next_id: int = 1
+        self._events: dict[int, object] = {}
+
+    def create_event(self, flags: int = CU_EVENT_DISABLE_TIMING) -> int:
+        import torch
+
+        del flags
+        ev = torch.npu.Event(enable_timing=False)
+        token = self._next_id
+        self._next_id += 1
+        self._events[token] = ev
+        return token
+
+    def destroy_event(self, event: int) -> None:
+        self._events.pop(event, None)
+
+    def record_event(self, event: int, stream: int) -> None:
+        import torch
+
+        del stream
+        ev = self._events[event]
+        ev.record(torch.npu.current_stream(self._device))  # type: ignore[attr-defined]
+
+    def query_event(self, event: int) -> bool:
+        return bool(self._events[event].query())  # type: ignore[attr-defined]
+
+    def sync_event(self, event: int) -> None:
+        self._events[event].synchronize()  # type: ignore[attr-defined]
+
+
 class PrefillRunAheadGuard:
     """Caps concurrent in-flight eager prefill steps using a pooled ring of CUDA events.
 
@@ -86,6 +121,8 @@ class PrefillRunAheadGuard:
             elif device is not None and getattr(device, "type", None) == "cuda":
                 driver: CudaDriverGuard | None = load_cuda_driver()
                 self._backend = driver if driver is not None else _TorchEventAdapter(device)
+            elif device is not None and getattr(device, "type", None) == "npu":
+                self._backend = _TorchNpuEventAdapter(device)
 
         self._in_flight: deque[int] = deque()
         self._pool: list[int] = []

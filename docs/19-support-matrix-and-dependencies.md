@@ -20,6 +20,7 @@ combinations are explicitly rejected at startup rather than silently falling bac
 | `sm120` | NVIDIA SM120 (RTX 6000D, CC 12.0) | `qwen3_5_moe_text`, `qwen35_moe` | `Qwen35MoeStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | `16` | Yes | Yes | `none`, `mtp`, `ngram` | Yes | Yes | **No** | 8x RTX 6000D TP8 (`docs/06`) |
 | `sail` | T-Head PPU-ZW810E (CC 8.0) | `deepseek_v41` | `DeepSeekV41SailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | runner-defined | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **No** | 8x PPU-ZW810E TP8 (`docs/14`, `#106` SAIL E2E @ `06ecec0`) |
 | `sail` | T-Head PPU-ZW810E (CC 8.0) | `qwen4_exp`, `qwen4_exp_text` | `Qwen4ExpSailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | runner-defined | Yes | No (auto-disabled) | `none` | Yes | Yes | **No** | 8x PPU-ZW810E TP8 (APC auto-disabled) |
+| `ascend` | Huawei Ascend 910C (CANN 9.0, 64GB HBM) | `deepseek_v41` | `DeepSeekV41AscendStepRunner` | `bf16`, `fp8`, `mxfp4` | `1,2,4,8,16` / `PP=1` | `128` | Yes | Yes | `none`, `ngram` | Yes | Yes | **No** | Ascend 910C CANN 9.0 (`torch_npu` + Ascend C + NPUGraph) |
 <!-- END GENERATED SUPPORT MATRIX -->
 
 > Regenerate this table from the single source of truth via:

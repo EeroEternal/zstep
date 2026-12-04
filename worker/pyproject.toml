@@ -34,6 +34,7 @@ include = ["zstep_worker*"]
 [tool.setuptools.package-data]
 "zstep_worker.kernels_sm120" = ["csrc/*.cpp", "csrc/*.cu", "csrc/*.cuh"]
 "zstep_worker.kernels_sail" = ["csrc/*.cpp", "csrc/kernels/*.cu", "csrc/kernels/*.cuh"]
+"zstep_worker.kernels_ascend" = ["csrc/*.cpp", "csrc/CMakeLists.txt"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

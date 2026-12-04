@@ -103,13 +103,51 @@ def _query_cuda_pci_bus_id(device_index: int) -> str:
     return raw_bdf
 
 
+def _query_ascend_pci_bus_id(device_index: int) -> str | None:
+    """Discover Huawei Ascend NPU PCIe BDF from `/sys/bus/pci/devices` (vendor 0x19e5)."""
+    pci_root = Path("/sys/bus/pci/devices")
+    if not pci_root.is_dir():
+        return None
+    bdfs: list[str] = []
+    for entry in sorted(pci_root.iterdir()):
+        vendor_file = entry / "vendor"
+        class_file = entry / "class"
+        if not vendor_file.is_file() or not class_file.is_file():
+            continue
+        try:
+            vendor = vendor_file.read_text(encoding="utf-8").strip().lower()
+            dev_class = class_file.read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        # Huawei vendor 0x19e5, processing accelerator class 0x120000
+        if vendor == "0x19e5" and dev_class.startswith("0x12"):
+            bdfs.append(entry.name.lower())
+    if 0 <= device_index < len(bdfs):
+        return bdfs[device_index]
+    return None
+
+
 def pin_process_to_device_numa(device_index: int) -> DeviceNumaTopology:
     """Discover `device_index`'s PCIe NUMA domain and pin the calling process's CPU affinity."""
     cache_key = (os.getpid(), int(device_index))
     cached = _PINNED_CACHE.get(cache_key)
     if cached is not None:
         return cached
-    pci_bus_id = _query_cuda_pci_bus_id(device_index)
+    try:
+        pci_bus_id = _query_cuda_pci_bus_id(device_index)
+    except RuntimeError:
+        ascend_bdf = _query_ascend_pci_bus_id(device_index)
+        if ascend_bdf is None:
+            allowed_cpus = tuple(sorted(os.sched_getaffinity(0)))
+            topo = DeviceNumaTopology(
+                device_index=device_index,
+                pci_bus_id="",
+                numa_node=-1,
+                pinned_cpus=allowed_cpus,
+            )
+            _PINNED_CACHE[cache_key] = topo
+            return topo
+        pci_bus_id = ascend_bdf
     sysfs_dir = Path("/sys/bus/pci/devices") / pci_bus_id
     numa_node = -1
     numa_file = sysfs_dir / "numa_node"

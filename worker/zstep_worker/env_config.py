@@ -14,6 +14,12 @@ from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass
 import os
 
+from zstep_worker.ascend_config import (
+    VALID_ASCEND_HCCL_MODES as VALID_ASCEND_HCCL_MODES,
+    VALID_ASCEND_MOE_BACKENDS as VALID_ASCEND_MOE_BACKENDS,
+    VALID_ASCEND_SPARSE_ATTN_BACKENDS as VALID_ASCEND_SPARSE_ATTN_BACKENDS,
+    AscendRuntimeConfig as AscendRuntimeConfig,
+)
 from zstep_worker.policy_artifact import (
     PolicyLoadResult as PolicyLoadResult,
     RuntimeEnvironmentFingerprint as RuntimeEnvironmentFingerprint,
@@ -216,6 +222,17 @@ class WorkerRuntimeConfig:
     sail_policy_load_result: PolicyLoadResult | None = None
     sm120_policy_load_result: PolicyLoadResult | None = None
 
+    # Huawei Ascend 910C (CANN / torch_npu)
+    ascend_enable_npugraph: bool = True
+    ascend_hccl_op_expansion_mode: str = "AIV"
+    ascend_sparse_attn_backend: str = "auto"
+    ascend_moe_backend: str = "auto"
+    ascend_use_nz_weights: bool = True
+    ascend_enable_ascendc_ops: bool = True
+    ascend_ep_size: int = 1
+    ascend_allow_synthetic_weights: bool = False
+    ascend_observe_path: str = ""
+
     @classmethod
     def from_env(
         cls,
@@ -361,6 +378,7 @@ class WorkerRuntimeConfig:
             current_env=current_env,
             strict_source=policy_strict_source,
         )
+        ascend = AscendRuntimeConfig.from_env(env)
 
         return cls(
             spec_method=spec_method,
@@ -454,6 +472,15 @@ class WorkerRuntimeConfig:
             policy_strict_source=policy_strict_source,
             sail_policy_load_result=sail.policy_load_result,
             sm120_policy_load_result=sm120.policy_load_result,
+            ascend_enable_npugraph=ascend.enable_npugraph,
+            ascend_hccl_op_expansion_mode=ascend.hccl_op_expansion_mode,
+            ascend_sparse_attn_backend=ascend.sparse_attn_backend,
+            ascend_moe_backend=ascend.moe_backend,
+            ascend_use_nz_weights=ascend.use_nz_weights,
+            ascend_enable_ascendc_ops=ascend.enable_ascendc_ops,
+            ascend_ep_size=ascend.ep_size,
+            ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
+            ascend_observe_path=ascend.observe_path,
         )
 
     @property
@@ -520,15 +547,49 @@ class WorkerRuntimeConfig:
             policy_load_result=self.sail_policy_load_result,
         )
 
+    @property
+    def ascend(self) -> AscendRuntimeConfig:
+        """Structured view of Ascend 910C backend runtime settings."""
+        return AscendRuntimeConfig(
+            enable_npugraph=self.ascend_enable_npugraph,
+            hccl_op_expansion_mode=self.ascend_hccl_op_expansion_mode,
+            sparse_attn_backend=self.ascend_sparse_attn_backend,
+            moe_backend=self.ascend_moe_backend,
+            use_nz_weights=self.ascend_use_nz_weights,
+            enable_ascendc_ops=self.ascend_enable_ascendc_ops,
+            ep_size=self.ascend_ep_size,
+            allow_synthetic_weights=self.ascend_allow_synthetic_weights,
+            observe_path=self.ascend_observe_path,
+        )
+
+    def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:
+        """Resolve whether the worker targets Huawei Ascend NPU (`True`)."""
+        if self.backend in ("ascend", "npu"):
+            return True
+        if self.backend in ("cuda", "sm120", "sail"):
+            return False
+        return bool(npu_available)
+
     def is_sail_backend(self, device_capability: tuple[int, int] | None = None) -> bool:
         """Resolve whether the worker targets T-Head SAIL (`True`) or CUDA/SM120 (`False`)."""
         if self.backend == "sail":
             return True
-        if self.backend in ("cuda", "sm120"):
+        if self.backend in ("cuda", "sm120", "ascend", "npu"):
             return False
         if device_capability is not None:
             return device_capability != (12, 0)
         return False
+
+    def resolve_backend(
+        self,
+        device_capability: tuple[int, int] | None = None,
+        *,
+        npu_available: bool | None = None,
+    ) -> str:
+        """Resolve canonical backend name (`'ascend'`, `'sail'`, or `'sm120'`)."""
+        if self.is_ascend_backend(npu_available=npu_available):
+            return "ascend"
+        return "sail" if self.is_sail_backend(device_capability) else "sm120"
 
     def apply_flashinfer_attention_env(
         self, environ: MutableMapping[str, str] | None = None

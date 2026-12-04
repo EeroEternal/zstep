@@ -1,0 +1,238 @@
+// Copyright (c) 2026 zstep Contributors
+// SPDX-License-Identifier: MIT
+//
+// Pure C-ABI host bridge for zstep Ascend 910C custom Ascend C (__aicore__) kernels.
+// Using an extern "C" ABI eliminates C++ stdlib/PyTorch ABI coupling (works across
+// GCC 7.3+ / bisheng and PyTorch 2.6-2.9+) while passing torch.npu.current_stream().npu_stream
+// directly into ACLRT_LAUNCH_KERNEL for full NPUGraph capture compatibility.
+
+#include <cstdint>
+#include "acl/acl.h"
+
+#include "aclrtlaunch_dsv41_sparse_mla_fwd.h"
+#include "aclrtlaunch_dsv41_sparse_mla_splitk.h"
+#include "aclrtlaunch_dsv41_sparse_mla_splitk_reduce.h"
+#include "aclrtlaunch_dsv41_mhc_post_add.h"
+#include "aclrtlaunch_dsv41_mhc_pre_rmsnorm.h"
+#include "aclrtlaunch_dsv41_rope_inplace.h"
+#include "aclrtlaunch_dsv41_mhc_sinkhorn.h"
+#include "aclrtlaunch_dsv41_mxfp4_gather_dequant.h"
+
+extern "C" {
+
+void zstep_launch_sparse_mla_fwd(
+    void* q,
+    void* kv_arena,
+    void* attn_sink,
+    void* topk_idxs,
+    void* out,
+    int32_t num_rows,
+    int32_t Hq,
+    int32_t max_topk,
+    float sm_scale,
+    void* stream)
+{
+    if (num_rows <= 0 || Hq <= 0 || max_topk <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_fwd)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        q,
+        kv_arena,
+        attn_sink,
+        topk_idxs,
+        out,
+        num_rows,
+        Hq,
+        max_topk,
+        sm_scale);
+}
+
+void zstep_launch_sparse_mla_splitk(
+    void* q,
+    void* kv_arena,
+    void* attn_sink,
+    void* topk_idxs,
+    void* part_o,
+    void* part_m,
+    void* part_l,
+    void* out,
+    int32_t num_rows,
+    int32_t Hq,
+    int32_t max_topk,
+    int32_t num_splits,
+    float sm_scale,
+    void* stream)
+{
+    if (num_rows <= 0 || Hq <= 0 || max_topk <= 0 || num_splits <= 0) {
+        return;
+    }
+    aclrtStream s = reinterpret_cast<aclrtStream>(stream);
+    ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_splitk)(
+        static_cast<uint32_t>(num_rows * num_splits),
+        s,
+        q,
+        kv_arena,
+        topk_idxs,
+        part_o,
+        part_m,
+        part_l,
+        num_rows,
+        Hq,
+        max_topk,
+        num_splits,
+        sm_scale);
+    ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_splitk_reduce)(
+        static_cast<uint32_t>(num_rows * Hq),
+        s,
+        part_o,
+        part_m,
+        part_l,
+        attn_sink,
+        out,
+        num_rows,
+        Hq,
+        num_splits);
+}
+
+void zstep_launch_mhc_post_add(
+    void* sub_out,
+    void* h_in,
+    void* post_mix,
+    void* comb_mix,
+    void* h_out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    void* stream)
+{
+    if (num_rows <= 0 || hidden_size <= 0) {
+        return;
+    }
+    int32_t chunks = (hidden_size + 1279) / 1280;
+    int32_t total = num_rows * chunks;
+    uint32_t block_dim = static_cast<uint32_t>(total < 48 ? total : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_add)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        sub_out,
+        h_in,
+        post_mix,
+        comb_mix,
+        h_out,
+        num_rows,
+        hidden_size);
+}
+
+void zstep_launch_mhc_pre_rmsnorm(
+    void* h_in,
+    void* pre_mix,
+    void* norm_weight,
+    void* out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    void* stream)
+{
+    if (num_rows <= 0 || hidden_size <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_pre_rmsnorm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        h_in,
+        pre_mix,
+        norm_weight,
+        out,
+        num_rows,
+        hidden_size,
+        eps);
+}
+
+void zstep_launch_rope_inplace(
+    void* x,
+    void* cos_sin,
+    void* positions,
+    int32_t num_rows,
+    int32_t H,
+    int32_t D,
+    int32_t inverse,
+    void* stream)
+{
+    if (num_rows <= 0 || H <= 0 || D < 64) {
+        return;
+    }
+    int32_t total = num_rows * H;
+    uint32_t block_dim = static_cast<uint32_t>(total < 48 ? total : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_rope_inplace)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        cos_sin,
+        positions,
+        num_rows,
+        H,
+        D,
+        inverse);
+}
+
+void zstep_launch_mhc_sinkhorn(
+    void* proj,
+    void* scale,
+    void* base,
+    void* pre_out,
+    void* post_out,
+    void* comb_out,
+    int32_t num_rows,
+    int32_t sinkhorn_iters,
+    float hc_eps,
+    void* stream)
+{
+    if (num_rows <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        proj,
+        scale,
+        base,
+        pre_out,
+        post_out,
+        comb_out,
+        num_rows,
+        sinkhorn_iters,
+        hc_eps);
+}
+
+void zstep_launch_mxfp4_gather_dequant(
+    void* packed,
+    void* scale,
+    void* expert_ids,
+    void* out,
+    int32_t num_sel,
+    int32_t rows_per_exp,
+    int32_t K,
+    void* stream)
+{
+    if (num_sel <= 0 || rows_per_exp <= 0 || K <= 0) {
+        return;
+    }
+    int64_t total_rows = static_cast<int64_t>(num_sel) * rows_per_exp;
+    uint32_t block_dim = static_cast<uint32_t>(total_rows < 48 ? total_rows : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mxfp4_gather_dequant)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        packed,
+        scale,
+        expert_ids,
+        out,
+        num_sel,
+        rows_per_exp,
+        K);
+}
+
+} // extern "C"
