@@ -134,7 +134,7 @@ class ShmGeometry:
     ) -> ShmGeometry | None:
         if (
             world_size <= 0
-            or world_size > 8
+            or world_size > 16
             or max_seqs <= 0
             or max_step_tokens <= 0
             or max_decoder_rows <= 0

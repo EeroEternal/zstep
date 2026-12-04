@@ -82,8 +82,8 @@ mod tests {
 
     #[test]
     fn invalid_input_message_is_printed_once() {
-        let error = ShmError::invalid_input("world_size must be in 1..=8");
-        assert_eq!(error.to_string(), "world_size must be in 1..=8");
+        let error = ShmError::invalid_input("world_size must be in 1..=16");
+        assert_eq!(error.to_string(), "world_size must be in 1..=16");
         assert_eq!(error.source.kind(), io::ErrorKind::InvalidInput);
     }
 

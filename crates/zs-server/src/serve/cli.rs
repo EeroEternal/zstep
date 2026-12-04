@@ -13,7 +13,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --admin-port PORT              Optional loopback-only port (127.0.0.1:PORT) for /admin/* & /metrics\n\
   --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n\
   --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or ZSTEP_ALLOW_REMOTE_METRICS=0)\n\
-  --world-size N                 GPU TP workers, 1..=8 (default: 8)\n\
+  --world-size N                 GPU TP workers, 1..=16 (default: 8)\n\
   --gpu-memory-utilization F     KV page calibration factor in (0.0, 1.0] (default: 0.95)\n\
   --max-model-len N              Max total prompt + output tokens (default: 32768)\n\
   --max-seqs N                   Max concurrent sequences, 1..=128 (default: 128)\n\
@@ -309,8 +309,8 @@ impl ServeArgs {
                     .unwrap_or_else(|| "zstep".to_owned())
             });
         let world_size: u32 = parse_map_number(&values, "--world-size", 8u32)?;
-        if !(1..=8).contains(&world_size) {
-            return Err(format!("--world-size {world_size} must be in 1..=8"));
+        if !(1..=16).contains(&world_size) {
+            return Err(format!("--world-size {world_size} must be in 1..=16"));
         }
         let max_model_len: usize = parse_map_number(&values, "--max-model-len", 32_768)?;
         if max_model_len == 0 {

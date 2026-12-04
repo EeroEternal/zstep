@@ -1060,6 +1060,7 @@ extern "C" __global__ __aicore__ void dsv41_mxfp4_gather_dequant(
         int32_t elems = (K <= TILE_K) ? (nr * K) : ((K - k0 < TILE_K) ? (K - k0) : TILE_K);
 
         int32_t eid = eidsUb.GetValue(sel_i);
+        if (eid < 0) continue;
         int64_t row_in = static_cast<int64_t>(eid) * rows_per_exp + r0;
         int64_t row_out = static_cast<int64_t>(sel_i) * rows_per_exp + r0;
         int64_t pack_off = row_in * half_k + (k0 >> 1);

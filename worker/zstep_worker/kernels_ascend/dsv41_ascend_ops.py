@@ -986,6 +986,9 @@ def dsv41_moe_forward(
     swiglu_limit: float = 10.0,
     out: torch.Tensor,
     moe_backend: str = "auto",
+    expert_start_id: int = 0,
+    expert_end_id: int = 0,
+    run_shared: bool = True,
 ) -> torch.Tensor:
     """Sparse MoE forward on Ascend 910C (shared expert + routed experts).
 
@@ -1002,12 +1005,28 @@ def dsv41_moe_forward(
         route_scale=route_scale,
     )
 
-    # Shared expert (dense Cube GEMM)
-    shared_gu = torch.matmul(x_norm, shared_w13_bf16.t())
-    shared_inter = dsv41_swiglu_limited(shared_gu, swiglu_limit=swiglu_limit)
-    acc = torch.matmul(shared_inter, shared_w2_bf16.t()).float()
+    # Shared expert (dense Cube GEMM; on EP > 1 only ep_rank == 0 adds it once)
+    if run_shared:
+        shared_gu = torch.matmul(x_norm, shared_w13_bf16.t())
+        shared_inter = dsv41_swiglu_limited(shared_gu, swiglu_limit=swiglu_limit)
+        acc = torch.matmul(shared_inter, shared_w2_bf16.t()).float()
+    else:
+        acc = torch.zeros((rows, hidden), dtype=torch.float32, device=x_norm.device)
 
-    flat_ids = topk_ids.reshape(-1).to(torch.int64)  # [rows * top_k]
+    use_ep_slice = expert_end_id > expert_start_id
+    if use_ep_slice:
+        local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
+        local_topk_ids = torch.where(
+            local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
+        )
+        local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
+    else:
+        local_mask = None
+        local_topk_ids = topk_ids
+        local_topk_w = topk_w
+
+    flat_ids = local_topk_ids.reshape(-1).to(torch.int64)  # [rows * top_k]
+    safe_flat_ids = flat_ids.clamp(min=0)
     x_rep = x_norm.unsqueeze(1).expand(rows, top_k, hidden).reshape(rows * top_k, 1, hidden)
 
     if experts_w13_bf16 is not None and experts_w2_bf16 is not None:
@@ -1125,7 +1144,7 @@ def dsv41_moe_forward(
             and experts_w13_packed.shape[2] * 2 <= 5120
             and experts_w2_packed.shape[2] * 2 <= 5120
         ):
-            eids_i32 = topk_ids.reshape(-1).to(torch.int32)
+            eids_i32 = local_topk_ids.reshape(-1).to(torch.int32)
             w13_sel = torch.empty(
                 (num_sel, experts_w13_packed.shape[1], experts_w13_packed.shape[2] * 2),
                 dtype=torch.bfloat16,
@@ -1140,18 +1159,22 @@ def dsv41_moe_forward(
             ext.mxfp4_gather_dequant(experts_w2_packed, experts_w2_scale, eids_i32, w2_sel)
         else:
             w13_sel = dequant_mxfp4_to_bf16(
-                experts_w13_packed.index_select(0, flat_ids),
-                experts_w13_scale.index_select(0, flat_ids),
+                experts_w13_packed.index_select(0, safe_flat_ids),
+                experts_w13_scale.index_select(0, safe_flat_ids),
             )
             w2_sel = dequant_mxfp4_to_bf16(
-                experts_w2_packed.index_select(0, flat_ids),
-                experts_w2_scale.index_select(0, flat_ids),
+                experts_w2_packed.index_select(0, safe_flat_ids),
+                experts_w2_scale.index_select(0, safe_flat_ids),
             )
 
     gu = torch.bmm(x_rep, w13_sel.transpose(1, 2)).squeeze(1)
     inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit).unsqueeze(1)
     y = torch.bmm(inter, w2_sel.transpose(1, 2)).squeeze(1)
-    y = y.view(rows, top_k, hidden).float() * topk_w.unsqueeze(-1)
-    acc = acc + y.sum(dim=1)
+    y_3d = y.view(rows, top_k, hidden).float()
+    if local_mask is not None:
+        # Zero remote-expert slots before weighting so uninitialized skipped buffers never leak NaN
+        y_3d = torch.where(local_mask.unsqueeze(-1), y_3d, torch.zeros_like(y_3d))
+    y_3d = y_3d * local_topk_w.unsqueeze(-1)
+    acc = acc + y_3d.sum(dim=1)
     out.copy_(acc.to(x_norm.dtype))
     return out

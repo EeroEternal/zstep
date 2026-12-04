@@ -50,7 +50,7 @@ pub struct ShmLayout {
 impl ShmLayout {
     pub fn compute(geometry: ShmGeometry) -> Result<Self> {
         if !(1..=MAX_WORKERS as u32).contains(&geometry.world_size) {
-            return Err(ShmError::invalid_input("world_size must be in 1..=8"));
+            return Err(ShmError::invalid_input("world_size must be in 1..=16"));
         }
         if geometry.max_seqs == 0
             || geometry.max_step_tokens == 0
@@ -564,7 +564,7 @@ mod tests {
     #[test]
     fn invalid_geometry_is_rejected() {
         let mut invalid = geometry();
-        invalid.world_size = 9;
+        invalid.world_size = 17;
         assert!(ShmLayout::compute(invalid).is_err());
         invalid = geometry();
         invalid.max_decoder_rows = invalid.max_step_tokens + 1;

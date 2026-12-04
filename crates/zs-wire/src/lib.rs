@@ -30,7 +30,7 @@ pub const ZSTEP_SHM_MAGIC: u64 = 0x5A53_5445_505F_5631;
 /// Wire ABI version. Must match exactly between master and GPU workers.
 pub const ZSTEP_PROTOCOL_VERSION: u32 = 6;
 /// Maximum GPU workers supported per single-node shared-memory segment.
-pub const MAX_WORKERS: usize = 8;
+pub const MAX_WORKERS: usize = 16;
 /// Token ID sentinel indicating the GPU worker should self-bootstrap the token
 /// on-device from the previous in-flight step's output slot (`in_flight_depth = 1`).
 pub const DEVICE_BOOTSTRAP_TOKEN_ID: i32 = -1;
