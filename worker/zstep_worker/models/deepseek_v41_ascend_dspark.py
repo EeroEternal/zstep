@@ -91,6 +91,27 @@ class DeepSeekV41AscendDSparkDrafter:
         self.draft_out_logprobs_npu = torch.zeros((k, max_b, 2), dtype=torch.int32, device=dev)
         self.draft_out_tokens_cpu = torch.zeros((k, max_b), dtype=torch.int32, pin_memory=True)
         self._draft_out_tokens_np = self.draft_out_tokens_cpu.numpy()
+        # DP=2 gathered draft token staging (`[2 * k * max_b]` flat int32)
+        self.dp_draft_local_flat_npu = (
+            torch.zeros(k * max_b, dtype=torch.int32, device=dev)
+            if runner.use_dp_attn
+            else None
+        )
+        self.dp_draft_all_flat_npu = (
+            torch.zeros(2 * k * max_b, dtype=torch.int32, device=dev)
+            if runner.use_dp_attn
+            else None
+        )
+        self.dp_draft_all_flat_cpu = (
+            torch.zeros(2 * k * max_b, dtype=torch.int32, pin_memory=True)
+            if runner.use_dp_attn
+            else None
+        )
+        self._dp_draft_all_flat_np = (
+            self.dp_draft_all_flat_cpu.numpy()
+            if self.dp_draft_all_flat_cpu is not None
+            else None
+        )
 
         self._w_offs_128 = torch.arange(128, dtype=torch.int32, device=dev)
         self._k_offs = torch.arange(k, dtype=torch.int32, device=dev)
@@ -295,36 +316,78 @@ class DeepSeekV41AscendDSparkDrafter:
             ascend_ops.mhc_pre_rmsnorm(
                 h_nxt, attn_pre, stage.ffn_norm_weight, normed_out=x_norm, norm_eps=runner.norm_eps
             )
-            moe_local = runner.sub_local_buf[:rows]
-            ascend_ops.dsv41_moe_forward(
-                x_norm,
-                gate_weight_f32=stage.gate_weight_f32,
-                gate_bias_f32=stage.gate_bias_f32,
-                shared_w13_bf16=stage.shared_w13_bf16,
-                shared_w2_bf16=stage.shared_w2_bf16,
-                experts_w13_bf16=stage.experts_w13_bf16,
-                experts_w2_bf16=stage.experts_w2_bf16,
-                experts_w13_packed=stage.experts_w13_packed,
-                experts_w13_scale=stage.experts_w13_scale,
-                experts_w2_packed=stage.experts_w2_packed,
-                experts_w2_scale=stage.experts_w2_scale,
-                experts_w13_i8=stage.experts_w13_i8,
-                experts_w13_i8_scale=stage.experts_w13_i8_scale,
-                experts_w13_i8_offset=stage.experts_w13_i8_offset,
-                experts_w2_i8=stage.experts_w2_i8,
-                experts_w2_i8_scale=stage.experts_w2_i8_scale,
-                experts_w2_i8_offset=stage.experts_w2_i8_offset,
-                top_k=stage.top_k,
-                route_scale=runner.routed_scaling_factor,
-                swiglu_limit=runner.swiglu_limit,
-                out=moe_local,
-                moe_backend=moe_backend,
-                expert_start_id=runner.dspark_expert_start_id if runner.moe_ep_size > 1 else 0,
-                expert_end_id=runner.dspark_expert_end_id if runner.moe_ep_size > 1 else 0,
-                run_shared=(runner.ep_rank == 0),
-            )
-            moe_red = runner.sub_red_buf[:rows]
-            runner.comm.all_reduce_bf16(moe_local, output=moe_red)
+            if runner.use_dp_attn:
+                assert (
+                    runner.moe_x_all_buf is not None
+                    and runner.moe_local_all_buf is not None
+                    and runner.moe_red_all_buf is not None
+                )
+                tot_moe_rows = rows * 2
+                x_all = runner.moe_x_all_buf[:tot_moe_rows]
+                runner.dp_comm.all_gather_bf16(x_norm, output=x_all)
+                moe_local_all = runner.moe_local_all_buf[:tot_moe_rows]
+                ascend_ops.dsv41_moe_forward(
+                    x_all,
+                    gate_weight_f32=stage.gate_weight_f32,
+                    gate_bias_f32=stage.gate_bias_f32,
+                    shared_w13_bf16=stage.shared_w13_bf16,
+                    shared_w2_bf16=stage.shared_w2_bf16,
+                    experts_w13_bf16=stage.experts_w13_bf16,
+                    experts_w2_bf16=stage.experts_w2_bf16,
+                    experts_w13_packed=stage.experts_w13_packed,
+                    experts_w13_scale=stage.experts_w13_scale,
+                    experts_w2_packed=stage.experts_w2_packed,
+                    experts_w2_scale=stage.experts_w2_scale,
+                    experts_w13_i8=stage.experts_w13_i8,
+                    experts_w13_i8_scale=stage.experts_w13_i8_scale,
+                    experts_w13_i8_offset=stage.experts_w13_i8_offset,
+                    experts_w2_i8=stage.experts_w2_i8,
+                    experts_w2_i8_scale=stage.experts_w2_i8_scale,
+                    experts_w2_i8_offset=stage.experts_w2_i8_offset,
+                    top_k=stage.top_k,
+                    route_scale=runner.routed_scaling_factor,
+                    swiglu_limit=runner.swiglu_limit,
+                    out=moe_local_all,
+                    moe_backend=moe_backend,
+                    expert_start_id=runner.dspark_expert_start_id if runner.moe_ep_size > 1 else 0,
+                    expert_end_id=runner.dspark_expert_end_id if runner.moe_ep_size > 1 else 0,
+                    run_shared=(runner.ep_rank == 0),
+                )
+                moe_red_all = runner.moe_red_all_buf[:tot_moe_rows]
+                runner.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                lo = runner.dp_rank * rows
+                moe_red = moe_red_all[lo : lo + rows]
+            else:
+                moe_local = runner.sub_local_buf[:rows]
+                ascend_ops.dsv41_moe_forward(
+                    x_norm,
+                    gate_weight_f32=stage.gate_weight_f32,
+                    gate_bias_f32=stage.gate_bias_f32,
+                    shared_w13_bf16=stage.shared_w13_bf16,
+                    shared_w2_bf16=stage.shared_w2_bf16,
+                    experts_w13_bf16=stage.experts_w13_bf16,
+                    experts_w2_bf16=stage.experts_w2_bf16,
+                    experts_w13_packed=stage.experts_w13_packed,
+                    experts_w13_scale=stage.experts_w13_scale,
+                    experts_w2_packed=stage.experts_w2_packed,
+                    experts_w2_scale=stage.experts_w2_scale,
+                    experts_w13_i8=stage.experts_w13_i8,
+                    experts_w13_i8_scale=stage.experts_w13_i8_scale,
+                    experts_w13_i8_offset=stage.experts_w13_i8_offset,
+                    experts_w2_i8=stage.experts_w2_i8,
+                    experts_w2_i8_scale=stage.experts_w2_i8_scale,
+                    experts_w2_i8_offset=stage.experts_w2_i8_offset,
+                    top_k=stage.top_k,
+                    route_scale=runner.routed_scaling_factor,
+                    swiglu_limit=runner.swiglu_limit,
+                    out=moe_local,
+                    moe_backend=moe_backend,
+                    expert_start_id=runner.dspark_expert_start_id if runner.moe_ep_size > 1 else 0,
+                    expert_end_id=runner.dspark_expert_end_id if runner.moe_ep_size > 1 else 0,
+                    run_shared=(runner.ep_rank == 0),
+                )
+                moe_red = runner.sub_red_buf[:rows]
+                runner.comm.all_reduce_bf16(moe_local, output=moe_red)
             ascend_ops.mhc_post(
                 moe_red, h_nxt, ffn_post, ffn_comb, out=h_cur, use_ascendc=use_ascendc
             )
@@ -360,6 +423,19 @@ class DeepSeekV41AscendDSparkDrafter:
             )
             prev_tok = self.draft_out_tokens_npu[s_idx, :b, 0].to(torch.int64).clamp(
                 min=0, max=runner.vocab_size - 1
+            )
+        if runner.use_dp_attn:
+            assert (
+                self.dp_draft_local_flat_npu is not None
+                and self.dp_draft_all_flat_npu is not None
+            )
+            flat_n = k * b
+            self.dp_draft_local_flat_npu[:flat_n].copy_(
+                self.draft_out_tokens_npu[:k, :b, 0].reshape(-1)
+            )
+            runner.dp_comm.all_gather_i32(
+                self.dp_draft_local_flat_npu[:flat_n],
+                output=self.dp_draft_all_flat_npu[: 2 * flat_n],
             )
 
     @torch.inference_mode()
@@ -400,38 +476,8 @@ class DeepSeekV41AscendDSparkDrafter:
         page_table_np: np.ndarray,
     ) -> dict[int, list[int]]:
         runner = self.runner
-        if main_x_out is None:
-            raise RuntimeError("DSpark target forward returned no main_x context tensor")
-
-        by_seq = {seq.batch_index: seq for seq in verified}
-        ctx_row_parts: list[np.ndarray] = []
-        ctx_slot_parts: list[np.ndarray] = []
-        for seq_idx in range(len(query_start_loc_np) - 1):
-            begin = int(query_start_loc_np[seq_idx])
-            end = int(query_start_loc_np[seq_idx + 1])
-            if end <= begin:
-                continue
-            seq = by_seq.get(seq_idx)
-            if seq is None or len(seq.rows) == 1:
-                rows_arr = np.arange(begin, end, dtype=np.intp)
-                req_slot = int(req_slot_ids_np[begin]) if seq is None else seq.req_slot
-            else:
-                acc_cnt = len(seq.accepted_tokens)
-                rows_arr = np.asarray(seq.rows[:acc_cnt], dtype=np.intp)
-                req_slot = seq.req_slot
-            if rows_arr.size > 0:
-                ctx_row_parts.append(rows_arr)
-                ctx_slot_parts.append(np.full(rows_arr.size, req_slot, dtype=np.intp))
-
-        if ctx_row_parts:
-            self.store_context_kv(
-                main_x_out,
-                ctx_rows_np=np.concatenate(ctx_row_parts),
-                ctx_slots_np=np.concatenate(ctx_slot_parts),
-                positions_np=positions_np,
-                page_table_np=page_table_np,
-            )
-
+        # Context KV for the 3 MTP SWA layers is already projected and written
+        # inside `_forward_backbone` (both inside verify NPUGraph and eager prefill).
         max_ctx = runner.max_model_len
         sequences: list[VerifiedSequence] = []
         pos_next_list: list[int] = []
@@ -451,47 +497,64 @@ class DeepSeekV41AscendDSparkDrafter:
             pos_next_list.append(pos_next)
             anchors_list.append(int(seq.accepted_tokens[-1]))
 
-        n = len(sequences)
-        if n == 0:
+        n_global = len(sequences)
+        if n_global == 0:
             return {}
 
         k = self.num_draft_tokens
-        cand_b = select_dspark_draft_bucket(n, self.draft_buckets)
-        use_graph = cand_b in self.draft_graphs
-        eff_b = cand_b if use_graph else n
+        if runner.use_dp_attn:
+            even_idxs = [i for i, s in enumerate(sequences) if (s.req_slot & 1) == 0]
+            odd_idxs = [i for i, s in enumerate(sequences) if (s.req_slot & 1) == 1]
+            dp_n = max(len(even_idxs), len(odd_idxs), 1)
+            local_idxs = even_idxs if runner.dp_rank == 0 else odd_idxs
+            n = len(local_idxs)
+            cand_b = select_dspark_draft_bucket(dp_n, self.draft_buckets)
+            use_graph = cand_b in self.draft_graphs
+            eff_b = cand_b if use_graph else dp_n
+            loc_seqs = [sequences[i] for i in local_idxs]
+            loc_last_ctx = [last_ctx_list[i] for i in local_idxs]
+            loc_pos_next = [pos_next_list[i] for i in local_idxs]
+            loc_anchors = [anchors_list[i] for i in local_idxs]
+        else:
+            even_idxs = []
+            odd_idxs = []
+            n = n_global
+            cand_b = select_dspark_draft_bucket(n, self.draft_buckets)
+            use_graph = cand_b in self.draft_graphs
+            eff_b = cand_b if use_graph else n
+            loc_seqs = sequences
+            loc_last_ctx = last_ctx_list
+            loc_pos_next = pos_next_list
+            loc_anchors = anchors_list
+
         rows = eff_b * k
         actual_rows = n * k
 
-        slots = np.array([s.req_slot for s in sequences], dtype=np.intp)
-        last_ctx_pos_arr = np.array(last_ctx_list, dtype=np.int64)
-        pos_next_arr = np.array(pos_next_list, dtype=np.int64)
-        anchors = np.array(anchors_list, dtype=np.int32)
-        active_mla_pt = (page_table_np[slots, : runner.bt_width] + 1).astype(np.int32)
-        p_min = np.maximum(0, last_ctx_pos_arr - 127)
-        swa_pt = runner.swa_pool.map_active_windows(active_mla_pt, p_min, last_ctx_pos_arr)
-
         swa_bt_np = self.draft_swa_bt_cpu[:eff_b].numpy()
-        swa_bt_np[:n] = swa_pt
+        lcp_np = self.draft_last_ctx_pos_cpu[:eff_b].numpy()
+        tok_np = self.draft_tokens_cpu[:rows].numpy()
+        pos_cpu_np = self.draft_positions_cpu[:rows].numpy()
+        tok_np[:rows] = self.noise_token_id
+
+        if n > 0:
+            slots = np.array([s.req_slot for s in loc_seqs], dtype=np.intp)
+            last_ctx_pos_arr = np.array(loc_last_ctx, dtype=np.int64)
+            pos_next_arr = np.array(loc_pos_next, dtype=np.int64)
+            anchors = np.array(loc_anchors, dtype=np.int32)
+            active_mla_pt = (page_table_np[slots, : runner.bt_width] + 1).astype(np.int32)
+            p_min = np.maximum(0, last_ctx_pos_arr - 127)
+            swa_pt = runner.swa_pool.map_active_windows(active_mla_pt, p_min, last_ctx_pos_arr)
+            swa_bt_np[:n] = swa_pt
+            lcp_np[:n] = last_ctx_pos_arr.astype(np.int32)
+            tok_np[0:actual_rows:k] = anchors
+            q_pos_2d = np.minimum(
+                pos_next_arr[:, None] + np.arange(k, dtype=np.int64)[None, :], max_ctx - 1
+            ).astype(np.int32)
+            pos_cpu_np[:actual_rows] = q_pos_2d.reshape(-1)
         if eff_b > n:
             swa_bt_np[n:eff_b] = 0
-
-        lcp_np = self.draft_last_ctx_pos_cpu[:eff_b].numpy()
-        lcp_np[:n] = last_ctx_pos_arr.astype(np.int32)
-        if eff_b > n:
             lcp_np[n:eff_b] = -1
-
-        tok_np = self.draft_tokens_cpu[:rows].numpy()
-        tok_np[:rows] = self.noise_token_id
-        tok_np[0:actual_rows:k] = anchors
-        if eff_b > n:
             tok_np[actual_rows:rows:k] = 0
-
-        q_pos_2d = np.minimum(
-            pos_next_arr[:, None] + np.arange(k, dtype=np.int64)[None, :], max_ctx - 1
-        ).astype(np.int32)
-        pos_cpu_np = self.draft_positions_cpu[:rows].numpy()
-        pos_cpu_np[:actual_rows] = q_pos_2d.reshape(-1)
-        if eff_b > n:
             pos_cpu_np[actual_rows:rows] = 1
 
         self.draft_swa_bt_npu[:eff_b].copy_(self.draft_swa_bt_cpu[:eff_b], non_blocking=True)
@@ -508,14 +571,36 @@ class DeepSeekV41AscendDSparkDrafter:
 
         if not runner.is_result_rank:
             return {}
+        if runner.use_dp_attn:
+            assert (
+                self.dp_draft_all_flat_cpu is not None
+                and self.dp_draft_all_flat_npu is not None
+                and self._dp_draft_all_flat_np is not None
+            )
+            flat_n = k * eff_b
+            self.dp_draft_all_flat_cpu[: 2 * flat_n].copy_(
+                self.dp_draft_all_flat_npu[: 2 * flat_n], non_blocking=True
+            )
+            self.draft_done_event.record()
+            self.draft_done_event.synchronize()
+            mat0 = self._dp_draft_all_flat_np[:flat_n].reshape(k, eff_b)
+            mat1 = self._dp_draft_all_flat_np[flat_n : 2 * flat_n].reshape(k, eff_b)
+            out_map: dict[int, list[int]] = {}
+            for li, gi in enumerate(even_idxs):
+                lim = min(k, max_ctx - int(pos_next_list[gi]))
+                out_map[sequences[gi].req_slot] = [int(mat0[s, li]) for s in range(lim)]
+            for li, gi in enumerate(odd_idxs):
+                lim = min(k, max_ctx - int(pos_next_list[gi]))
+                out_map[sequences[gi].req_slot] = [int(mat1[s, li]) for s in range(lim)]
+            return out_map
         self.draft_out_tokens_cpu[:, :n].copy_(
             self.draft_out_tokens_npu[:, :n, 0], non_blocking=True
         )
         self.draft_done_event.record()
         self.draft_done_event.synchronize()
         mat = self._draft_out_tokens_np[:, :n]
-        out_map: dict[int, list[int]] = {}
+        out_map = {}
         for i in range(n):
-            lim = min(k, max_ctx - int(pos_next_arr[i]))
+            lim = min(k, max_ctx - int(pos_next_list[i]))
             out_map[sequences[i].req_slot] = [int(mat[s, i]) for s in range(lim)]
         return out_map
