@@ -211,6 +211,17 @@ class DeepSeekV41AscendDSparkDrafter:
             attn_pre = runner.tmp_pre_buf[:rows]
             attn_post = runner.tmp_post_buf[:rows]
             attn_comb = runner.tmp_comb_buf[:rows]
+            mhc_rstd = runner.tmp_mhc_rstd_buf[:rows]
+            mhc_proj = runner.tmp_mhc_proj_buf[:rows]
+            x_norm = runner.normed_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_cur,
+                pm_cur,
+                stage.attn_norm_weight,
+                normed_out=x_norm,
+                norm_eps=runner.norm_eps,
+                rstd_out=mhc_rstd,
+            )
             ascend_ops.mhc_mixes_sinkhorn(
                 h_cur,
                 stage.hc_attn_fn_f32,
@@ -222,10 +233,8 @@ class DeepSeekV41AscendDSparkDrafter:
                 norm_eps=runner.norm_eps,
                 hc_eps=runner.hc_eps,
                 sinkhorn_iters=runner.hc_sinkhorn_iters,
-            )
-            x_norm = runner.normed_buf[:rows]
-            ascend_ops.mhc_pre_rmsnorm(
-                h_cur, pm_cur, stage.attn_norm_weight, normed_out=x_norm, norm_eps=runner.norm_eps
+                rstd_in=mhc_rstd,
+                proj_out=mhc_proj,
             )
 
             scratch_base = runner.dspark_scratch_arena_base[stage_idx]
@@ -301,6 +310,14 @@ class DeepSeekV41AscendDSparkDrafter:
 
             ffn_post = runner.tmp_post_buf[:rows]
             ffn_comb = runner.tmp_comb_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_nxt,
+                attn_pre,
+                stage.ffn_norm_weight,
+                normed_out=x_norm,
+                norm_eps=runner.norm_eps,
+                rstd_out=mhc_rstd,
+            )
             ascend_ops.mhc_mixes_sinkhorn(
                 h_nxt,
                 stage.hc_ffn_fn_f32,
@@ -312,9 +329,8 @@ class DeepSeekV41AscendDSparkDrafter:
                 norm_eps=runner.norm_eps,
                 hc_eps=runner.hc_eps,
                 sinkhorn_iters=runner.hc_sinkhorn_iters,
-            )
-            ascend_ops.mhc_pre_rmsnorm(
-                h_nxt, attn_pre, stage.ffn_norm_weight, normed_out=x_norm, norm_eps=runner.norm_eps
+                rstd_in=mhc_rstd,
+                proj_out=mhc_proj,
             )
             if runner.use_dp_attn:
                 assert (

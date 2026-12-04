@@ -16,6 +16,7 @@
 #include "aclrtlaunch_dsv41_mhc_pre_rmsnorm.h"
 #include "aclrtlaunch_dsv41_rope_inplace.h"
 #include "aclrtlaunch_dsv41_mhc_sinkhorn.h"
+#include "aclrtlaunch_dsv41_mhc_sinkhorn_bf16_rstd.h"
 #include "aclrtlaunch_dsv41_mxfp4_gather_dequant.h"
 
 extern "C" {
@@ -130,6 +131,7 @@ void zstep_launch_mhc_pre_rmsnorm(
     void* pre_mix,
     void* norm_weight,
     void* out,
+    void* rstd_out,
     int32_t num_rows,
     int32_t hidden_size,
     float eps,
@@ -146,6 +148,7 @@ void zstep_launch_mhc_pre_rmsnorm(
         pre_mix,
         norm_weight,
         out,
+        rstd_out,
         num_rows,
         hidden_size,
         eps);
@@ -198,6 +201,38 @@ void zstep_launch_mhc_sinkhorn(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         proj,
+        scale,
+        base,
+        pre_out,
+        post_out,
+        comb_out,
+        num_rows,
+        sinkhorn_iters,
+        hc_eps);
+}
+
+void zstep_launch_mhc_sinkhorn_bf16_rstd(
+    void* proj_bf16,
+    void* rstd,
+    void* scale,
+    void* base,
+    void* pre_out,
+    void* post_out,
+    void* comb_out,
+    int32_t num_rows,
+    int32_t sinkhorn_iters,
+    float hc_eps,
+    void* stream)
+{
+    if (num_rows <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn_bf16_rstd)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        proj_bf16,
+        rstd,
         scale,
         base,
         pre_out,
