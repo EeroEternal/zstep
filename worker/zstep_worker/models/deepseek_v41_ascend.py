@@ -1,0 +1,1999 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Native Huawei Ascend 910C (`torch_npu` + Ascend C + HCCL + NPUGraph) runner
+for DeepSeek-V4.1-Flash (`deepseek_v41`).
+
+Implements the full 40-layer DeepSeek-V4.1-Flash backbone:
+- 4-stream Hyper-Connections (mHC, 20-iter Sinkhorn-Knopp in FP32 + Ascend C fused post-add)
+- MLA Q/KV LoRA projections (`wq_a`, `wq_b`, `wkv`, `wo_a`, `wo_b`) with `FRACTAL_NZ` weights
+- Unified paged `kv_arena` (`[total_slots, 1, 512]` BF16) + `_SwaPagePool` (128-token SWA)
+- Custom Ascend C 48-core Split-K paged sparse MLA (`dsv41_sparse_mla_splitk` / `fwd`)
+- Sparse MoE (shared expert + MXFP4/BF16 routed experts with `swiglu_limit=10.0`)
+- Full-40-layer `torch.npu.NPUGraph` decode capture with `HCCL_OP_EXPANSION_MODE=AIV`
+- Zero `.item()`, `.cpu()`, or host sync on per-step hot paths
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import gc
+import json
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from zstep_worker.env_config import WorkerRuntimeConfig
+from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+from zstep_worker.kernels_ascend.hccl_collectives import (
+    AscendHcclCollectives,
+    init_hccl_group,
+)
+from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
+from zstep_worker.models._deepseek_v41_sail_helpers import (
+    _SwaPagePool,
+    _build_engram_tables,
+    _precompute_cos_sin_np,
+)
+from zstep_worker.models._fp8_scale_utils import (
+    dequant_fp8_float_tensors as _dequant_fp8_float_tensors,
+    slice_fp8_scale_safetensor as _slice_fp8_scale_safetensor,
+)
+from zstep_worker.sampler import SlotPenaltyState
+from zstep_worker.shm_bridge import (
+    DECODE_GRAPH_BUCKETS,
+    STEP_FLAG_DECODE_ONLY,
+    STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_PENALTY,
+    STEP_FLAG_SAMPLING,
+    SeqResult,
+    ShmBridge,
+    StepHeader,
+    StepPlanView,
+    select_decode_bucket,
+)
+
+
+@dataclass
+class _AscendCompressorWeights:
+    compress_ratio: int
+    comp_idx: int
+    norm_weight: torch.Tensor
+    wkv_weight: torch.Tensor
+    wgate_weight: torch.Tensor | None
+
+
+@dataclass
+class _AscendIndexerWeights:
+    owns_k: bool
+    kv_src_idx: int
+    compress_ratio: int
+    is_candidate_source: bool
+    uses_candidates: bool
+    wq_b_bf16: torch.Tensor
+    weights_proj_bf16: torch.Tensor
+    wk_bf16: torch.Tensor | None
+    k_norm_weight: torch.Tensor | None
+
+
+@dataclass
+class _AscendEngramWeights:
+    layer_hash_idx: int
+    vocab_start_idx: int
+    vocab_end_idx: int
+    embed_weight_u8: torch.Tensor
+    embed_scale_u8: torch.Tensor
+    qk_prod_f32: torch.Tensor
+    wkv_bf16: torch.Tensor
+
+
+@dataclass
+class _AscendLayerWeights:
+    layer_id: int
+    arena_swa_layer_idx: int
+    compress_ratio: int
+    kv_src_idx: int
+    attn_norm_weight: torch.Tensor
+    ffn_norm_weight: torch.Tensor
+    hc_attn_fn_f32: torch.Tensor
+    hc_attn_base_f32: torch.Tensor
+    hc_attn_scale_f32: torch.Tensor
+    hc_ffn_fn_f32: torch.Tensor
+    hc_ffn_base_f32: torch.Tensor
+    hc_ffn_scale_f32: torch.Tensor
+    attn_sink_f32: torch.Tensor
+    wq_a_bf16: torch.Tensor
+    q_norm_weight: torch.Tensor
+    wq_b_bf16: torch.Tensor
+    wkv_bf16: torch.Tensor
+    kv_norm_weight: torch.Tensor
+    wo_a_bf16: torch.Tensor
+    wo_b_bf16: torch.Tensor
+    gate_weight_f32: torch.Tensor
+    gate_bias_f32: torch.Tensor
+    shared_w13_bf16: torch.Tensor
+    shared_w2_bf16: torch.Tensor
+    experts_w13_bf16: torch.Tensor | None
+    experts_w2_bf16: torch.Tensor | None
+    experts_w13_packed: torch.Tensor | None
+    experts_w13_scale: torch.Tensor | None
+    experts_w2_packed: torch.Tensor | None
+    experts_w2_scale: torch.Tensor | None
+    top_k: int
+    compressor: _AscendCompressorWeights | None = None
+    indexer: _AscendIndexerWeights | None = None
+    engram: _AscendEngramWeights | None = None
+
+
+@dataclass(frozen=True)
+class _AscendLaunchedStep:
+    parity: int
+    num_out: int
+    sample_slots_out: list[int]
+
+
+class DeepSeekV41AscendStepRunner:
+    """Native Huawei Ascend 910C execution engine for DeepSeek-V4.1-Flash."""
+
+    backend_name: str = "ascend"
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path,
+        rank: int,
+        bridge: ShmBridge,
+        dist_init_file: str,
+        allreduce_name: str,
+        allreduce_blocks: int,
+        allreduce_threads: int,
+        num_kv_pages: int,
+        runtime_config: WorkerRuntimeConfig | None = None,
+    ) -> None:
+        import torch_npu  # noqa: F401
+
+        del allreduce_name, allreduce_blocks, allreduce_threads
+        t0 = time.monotonic()
+        self.model_dir = Path(model_dir)
+        self.rank = int(rank)
+        self.bridge = bridge
+        self.geometry = bridge.superblock.geometry
+        self.world_size = int(self.geometry.world_size)
+        self.pp_size: int = 1
+        self.is_first_pp: bool = True
+        self.is_last_pp: bool = True
+        self.is_result_rank: bool = self.rank == 0
+        self._closed: bool = False
+
+        self.runtime_config = (
+            WorkerRuntimeConfig.from_env() if runtime_config is None else runtime_config
+        )
+        self.ascend_cfg = self.runtime_config.ascend
+
+        torch.npu.set_device(self.rank)
+        self.device = torch.device("npu", self.rank)
+
+        # Build/load custom Ascend C kernels on rank 0 first if enabled.
+        if self.ascend_cfg.enable_ascendc_ops and self.rank == 0:
+            ascend_ops.get_ascend_ops_extension()
+
+        self.hccl_group = init_hccl_group(
+            rank=self.rank,
+            world_size=self.world_size,
+            dist_init_file=dist_init_file,
+            hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
+        )
+        if self.world_size > 1 and self.hccl_group is not None:
+            dist.barrier(group=self.hccl_group)
+        if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
+            ascend_ops.get_ascend_ops_extension()
+
+        # Parse DeepSeek-V4.1 config.json
+        raw_cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
+        tcfg: dict[str, Any] = raw_cfg.get("text_config", raw_cfg)
+        self.vocab_size = int(tcfg["vocab_size"])
+        self.vocab_per_rank = self.vocab_size // self.world_size
+        self.hidden_size = int(tcfg["hidden_size"])
+        self.moe_inter_size = int(tcfg["moe_intermediate_size"])
+        self.inter_per_rank = self.moe_inter_size // self.world_size
+        self.num_layers = int(tcfg["num_hidden_layers"])
+        self.num_heads = int(tcfg["num_attention_heads"])
+        self.local_heads = self.num_heads // self.world_size
+        self.head_dim = int(tcfg["head_dim"])
+        self.rope_dim = int(tcfg["qk_rope_head_dim"])
+        self.q_lora_rank = int(tcfg["q_lora_rank"])
+        self.o_groups = int(tcfg.get("o_groups", 8))
+        self.o_lora_rank = int(tcfg.get("o_lora_rank", 1024))
+        self.window_size = int(tcfg.get("sliding_window", 128))
+        self.norm_eps = float(tcfg.get("rms_norm_eps", 1.0e-20))
+        self.sm_scale = float(self.head_dim**-0.5)
+
+        self.n_routed_experts = int(tcfg["n_routed_experts"])
+        self.num_experts_per_tok = int(tcfg["num_experts_per_tok"])
+        self.routed_scaling_factor = float(tcfg.get("routed_scaling_factor", 1.5))
+        self.swiglu_limit = float(tcfg.get("swiglu_limit", 10.0))
+        self.compress_ratios = tuple(
+            int(x) for x in tcfg.get("compress_ratios", [0] * self.num_layers)
+        )
+        self.hc_mult = int(tcfg.get("hc_mult", 4))
+        self.hc_sinkhorn_iters = int(tcfg.get("hc_sinkhorn_iters", 20))
+        self.hc_eps = float(tcfg.get("hc_eps", 1.0e-6))
+
+        # Compressor + DSA Sparse Indexer + Engram V2 config
+        self.kv_source_layers = tuple(
+            int(x) for x in tcfg.get("kv_source_layer_ids", ())
+        )
+        self.index_source_layers = tuple(
+            int(x) for x in tcfg.get("index_source_layer_ids", ())
+        )
+        self.index_n_heads = int(tcfg.get("index_n_heads", 32))
+        self.index_local_heads = max(1, self.index_n_heads // self.world_size)
+        self.index_head_dim = int(tcfg.get("index_head_dim", 128))
+        self.index_topk = int(tcfg.get("index_topk", 512))
+        self.index_weight_scale = float(self.index_head_dim**-0.5)
+        self.candidate_source_layer = int(tcfg.get("candidate_source_layer_id", -1))
+        self.candidate_block_size = int(tcfg.get("candidate_block_size", 16))
+        self.candidate_topk_blocks = int(tcfg.get("candidate_topk_blocks", 2048))
+
+        self.engram_layer_ids = tuple(int(x) for x in tcfg.get("engram_layer_ids", ()))
+        self.engram_num_embeddings = tuple(
+            int(x) for x in tcfg.get("engram_num_embeddings", ())
+        )
+        self.engram_max_ngram = int(tcfg.get("engram_max_ngram_size", 4))
+        self.engram_n_heads = int(tcfg.get("engram_n_heads", 8))
+        self.engram_head_dim = int(tcfg.get("engram_head_dim", 256))
+        self.engram_pad_id = int(tcfg.get("engram_pad_token_id", 2))
+        self.engram_vocab_size = int(tcfg.get("engram_vocab_size", 16000000))
+        self.engram_compressed_vocab = int(
+            tcfg.get("engram_compressed_vocab_size", 99092)
+        )
+        self.engram_token_map_npu: torch.Tensor | None = None
+        self.engram_mult_npu: torch.Tensor | None = None
+        self.engram_primes_npu: torch.Tensor | None = None
+        self.engram_offsets_npu: torch.Tensor | None = None
+        self.engram_pad_comp_id: int = 0
+
+        # Geometry & KV sizing
+        self.max_seqs = int(self.geometry.max_seqs)
+        self.max_step_tokens = int(self.geometry.max_step_tokens)
+        self.num_kv_pages = int(num_kv_pages)
+        self.max_model_len = min(
+            int(self.runtime_config.max_model_len),
+            int(self.geometry.max_pages_per_seq) * 128,
+        )
+        self.bt_width = min(
+            int(self.geometry.max_pages_per_seq),
+            (self.max_model_len + 127) // 128,
+        )
+        self.max_graph_bucket = min(
+            self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
+        )
+
+        self.comm = AscendHcclCollectives(
+            rank=self.rank,
+            world_size=self.world_size,
+            device=self.device,
+            hccl_group=self.hccl_group,
+            hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
+            max_top2_rows=max(self.max_step_tokens, 512),
+        )
+
+        # Precompute YaRN RoPE tables
+        rope_cfg = tcfg.get("rope_scaling") or {}
+        swa_cs_np = _precompute_cos_sin_np(
+            self.rope_dim,
+            self.max_model_len + 32,
+            original_seq_len=0,
+            base=float(tcfg.get("rope_theta", 10000.0)),
+            factor=1.0,
+            beta_fast=32,
+            beta_slow=1,
+        )
+        comp_cs_np = _precompute_cos_sin_np(
+            self.rope_dim,
+            self.max_model_len + 32,
+            original_seq_len=int(rope_cfg.get("original_max_position_embeddings", 65536)),
+            base=float(tcfg.get("compress_rope_theta", 160000.0)),
+            factor=float(rope_cfg.get("factor", 16.0)),
+            beta_fast=int(rope_cfg.get("beta_fast", 32)),
+            beta_slow=int(rope_cfg.get("beta_slow", 1)),
+        )
+        self.swa_cos_sin_npu = torch.from_numpy(swa_cs_np).to(self.device)
+        self.comp_cos_sin_npu = torch.from_numpy(comp_cs_np).to(self.device)
+
+        # Load real safetensors weights or explicit synthetic benchmark weights
+        self.is_synthetic_weights: bool = False
+        idx_path = self.model_dir / "model.safetensors.index.json"
+        if idx_path.is_file():
+            self._load_safetensors_weights(idx_path)
+        elif self.ascend_cfg.allow_synthetic_weights:
+            self.is_synthetic_weights = True
+            self._init_synthetic_weights()
+        else:
+            raise FileNotFoundError(
+                f"model.safetensors.index.json not found in {self.model_dir} "
+                "(set ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS=1 only for explicit synthetic tests)"
+            )
+
+        gc.collect()
+        torch.npu.empty_cache()
+
+        self._allocate_kv_and_workspaces()
+
+        # Capture full-40-layer NPUGraphs for decode buckets
+        self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
+        if self.ascend_cfg.enable_npugraph and not self.has_mla_compressor:
+            self._capture_decode_graphs()
+
+        self._penalty_state: SlotPenaltyState | None = None
+        self.start_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+        self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+
+        torch.npu.synchronize(self.device)
+        if self.world_size > 1 and self.hccl_group is not None:
+            dist.barrier(group=self.hccl_group)
+        if self.rank == 0:
+            free_b, tot_b = torch.npu.mem_get_info(self.device)
+            print(
+                f"DeepSeekV41AscendStepRunner ready in {time.monotonic() - t0:.2f}s "
+                f"(world={self.world_size}, layers={self.num_layers}, "
+                f"ascendc={ascend_ops.is_ascendc_available()}, "
+                f"npugraph={len(self.decode_graphs)}, "
+                f"synthetic={self.is_synthetic_weights}, "
+                f"HBM free={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB)",
+                flush=True,
+            )
+
+    def _init_synthetic_weights(self) -> None:
+        """Explicit synthetic BF16/MXFP4 weight initialization for architecture benchmarking."""
+        gen = torch.Generator(device="cpu")
+        gen.manual_seed(2026 + self.rank)
+        nz = self.ascend_cfg.use_nz_weights
+
+        def _randn_bf16(shape: tuple[int, ...], scale: float = 0.02) -> torch.Tensor:
+            return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(
+                dtype=torch.bfloat16, device=self.device
+            )
+
+        self.embed_weight = _randn_bf16((self.vocab_size, self.hidden_size))
+        self.final_norm_weight = torch.ones(
+            self.hidden_size, dtype=torch.bfloat16, device=self.device
+        )
+        self.lm_head_weight = ascend_ops.cast_weight_nz(
+            _randn_bf16((self.vocab_per_rank, self.hidden_size)), enable=nz
+        )
+
+        # Keep MXFP4 packed experts in HBM so 40 layers fit easily in 64 GiB per die even at world_size=1
+        self.layers: list[_AscendLayerWeights] = []
+        o_lora_local = self.o_lora_rank
+        local_q_dim = self.local_heads * self.head_dim
+        shared_inter = max(self.inter_per_rank, 128)
+        for lid in range(self.num_layers):
+            hc_base = torch.zeros(24, dtype=torch.float32, device=self.device)
+            hc_base[8:24] = torch.eye(4, dtype=torch.float32, device=self.device).reshape(-1)
+            hc_scale = torch.full((3,), 0.01, dtype=torch.float32, device=self.device)
+
+            w13_p = torch.randint(
+                0,
+                256,
+                (self.n_routed_experts, 2 * self.inter_per_rank, self.hidden_size // 2),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            w13_s = torch.full(
+                (self.n_routed_experts, 2 * self.inter_per_rank, self.hidden_size // 32),
+                122,
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            w2_p = torch.randint(
+                0,
+                256,
+                (self.n_routed_experts, self.hidden_size, self.inter_per_rank // 2),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            w2_s = torch.full(
+                (self.n_routed_experts, self.hidden_size, self.inter_per_rank // 32),
+                122,
+                dtype=torch.uint8,
+                device=self.device,
+            )
+
+            self.layers.append(
+                _AscendLayerWeights(
+                    layer_id=lid,
+                    arena_swa_layer_idx=lid,
+                    compress_ratio=self.compress_ratios[lid],
+                    kv_src_idx=-1,
+                    attn_norm_weight=torch.ones(
+                        self.hidden_size, dtype=torch.bfloat16, device=self.device
+                    ),
+                    ffn_norm_weight=torch.ones(
+                        self.hidden_size, dtype=torch.bfloat16, device=self.device
+                    ),
+                    hc_attn_fn_f32=(
+                        torch.randn(
+                            (24, self.hc_mult * self.hidden_size),
+                            generator=gen,
+                            dtype=torch.float32,
+                        )
+                        * 0.01
+                    ).to(self.device),
+                    hc_attn_base_f32=hc_base.clone(),
+                    hc_attn_scale_f32=hc_scale.clone(),
+                    hc_ffn_fn_f32=(
+                        torch.randn(
+                            (24, self.hc_mult * self.hidden_size),
+                            generator=gen,
+                            dtype=torch.float32,
+                        )
+                        * 0.01
+                    ).to(self.device),
+                    hc_ffn_base_f32=hc_base.clone(),
+                    hc_ffn_scale_f32=hc_scale.clone(),
+                    attn_sink_f32=torch.zeros(
+                        self.local_heads, dtype=torch.float32, device=self.device
+                    ),
+                    wq_a_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((self.q_lora_rank, self.hidden_size)), enable=nz
+                    ),
+                    q_norm_weight=torch.ones(
+                        self.q_lora_rank, dtype=torch.bfloat16, device=self.device
+                    ),
+                    wq_b_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((local_q_dim, self.q_lora_rank)), enable=nz
+                    ),
+                    wkv_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((self.head_dim, self.hidden_size)), enable=nz
+                    ),
+                    kv_norm_weight=torch.ones(
+                        self.head_dim, dtype=torch.bfloat16, device=self.device
+                    ),
+                    wo_a_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((o_lora_local, local_q_dim)), enable=nz
+                    ),
+                    wo_b_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((self.hidden_size, o_lora_local)), enable=nz
+                    ),
+                    gate_weight_f32=(
+                        torch.randn(
+                            (self.n_routed_experts, self.hidden_size),
+                            generator=gen,
+                            dtype=torch.float32,
+                        )
+                        * 0.01
+                    ).to(self.device),
+                    gate_bias_f32=torch.zeros(
+                        self.n_routed_experts, dtype=torch.float32, device=self.device
+                    ),
+                    shared_w13_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((2 * shared_inter, self.hidden_size)), enable=nz
+                    ),
+                    shared_w2_bf16=ascend_ops.cast_weight_nz(
+                        _randn_bf16((self.hidden_size, shared_inter)), enable=nz
+                    ),
+                    experts_w13_bf16=None,
+                    experts_w2_bf16=None,
+                    experts_w13_packed=w13_p,
+                    experts_w13_scale=w13_s,
+                    experts_w2_packed=w2_p,
+                    experts_w2_scale=w2_s,
+                    top_k=self.num_experts_per_tok,
+                )
+            )
+
+    def _load_safetensors_weights(self, idx_path: Path) -> None:
+        """Load real DeepSeek-V4.1-Flash safetensors weights onto this NPU rank."""
+        from safetensors import safe_open
+
+        weight_map: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))[
+            "weight_map"
+        ]
+        r = self.rank
+        vpr = self.vocab_per_rank
+        ipr = self.inter_per_rank
+        local_q_dim = self.local_heads * self.head_dim
+        nz = self.ascend_cfg.use_nz_weights
+
+        shards: dict[str, Any] = {}
+
+        def _get_tensor(
+            key: str,
+            *,
+            row_slice: tuple[int, int] | None = None,
+            col_slice: tuple[int, int] | None = None,
+        ) -> torch.Tensor:
+            sh = weight_map[key]
+            f = shards.get(sh)
+            if f is None:
+                f = safe_open(str(self.model_dir / sh), framework="pt", device="cpu")
+                shards[sh] = f
+            sl = f.get_slice(key)
+            if row_slice is not None:
+                return sl[row_slice[0] : row_slice[1]]
+            if col_slice is not None:
+                return sl[:, col_slice[0] : col_slice[1]]
+            return f.get_tensor(key)
+
+        def _load_linear_bf16(
+            base_key: str,
+            *,
+            row_slice: tuple[int, int] | None = None,
+            col_slice: tuple[int, int] | None = None,
+            full_rows: int = 0,
+            full_cols: int = 0,
+        ) -> torch.Tensor:
+            w_key = f"{base_key}.weight"
+            w_sh = weight_map[w_key]
+            wf = shards.get(w_sh)
+            if wf is None:
+                wf = safe_open(str(self.model_dir / w_sh), framework="pt", device="cpu")
+                shards[w_sh] = wf
+            w_sl = wf.get_slice(w_key)
+            w_full_shape = tuple(int(d) for d in w_sl.get_shape())
+            eff_full_rows = full_rows if full_rows > 0 else w_full_shape[0]
+            eff_full_cols = full_cols if full_cols > 0 else w_full_shape[1]
+            if row_slice is not None:
+                w = w_sl[row_slice[0] : row_slice[1]]
+            elif col_slice is not None:
+                w = w_sl[:, col_slice[0] : col_slice[1]]
+            else:
+                w = wf.get_tensor(w_key)
+
+            scale_key = f"{base_key}.scale"
+            if scale_key in weight_map:
+                sh = weight_map[scale_key]
+                f = shards.get(sh)
+                if f is None:
+                    f = safe_open(str(self.model_dir / sh), framework="pt", device="cpu")
+                    shards[sh] = f
+                sc_sl = f.get_slice(scale_key)
+                if row_slice is not None:
+                    sc = _slice_fp8_scale_safetensor(
+                        sc_sl,
+                        key=scale_key,
+                        kind="scale_row_slice",
+                        lo=row_slice[0],
+                        hi=row_slice[1],
+                        full_out_features=eff_full_rows,
+                        full_in_features=eff_full_cols,
+                    )
+                elif col_slice is not None:
+                    sc = _slice_fp8_scale_safetensor(
+                        sc_sl,
+                        key=scale_key,
+                        kind="scale_col_slice",
+                        lo=col_slice[0],
+                        hi=col_slice[1],
+                        full_out_features=eff_full_rows,
+                        full_in_features=eff_full_cols,
+                    )
+                else:
+                    sc = f.get_tensor(scale_key)
+                w = _dequant_fp8_float_tensors(
+                    w.float(),
+                    sc.float(),
+                    out_f=int(w.shape[0]),
+                    in_f=int(w.shape[1]),
+                    output_dtype=torch.bfloat16,
+                    name=base_key,
+                )
+            else:
+                w = w.to(torch.bfloat16)
+            return ascend_ops.cast_weight_nz(w.to(self.device), enable=nz)
+
+        try:
+            self.embed_weight = _get_tensor("embed.weight").to(torch.bfloat16).to(self.device)
+            self.final_norm_weight = _get_tensor("norm.weight").to(torch.bfloat16).to(self.device)
+            self.lm_head_weight = ascend_ops.cast_weight_nz(
+                _get_tensor("head.weight", row_slice=(r * vpr, (r + 1) * vpr))
+                .to(torch.bfloat16)
+                .to(self.device),
+                enable=nz,
+            )
+
+            full_q_dim = self.num_heads * self.head_dim
+            full_o_lora = self.o_groups * self.o_lora_rank
+            o_group_dim = (self.num_heads // self.o_groups) * self.head_dim
+            kv_src_map = {lid: i for i, lid in enumerate(self.kv_source_layers)}
+            comp_idx_map: dict[int, int] = {}
+            cr2_counter = 0
+            for lid in self.kv_source_layers:
+                if self.compress_ratios[lid] > 1:
+                    comp_idx_map[lid] = cr2_counter
+                    cr2_counter += 1
+                else:
+                    comp_idx_map[lid] = -1
+
+            if self.engram_layer_ids and (self.model_dir / "tokenizer.json").is_file():
+                (
+                    tok_map_np,
+                    mult_np,
+                    primes_np,
+                    offsets_np,
+                    self.engram_pad_comp_id,
+                ) = _build_engram_tables(
+                    self.model_dir,
+                    layer_ids=self.engram_layer_ids,
+                    max_ngram_size=self.engram_max_ngram,
+                    engram_vocab_size=self.engram_vocab_size,
+                    n_heads=self.engram_n_heads,
+                    pad_token_id=self.engram_pad_id,
+                    expected_compressed_vocab=self.engram_compressed_vocab,
+                )
+                self.engram_token_map_cpu = torch.from_numpy(tok_map_np)
+                self.engram_mult_cpu = torch.from_numpy(mult_np)
+                self.engram_primes_cpu = torch.from_numpy(primes_np)
+                self.engram_offsets_cpu = torch.from_numpy(offsets_np)
+                self.engram_token_map_npu = self.engram_token_map_cpu.to(self.device)
+                self.engram_mult_npu = self.engram_mult_cpu.to(self.device)
+                self.engram_primes_npu = self.engram_primes_cpu.to(self.device)
+                self.engram_offsets_npu = self.engram_offsets_cpu.to(self.device)
+
+            self.layers = []
+            for lid in range(self.num_layers):
+                p = f"layers.{lid}"
+                cr = self.compress_ratios[lid]
+                cur_kv_src = -1
+                if cr > 0:
+                    for src_i, src_lid in enumerate(self.kv_source_layers):
+                        if src_lid <= lid and self.compress_ratios[src_lid] == cr:
+                            cur_kv_src = src_i
+
+                comp_w: _AscendCompressorWeights | None = None
+                if lid in kv_src_map and f"{p}.attn.compressor.wkv.weight" in weight_map:
+                    cn = _get_tensor(f"{p}.attn.compressor.norm.weight").to(
+                        torch.bfloat16
+                    ).to(self.device)
+                    if cr > 1:
+                        cwkv = _get_tensor(f"{p}.attn.compressor.wkv.weight").to(
+                            torch.float32
+                        ).to(self.device)
+                        cwgate = _get_tensor(f"{p}.attn.compressor.wgate.weight").to(
+                            torch.float32
+                        ).to(self.device)
+                    else:
+                        cwkv = ascend_ops.cast_weight_nz(
+                            _get_tensor(f"{p}.attn.compressor.wkv.weight")
+                            .to(torch.bfloat16)
+                            .to(self.device),
+                            enable=nz,
+                        )
+                        cwgate = None
+                    comp_w = _AscendCompressorWeights(
+                        compress_ratio=cr,
+                        comp_idx=comp_idx_map[lid],
+                        norm_weight=cn,
+                        wkv_weight=cwkv,
+                        wgate_weight=cwgate,
+                    )
+
+                idx_w: _AscendIndexerWeights | None = None
+                if (
+                    lid in self.index_source_layers
+                    and f"{p}.attn.indexer.wq_b.weight" in weight_map
+                ):
+                    owns_k = lid in kv_src_map
+                    idx_q_local = self.index_local_heads * self.index_head_dim
+                    idx_q_full = self.index_n_heads * self.index_head_dim
+                    iwq = _load_linear_bf16(
+                        f"{p}.attn.indexer.wq_b",
+                        row_slice=(r * idx_q_local, (r + 1) * idx_q_local),
+                        full_rows=idx_q_full,
+                        full_cols=self.q_lora_rank,
+                    )
+                    iwp = ascend_ops.cast_weight_nz(
+                        _get_tensor(
+                            f"{p}.attn.indexer.weights_proj.weight",
+                            row_slice=(
+                                r * self.index_local_heads,
+                                (r + 1) * self.index_local_heads,
+                            ),
+                        )
+                        .to(torch.bfloat16)
+                        .to(self.device),
+                        enable=nz,
+                    )
+                    iwk = (
+                        ascend_ops.cast_weight_nz(
+                            _get_tensor(f"{p}.attn.indexer.wk.weight")
+                            .to(torch.bfloat16)
+                            .to(self.device),
+                            enable=nz,
+                        )
+                        if owns_k
+                        else None
+                    )
+                    ikn = (
+                        _get_tensor(f"{p}.attn.indexer.k_norm.weight")
+                        .to(torch.bfloat16)
+                        .to(self.device)
+                        if owns_k
+                        else None
+                    )
+                    idx_w = _AscendIndexerWeights(
+                        owns_k=owns_k,
+                        kv_src_idx=cur_kv_src,
+                        compress_ratio=cr,
+                        is_candidate_source=(lid == self.candidate_source_layer),
+                        uses_candidates=(0 <= self.candidate_source_layer < lid),
+                        wq_b_bf16=iwq,
+                        weights_proj_bf16=iwp,
+                        wk_bf16=iwk,
+                        k_norm_weight=ikn,
+                    )
+
+                eng_w: _AscendEngramWeights | None = None
+                if (
+                    lid in self.engram_layer_ids
+                    and f"{p}.engram.embed.weight" in weight_map
+                    and self.engram_token_map_npu is not None
+                ):
+                    eh_idx = self.engram_layer_ids.index(lid)
+                    tot_rows = self.engram_num_embeddings[eh_idx]
+                    part_rows = (tot_rows + self.world_size - 1) // self.world_size
+                    lo_e = r * part_rows
+                    hi_e = min(tot_rows, lo_e + part_rows)
+                    ew_u8 = (
+                        _get_tensor(f"{p}.engram.embed.weight", row_slice=(lo_e, hi_e))
+                        .view(torch.uint8)
+                        .contiguous()
+                    )
+                    es_u8 = (
+                        _get_tensor(f"{p}.engram.embed.scale", row_slice=(lo_e, hi_e))
+                        .view(torch.uint8)
+                        .contiguous()
+                    )
+                    # Keep huge Engram tables (>10M rows, ~25 GiB/rank at TP=8) in host RAM
+                    # so 40-layer MXFP4 + KV cache fits comfortably in 64 GiB HBM per die.
+                    if (hi_e - lo_e) <= 10_000_000:
+                        ew_u8 = ew_u8.to(self.device)
+                        es_u8 = es_u8.to(self.device)
+                    qw = _get_tensor(f"{p}.engram.q_weight").to(torch.float32).to(self.device)
+                    kw = _get_tensor(f"{p}.engram.k_weight").to(torch.float32).to(self.device)
+                    ewkv = _load_linear_bf16(f"{p}.engram.wkv")
+                    eng_w = _AscendEngramWeights(
+                        layer_hash_idx=eh_idx,
+                        vocab_start_idx=lo_e,
+                        vocab_end_idx=hi_e,
+                        embed_weight_u8=ew_u8,
+                        embed_scale_u8=es_u8,
+                        qk_prod_f32=(qw * kw).contiguous(),
+                        wkv_bf16=ewkv,
+                    )
+                w13_p = torch.zeros(
+                    (self.n_routed_experts, 2 * ipr, self.hidden_size // 2),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                w13_s = torch.zeros(
+                    (self.n_routed_experts, 2 * ipr, self.hidden_size // 32),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                w2_p = torch.zeros(
+                    (self.n_routed_experts, self.hidden_size, ipr // 2),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                w2_s = torch.zeros(
+                    (self.n_routed_experts, self.hidden_size, ipr // 32),
+                    dtype=torch.uint8,
+                    device=self.device,
+                )
+                for eid in range(self.n_routed_experts):
+                    ep = f"{p}.ffn.experts.{eid}"
+                    if f"{ep}.w1.weight" in weight_map:
+                        w1_p = _get_tensor(
+                            f"{ep}.w1.weight", row_slice=(r * ipr, (r + 1) * ipr)
+                        )
+                        w3_p = _get_tensor(
+                            f"{ep}.w3.weight", row_slice=(r * ipr, (r + 1) * ipr)
+                        )
+                        w13_p[eid, :ipr].copy_(w1_p.view(torch.uint8).to(self.device))
+                        w13_p[eid, ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
+                        if f"{ep}.w1.scale" in weight_map:
+                            w1_s = _get_tensor(
+                                f"{ep}.w1.scale", row_slice=(r * ipr, (r + 1) * ipr)
+                            )
+                            w3_s = _get_tensor(
+                                f"{ep}.w3.scale", row_slice=(r * ipr, (r + 1) * ipr)
+                            )
+                            w13_s[eid, :ipr].copy_(w1_s.view(torch.uint8).to(self.device))
+                            w13_s[eid, ipr:].copy_(w3_s.view(torch.uint8).to(self.device))
+                        w2_t = _get_tensor(
+                            f"{ep}.w2.weight",
+                            col_slice=(r * (ipr // 2), (r + 1) * (ipr // 2)),
+                        )
+                        w2_p[eid].copy_(w2_t.view(torch.uint8).to(self.device))
+                        if f"{ep}.w2.scale" in weight_map:
+                            w2_st = _get_tensor(
+                                f"{ep}.w2.scale",
+                                col_slice=(r * (ipr // 32), (r + 1) * (ipr // 32)),
+                            )
+                            w2_s[eid].copy_(w2_st.view(torch.uint8).to(self.device))
+
+                sh_w1 = _load_linear_bf16(
+                    f"{p}.ffn.shared_experts.w1", row_slice=(r * ipr, (r + 1) * ipr)
+                )
+                sh_w3 = _load_linear_bf16(
+                    f"{p}.ffn.shared_experts.w3", row_slice=(r * ipr, (r + 1) * ipr)
+                )
+                shared_w13 = ascend_ops.cast_weight_nz(
+                    torch.cat((sh_w1, sh_w3), dim=0), enable=nz
+                )
+                shared_w2 = _load_linear_bf16(
+                    f"{p}.ffn.shared_experts.w2", col_slice=(r * ipr, (r + 1) * ipr)
+                )
+
+                if self.world_size <= self.o_groups:
+                    wo_a_w = _load_linear_bf16(
+                        f"{p}.attn.wo_a",
+                        row_slice=(
+                            r * (full_o_lora // self.world_size),
+                            (r + 1) * (full_o_lora // self.world_size),
+                        ),
+                        full_rows=full_o_lora,
+                        full_cols=o_group_dim,
+                    )
+                    wo_b_w = _load_linear_bf16(
+                        f"{p}.attn.wo_b",
+                        col_slice=(
+                            r * (full_o_lora // self.world_size),
+                            (r + 1) * (full_o_lora // self.world_size),
+                        ),
+                        full_rows=self.hidden_size,
+                        full_cols=full_o_lora,
+                    )
+                else:
+                    # world_size == 16 > o_groups == 8: 2 ranks share each o_group (col-split wo_a)
+                    sub_per_group = self.world_size // self.o_groups
+                    og = r // sub_per_group
+                    osub = r % sub_per_group
+                    wo_a_full_g = _load_linear_bf16(
+                        f"{p}.attn.wo_a",
+                        row_slice=(og * self.o_lora_rank, (og + 1) * self.o_lora_rank),
+                        full_rows=full_o_lora,
+                        full_cols=o_group_dim,
+                    )
+                    wo_a_w = ascend_ops.cast_weight_nz(
+                        wo_a_full_g[:, osub * local_q_dim : (osub + 1) * local_q_dim].contiguous(),
+                        enable=nz,
+                    )
+                    wo_b_w = _load_linear_bf16(
+                        f"{p}.attn.wo_b",
+                        col_slice=(og * self.o_lora_rank, (og + 1) * self.o_lora_rank),
+                        full_rows=self.hidden_size,
+                        full_cols=full_o_lora,
+                    )
+
+                self.layers.append(
+                    _AscendLayerWeights(
+                        layer_id=lid,
+                        arena_swa_layer_idx=lid,
+                        compress_ratio=cr,
+                        kv_src_idx=cur_kv_src,
+                        attn_norm_weight=_get_tensor(f"{p}.attn_norm.weight")
+                        .to(torch.bfloat16)
+                        .to(self.device),
+                        ffn_norm_weight=_get_tensor(f"{p}.ffn_norm.weight")
+                        .to(torch.bfloat16)
+                        .to(self.device),
+                        hc_attn_fn_f32=_get_tensor(f"{p}.hc_attn_fn")
+                        .to(torch.float32)
+                        .to(self.device),
+                        hc_attn_base_f32=_get_tensor(f"{p}.hc_attn_base")
+                        .to(torch.float32)
+                        .to(self.device),
+                        hc_attn_scale_f32=_get_tensor(f"{p}.hc_attn_scale")
+                        .to(torch.float32)
+                        .to(self.device),
+                        hc_ffn_fn_f32=_get_tensor(f"{p}.hc_ffn_fn")
+                        .to(torch.float32)
+                        .to(self.device),
+                        hc_ffn_base_f32=_get_tensor(f"{p}.hc_ffn_base")
+                        .to(torch.float32)
+                        .to(self.device),
+                        hc_ffn_scale_f32=_get_tensor(f"{p}.hc_ffn_scale")
+                        .to(torch.float32)
+                        .to(self.device),
+                        attn_sink_f32=_get_tensor(
+                            f"{p}.attn.attn_sink",
+                            row_slice=(r * self.local_heads, (r + 1) * self.local_heads),
+                        )
+                        .to(torch.float32)
+                        .to(self.device),
+                        wq_a_bf16=_load_linear_bf16(f"{p}.attn.wq_a"),
+                        q_norm_weight=_get_tensor(f"{p}.attn.q_norm.weight")
+                        .to(torch.bfloat16)
+                        .to(self.device),
+                        wq_b_bf16=_load_linear_bf16(
+                            f"{p}.attn.wq_b",
+                            row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
+                            full_rows=full_q_dim,
+                            full_cols=self.q_lora_rank,
+                        ),
+                        wkv_bf16=_load_linear_bf16(f"{p}.attn.wkv"),
+                        kv_norm_weight=_get_tensor(f"{p}.attn.kv_norm.weight")
+                        .to(torch.bfloat16)
+                        .to(self.device),
+                        wo_a_bf16=wo_a_w,
+                        wo_b_bf16=wo_b_w,
+                        gate_weight_f32=_get_tensor(f"{p}.ffn.gate.weight")
+                        .to(torch.float32)
+                        .to(self.device),
+                        gate_bias_f32=_get_tensor(f"{p}.ffn.gate.bias")
+                        .to(torch.float32)
+                        .to(self.device),
+                        shared_w13_bf16=shared_w13,
+                        shared_w2_bf16=shared_w2,
+                        experts_w13_bf16=None,
+                        experts_w2_bf16=None,
+                        experts_w13_packed=w13_p,
+                        experts_w13_scale=w13_s,
+                        experts_w2_packed=w2_p,
+                        experts_w2_scale=w2_s,
+                        top_k=self.num_experts_per_tok,
+                        compressor=comp_w,
+                        indexer=idx_w,
+                        engram=eng_w,
+                    )
+                )
+        finally:
+            shards.clear()
+
+    def _allocate_kv_and_workspaces(self) -> None:
+        max_r = max(self.max_step_tokens, self.max_graph_bucket, 128)
+        self.num_swa_pages = max(
+            self.runtime_config.swa_kv_pages or (self.max_seqs * 4 + 32), 64
+        )
+        self.swa_pool = _SwaPagePool(
+            num_swa_pages=self.num_swa_pages,
+            mla_dummy_vb=self.num_kv_pages + 1,
+        )
+        self.has_mla_compressor = any(lw.compressor is not None for lw in self.layers)
+        self.has_engram = any(lw.engram is not None for lw in self.layers)
+        slots_per_swa_layer = (self.num_swa_pages + 2) * 128
+        self.swa_arena_base = [lid * slots_per_swa_layer for lid in range(self.num_layers)]
+        total_slots = self.num_layers * slots_per_swa_layer
+
+        self.mla_lat_per_page: list[int] = []
+        self.mla_arena_base: list[int] = []
+        self.indexer_k_cache: list[torch.Tensor] = []
+        self.comp_even_state: torch.Tensor | None = None
+        if self.has_mla_compressor:
+            num_cr2 = 0
+            for lid in self.kv_source_layers:
+                cr = max(1, self.compress_ratios[lid])
+                lat_pp = 128 // cr
+                self.mla_lat_per_page.append(lat_pp)
+                self.mla_arena_base.append(total_slots)
+                total_slots += (self.num_kv_pages + 2) * lat_pp
+                self.indexer_k_cache.append(
+                    torch.zeros(
+                        (self.num_kv_pages + 2, lat_pp, self.index_head_dim),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                )
+                if cr > 1:
+                    num_cr2 += 1
+            if num_cr2 > 0:
+                self.comp_even_state = torch.zeros(
+                    (num_cr2, self.max_seqs + 1, 8, 2, self.head_dim),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+
+        self.kv_arena = torch.zeros(
+            (total_slots, 1, self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+
+        # Static step staging buffers (NPUGraph-safe)
+        self.token_ids_npu = torch.zeros(max_r, dtype=torch.int32, device=self.device)
+        self.positions_npu = torch.zeros(max_r, dtype=torch.int32, device=self.device)
+        self.row_seq_ids_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self.row_rel_pos_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self.row_comp_slots_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self.swa_write_slots_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self.mla_write_pages_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self.swa_bt_npu = torch.zeros(
+            (self.max_seqs, self.bt_width), dtype=torch.int32, device=self.device
+        )
+        self.mla_bt_npu = torch.zeros(
+            (self.max_seqs, self.bt_width), dtype=torch.int32, device=self.device
+        )
+        self.lookback_npu = torch.full(
+            (self.max_seqs, 3), -1, dtype=torch.int32, device=self.device
+        )
+        self._w_offs_128 = torch.arange(128, dtype=torch.int32, device=self.device)
+        self._comp_arange_npu = torch.arange(
+            max(self.max_model_len + 128, 2048), dtype=torch.int32, device=self.device
+        )
+        self.swa_topk_buf = torch.full(
+            (max_r, 128), -1, dtype=torch.int32, device=self.device
+        )
+        self.shared_full_topk_buf = torch.full(
+            (max_r, 128 + self.index_topk), -1, dtype=torch.int32, device=self.device
+        )
+        self.engram_local_buf = (
+            torch.zeros((max_r, 6144), dtype=torch.bfloat16, device=self.device)
+            if self.has_engram
+            else None
+        )
+        self.engram_red_buf = (
+            torch.zeros((max_r, 6144), dtype=torch.bfloat16, device=self.device)
+            if self.has_engram
+            else None
+        )
+        self.engram_kv_buf = (
+            torch.zeros((max_r, 5 * self.hidden_size), dtype=torch.bfloat16, device=self.device)
+            if self.has_engram
+            else None
+        )
+        self.idx_q_buf = (
+            torch.zeros(
+                (max_r, self.index_local_heads, self.index_head_dim),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            if self.has_mla_compressor
+            else None
+        )
+        self.idx_weights_buf = (
+            torch.zeros((max_r, self.index_local_heads), dtype=torch.bfloat16, device=self.device)
+            if self.has_mla_compressor
+            else None
+        )
+
+        # Activation workspaces
+        self.h_stream_buf = [
+            torch.zeros(
+                (max_r, self.hc_mult, self.hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            for _ in range(2)
+        ]
+        self.pre_mix_buf = [
+            torch.zeros((max_r, self.hc_mult), dtype=torch.float32, device=self.device)
+            for _ in range(2)
+        ]
+        self.tmp_pre_buf = torch.zeros(
+            (max_r, self.hc_mult), dtype=torch.float32, device=self.device
+        )
+        self.tmp_post_buf = torch.zeros(
+            (max_r, self.hc_mult), dtype=torch.float32, device=self.device
+        )
+        self.tmp_comb_buf = torch.zeros(
+            (max_r, self.hc_mult, self.hc_mult), dtype=torch.float32, device=self.device
+        )
+        self.normed_buf = torch.zeros(
+            (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+        )
+        self.qr_buf = torch.zeros(
+            (max_r, self.q_lora_rank), dtype=torch.bfloat16, device=self.device
+        )
+        self.kv_buf = torch.zeros(
+            (max_r, self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        self.q_buf = torch.zeros(
+            (max_r, self.local_heads, self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        self.attn_out_buf = torch.zeros(
+            (max_r, self.local_heads, self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        self.o_lora_buf = torch.zeros(
+            (max_r, self.o_lora_rank), dtype=torch.bfloat16, device=self.device
+        )
+        self.sub_local_buf = torch.zeros(
+            (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+        )
+        self.sub_red_buf = torch.zeros(
+            (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+        )
+        self.final_hidden_buf = torch.zeros(
+            (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+        )
+        self.logits_buf = torch.zeros(
+            (max_r, self.vocab_per_rank), dtype=torch.bfloat16, device=self.device
+        )
+
+        # Split-K scratch for 48-core Ascend C sparse MLA decode
+        self.mla_part_o = torch.zeros(
+            (48, 8, self.head_dim), dtype=torch.float32, device=self.device
+        )
+        self.mla_part_m = torch.zeros((48, 8), dtype=torch.float32, device=self.device)
+        self.mla_part_l = torch.zeros((48, 8), dtype=torch.float32, device=self.device)
+
+        # Device-resident & host-mirrored decode token / 3-token lookback state
+        # (`STEP_FLAG_DEVICE_TOKENS` for depth-1 overlap with Rust master)
+        self.slot_last_tok_npu = torch.zeros(
+            self.max_seqs, dtype=torch.int32, device=self.device
+        )
+        self.slot_lb_npu = torch.full(
+            (self.max_seqs, 3), -1, dtype=torch.int32, device=self.device
+        )
+        self.next_lb_npu = torch.full(
+            (self.max_seqs, 3), -1, dtype=torch.int32, device=self.device
+        )
+        self.slots_npu = torch.zeros(self.max_seqs, dtype=torch.int64, device=self.device)
+        self._slot_last_tok_cpu = np.zeros(self.max_seqs, dtype=np.int32)
+        self._slot_lb_cpu = np.full((self.max_seqs, 3), -1, dtype=np.int32)
+        self._has_cpu_engram = any(
+            lw.engram is not None and lw.engram.embed_weight_u8.device.type == "cpu"
+            for lw in self.layers
+        )
+        self._prev_launched_parity: int = -1
+        self._prev_sample_slots: list[int] = []
+
+        # Static host staging tensors for CPU-resident Engram lookup (zero NPU->CPU sync!)
+        self._last_tok_cpu: torch.Tensor | None = None
+        self._last_lb_cpu: torch.Tensor | None = None
+        self._last_seq_ids_cpu: torch.Tensor | None = None
+        self._last_rel_pos_cpu: torch.Tensor | None = None
+
+        # Output double-buffered device/CPU staging for pipelined launch()/finish()
+        self.out_tokens_npu = [
+            torch.zeros((max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self.out_logprobs_npu = [
+            torch.zeros((max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self.out_io_cpu_tokens = [
+            torch.zeros((max_r, 2), dtype=torch.int32, pin_memory=True) for _ in range(2)
+        ]
+        self.out_io_cpu_logprobs = [
+            torch.zeros((max_r, 2), dtype=torch.int32, pin_memory=True) for _ in range(2)
+        ]
+        self._step_parity: int = 0
+
+        # Stochastic sampling staging buffers
+        self._temp_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
+        self._top_p_cpu = torch.ones(max_r, dtype=torch.float32, pin_memory=True)
+        self._top_k_cpu = torch.zeros(max_r, dtype=torch.int32, pin_memory=True)
+        self._seed_cpu = torch.zeros(max_r, dtype=torch.int64, pin_memory=True)
+        self._temp_npu = torch.zeros(max_r, dtype=torch.float32, device=self.device)
+        self._top_p_npu = torch.ones(max_r, dtype=torch.float32, device=self.device)
+        self._top_k_npu = torch.zeros(max_r, dtype=torch.int32, device=self.device)
+        self._seed_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self._temp_np = self._temp_cpu.numpy()
+        self._top_p_np = self._top_p_cpu.numpy()
+        self._top_k_np = self._top_k_cpu.numpy()
+        self._seed_np = self._seed_cpu.numpy()
+
+    def _run_engram_layer(
+        self,
+        h_stream: torch.Tensor,
+        eng: _AscendEngramWeights,
+        *,
+        rows: int,
+        num_seqs: int,
+    ) -> None:
+        assert (
+            self.engram_token_map_npu is not None
+            and self.engram_mult_npu is not None
+            and self.engram_primes_npu is not None
+            and self.engram_offsets_npu is not None
+            and self.engram_local_buf is not None
+            and self.engram_red_buf is not None
+            and self.engram_kv_buf is not None
+        )
+        loc_emb = self.engram_local_buf[:rows]
+        if eng.embed_weight_u8.device.type == "cpu":
+            assert (
+                self._last_tok_cpu is not None
+                and self._last_lb_cpu is not None
+                and self._last_seq_ids_cpu is not None
+                and self._last_rel_pos_cpu is not None
+            )
+            cpu_emb = torch.empty((rows, 6144), dtype=torch.bfloat16, device="cpu")
+            ascend_ops.engram_lookup_dequant_npu(
+                self._last_tok_cpu[:rows],
+                self._last_lb_cpu[:num_seqs],
+                self._last_seq_ids_cpu[:rows],
+                self._last_rel_pos_cpu[:rows],
+                self.engram_token_map_cpu,
+                self.engram_mult_cpu[eng.layer_hash_idx],
+                self.engram_primes_cpu[eng.layer_hash_idx],
+                self.engram_offsets_cpu[eng.layer_hash_idx],
+                eng.embed_weight_u8,
+                eng.embed_scale_u8,
+                vocab_start_idx=eng.vocab_start_idx,
+                vocab_end_idx=eng.vocab_end_idx,
+                pad_compressed_id=self.engram_pad_comp_id,
+                out=cpu_emb,
+            )
+            loc_emb.copy_(cpu_emb, non_blocking=True)
+        else:
+            ascend_ops.engram_lookup_dequant_npu(
+                self.token_ids_npu[:rows],
+                self.lookback_npu[:num_seqs],
+                self.row_seq_ids_npu[:rows],
+                self.row_rel_pos_npu[:rows],
+                self.engram_token_map_npu,
+                self.engram_mult_npu[eng.layer_hash_idx],
+                self.engram_primes_npu[eng.layer_hash_idx],
+                self.engram_offsets_npu[eng.layer_hash_idx],
+                eng.embed_weight_u8,
+                eng.embed_scale_u8,
+                vocab_start_idx=eng.vocab_start_idx,
+                vocab_end_idx=eng.vocab_end_idx,
+                pad_compressed_id=self.engram_pad_comp_id,
+                out=loc_emb,
+            )
+        red_emb = self.engram_red_buf[:rows]
+        self.comm.all_reduce_bf16(loc_emb, output=red_emb)
+        kv_proj = self.engram_kv_buf[:rows]
+        torch.matmul(red_emb, eng.wkv_bf16.t(), out=kv_proj)
+        ascend_ops.engram_gated_residual_npu(
+            h_stream, kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
+        )
+
+    def _run_compressor_and_indexer(
+        self,
+        lw: _AscendLayerWeights,
+        x_norm: torch.Tensor,
+        qr: torch.Tensor,
+        *,
+        rows: int,
+        num_seqs: int,
+        max_seq_len_bound: int,
+        uniform_width: int,
+        qsl_np: np.ndarray | None,
+        candidates_mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Run optional Compressor (`cr=2`/`cr=1`) + DSA Sparse Indexer (`index_topk=512`),
+        updating `self.shared_full_topk_buf[:rows, 128:640]` with zero AiCPU fallbacks."""
+        cr = lw.compress_ratio
+        kv_src = lw.kv_src_idx
+        lat_pp = self.mla_lat_per_page[kv_src]
+        pos_i32 = self.positions_npu[:rows]
+        mla_pages = self.mla_write_pages_npu[:rows]
+        valid_write = mla_pages > 0
+
+        comp = lw.compressor
+        latent: torch.Tensor | None = None
+        group_pos_i32: torch.Tensor | None = None
+        mla_in_page_slots: torch.Tensor | None = None
+
+        if comp is not None:
+            if cr == 1:
+                lat_buf = self.kv_buf[:rows]
+                torch.matmul(x_norm, comp.wkv_weight.t(), out=lat_buf)
+                ascend_ops.rmsnorm_bf16(
+                    lat_buf, comp.norm_weight, eps=self.norm_eps, out=lat_buf
+                )
+                latent = lat_buf
+                group_pos_i32 = pos_i32
+                mla_in_page_slots = torch.where(
+                    valid_write,
+                    mla_pages * 128 + (pos_i32 % 128).to(torch.int64),
+                    torch.zeros_like(mla_pages),
+                )
+            else:
+                assert comp.wgate_weight is not None and self.comp_even_state is not None
+                x_f32 = x_norm.float()
+                c_kv = torch.matmul(x_f32, comp.wkv_weight.t())
+                c_sc = torch.matmul(x_f32, comp.wgate_weight.t())
+                c_slots = self.row_comp_slots_npu[:rows]
+                ring_idx = ((pos_i32 // 2) & 7).to(torch.int64)
+                is_even = ((pos_i32 & 1) == 0) & valid_write
+                is_odd = ((pos_i32 & 1) == 1) & valid_write
+                state = self.comp_even_state[comp.comp_idx]
+
+                if uniform_width == 1:
+                    even_cs = torch.where(is_even, c_slots, torch.zeros_like(c_slots))
+                    state[even_cs, ring_idx, 0] = c_kv
+                    state[even_cs, ring_idx, 1] = c_sc
+                    odd_cs = torch.where(is_odd, c_slots, torch.zeros_like(c_slots))
+                    prev_kv = state[odd_cs, ring_idx, 0]
+                    prev_sc = state[odd_cs, ring_idx, 1]
+                else:
+                    assert qsl_np is not None
+                    prev_rows = (
+                        torch.arange(rows, dtype=torch.int64, device=self.device) - 1
+                    ).clamp(min=0)
+                    prev_kv = c_kv.index_select(0, prev_rows)
+                    prev_sc = c_sc.index_select(0, prev_rows)
+                    for s_i in range(num_seqs):
+                        s_beg = int(qsl_np[s_i])
+                        s_end = int(qsl_np[s_i + 1])
+                        if s_end <= s_beg:
+                            continue
+                        prev_kv[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 0]
+                        prev_sc[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 1]
+                        tail_lo = max(s_beg, s_end - 16)
+                        for tr in range(tail_lo, s_end):
+                            p_tr = pos_i32[tr]
+                            ev_tr = ((p_tr & 1) == 0) & valid_write[tr]
+                            d_cs = torch.where(
+                                ev_tr, c_slots[tr], torch.zeros_like(c_slots[tr])
+                            )
+                            state[d_cs, ring_idx[tr], 0] = c_kv[tr]
+                            state[d_cs, ring_idx[tr], 1] = c_sc[tr]
+
+                m_max = torch.maximum(prev_sc, c_sc)
+                e0 = torch.exp(prev_sc - m_max)
+                e1 = torch.exp(c_sc - m_max)
+                denom = (e0 + e1).clamp_min(1.0e-30)
+                pooled = ((prev_kv * e0 + c_kv * e1) / denom).to(torch.bfloat16)
+                lat_buf = self.kv_buf[:rows]
+                ascend_ops.rmsnorm_bf16(
+                    pooled, comp.norm_weight, eps=self.norm_eps, out=lat_buf
+                )
+                latent = lat_buf
+                group_pos_i32 = (pos_i32 - 1).clamp(min=0)
+                mla_in_page_slots = torch.where(
+                    is_odd,
+                    mla_pages * lat_pp + ((group_pos_i32 % 128) // 2).to(torch.int64),
+                    torch.zeros_like(mla_pages),
+                )
+
+        # Store Indexer K before rotating `latent` for MLA
+        idx = lw.indexer
+        if idx is not None and idx.owns_k and latent is not None:
+            assert (
+                idx.wk_bf16 is not None
+                and idx.k_norm_weight is not None
+                and group_pos_i32 is not None
+                and mla_in_page_slots is not None
+            )
+            k_lat = torch.matmul(latent, idx.wk_bf16.t())
+            ascend_ops.rmsnorm_bf16(
+                k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat
+            )
+            ascend_ops.apply_rope_inplace(
+                k_lat.unsqueeze(1),
+                self.comp_cos_sin_npu,
+                group_pos_i32,
+                rope_dim=self.rope_dim,
+                inverse=False,
+            )
+            self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
+                0, mla_in_page_slots, k_lat
+            )
+
+        # Rotate `latent` and store into unified `kv_arena`
+        if comp is not None and latent is not None:
+            assert group_pos_i32 is not None and mla_in_page_slots is not None
+            ascend_ops.apply_rope_inplace(
+                latent.unsqueeze(1),
+                self.comp_cos_sin_npu,
+                group_pos_i32,
+                rope_dim=self.rope_dim,
+                inverse=False,
+            )
+            arena_mla_slots = self.mla_arena_base[kv_src] + mla_in_page_slots
+            self.kv_arena.view(-1, self.head_dim).index_copy_(0, arena_mla_slots, latent)
+
+        if idx is None:
+            return candidates_mask
+
+        assert self.idx_q_buf is not None and self.idx_weights_buf is not None
+        max_c = max_seq_len_bound // max(cr, 1)
+        if max_c <= 0:
+            self.shared_full_topk_buf[:rows, 128:] = -1
+            return None if idx.is_candidate_source else candidates_mask
+
+        q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
+        torch.matmul(qr, idx.wq_b_bf16.t(), out=q_idx_flat)
+        q_idx = q_idx_flat.view(rows, self.index_local_heads, self.index_head_dim)
+        ascend_ops.apply_rope_inplace(
+            q_idx,
+            self.comp_cos_sin_npu,
+            pos_i32,
+            rope_dim=self.rope_dim,
+            inverse=False,
+        )
+        w_idx = self.idx_weights_buf[:rows]
+        torch.matmul(x_norm, idx.weights_proj_bf16.t(), out=w_idx)
+
+        pages_needed = min(self.bt_width, (max_c + lat_pp - 1) // lat_pp)
+        eff_max_c = min(max_c, pages_needed * lat_pp)
+        k_pages = self.indexer_k_cache[kv_src].index_select(
+            0, self.mla_bt_npu[:num_seqs, :pages_needed].reshape(-1).to(torch.int64)
+        )
+        k_seq = k_pages.view(num_seqs, pages_needed * lat_pp, self.index_head_dim)[
+            :, :eff_max_c, :
+        ]
+
+        w_scaled_f32 = w_idx.float() * self.index_weight_scale
+        if uniform_width >= 1:
+            q_bmm = q_idx.view(
+                num_seqs, uniform_width * self.index_local_heads, self.index_head_dim
+            )
+            raw_sc = torch.bmm(q_bmm, k_seq.transpose(1, 2)).view(
+                rows, self.index_local_heads, eff_max_c
+            )
+            scores_local = (raw_sc.float().relu_() * w_scaled_f32.unsqueeze(-1)).sum(dim=1)
+        else:
+            assert qsl_np is not None
+            scores_local = torch.zeros(
+                (rows, eff_max_c), dtype=torch.float32, device=self.device
+            )
+            for s_i in range(num_seqs):
+                s_beg = int(qsl_np[s_i])
+                s_end = int(qsl_np[s_i + 1])
+                if s_end <= s_beg:
+                    continue
+                q_sub = q_idx[s_beg:s_end].reshape(-1, self.index_head_dim)
+                raw_sub = torch.matmul(q_sub, k_seq[s_i].t()).view(
+                    s_end - s_beg, self.index_local_heads, eff_max_c
+                )
+                scores_local[s_beg:s_end] = (
+                    raw_sub.float().relu_() * w_scaled_f32[s_beg:s_end].unsqueeze(-1)
+                ).sum(dim=1)
+
+        scores_red = torch.empty_like(scores_local)
+        self.comm.all_reduce_f32(scores_local, output=scores_red)
+
+        comp_lens = (pos_i32 + 1) // max(cr, 1)
+        c_offs = self._comp_arange_npu[:eff_max_c]
+        reachable = c_offs[None, :] < comp_lens[:, None]
+        scores_masked = torch.where(reachable, scores_red, -1.0e30)
+
+        if idx.is_candidate_source:
+            num_blk = (
+                eff_max_c + self.candidate_block_size - 1
+            ) // self.candidate_block_size
+            if num_blk <= self.candidate_topk_blocks:
+                candidates_mask = None
+            else:
+                pad_c = (-eff_max_c) % self.candidate_block_size
+                sc_pad = (
+                    F.pad(scores_masked, (0, pad_c), value=-1.0e30)
+                    if pad_c > 0
+                    else scores_masked
+                )
+                blk_sc = sc_pad.unflatten(-1, (-1, self.candidate_block_size)).amax(dim=-1)
+                last_blk = ((comp_lens - 1).clamp(min=0)) // self.candidate_block_size
+                b_idx = self._comp_arange_npu[: blk_sc.shape[1]]
+                blk_sc = torch.where(b_idx[None, :] == last_blk[:, None], 1.0e30, blk_sc)
+                top_b = blk_sc.topk(self.candidate_topk_blocks, dim=-1)
+                # Use float32 scatter_ to avoid Ascend 910C AiCPU bool.scatter_ fallback!
+                keep_f32 = torch.zeros_like(blk_sc, dtype=torch.float32).scatter_(
+                    -1, top_b.indices, (top_b.values > -1.0e29).to(torch.float32)
+                )
+                candidates_mask = (keep_f32 > 0.5).repeat_interleave(
+                    self.candidate_block_size, dim=-1
+                )[:, :eff_max_c]
+        elif idx.uses_candidates and candidates_mask is not None:
+            scores_masked = torch.where(
+                candidates_mask[:, :eff_max_c], scores_masked, -1.0e20
+            )
+
+        k_pick = min(self.index_topk, eff_max_c)
+        top_vals, top_c = scores_masked.topk(k_pick, dim=-1, sorted=False)
+        top_c_sorted, perm = top_c.sort(dim=-1)
+        top_vals_sorted = top_vals.gather(1, perm)
+        valid_pick = (top_c_sorted < comp_lens[:, None].to(torch.int64)) & (
+            top_vals_sorted > -1.0e19
+        )
+
+        seq_ids_2d = self.row_seq_ids_npu[:rows, None]
+        phys_mla_p = self.mla_bt_npu[seq_ids_2d, top_c_sorted // lat_pp]
+        mla_slots = (
+            self.mla_arena_base[kv_src]
+            + phys_mla_p * lat_pp
+            + (top_c_sorted % lat_pp).to(torch.int32)
+        )
+        picked_slots = torch.where(valid_pick & (phys_mla_p > 0), mla_slots, -1)
+        self.shared_full_topk_buf[:rows, 128 : 128 + k_pick] = picked_slots
+        if k_pick < self.index_topk:
+            self.shared_full_topk_buf[:rows, 128 + k_pick : 128 + self.index_topk] = -1
+        return candidates_mask
+
+    def _forward_backbone(
+        self,
+        *,
+        rows: int,
+        num_seqs: int = 0,
+        max_seq_len_bound: int = 128,
+        uniform_width: int = 1,
+        qsl_np: np.ndarray | None = None,
+    ) -> torch.Tensor:
+        """Run all 40 DeepSeek-V4.1-Flash layers on Ascend 910C and return `final_hidden`."""
+        eff_num_seqs = rows if num_seqs <= 0 else num_seqs
+        toks_i64 = self.token_ids_npu[:rows].to(torch.int64).clamp(
+            min=0, max=self.vocab_size - 1
+        )
+        emb = F.embedding(toks_i64, self.embed_weight)
+        self.h_stream_buf[0][:rows].copy_(
+            emb.unsqueeze(1).expand(rows, self.hc_mult, self.hidden_size)
+        )
+        self.pre_mix_buf[0][:rows].zero_()
+        self.pre_mix_buf[0][:rows, 0] = 1.0
+
+        pos_i32 = self.positions_npu[:rows]
+        win_p = pos_i32[:, None] - 127 + self._w_offs_128[None, :]
+        valid_win = win_p >= 0
+        safe_wp = win_p.clamp(min=0)
+        seq_ids_2d = self.row_seq_ids_npu[:rows, None]
+        phys_swa_p = self.swa_bt_npu[seq_ids_2d, (safe_wp // 128).to(torch.int64)]
+        valid_swa = valid_win & (phys_swa_p > 0)
+        base_swa_win_slots = (phys_swa_p * 128 + (safe_wp % 128)).to(torch.int32)
+        swa_write_base = self.swa_write_slots_npu[:rows]
+        use_ascendc = self.ascend_cfg.enable_ascendc_ops
+        attn_backend = self.ascend_cfg.sparse_attn_backend
+        moe_backend = self.ascend_cfg.moe_backend
+        candidates_mask: torch.Tensor | None = None
+
+        for lw in self.layers:
+            h_cur = self.h_stream_buf[0][:rows]
+            h_mid = self.h_stream_buf[1][:rows]
+            pm_cur = self.pre_mix_buf[0][:rows]
+            pm_nxt = self.pre_mix_buf[1][:rows]
+
+            if lw.engram is not None:
+                self._run_engram_layer(
+                    h_cur, lw.engram, rows=rows, num_seqs=eff_num_seqs
+                )
+
+            # --- Attention Sub-Block ---
+            attn_pre = self.tmp_pre_buf[:rows]
+            attn_post = self.tmp_post_buf[:rows]
+            attn_comb = self.tmp_comb_buf[:rows]
+            ascend_ops.mhc_mixes_sinkhorn(
+                h_cur,
+                lw.hc_attn_fn_f32,
+                lw.hc_attn_scale_f32,
+                lw.hc_attn_base_f32,
+                pre_out=attn_pre,
+                post_out=attn_post,
+                comb_out=attn_comb,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+            x_norm = self.normed_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_cur, pm_cur, lw.attn_norm_weight, normed_out=x_norm, norm_eps=self.norm_eps
+            )
+
+            cos_sin = self.comp_cos_sin_npu if lw.compress_ratio > 0 else self.swa_cos_sin_npu
+            layer_swa_base = self.swa_arena_base[lw.arena_swa_layer_idx]
+
+            qr = self.qr_buf[:rows]
+            torch.matmul(x_norm, lw.wq_a_bf16.t(), out=qr)
+            ascend_ops.rmsnorm_bf16(qr, lw.q_norm_weight, eps=self.norm_eps, out=qr)
+
+            if lw.compressor is not None or lw.indexer is not None:
+                candidates_mask = self._run_compressor_and_indexer(
+                    lw,
+                    x_norm,
+                    qr,
+                    rows=rows,
+                    num_seqs=eff_num_seqs,
+                    max_seq_len_bound=max_seq_len_bound,
+                    uniform_width=uniform_width,
+                    qsl_np=qsl_np,
+                    candidates_mask=candidates_mask,
+                )
+
+            wkv_out = self.kv_buf[:rows]
+            torch.matmul(x_norm, lw.wkv_bf16.t(), out=wkv_out)
+            ascend_ops.rmsnorm_bf16(wkv_out, lw.kv_norm_weight, eps=self.norm_eps, out=wkv_out)
+            ascend_ops.apply_rope_inplace(
+                wkv_out.unsqueeze(1), cos_sin, pos_i32, rope_dim=self.rope_dim, inverse=False
+            )
+            self.kv_arena.view(-1, self.head_dim).index_copy_(
+                0, (layer_swa_base + swa_write_base).to(torch.int64), wkv_out
+            )
+
+            q_flat = self.q_buf[:rows].view(rows, -1)
+            torch.matmul(qr, lw.wq_b_bf16.t(), out=q_flat)
+            q = q_flat.view(rows, self.local_heads, self.head_dim)
+            ascend_ops.apply_rope_inplace(
+                q, cos_sin, pos_i32, rope_dim=self.rope_dim, inverse=False
+            )
+
+            layer_swa_topk = torch.where(
+                valid_swa,
+                base_swa_win_slots + layer_swa_base,
+                torch.full_like(base_swa_win_slots, -1),
+            )
+            if lw.compress_ratio > 0 and self.has_mla_compressor:
+                self.shared_full_topk_buf[:rows, :128].copy_(layer_swa_topk)
+                attn_topk = self.shared_full_topk_buf[:rows]
+            else:
+                self.swa_topk_buf[:rows].copy_(layer_swa_topk)
+                attn_topk = self.swa_topk_buf[:rows]
+
+            attn_o = self.attn_out_buf[:rows]
+            ascend_ops.sparse_mla_forward(
+                q,
+                self.kv_arena,
+                lw.attn_sink_f32,
+                attn_topk,
+                out=attn_o,
+                sm_scale=self.sm_scale,
+                part_o=self.mla_part_o,
+                part_m=self.mla_part_m,
+                part_l=self.mla_part_l,
+                backend=attn_backend,
+            )
+
+            ascend_ops.apply_rope_inplace(
+                attn_o, cos_sin, pos_i32, rope_dim=self.rope_dim, inverse=True
+            )
+            o_flat = attn_o.view(rows, -1)
+            o_lora = self.o_lora_buf[:rows]
+            torch.matmul(o_flat, lw.wo_a_bf16.t(), out=o_lora)
+            attn_local = self.sub_local_buf[:rows]
+            torch.matmul(o_lora, lw.wo_b_bf16.t(), out=attn_local)
+
+            attn_red = self.sub_red_buf[:rows]
+            self.comm.all_reduce_bf16(attn_local, output=attn_red)
+            ascend_ops.mhc_post(
+                attn_red,
+                h_cur,
+                attn_post,
+                attn_comb,
+                out=h_mid,
+                use_ascendc=use_ascendc,
+            )
+
+            # --- FFN / Sparse MoE Sub-Block ---
+            ffn_post = self.tmp_post_buf[:rows]
+            ffn_comb = self.tmp_comb_buf[:rows]
+            ascend_ops.mhc_mixes_sinkhorn(
+                h_mid,
+                lw.hc_ffn_fn_f32,
+                lw.hc_ffn_scale_f32,
+                lw.hc_ffn_base_f32,
+                pre_out=pm_nxt,
+                post_out=ffn_post,
+                comb_out=ffn_comb,
+                norm_eps=self.norm_eps,
+                hc_eps=self.hc_eps,
+                sinkhorn_iters=self.hc_sinkhorn_iters,
+            )
+            ascend_ops.mhc_pre_rmsnorm(
+                h_mid, attn_pre, lw.ffn_norm_weight, normed_out=x_norm, norm_eps=self.norm_eps
+            )
+            moe_local = self.sub_local_buf[:rows]
+            ascend_ops.dsv41_moe_forward(
+                x_norm,
+                gate_weight_f32=lw.gate_weight_f32,
+                gate_bias_f32=lw.gate_bias_f32,
+                shared_w13_bf16=lw.shared_w13_bf16,
+                shared_w2_bf16=lw.shared_w2_bf16,
+                experts_w13_bf16=lw.experts_w13_bf16,
+                experts_w2_bf16=lw.experts_w2_bf16,
+                experts_w13_packed=lw.experts_w13_packed,
+                experts_w13_scale=lw.experts_w13_scale,
+                experts_w2_packed=lw.experts_w2_packed,
+                experts_w2_scale=lw.experts_w2_scale,
+                top_k=lw.top_k,
+                route_scale=self.routed_scaling_factor,
+                swiglu_limit=self.swiglu_limit,
+                out=moe_local,
+                moe_backend=moe_backend,
+            )
+            moe_red = self.sub_red_buf[:rows]
+            self.comm.all_reduce_bf16(moe_local, output=moe_red)
+            ascend_ops.mhc_post(
+                moe_red,
+                h_mid,
+                ffn_post,
+                ffn_comb,
+                out=h_cur,
+                use_ascendc=use_ascendc,
+            )
+            pm_cur.copy_(pm_nxt)
+
+        final_h = self.final_hidden_buf[:rows]
+        ascend_ops.mhc_pre_rmsnorm(
+            self.h_stream_buf[0][:rows],
+            self.pre_mix_buf[0][:rows],
+            self.final_norm_weight,
+            normed_out=final_h,
+            norm_eps=self.norm_eps,
+        )
+        return final_h
+
+    def _run_decode_bucket_forward(self, bucket: int, parity: int) -> None:
+        final_h = self._forward_backbone(rows=bucket)
+        logits = self.logits_buf[:bucket]
+        torch.matmul(final_h, self.lm_head_weight.t(), out=logits)
+        self.comm.top2_argmax(
+            logits,
+            vocab_per_rank=self.vocab_per_rank,
+            out_tokens=self.out_tokens_npu[parity],
+            out_logprobs=self.out_logprobs_npu[parity],
+        )
+
+    def _capture_decode_graphs(self) -> None:
+        """Capture full-40-layer `torch.npu.NPUGraph` across decode batch buckets."""
+        buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
+        if not buckets:
+            buckets = [1]
+        capture_stream = torch.npu.Stream(device=self.device)
+        for bucket in buckets:
+            with torch.npu.stream(capture_stream):
+                # Warmup on capture stream (required before HCCL-inside-NPUGraph capture)
+                self._run_decode_bucket_forward(bucket, 0)
+            torch.npu.synchronize(self.device)
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=capture_stream):
+                self._run_decode_bucket_forward(bucket, 0)
+            self.decode_graphs[bucket] = graph
+        torch.npu.synchronize(self.device)
+
+    def execute(self, plan: StepPlanView, header: StepHeader) -> tuple[list[SeqResult], int]:
+        launched = self.launch(plan, header)
+        return self.finish(launched)
+
+    def launch(self, plan: StepPlanView, header: StepHeader) -> _AscendLaunchedStep:
+        parity = self._step_parity
+        self._step_parity ^= 1
+
+        num_seqs = int(header.num_seqs)
+        total_tokens = int(header.num_encoder_tokens)
+        num_sample = int(header.num_sample_rows)
+        is_decode_only = (header.flags & STEP_FLAG_DECODE_ONLY) != 0
+        use_dev_tok = is_decode_only and (header.flags & STEP_FLAG_DEVICE_TOKENS) != 0
+        use_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
+        use_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
+        use_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+
+        tok_np = plan.token_ids(total_tokens)
+        pos_np = plan.positions(total_tokens)
+        slot_np = plan.req_slot_ids(total_tokens)
+        q_start_np = plan.query_start_loc(num_seqs + 1)
+        sample_rows_np = plan.sample_row_indices(num_sample)
+        sample_slots_np = slot_np[sample_rows_np] if num_sample > 0 else np.empty(0, dtype=np.int32)
+        seq_slots_np = slot_np[q_start_np[:num_seqs]]
+        max_slot_end = min(self.max_seqs, int(slot_np.max()) + 1)
+        pt_np = plan.global_kv_page_table(max_slot_end)[:, : self.bt_width]
+        active_mla_pt = (pt_np[seq_slots_np, :] + 1).astype(np.int32)
+
+        q_lens = np.diff(q_start_np)
+        p_min = pos_np[q_start_np[:num_seqs]].astype(np.int64)
+        p_max = pos_np[q_start_np[1:] - 1].astype(np.int64)
+        swa_pt = self.swa_pool.map_active_windows(active_mla_pt, p_min, p_max)
+
+        row_seq_ids = np.repeat(np.arange(num_seqs, dtype=np.int64), q_lens)
+        row_rel_pos = np.arange(total_tokens, dtype=np.int64) - np.repeat(
+            q_start_np[:num_seqs].astype(np.int64), q_lens
+        )
+        row_comp_slots = (slot_np.astype(np.int64) + 1).clip(0, self.max_seqs)
+        c_hi = np.clip(pos_np.astype(np.int64) // 128, 0, self.bt_width - 1)
+        phys_write_pages = swa_pt[row_seq_ids, c_hi].astype(np.int64)
+        swa_write_slots = np.where(
+            phys_write_pages > 0, (phys_write_pages * 128) + (pos_np.astype(np.int64) % 128), 0
+        )
+        mla_write_pages = active_mla_pt[row_seq_ids, c_hi].astype(np.int64)
+        max_seq_len_bound = int(p_max.max()) + 1 if num_seqs > 0 else 128
+
+        self.start_events[parity].record()
+
+        self.slots_npu[:num_seqs].copy_(
+            torch.from_numpy(seq_slots_np.astype(np.int64, copy=False)), non_blocking=True
+        )
+        if use_dev_tok:
+            s_idx = self.slots_npu[:num_seqs]
+            torch.index_select(
+                self.slot_last_tok_npu, 0, s_idx, out=self.token_ids_npu[:num_seqs]
+            )
+            torch.index_select(
+                self.slot_lb_npu, 0, s_idx, out=self.lookback_npu[:num_seqs]
+            )
+        else:
+            self.token_ids_npu[:total_tokens].copy_(
+                torch.from_numpy(tok_np.astype(np.int32, copy=False)), non_blocking=True
+            )
+        self.positions_npu[:total_tokens].copy_(
+            torch.from_numpy(pos_np.astype(np.int32, copy=False)), non_blocking=True
+        )
+        self.row_seq_ids_npu[:total_tokens].copy_(
+            torch.from_numpy(row_seq_ids), non_blocking=True
+        )
+        self.row_rel_pos_npu[:total_tokens].copy_(
+            torch.from_numpy(row_rel_pos), non_blocking=True
+        )
+        self.row_comp_slots_npu[:total_tokens].copy_(
+            torch.from_numpy(row_comp_slots), non_blocking=True
+        )
+        self.swa_write_slots_npu[:total_tokens].copy_(
+            torch.from_numpy(swa_write_slots), non_blocking=True
+        )
+        self.mla_write_pages_npu[:total_tokens].copy_(
+            torch.from_numpy(mla_write_pages), non_blocking=True
+        )
+        self.swa_bt_npu[:num_seqs].copy_(
+            torch.from_numpy(swa_pt.astype(np.int32, copy=False)), non_blocking=True
+        )
+        self.mla_bt_npu[:num_seqs].copy_(
+            torch.from_numpy(active_mla_pt), non_blocking=True
+        )
+        if self.has_engram:
+            if use_dev_tok and self._has_cpu_engram:
+                # Drain previous step's D2H copy so CPU-resident Engram sees exact sampled token
+                if self._prev_launched_parity >= 0 and self._prev_sample_slots:
+                    self.end_events[self._prev_launched_parity].synchronize()
+                    prev_toks = self.out_io_cpu_tokens[self._prev_launched_parity][
+                        : len(self._prev_sample_slots)
+                    ].tolist()
+                    for i, ps in enumerate(self._prev_sample_slots):
+                        self._slot_last_tok_cpu[ps] = int(prev_toks[i][0])
+                dev_tok_cpu = self._slot_last_tok_cpu[seq_slots_np].copy()
+                dev_lb_cpu = self._slot_lb_cpu[seq_slots_np].copy()
+                self._last_tok_cpu = torch.from_numpy(dev_tok_cpu)
+                self._last_lb_cpu = torch.from_numpy(dev_lb_cpu)
+                # Advance CPU lookback mirror for next step
+                for s_i, sl in enumerate(seq_slots_np):
+                    self._slot_lb_cpu[sl, 0:2] = dev_lb_cpu[s_i, 1:3]
+                    self._slot_lb_cpu[sl, 2] = dev_tok_cpu[s_i]
+            else:
+                lb_np = plan.engram_prev_window(num_seqs).astype(np.int32, copy=True)
+                self._last_tok_cpu = torch.from_numpy(tok_np.astype(np.int32, copy=True))
+                self._last_lb_cpu = torch.from_numpy(lb_np)
+                if not use_dev_tok:
+                    self.lookback_npu[:num_seqs].copy_(self._last_lb_cpu, non_blocking=True)
+                # Record trailing 3 tokens per sequence into CPU lookback mirror
+                for s_i in range(num_seqs):
+                    sl = int(seq_slots_np[s_i])
+                    s_beg = int(q_start_np[s_i])
+                    s_end = int(q_start_np[s_i + 1])
+                    seq_hist = np.concatenate([lb_np[s_i], tok_np[s_beg:s_end].astype(np.int32)])
+                    self._slot_lb_cpu[sl] = seq_hist[-3:]
+            self._last_seq_ids_cpu = torch.from_numpy(row_seq_ids.copy())
+            self._last_rel_pos_cpu = torch.from_numpy(row_rel_pos.copy())
+
+        use_graph = (
+            is_decode_only
+            and not use_sampling
+            and not use_penalty
+            and not use_logit_mask
+            and total_tokens == num_seqs
+            and bool(self.decode_graphs)
+            and not self.has_mla_compressor
+        )
+        if use_graph:
+            bucket = select_decode_bucket(total_tokens, self.max_graph_bucket)
+            graph = self.decode_graphs.get(bucket)
+        else:
+            bucket = total_tokens
+            graph = None
+
+        if graph is not None:
+            if bucket > total_tokens:
+                self.token_ids_npu[total_tokens:bucket].zero_()
+                self.positions_npu[total_tokens:bucket].zero_()
+                self.row_seq_ids_npu[total_tokens:bucket].zero_()
+                self.row_rel_pos_npu[total_tokens:bucket].zero_()
+                self.row_comp_slots_npu[total_tokens:bucket].zero_()
+                self.swa_write_slots_npu[total_tokens:bucket].zero_()
+                self.mla_write_pages_npu[total_tokens:bucket].zero_()
+            graph.replay()
+            if parity != 0:
+                self.out_tokens_npu[parity][:num_sample].copy_(
+                    self.out_tokens_npu[0][:num_sample]
+                )
+                self.out_logprobs_npu[parity][:num_sample].copy_(
+                    self.out_logprobs_npu[0][:num_sample]
+                )
+        else:
+            uniform_w = 1 if (is_decode_only and total_tokens == num_seqs) else 0
+            final_h = self._forward_backbone(
+                rows=total_tokens,
+                num_seqs=num_seqs,
+                max_seq_len_bound=max_seq_len_bound,
+                uniform_width=uniform_w,
+                qsl_np=None if uniform_w == 1 else q_start_np,
+            )
+            sample_idx = torch.from_numpy(sample_rows_np.astype(np.int64, copy=False)).to(
+                self.device, non_blocking=True
+            )
+            sample_h = final_h.index_select(0, sample_idx)
+            logits = self.logits_buf[:num_sample]
+            torch.matmul(sample_h, self.lm_head_weight.t(), out=logits)
+            if use_sampling or use_penalty or use_logit_mask:
+                if use_penalty and self._penalty_state is None:
+                    self._penalty_state = SlotPenaltyState(
+                        self.max_seqs, device=self.device
+                    )
+                stage_and_sample_stochastic_logits(
+                    plan=plan,
+                    logits=logits,
+                    count=num_sample,
+                    vocab_size=self.vocab_size,
+                    world_size=self.world_size,
+                    tp_group=self.hccl_group,
+                    temp_np=self._temp_np,
+                    top_p_np=self._top_p_np,
+                    top_k_np=self._top_k_np,
+                    seed_np=self._seed_np,
+                    temp_cpu=self._temp_cpu,
+                    top_p_cpu=self._top_p_cpu,
+                    top_k_cpu=self._top_k_cpu,
+                    seed_cpu=self._seed_cpu,
+                    temp_gpu=self._temp_npu,
+                    top_p_gpu=self._top_p_npu,
+                    top_k_gpu=self._top_k_npu,
+                    seed_gpu=self._seed_npu,
+                    out_tokens_gpu=self.out_tokens_npu[parity],
+                    out_logprobs_gpu=self.out_logprobs_npu[parity],
+                    use_penalty=use_penalty,
+                    penalty_state=self._penalty_state,
+                    sample_slots_np=sample_slots_np,
+                    use_logit_mask=use_logit_mask,
+                )
+            else:
+                self.comm.top2_argmax(
+                    logits,
+                    vocab_per_rank=self.vocab_per_rank,
+                    out_tokens=self.out_tokens_npu[parity],
+                    out_logprobs=self.out_logprobs_npu[parity],
+                )
+
+        # Commit sampled tokens & lookback into device-resident slot state for next decode step
+        if num_sample > 0:
+            samp_slots_t = torch.from_numpy(sample_slots_np.astype(np.int64, copy=False)).to(
+                self.device, non_blocking=True
+            )
+            self.slot_last_tok_npu.index_copy_(
+                0, samp_slots_t, self.out_tokens_npu[parity][:num_sample, 0]
+            )
+            if is_decode_only and total_tokens == num_seqs:
+                s_idx = self.slots_npu[:num_seqs]
+                self.next_lb_npu[:num_seqs, 0:2].copy_(self.lookback_npu[:num_seqs, 1:3])
+                self.next_lb_npu[:num_seqs, 2].copy_(self.token_ids_npu[:num_seqs])
+                self.slot_lb_npu.index_copy_(0, s_idx, self.next_lb_npu[:num_seqs])
+            elif self.has_engram:
+                self.slot_lb_npu.copy_(torch.from_numpy(self._slot_lb_cpu), non_blocking=True)
+
+        if (self.is_result_rank or self._has_cpu_engram) and num_sample > 0:
+            self.out_io_cpu_tokens[parity][:num_sample].copy_(
+                self.out_tokens_npu[parity][:num_sample], non_blocking=True
+            )
+            self.out_io_cpu_logprobs[parity][:num_sample].copy_(
+                self.out_logprobs_npu[parity][:num_sample], non_blocking=True
+            )
+        self.end_events[parity].record()
+        self._prev_launched_parity = parity
+        self._prev_sample_slots = [int(s) for s in sample_slots_np[:num_sample]]
+
+        return _AscendLaunchedStep(
+            parity=parity,
+            num_out=num_sample,
+            sample_slots_out=self._prev_sample_slots,
+        )
+
+    def finish(self, launched: _AscendLaunchedStep) -> tuple[list[SeqResult], int]:
+        p = launched.parity
+        self.end_events[p].synchronize()
+        exec_us = max(0, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0))
+        if not self.is_result_rank or launched.num_out == 0:
+            return [], exec_us
+
+        toks = self.out_io_cpu_tokens[p][: launched.num_out].tolist()
+        lps = self.out_io_cpu_logprobs[p][: launched.num_out].tolist()
+        results: list[SeqResult] = []
+        for i, slot_id in enumerate(launched.sample_slots_out):
+            results.append(
+                SeqResult(
+                    req_slot=slot_id,
+                    accepted_token=int(toks[i][0]),
+                    accepted_logprob_bits=int(lps[i][0]),
+                    runner_up_token=int(toks[i][1]),
+                    runner_up_logprob_bits=int(lps[i][1]),
+                )
+            )
+        return results, exec_us
+
+    def close(self, *, abort: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self.comm.close(abort=abort)
+        self.decode_graphs.clear()

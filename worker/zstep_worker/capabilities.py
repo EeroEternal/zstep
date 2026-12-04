@@ -124,6 +124,24 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         verified_evidence="8x PPU-ZW810E TP8 (APC auto-disabled)",
         notes="TP=8 SAIL runner; APC recurrent checkpoint save/restore pending (auto-disabled at startup).",
     ),
+    BackendCapability(
+        backend="ascend",
+        model_types=("deepseek_v41",),
+        runner_class="DeepSeekV41AscendStepRunner",
+        hardware_target="Huawei Ascend 910C (CANN 9.0, 64GB HBM)",
+        supported_precisions=("bf16", "fp8", "mxfp4"),
+        supported_world_sizes=(1, 2, 4, 8, 16),
+        supported_pp_sizes=(1,),
+        supports_cuda_graph=True,
+        supports_apc=True,
+        supports_spec_methods=("none", "ngram"),
+        supports_response_format=True,
+        supports_tool_calling=True,
+        requires_vllm=False,
+        required_page_block_tokens=128,
+        verified_evidence="Ascend 910C CANN 9.0 (`torch_npu` + Ascend C + NPUGraph)",
+        notes="Standalone torch_npu + Ascend C runner with HCCL AIV collectives and NPUGraph decode.",
+    ),
 )
 
 
@@ -324,9 +342,9 @@ def run_startup_diagnostics(
             errors.append(f"failed to inspect model_dir={model_dir}: {exc}")
 
     if backend is not None and backend != "auto":
-        resolved_backend = backend
+        resolved_backend = "ascend" if backend == "npu" else backend
     elif runtime_config is not None:
-        resolved_backend = "sail" if runtime_config.is_sail_backend(device_capability) else "sm120"
+        resolved_backend = runtime_config.resolve_backend(device_capability)
     elif device_capability == (8, 0):
         resolved_backend = "sail"
     else:
@@ -437,7 +455,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-type", type=str, default=None, help="Explicit model_type override")
     parser.add_argument(
         "--backend",
-        choices=("auto", "sm120", "sail"),
+        choices=("auto", "sm120", "sail", "ascend"),
         default="auto",
         help="Target backend (default: auto)",
     )

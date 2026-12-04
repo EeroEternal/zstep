@@ -432,17 +432,31 @@ class RuntimeLoop:
             if args.model_dir:
                 import torch
 
+                with suppress(ImportError):
+                    import torch_npu  # noqa: F401
+
                 from zstep_worker.capabilities import (
                     UnsupportedCombinationError,
                     run_startup_diagnostics,
                 )
                 from zstep_worker.models import instantiate_step_runner
 
-                dev_cap = torch.cuda.get_device_capability(args.rank)
+                npu_available = bool(
+                    hasattr(torch, "npu") and torch.npu.is_available()
+                )
+                use_ascend = self.runtime_config.is_ascend_backend(
+                    npu_available=npu_available
+                )
+                dev_cap = (
+                    None
+                    if use_ascend
+                    else torch.cuda.get_device_capability(args.rank)
+                )
                 geom = self.bridge.superblock.geometry
                 diag = run_startup_diagnostics(
                     model_dir=Path(args.model_dir),
                     model_type=self.model_type,
+                    backend="ascend" if use_ascend else None,
                     runtime_config=self.runtime_config,
                     world_size=geom.world_size,
                     pp_size=pp_size,
@@ -456,13 +470,17 @@ class RuntimeLoop:
                     print(diag.format_report(), flush=True)
                 if not diag.ok:
                     raise UnsupportedCombinationError(diag.format_report())
-                is_sail = self.runtime_config.is_sail_backend(dev_cap)
-                self.runtime_env = _probe_runtime_environment(
-                    model_type=self.model_type,
-                    model_dir=args.model_dir,
-                    rank=args.rank,
-                    world_size=ws,
-                    is_sail=is_sail,
+                is_sail = (not use_ascend) and self.runtime_config.is_sail_backend(dev_cap)
+                self.runtime_env = (
+                    None
+                    if use_ascend
+                    else _probe_runtime_environment(
+                        model_type=self.model_type,
+                        model_dir=args.model_dir,
+                        rank=args.rank,
+                        world_size=ws,
+                        is_sail=is_sail,
+                    )
                 )
                 if (
                     self.runtime_config.sail_policy_path
@@ -504,15 +522,19 @@ class RuntimeLoop:
                     num_kv_pages=args.num_kv_pages,
                     runtime_config=self.runtime_config,
                     device_capability=dev_cap if self.runtime_config.backend == "auto" else None,
+                    npu_available=npu_available,
                 )
                 auditor = getattr(self.runner, "exec_auditor", None)
-                if auditor is not None:
+                if auditor is not None and self.runtime_env is not None:
                     auditor.set_environment(self.runtime_env)
             else:
                 self.runner = MicroStep(args, self.bridge)
             import torch
 
-            free_bytes, total_bytes = torch.cuda.mem_get_info(self.runner.device)
+            if getattr(self.runner.device, "type", None) == "npu":
+                free_bytes, total_bytes = torch.npu.mem_get_info(self.runner.device)
+            else:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(self.runner.device)
             self._free_vram_mb: int = free_bytes // (1024 * 1024)
             self._total_vram_mb: int = total_bytes // (1024 * 1024)
             self._prefill_runahead: PrefillRunAheadGuard = PrefillRunAheadGuard(
@@ -609,7 +631,7 @@ class RuntimeLoop:
         os.eventfd_write(self.args.done_fd, 1)
 
         watched_kernels: list[tuple[str, object]] = []
-        if getattr(self.runner, "backend_name", "") != "sail":
+        if getattr(self.runner, "backend_name", "") not in ("sail", "ascend"):
             from zstep_worker.kernels_sm120 import watched_sm120_triton_kernels
 
             watched_kernels.extend(
