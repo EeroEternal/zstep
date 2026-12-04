@@ -74,9 +74,11 @@ pub const MAX_LOGIT_MASK_VOCAB: usize = 262_144;
 /// Number of `u32` bitmask words per sequence (`MAX_LOGIT_MASK_VOCAB / 32 = 8192`, 32 KiB).
 pub const LOGIT_MASK_WORDS: usize = MAX_LOGIT_MASK_VOCAB / 32;
 /// Canonical CUDA Graph batch buckets for decode-only steps.
-pub const DECODE_GRAPH_BUCKETS: [u32; 14] = [1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128];
+pub const DECODE_GRAPH_BUCKETS: [u32; 18] = [
+    1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+];
 /// Maximum active decode sequences supported by pre-captured decode CUDA Graphs.
-pub const MAX_DECODE_GRAPH_SEQS: u32 = 128;
+pub const MAX_DECODE_GRAPH_SEQS: u32 = 512;
 
 /// Direction value stored in `StepPlanSlot::req_slot_ids[i]` for [`StepOpcode::KvTransfer`]:
 /// offload HBM KV page `token_ids[i]` into Host DRAM slot `positions[i]`.
@@ -865,7 +867,7 @@ mod tests {
             page_block_tokens: 128,
             spec_verify_width: 1,
         });
-        assert_eq!(dsv.layout_hash(16384), 0x975f_d267_9af5_93c8);
+        assert_eq!(dsv.layout_hash(16384), 0x24e8_0983_250a_6cc6);
 
         let qwen_geom = ShmGeometry::from_vram_budget(VramGeometrySpec {
             world_size: 8,
@@ -880,7 +882,7 @@ mod tests {
         })
         .expect("qwen35 32g vram geometry");
         let qwen = StepPlanLayout::compute(qwen_geom);
-        assert_eq!(qwen.layout_hash(16384), 0x2200_a455_dd46_6caf);
+        assert_eq!(qwen.layout_hash(16384), 0xfc9a_fb86_4797_88c1);
 
         let odd = StepPlanLayout::compute(ShmGeometry {
             world_size: 1,
@@ -891,6 +893,6 @@ mod tests {
             page_block_tokens: 64,
             spec_verify_width: 1,
         });
-        assert_eq!(odd.layout_hash(4096), 0x401a_59b5_3323_5c76);
+        assert_eq!(odd.layout_hash(4096), 0x4711_1444_6e8f_8ce4);
     }
 }

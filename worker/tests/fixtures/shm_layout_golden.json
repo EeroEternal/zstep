@@ -103,7 +103,7 @@
         "logit_mask_bits_offset": 274432,
         "total_slot_bytes": 4468736,
         "result_slot_stride": 16384,
-        "layout_hash_hex": "0x975fd2679af593c8"
+        "layout_hash_hex": "0x24e80983250a6cc6"
       }
     },
     {
@@ -142,7 +142,7 @@
         "logit_mask_bits_offset": 2375680,
         "total_slot_bytes": 6569984,
         "result_slot_stride": 16384,
-        "layout_hash_hex": "0x2200a455dd466caf"
+        "layout_hash_hex": "0xfc9afb86479788c1"
       }
     },
     {
@@ -181,7 +181,7 @@
         "logit_mask_bits_offset": 5376,
         "total_slot_bytes": 106496,
         "result_slot_stride": 4096,
-        "layout_hash_hex": "0x401a59b533235c76"
+        "layout_hash_hex": "0x471114446e8f8ce4"
       }
     }
   ]
