@@ -327,3 +327,116 @@ def test_ascend_sparse_mla_and_mhc_parity_on_npu() -> None:
             ops.apply_rope_inplace(q1, cs_r, pos_r, rope_dim=64, inverse=False)
             torch.npu.synchronize()
             assert torch.equal(q0, q1)
+
+
+def test_ascend_mhc_multicore_stress_on_npu() -> None:
+    """100-iter bit-exact determinism & multi-core race stress test for Ascend C mHC kernels."""
+    torch = pytest.importorskip("torch")
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pytest.skip("torch_npu not installed")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU device not available")
+
+    import torch.nn.functional as F
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    assert ops.is_ascendc_available(), "Ascend C extension must be available on NPU"
+    device = torch.device("npu:0")
+    hidden = 5120
+    norm_w = torch.ones((hidden,), dtype=torch.bfloat16, device=device)
+    hc_fn_24 = torch.randn((4 * hidden, 24), dtype=torch.bfloat16, device=device) * 0.02
+    hc_fn_32 = F.pad(hc_fn_24, (0, 8)).contiguous()
+    hc_scale = torch.tensor([0.06, 0.012, 0.06], dtype=torch.float32, device=device)
+    hc_base = torch.randn((24,), dtype=torch.float32, device=device) * 0.1
+
+    with torch.inference_mode():
+        # 1. mhc_post_add: 100-iter torch.equal determinism across small..multi-wave rows
+        for rows in (1, 2, 4, 8, 15, 16, 31, 32, 64, 96, 128):
+            h_in = torch.randn((rows, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+            sub = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+            post_m = torch.rand((rows, 4), dtype=torch.float32, device=device) * 2.0
+            comb_m = torch.softmax(
+                torch.randn((rows, 4, 4), dtype=torch.float32, device=device), dim=-1
+            )
+            out0 = torch.empty_like(h_in)
+            out1 = torch.empty_like(h_in)
+            ops.mhc_post(sub, h_in, post_m, comb_m, out=out0, use_ascendc=True)
+            torch.npu.synchronize()
+            ref_bits = out0.clone()
+            for it in range(100):
+                dst = out0 if (it & 1) == 0 else out1
+                dst.fill_(float("nan"))
+                ops.mhc_post(sub, h_in, post_m, comb_m, out=dst, use_ascendc=True)
+                torch.npu.synchronize()
+                assert torch.equal(dst, ref_bits), f"mhc_post non-determinism rows={rows} it={it}"
+
+        # 2. Dirty-buffer reuse: two distinct inputs written sequentially to same out buffer
+        rows_d = 96
+        h_a = torch.randn((rows_d, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        s_a = torch.randn((rows_d, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        p_a = torch.rand((rows_d, 4), dtype=torch.float32, device=device)
+        c_a = torch.softmax(torch.randn((rows_d, 4, 4), dtype=torch.float32, device=device), dim=-1)
+        h_b = torch.randn((rows_d, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        s_b = torch.randn((rows_d, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        p_b = torch.rand((rows_d, 4), dtype=torch.float32, device=device)
+        c_b = torch.softmax(torch.randn((rows_d, 4, 4), dtype=torch.float32, device=device), dim=-1)
+        shared_out = torch.empty_like(h_a)
+        fresh_b = torch.empty_like(h_b)
+        ops.mhc_post(s_b, h_b, p_b, c_b, out=fresh_b, use_ascendc=True)
+        ops.mhc_post(s_a, h_a, p_a, c_a, out=shared_out, use_ascendc=True)
+        ops.mhc_post(s_b, h_b, p_b, c_b, out=shared_out, use_ascendc=True)
+        torch.npu.synchronize()
+        assert torch.equal(shared_out, fresh_b), "dirty buffer contamination in mhc_post"
+
+        # 3 & 4. mhc_pre_rmsnorm rstd_out + cross-kernel mhc_sinkhorn_bf16_rstd (100 iters)
+        for rows in (1, 15, 49, 64, 97, 128):
+            h_in = torch.randn((rows, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+            pm = torch.softmax(torch.randn((rows, 4), dtype=torch.float32, device=device), dim=-1)
+            flat_f32 = h_in.reshape(rows, -1).float()
+            rstd_ref = torch.rsqrt((flat_f32 * flat_f32).mean(dim=-1) + 1.0e-20)
+
+            pre_ref = torch.empty((rows, 4), dtype=torch.float32, device=device)
+            post_ref = torch.empty((rows, 4), dtype=torch.float32, device=device)
+            comb_ref = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
+            ops.mhc_mixes_sinkhorn(
+                h_in, hc_fn_24, hc_scale, hc_base,
+                pre_out=pre_ref, post_out=post_ref, comb_out=comb_ref,
+            )
+
+            xn = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+            rstd_buf = torch.full((rows, 8), -1.0, dtype=torch.float32, device=device)
+            proj_buf = torch.empty((rows, 32), dtype=torch.bfloat16, device=device)
+            pre_o = torch.empty((rows, 4), dtype=torch.float32, device=device)
+            post_o = torch.empty((rows, 4), dtype=torch.float32, device=device)
+            comb_o = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
+
+            ops.mhc_pre_rmsnorm(h_in, pm, norm_w, normed_out=xn, rstd_out=rstd_buf)
+            ops.mhc_mixes_sinkhorn(
+                h_in, hc_fn_32, hc_scale, hc_base,
+                pre_out=pre_o, post_out=post_o, comb_out=comb_o,
+                rstd_in=rstd_buf, proj_out=proj_buf,
+            )
+            torch.npu.synchronize()
+            assert (rstd_buf[:, 0] - rstd_ref).abs().max().item() < 1e-5
+            assert (pre_o - pre_ref).abs().max().item() < 1e-5
+            assert (post_o - post_ref).abs().max().item() < 1e-5
+            assert (comb_o - comb_ref).abs().max().item() < 1e-5
+
+            rstd0 = rstd_buf[:, 0].clone()
+            pre0, post0, comb0 = pre_o.clone(), post_o.clone(), comb_o.clone()
+            for it in range(100):
+                rstd_buf.fill_(-1.0)
+                ops.mhc_pre_rmsnorm(h_in, pm, norm_w, normed_out=xn, rstd_out=rstd_buf)
+                ops.mhc_mixes_sinkhorn(
+                    h_in, hc_fn_32, hc_scale, hc_base,
+                    pre_out=pre_o, post_out=post_o, comb_out=comb_o,
+                    rstd_in=rstd_buf, proj_out=proj_buf,
+                )
+                torch.npu.synchronize()
+                assert torch.equal(rstd_buf[:, 0], rstd0), f"rstd race rows={rows} it={it}"
+                assert torch.equal(pre_o, pre0), f"pre race rows={rows} it={it}"
+                assert torch.equal(post_o, post0), f"post race rows={rows} it={it}"
+                assert torch.equal(comb_o, comb0), f"comb race rows={rows} it={it}"

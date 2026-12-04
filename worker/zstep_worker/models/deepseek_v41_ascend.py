@@ -248,6 +248,12 @@ class DeepSeekV41AscendStepRunner:
         )
         if self.world_size > 1 and self.hccl_group is not None:
             dist.barrier(group=self.hccl_group)
+        if self.ascend_cfg.enable_ascendc_ops and not ascend_ops.is_ascendc_available():
+            raise RuntimeError(
+                "ZSTEP_ASCEND_ASCENDC_OPS is enabled but custom Ascend C kernel library "
+                "failed to load; refusing silent FP32 vector fallback "
+                "(set ZSTEP_ASCEND_ASCENDC_OPS=0 to explicitly opt out)."
+            )
         if self.ep_size > 1 and self.hccl_group is not None:
             tp_groups = [
                 dist.new_group(ranks=list(range(ep_i * self.tp_size, (ep_i + 1) * self.tp_size)))
@@ -2814,6 +2820,17 @@ class DeepSeekV41AscendStepRunner:
         h2d_rc = self._h2d_row_comp_cpu[parity][:total_tokens]
         h2d_rc.copy_(torch.from_numpy(row_comp_slots))
         self.row_comp_slots_npu[:total_tokens].copy_(h2d_rc, non_blocking=True)
+        if (
+            is_spec_step
+            and total_tokens > 0
+            and self.dspark_drafter is not None
+            and not self._has_cpu_engram
+        ):
+            self.dspark_drafter.resolve_device_tokens(
+                self.token_ids_npu[:total_tokens],
+                (self.row_comp_slots_npu[:total_tokens] - 1).clamp(min=0, max=self.max_seqs - 1),
+                self.row_rel_pos_npu[:total_tokens],
+            )
         h2d_sw = self._h2d_swa_write_cpu[parity][:total_tokens]
         h2d_sw.copy_(torch.from_numpy(swa_write_slots))
         self.swa_write_slots_npu[:total_tokens].copy_(h2d_sw, non_blocking=True)
@@ -3248,6 +3265,17 @@ class DeepSeekV41AscendStepRunner:
             h2d_rc = self._h2d_row_comp_cpu[parity][:local_rows]
             h2d_rc.copy_(torch.from_numpy(loc_row_comp_slots))
             self.row_comp_slots_npu[:local_rows].copy_(h2d_rc, non_blocking=True)
+            if (
+                is_spec_step
+                and local_rows > 0
+                and self.dspark_drafter is not None
+                and not self._has_cpu_engram
+            ):
+                self.dspark_drafter.resolve_device_tokens(
+                    self.token_ids_npu[:local_rows],
+                    (self.row_comp_slots_npu[:local_rows] - 1).clamp(min=0, max=self.max_seqs - 1),
+                    self.row_rel_pos_npu[:local_rows],
+                )
             h2d_sw = self._h2d_swa_write_cpu[parity][:local_rows]
             h2d_sw.copy_(torch.from_numpy(loc_swa_write))
             self.swa_write_slots_npu[:local_rows].copy_(h2d_sw, non_blocking=True)
@@ -3531,6 +3559,8 @@ class DeepSeekV41AscendStepRunner:
         p = launched.parity
         self.end_events[p].synchronize()
         exec_us = max(0, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0))
+        if self.dspark_drafter is not None:
+            self.dspark_drafter.materialize_pending_d2h()
         if launched.spec_ctx is not None:
             ctx = launched.spec_ctx
             if launched.dp_out_indices is not None:
@@ -3544,10 +3574,17 @@ class DeepSeekV41AscendStepRunner:
             else:
                 pred_np = self.out_io_cpu_tokens[p][: ctx.num_sample, 0].numpy()
                 lp_np = self.out_io_cpu_logprobs[p][: ctx.num_sample, 0].numpy()
+            tok_resolved = (
+                self.dspark_drafter.resolve_host_tokens(
+                    ctx.tok_np, ctx.slot_np, ctx.q_start_np
+                )
+                if self.dspark_drafter is not None
+                else ctx.tok_np
+            )
             verified = verify_batch(
                 predictions=pred_np,
                 logprob_bits=lp_np,
-                token_ids=ctx.tok_np,
+                token_ids=tok_resolved,
                 sample_rows=ctx.sample_rows_np,
                 query_start_loc=ctx.q_start_np,
                 req_slot_ids=ctx.slot_np,

@@ -480,11 +480,15 @@ impl ActiveSequence {
         match config.method {
             SpeculativeMethod::None => {}
             SpeculativeMethod::Mtp | SpeculativeMethod::Dspark => {
+                // `-1` marks unused padding slots; `-2` is the device-resident draft
+                // sentinel (worker resolves the actual draft token IDs directly on
+                // device in the next verify step, overlapping draft execution with
+                // host scheduling and SSE token delivery).
                 self.pending_draft_tokens.extend(
                     neural_drafts
                         .iter()
                         .copied()
-                        .filter(|&token| token >= 0)
+                        .filter(|&token| token >= 0 || token == -2)
                         .take(config.num_speculative_tokens),
                 );
             }
@@ -2200,7 +2204,7 @@ impl ServingEngine {
                         .next_draft_tokens
                         .iter()
                         .copied()
-                        .filter(|&token| token >= 0)
+                        .filter(|&token| token >= 0 || token == -2)
                         .collect(),
                     runner_up_token: output.accepted_tokens[1],
                     runner_up_logprob_bits: output.accepted_logprobs_bits[1],
