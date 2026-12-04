@@ -21,6 +21,7 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     assert cfg.moe_backend == "auto"
     assert cfg.use_nz_weights is True
     assert cfg.enable_ascendc_ops is True
+    assert cfg.enable_dp_attn is True
     assert cfg.ep_size == 1
     assert cfg.allow_synthetic_weights is False
 
@@ -32,6 +33,7 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
             "ZSTEP_ASCEND_MOE_BACKEND": "grouped_matmul",
             "ZSTEP_ASCEND_USE_NZ_WEIGHTS": "false",
             "ZSTEP_ASCEND_ENABLE_ASCENDC_OPS": "0",
+            "ZSTEP_ASCEND_DP_ATTN": "0",
             "ZSTEP_ASCEND_EP_SIZE": "8",
             "ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS": "1",
         }
@@ -42,8 +44,22 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     assert custom.moe_backend == "grouped_matmul"
     assert custom.use_nz_weights is False
     assert custom.enable_ascendc_ops is False
+    assert custom.enable_dp_attn is False
     assert custom.ep_size == 8
     assert custom.allow_synthetic_weights is True
+
+
+def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
+    """Regression: num_seqs > max(draft_buckets) must return 0 (eager fallback), never raise."""
+    from zstep_worker.ascend_config import select_dspark_draft_bucket
+
+    buckets = [1, 2, 4, 8, 16, 32, 64]
+    assert select_dspark_draft_bucket(1, buckets) == 1
+    assert select_dspark_draft_bucket(64, buckets) == 64
+    assert select_dspark_draft_bucket(65, buckets) == 0
+    assert select_dspark_draft_bucket(128, buckets) == 0
+    assert select_dspark_draft_bucket(0, buckets) == 0
+    assert select_dspark_draft_bucket(4, []) == 0
 
 
 def test_ascend_backend_resolution_and_capability_matrix() -> None:

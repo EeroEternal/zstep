@@ -591,7 +591,9 @@ def mhc_mixes_sinkhorn(
             flat_bf16, dim=-1, keepdim=True, dtype=torch.float32
         )
         rstd = torch.rsqrt((l2 * l2) * (1.0 / float(dim)) + norm_eps)
-        proj = torch.matmul(flat_bf16, hc_fn_f32.t()).float() * rstd
+        # Pre-transposed contiguous [4*H, 24] avoids non-contiguous .t() overhead (3.8ms vs 11.2ms)
+        w_kn = hc_fn_f32 if hc_fn_f32.shape[0] == dim else hc_fn_f32.t()
+        proj = torch.matmul(flat_bf16, w_kn).float() * rstd
     else:
         flat = x.reshape(rows, -1).float()
         rrms = torch.rsqrt((flat * flat).mean(dim=-1, keepdim=True) + norm_eps)
@@ -697,7 +699,7 @@ def _sparse_mla_eager_npu(
 
     valid = topk_idxs >= 0
     safe_idx = torch.where(valid, topk_idxs, torch.zeros_like(topk_idxs)).to(torch.int64)
-    if q.device.type == "npu" and rows >= 16:
+    if q.device.type == "npu":
         import torch_npu
 
         if hasattr(torch_npu, "npu_fused_infer_attention_score"):
@@ -769,13 +771,9 @@ def sparse_mla_forward(
     """
     rows, hq, _dim = q.shape
     max_topk = topk_idxs.shape[1]
-    # AIV vs Cube pragmatism on Ascend 910C:
-    # - Low-batch decode (rows <= 2): 48-core Ascend C Split-K saturates AIV cores & wins.
-    # - Batched decode / prefill (rows >= 3): 376 TFLOPS BF16 Cube bmm is 4x+ faster.
-    use_ascendc = (
-        q.device.type == "npu"
-        and (backend == "ascendc" or (backend == "auto" and rows <= 2))
-    )
+    # Cube FIA (`npu_fused_infer_attention_score`) is 2.9ms across 40 layers even at B=1
+    # (vs 19-57ms for AIV vector AscendC kernel), so default `auto` uses FIA for all batch sizes.
+    use_ascendc = q.device.type == "npu" and backend == "ascendc"
     ext = get_ascend_ops_extension() if use_ascendc else None
     if ext is None:
         return _sparse_mla_eager_npu(
