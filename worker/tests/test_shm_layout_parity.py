@@ -334,7 +334,7 @@ def test_superblock_binary_roundtrip_and_pad_isolation() -> None:
 
 
 def test_select_decode_bucket_never_clamps_overflow() -> None:
-    assert MAX_DECODE_GRAPH_SEQS == 128
+    assert MAX_DECODE_GRAPH_SEQS == 512
     assert STEP_FLAG_DECODE_ONLY == (1 << 0)
     assert STEP_FLAG_DEVICE_TOKENS == (1 << 1)
     assert STEP_FLAG_NEXT_PREPUBLISHED == (1 << 2)

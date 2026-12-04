@@ -74,8 +74,27 @@ STEP_FLAG_PENALTY: int = 1 << 4
 STEP_FLAG_LOGIT_MASK: int = 1 << 5
 MAX_LOGIT_MASK_VOCAB: int = 262_144
 LOGIT_MASK_WORDS: int = MAX_LOGIT_MASK_VOCAB // 32
-DECODE_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 10, 12, 16, 20, 24, 32, 48, 64, 96, 128)
-MAX_DECODE_GRAPH_SEQS: int = 128
+DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    10,
+    12,
+    16,
+    20,
+    24,
+    32,
+    48,
+    64,
+    96,
+    128,
+    192,
+    256,
+    384,
+    512,
+)
+MAX_DECODE_GRAPH_SEQS: int = 512
 
 
 def _align_up(offset: int, align: int) -> int:

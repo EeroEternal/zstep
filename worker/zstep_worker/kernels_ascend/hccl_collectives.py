@@ -97,6 +97,18 @@ class AscendHcclCollectives:
         dist.all_gather_into_tensor(output, local_tensor, group=self.hccl_group)
         return output
 
+    def all_gather_i32(
+        self,
+        local_tensor: torch.Tensor,
+        *,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.world_size == 1 or self.hccl_group is None:
+            output.copy_(local_tensor)
+            return output
+        dist.all_gather_into_tensor(output, local_tensor, group=self.hccl_group)
+        return output
+
     def top2_argmax(
         self,
         local_logits: torch.Tensor,

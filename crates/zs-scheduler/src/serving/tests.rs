@@ -62,28 +62,30 @@ fn active_sequence_kv_page_growth_and_raii_release() {
             first_token_time: None,
             last_token_time: None,
         };
-        let mut dirty_pt_slots = [0u128; 2];
+        let mut dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
         seq.ensure_kv_pages(17, 16, 4, &kv_pool, &mut shadow_pt, &mut dirty_pt_slots)
             .expect("allocate 2 pages");
         assert_eq!(seq.page_ids.len(), 2);
         assert_eq!(kv_pool.available(), 6);
         assert_eq!(shadow_pt[0], seq.page_ids[0]);
         assert_eq!(shadow_pt[1], seq.page_ids[1]);
-        assert_eq!(dirty_pt_slots, [1, 1]);
+        assert!(is_dirty_pt_slot(&dirty_pt_slots[0], 0));
+        assert!(is_dirty_pt_slot(&dirty_pt_slots[1], 0));
 
-        dirty_pt_slots = [0, 0];
+        dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
         // Growing from 17 -> 32 stays within the existing 2 pages (2 * 16 = 32)
         seq.ensure_kv_pages(32, 16, 4, &kv_pool, &mut shadow_pt, &mut dirty_pt_slots)
             .expect("still 2 pages");
         assert_eq!(kv_pool.available(), 6);
-        assert_eq!(dirty_pt_slots, [0, 0]);
+        assert_eq!(dirty_pt_slots, EMPTY_DIRTY_PT_SLOTS);
 
         // Token 33 crosses boundary and allocates page 3
         seq.ensure_kv_pages(33, 16, 4, &kv_pool, &mut shadow_pt, &mut dirty_pt_slots)
             .expect("allocate 3rd page");
         assert_eq!(seq.page_ids.len(), 3);
         assert_eq!(kv_pool.available(), 5);
-        assert_eq!(dirty_pt_slots, [1, 1]);
+        assert!(is_dirty_pt_slot(&dirty_pt_slots[0], 0));
+        assert!(is_dirty_pt_slot(&dirty_pt_slots[1], 0));
     }
 
     // Dropping `seq` releases all 3 KV blocks and the sequence slot
@@ -96,8 +98,28 @@ fn max_seqs_above_decode_graph_limit_is_rejected() {
     assert!(validate_serving_max_seqs(0).is_err());
     assert!(validate_serving_max_seqs(1).is_ok());
     assert!(validate_serving_max_seqs(128).is_ok());
-    assert!(validate_serving_max_seqs(129).is_err());
-    assert!(validate_serving_max_seqs(256).is_err());
+    assert!(validate_serving_max_seqs(256).is_ok());
+    assert!(validate_serving_max_seqs(512).is_ok());
+    assert!(validate_serving_max_seqs(513).is_err());
+}
+
+#[test]
+fn dirty_pt_slot_bitset_handles_slots_above_127_without_aliasing() {
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+    mark_dirty_pt_slot(&mut dirty, 0);
+    mark_dirty_pt_slot(&mut dirty, 127);
+    mark_dirty_pt_slot(&mut dirty, 128);
+    mark_dirty_pt_slot(&mut dirty, 255);
+    mark_dirty_pt_slot(&mut dirty, 384);
+    mark_dirty_pt_slot(&mut dirty, 511);
+    for slot in [0usize, 127, 128, 255, 384, 511] {
+        assert!(is_dirty_pt_slot(&dirty[0], slot));
+        assert!(is_dirty_pt_slot(&dirty[1], slot));
+    }
+    for slot in [1usize, 64, 126, 129, 200, 254, 383, 385, 510] {
+        assert!(!is_dirty_pt_slot(&dirty[0], slot));
+        assert!(!is_dirty_pt_slot(&dirty[1], slot));
+    }
 }
 
 #[test]
@@ -502,7 +524,7 @@ fn admission_reserves_whole_request_against_earlier_promises() {
     let slot_pool = SlotPool::new(2);
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 10);
     let mut shadow_pt = vec![-1i32; 2 * 8];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let now = Instant::now();
     // Admitted with a 6-page promise; step through 2 prefill chunks (16 -> 32) then decode.
     let mut seq = ActiveSequence {
@@ -598,7 +620,7 @@ fn inadmissible_waiting_request_keeps_overlap_open_until_retirement() {
     let slot_pool = SlotPool::new(2);
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 8);
     let mut shadow_pt = vec![-1i32; 2 * 8];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let now = Instant::now();
 
     let mut make_active = |request_id: usize| {
@@ -687,7 +709,7 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 6);
     let mut tree = PrefixTree::with_pages_per_node(16, 1).expect("tree");
     let mut shadow_pt = vec![-1i32; 4 * 8];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let now = Instant::now();
 
     // Populate a 2-page cached prefix [7; 32] (unpinned, evictable_kv_pages = 2, free = 4).
@@ -888,7 +910,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
     let mut tree = PrefixTree::with_pages_per_node(16, 1).expect("tree");
     let mut shadow_pt = vec![-1i32; 4 * 8];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let now = Instant::now();
     let mut queries = 0u64;
     let mut hits = 0u64;
@@ -965,7 +987,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         .expect("alloc chunk 2 pages");
     }
     assert_eq!(kv_pool.available(), 11); // 15 - 4 = 11
-    dirty = [0, 0];
+    dirty = EMPTY_DIRTY_PT_SLOTS;
     promote_completed_prefixes_in_batch(
         &mut active,
         Some(&mut tree),
@@ -986,7 +1008,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         &shadow_pt[slot1 * 8..slot1 * 8 + 2],
         &active[0].page_ids[..2]
     );
-    assert_ne!(dirty[0] & (1u128 << slot1), 0);
+    assert!(is_dirty_pt_slot(&dirty[0], slot1));
     active.clear();
     assert_eq!(kv_pool.available(), 14); // 2 prefix pages stay cached in `tree`
     assert_eq!(tree.evictable_kv_pages(), 2);
@@ -996,7 +1018,7 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
     let ckpt_pool = BlockPool::new(CacheGroupKind::RecurrentState, 4);
     let mut hybrid_tree = PrefixTree::with_pages_per_node(64, 4).expect("hybrid tree");
     let mut hybrid_pt = vec![-1i32; 4 * 16];
-    let mut hybrid_dirty = [0u128; 2];
+    let mut hybrid_dirty = EMPTY_DIRTY_PT_SLOTS;
     let hybrid_prompt: Vec<i32> = (0..140).map(|i| 300 + i).collect(); // 2 full 64-tok nodes + 12 tail
     let mut h_seq = admit_request_into_sequence(
         PendingRequest {
@@ -1098,7 +1120,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 8);
     let mut tree = PrefixTree::with_pages_per_node(16, 1).expect("prefix tree");
     let mut shadow_pt = vec![99i32; 2 * 8];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let mut queries = 0u64;
     let mut hits = 0u64;
     let mut evictions = 0u64;
@@ -1186,7 +1208,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
     assert_eq!(active[0].page_ids.len(), 3);
 
     // Reject drafts back to verified_len = 31 (still within 2 pages: `31.div_ceil(16) == 2`).
-    dirty = [0, 0];
+    dirty = EMPTY_DIRTY_PT_SLOTS;
     rewind_rejected_suffix_pages(
         &mut active[0],
         31,
@@ -1209,7 +1231,7 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
     assert_eq!(kv_pool.available(), 6);
     let slot = active[0].slot_lease.id() as usize;
     assert_eq!(shadow_pt[slot * 8 + 2], 99);
-    assert_ne!(dirty[0] & (1u128 << slot), 0);
+    assert!(is_dirty_pt_slot(&dirty[0], slot));
 }
 
 #[test]
@@ -1219,7 +1241,7 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
     let ckpt_pool = BlockPool::new(CacheGroupKind::RecurrentState, 4);
     let mut tree = PrefixTree::with_pages_per_node(64, 4).expect("hybrid tree");
     let mut shadow_pt = vec![-1i32; 2 * 16];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let mut queries = 0u64;
     let mut hits = 0u64;
     let mut evictions = 0u64;
@@ -1947,7 +1969,7 @@ fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_a
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
     let mut ledger = zs_kv::ZsLedger::new(kv_capacity, 2, false).expect("ledger");
     let mut shadow_pt = vec![dummy_page; 4 * max_pages_per_seq];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let mut slot_to_active = vec![usize::MAX; 4];
     let t0 = Instant::now();
 
@@ -2127,7 +2149,7 @@ fn zs_ledger_wired_alloc_promote_dedup_evict_fence_drain_and_quarantine() {
     let mut tree = PrefixTree::with_pages_per_node(16, 1).expect("prefix tree");
     let mut ledger = zs_kv::ZsLedger::new(kv_capacity, 2, true).expect("ledger");
     let mut shadow_pt = vec![dummy_page; 4 * max_pages_per_seq];
-    let mut dirty = [0u128; 2];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
     let mut queries = 0u64;
     let mut hits = 0u64;
     let mut evictions = 0u64;
@@ -2289,7 +2311,7 @@ fn zs_scheduler_emit_ledger_verification_traces() {
     let slot_pool = SlotPool::new(4);
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_cap);
     let mut shadow_pt = vec![-1i32; 4 * max_pages_per_seq];
-    let mut dirty_pt_slots = [0u128; 2];
+    let mut dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
     let mut queries = 0u64;
     let mut hits = 0u64;
     let mut evictions = 0u64;
@@ -2363,7 +2385,7 @@ fn zs_scheduler_emit_ledger_verification_traces() {
     let kv_pool2 = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_cap);
     let mut prefix_tree = PrefixTree::new(page_block_tokens as u32).expect("prefix_tree");
     let mut shadow_pt2 = vec![-1i32; 4 * max_pages_per_seq];
-    let mut dirty2 = [0u128; 2];
+    let mut dirty2 = EMPTY_DIRTY_PT_SLOTS;
     let mut t2 = ZsLedger::new(kv_cap, 2, true)
         .expect("ledger")
         .with_tracing("sched_apc_shared_promote_and_evict");

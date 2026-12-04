@@ -375,7 +375,7 @@ impl ActiveSequence {
         max_pages_per_seq: usize,
         kv_pool: &BlockPool,
         shadow_page_table: &mut [i32],
-        dirty_pt_slots: &mut [u128; 2],
+        dirty_pt_slots: &mut [DirtyPtMask; 2],
     ) -> Result<()> {
         let mut ignored_evictions = 0u64;
         self.ensure_kv_pages_with_cache(
@@ -402,7 +402,7 @@ impl ActiveSequence {
         evictions_pages: &mut u64,
         ledger: Option<&mut ZsLedger>,
         shadow_page_table: &mut [i32],
-        dirty_pt_slots: &mut [u128; 2],
+        dirty_pt_slots: &mut [DirtyPtMask; 2],
     ) -> Result<()> {
         let needed_pages = target_seq_len.div_ceil(page_block_tokens);
         if needed_pages > max_pages_per_seq {
@@ -433,9 +433,7 @@ impl ActiveSequence {
                 self.page_ids.push(pid);
                 shadow_page_table[slot_row_base + page_col] = pid;
             }
-            let dirty_bit = 1u128 << slot_id;
-            dirty_pt_slots[0] |= dirty_bit;
-            dirty_pt_slots[1] |= dirty_bit;
+            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
             self.kv_leases.extend(lease.split_individual());
         }
         Ok(())
@@ -512,7 +510,7 @@ fn rewind_rejected_suffix_pages(
     dummy_page: i32,
     ledger: Option<&mut ZsLedger>,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
 ) -> Result<()> {
     let needed_pages = verified_len.div_ceil(page_block_tokens);
     if needed_pages >= seq.page_ids.len() {
@@ -536,9 +534,7 @@ fn rewind_rejected_suffix_pages(
         }
     }
     seq.kv_leases.truncate(keep_private);
-    let dirty_bit = 1u128 << slot;
-    dirty_pt_slots[0] |= dirty_bit;
-    dirty_pt_slots[1] |= dirty_bit;
+    mark_dirty_pt_slot(dirty_pt_slots, slot);
     Ok(())
 }
 
@@ -569,6 +565,24 @@ pub struct GenerationScheduleStats {
     pub max_active_sequences: usize,
 }
 
+const DIRTY_PT_WORDS: usize = (MAX_DECODE_GRAPH_SEQS as usize).div_ceil(128);
+type DirtyPtMask = [u128; DIRTY_PT_WORDS];
+const EMPTY_DIRTY_PT_SLOTS: [DirtyPtMask; 2] = [[0; DIRTY_PT_WORDS]; 2];
+
+#[inline]
+fn mark_dirty_pt_slot(dirty_pt_slots: &mut [DirtyPtMask; 2], slot_id: usize) {
+    let word = slot_id >> 7;
+    let bit = 1u128 << (slot_id & 127);
+    dirty_pt_slots[0][word] |= bit;
+    dirty_pt_slots[1][word] |= bit;
+}
+
+#[cfg(test)]
+#[inline]
+fn is_dirty_pt_slot(mask: &DirtyPtMask, slot_id: usize) -> bool {
+    (mask[slot_id >> 7] & (1u128 << (slot_id & 127))) != 0
+}
+
 /// Live continuous-batching engine keeping the GPU workers warm across runs.
 pub struct ServingEngine {
     coordinator: WorkerCoordinator,
@@ -584,7 +598,7 @@ pub struct ServingEngine {
     prefix_cache_hits_tokens: u64,
     prefix_cache_evictions_pages: u64,
     shadow_page_table: Vec<i32>,
-    dirty_pt_slots: [u128; 2],
+    dirty_pt_slots: [DirtyPtMask; 2],
     step_cursor: u64,
     init_wall_us: u64,
     worker_numa_nodes: Vec<i32>,
@@ -719,7 +733,7 @@ fn admit_request_into_sequence(
     queries_tokens: &mut u64,
     hits_tokens: &mut u64,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
 ) -> Result<ActiveSequence> {
     let slot_id = slot_lease.id() as usize;
     let last_token = *req.prompt_tokens.last().unwrap_or(&0);
@@ -765,9 +779,7 @@ fn admit_request_into_sequence(
             page_ids.extend_from_slice(lease.block_ids());
             let row_base = slot_id * max_pages_per_seq;
             shadow_page_table[row_base..row_base + page_ids.len()].copy_from_slice(&page_ids);
-            let dirty_bit = 1u128 << slot_id;
-            dirty_pt_slots[0] |= dirty_bit;
-            dirty_pt_slots[1] |= dirty_bit;
+            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
         }
         prefix_lease = Some(lease);
     }
@@ -816,7 +828,7 @@ fn promote_completed_prefixes_in_batch(
     max_pages_per_seq: usize,
     mut ledger: Option<&mut ZsLedger>,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
 ) -> Result<()> {
     for seq in active.iter_mut() {
         if seq.computed_prompt_tokens >= seq.prefilled_tokens {
@@ -929,9 +941,7 @@ fn promote_completed_prefixes_in_batch(
             seq.page_ids[..canonical_pages.len()].copy_from_slice(canonical_pages);
             shadow_page_table[row_base..row_base + canonical_pages.len()]
                 .copy_from_slice(canonical_pages);
-            let dirty_bit = 1u128 << slot_id;
-            dirty_pt_slots[0] |= dirty_bit;
-            dirty_pt_slots[1] |= dirty_bit;
+            mark_dirty_pt_slot(dirty_pt_slots, slot_id);
         }
         seq.prefix_lease = Some(new_prefix_lease);
     }
@@ -1053,7 +1063,7 @@ fn preempt_active_sequence_for_recompute(
     slot_to_active: &mut [usize],
     waiting: &mut VecDeque<PendingRequest>,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
     ledger: Option<&mut ZsLedger>,
     max_pages_per_seq: usize,
     dummy_page: i32,
@@ -1063,9 +1073,7 @@ fn preempt_active_sequence_for_recompute(
     slot_to_active[slot_id] = usize::MAX;
     let row_start = slot_id * max_pages_per_seq;
     shadow_page_table[row_start..row_start + max_pages_per_seq].fill(dummy_page);
-    let dirty_bit = 1u128 << slot_id;
-    dirty_pt_slots[0] |= dirty_bit;
-    dirty_pt_slots[1] |= dirty_bit;
+    mark_dirty_pt_slot(dirty_pt_slots, slot_id);
     if victim_idx < active.len() {
         let moved_slot = active[victim_idx].slot_lease.id() as usize;
         slot_to_active[moved_slot] = victim_idx;
@@ -1405,22 +1413,25 @@ fn sync_dirty_page_table_rows(
     step_id: u64,
     max_pages_per_seq: usize,
     shadow_page_table: &[i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
 ) -> Result<()> {
     let slot_idx = (step_id & 1) as usize;
-    let mut mask = dirty_pt_slots[slot_idx];
-    if mask == 0 {
+    let words = dirty_pt_slots[slot_idx];
+    if words.iter().all(|&w| w == 0) {
         return Ok(());
     }
     let dst_table = plan.global_kv_page_table_mut()?;
-    while mask != 0 {
-        let row = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
-        let start = row * max_pages_per_seq;
-        let end = start + max_pages_per_seq;
-        dst_table[start..end].copy_from_slice(&shadow_page_table[start..end]);
+    for (word_idx, mut mask) in words.into_iter().enumerate() {
+        let base_row = word_idx * 128;
+        while mask != 0 {
+            let row = base_row + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let start = row * max_pages_per_seq;
+            let end = start + max_pages_per_seq;
+            dst_table[start..end].copy_from_slice(&shadow_page_table[start..end]);
+        }
     }
-    dirty_pt_slots[slot_idx] = 0;
+    dirty_pt_slots[slot_idx] = [0; DIRTY_PT_WORDS];
     Ok(())
 }
 
@@ -1465,7 +1476,7 @@ impl ServingEngine {
             prefix_cache_hits_tokens: 0,
             prefix_cache_evictions_pages: 0,
             shadow_page_table,
-            dirty_pt_slots: [0, 0],
+            dirty_pt_slots: EMPTY_DIRTY_PT_SLOTS,
             step_cursor: 0,
             init_wall_us,
             worker_numa_nodes,
@@ -2894,9 +2905,7 @@ impl ServingEngine {
                     let row_start = freed_slot * max_pages_per_seq;
                     self.shadow_page_table[row_start..row_start + max_pages_per_seq]
                         .fill(dummy_page);
-                    let dirty_bit = 1u128 << freed_slot;
-                    self.dirty_pt_slots[0] |= dirty_bit;
-                    self.dirty_pt_slots[1] |= dirty_bit;
+                    mark_dirty_pt_slot(&mut self.dirty_pt_slots, freed_slot);
                     if idx < active.len() {
                         let moved_slot = active[idx].slot_lease.id() as usize;
                         slot_to_active[moved_slot] = idx;

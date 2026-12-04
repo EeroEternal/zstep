@@ -765,7 +765,7 @@ fn rewind_post_eos_pages(
     dummy_page: i32,
     ledger: Option<&mut zs_kv::ZsLedger>,
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
 ) {
     if seq.prefilled_tokens < seq.prompt_tokens.len() {
         return;
@@ -792,7 +792,7 @@ fn retire_active_at(
     active: &mut Vec<ActiveSequence>,
     slot_to_active: &mut [usize],
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
     ledger: Option<&mut zs_kv::ZsLedger>,
     max_pages_per_seq: usize,
     dummy_page: i32,
@@ -802,9 +802,7 @@ fn retire_active_at(
     slot_to_active[slot_id] = usize::MAX;
     let row_start = slot_id * max_pages_per_seq;
     shadow_page_table[row_start..row_start + max_pages_per_seq].fill(dummy_page);
-    let dirty_bit = 1u128 << slot_id;
-    dirty_pt_slots[0] |= dirty_bit;
-    dirty_pt_slots[1] |= dirty_bit;
+    mark_dirty_pt_slot(dirty_pt_slots, slot_id);
     if index < active.len() {
         let moved_slot = active[index].slot_lease.id() as usize;
         slot_to_active[moved_slot] = index;
@@ -826,7 +824,7 @@ fn retire_active_at(
 #[allow(clippy::too_many_arguments)]
 fn reclaim_stopped_and_cancelled(
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
     mut ledger: Option<&mut zs_kv::ZsLedger>,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
@@ -961,7 +959,7 @@ fn reclaim_stopped_and_cancelled(
 #[allow(clippy::too_many_arguments)]
 fn retire_completed_sequences(
     shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [u128; 2],
+    dirty_pt_slots: &mut [DirtyPtMask; 2],
     mut ledger: Option<&mut zs_kv::ZsLedger>,
     page_block_tokens: usize,
     max_pages_per_seq: usize,
@@ -1900,7 +1898,7 @@ mod tests {
         let slot_pool = SlotPool::new(max_seqs as u32);
         let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
         let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
-        let mut dirty_pt_slots = [0u128; 2];
+        let mut dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
         let pending = Arc::new(AtomicU64::new(0));
         let metrics = OnlineMetrics::default();
 
@@ -2119,7 +2117,7 @@ mod tests {
         let slot_pool = SlotPool::new(4);
         let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
         let mut shadow_pt = vec![16i32; 4 * 4];
-        let mut dirty = [0u128; 2];
+        let mut dirty = EMPTY_DIRTY_PT_SLOTS;
         let pending = Arc::new(AtomicU64::new(1));
         let metrics = OnlineMetrics::default();
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -2272,7 +2270,7 @@ mod tests {
         let mut tree = PrefixTree::with_pages_per_node(64, pages_per_node).expect("tree");
         let mut ledger = zs_kv::ZsLedger::new(kv_capacity, 2, true).expect("ledger");
         let mut shadow_pt = vec![dummy_page; max_seqs * max_pages_per_seq];
-        let mut dirty_pt_slots = [0u128; 2];
+        let mut dirty_pt_slots = EMPTY_DIRTY_PT_SLOTS;
         let pending = Arc::new(AtomicU64::new(0));
         let metrics = OnlineMetrics::default();
         let mut queries = 0u64;
@@ -2514,7 +2512,7 @@ mod tests {
         let slot_pool = SlotPool::new(4);
         let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
         let mut shadow_pt = vec![16i32; 4 * 4];
-        let mut dirty = [0u128; 2];
+        let mut dirty = EMPTY_DIRTY_PT_SLOTS;
         let pending = Arc::new(AtomicU64::new(2));
         let metrics = OnlineMetrics::default();
         let events = Arc::new(Mutex::new(Vec::new()));

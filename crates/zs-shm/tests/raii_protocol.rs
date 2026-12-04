@@ -49,10 +49,10 @@ fn typed_views_publish_and_creator_unlinks_on_drop() {
         assert!(object_path.exists());
         let sb = arena.superblock().expect("superblock");
         assert_eq!(sb.world_size, 1);
-        assert_eq!(sb.max_decode_graph_seqs, 128);
+        assert_eq!(sb.max_decode_graph_seqs, 512);
         assert_eq!(
             &arena.bytes()[112..116],
-            &128u32.to_le_bytes(),
+            &512u32.to_le_bytes(),
             "max_decode_graph_seqs must live at superblock offset 112"
         );
         assert_eq!(
@@ -216,7 +216,7 @@ fn cross_language_golden_layout_and_hash_parity() {
             ],
             total_slot_bytes: 4468736,
             result_slot_stride: 16384,
-            layout_hash: 0x975f_d267_9af5_93c8,
+            layout_hash: 0x24e8_0983_250a_6cc6,
         },
         GoldenCase {
             name: "qwen35_tp8_vram32g",
@@ -228,7 +228,7 @@ fn cross_language_golden_layout_and_hash_parity() {
             ],
             total_slot_bytes: 6569984,
             result_slot_stride: 16384,
-            layout_hash: 0x2200_a455_dd46_6caf,
+            layout_hash: 0xfc9a_fb86_4797_88c1,
         },
         GoldenCase {
             name: "odd_prime_bounds",
@@ -247,7 +247,7 @@ fn cross_language_golden_layout_and_hash_parity() {
             ],
             total_slot_bytes: 106496,
             result_slot_stride: 4096,
-            layout_hash: 0x401a_59b5_3323_5c76,
+            layout_hash: 0x4711_1444_6e8f_8ce4,
         },
     ];
 

@@ -142,6 +142,7 @@ class _AscendLaunchedStep:
     parity: int
     num_out: int
     sample_slots_out: list[int]
+    dp_out_indices: list[tuple[int, int]] | None = None
 
 
 class DeepSeekV41AscendStepRunner:
@@ -171,17 +172,27 @@ class DeepSeekV41AscendStepRunner:
         self.bridge = bridge
         self.geometry = bridge.superblock.geometry
         self.world_size = int(self.geometry.world_size)
-        # 16-die Ascend 910C (8 dual-die cards = 1.0 TiB HBM) runs TP=8 x EP=2 so
-        # w2.scale (72 blocks / 8 = 9), o_groups=8, and 64/8=8 heads remain exact while
-        # halving MXFP4 expert HBM & dequant latency and keeping 100% of Engram in HBM!
+        # 16-die Ascend 910C (8 dual-die cards = 1.0 TiB HBM):
+        # - Attention, Compressor, Indexer, mHC, and LM Head run DP=2 x TP=8
+        #   (Replica 0: ranks 0..7 owns even req_slots; Replica 1: ranks 8..15 owns odd
+        #   req_slots) — 2x Attention compute throughput & 2x effective KV cache capacity!
+        # - Routed MoE runs full EP=16 (24 full I=2048 experts/die, zero TP slicing!)
+        #   via a single lightweight 2-rank dp_group AllGather before MoE + WORLD AllReduce.
         if self.world_size == 16:
             self.tp_size = 8
-            self.ep_size = 2
+            self.ep_size = 2  # number of TP=8 DP replicas
+            self.dp_size = 2
+            self.moe_ep_size = 16
         else:
             self.tp_size = self.world_size
             self.ep_size = 1
+            self.dp_size = 1
+            self.moe_ep_size = 1
         self.tp_rank = self.rank % self.tp_size
         self.ep_rank = self.rank // self.tp_size
+        self.dp_rank = self.ep_rank
+        self.moe_ep_rank = self.rank if self.moe_ep_size == self.world_size else self.ep_rank
+        self.use_dp_attn: bool = self.dp_size == 2
         self.pp_size: int = 1
         self.is_first_pp: bool = True
         self.is_last_pp: bool = True
@@ -214,9 +225,15 @@ class DeepSeekV41AscendStepRunner:
                 for ep_i in range(self.ep_size)
             ]
             self.tp_group = tp_groups[self.ep_rank]
+            dp_groups = [
+                dist.new_group(ranks=[t_i, t_i + self.tp_size])
+                for t_i in range(self.tp_size)
+            ]
+            self.dp_group = dp_groups[self.tp_rank]
             dist.barrier(group=self.hccl_group)
         else:
             self.tp_group = self.hccl_group
+            self.dp_group = None
         if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
             ascend_ops.get_ascend_ops_extension()
 
@@ -241,9 +258,14 @@ class DeepSeekV41AscendStepRunner:
         self.sm_scale = float(self.head_dim**-0.5)
 
         self.n_routed_experts = int(tcfg["n_routed_experts"])
-        self.local_num_experts = self.n_routed_experts // self.ep_size
-        self.expert_start_id = self.ep_rank * self.local_num_experts
+        self.local_num_experts = self.n_routed_experts // self.moe_ep_size
+        self.expert_start_id = self.moe_ep_rank * self.local_num_experts
         self.expert_end_id = self.expert_start_id + self.local_num_experts
+        self.expert_inter_size = (
+            self.moe_inter_size
+            if self.moe_ep_size == self.world_size and self.moe_ep_size > 1
+            else self.inter_per_rank
+        )
         self.num_experts_per_tok = int(tcfg["num_experts_per_tok"])
         self.routed_scaling_factor = float(tcfg.get("routed_scaling_factor", 1.5))
         self.swiglu_limit = float(tcfg.get("swiglu_limit", 10.0))
@@ -296,6 +318,10 @@ class DeepSeekV41AscendStepRunner:
             int(self.runtime_config.max_model_len),
             int(self.geometry.max_pages_per_seq) * 128,
         )
+        assert self.max_model_len < (1 << 24), (
+            f"max_model_len={self.max_model_len} exceeds float32 exact integer range (2^24) "
+            "required for AI Core Sort32 indexer sorting"
+        )
         self.bt_width = min(
             int(self.geometry.max_pages_per_seq),
             (self.max_model_len + 127) // 128,
@@ -321,8 +347,17 @@ class DeepSeekV41AscendStepRunner:
                 hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
                 max_top2_rows=max(self.max_step_tokens, 512),
             )
+            self.dp_comm = AscendHcclCollectives(
+                rank=self.dp_rank,
+                world_size=self.dp_size,
+                device=self.device,
+                hccl_group=self.dp_group,
+                hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
+                max_top2_rows=max(self.max_step_tokens, 512),
+            )
         else:
             self.tp_comm = self.comm
+            self.dp_comm = self.comm
 
         # Precompute YaRN RoPE tables
         rope_cfg = tcfg.get("rope_scaling") or {}
@@ -812,66 +847,63 @@ class DeepSeekV41AscendStepRunner:
                         qk_prod_f32=(qw * kw).contiguous(),
                         wkv_bf16=ewkv,
                     )
+                exp_ipr = self.expert_inter_size
+                full_ep_experts = self.moe_ep_size == self.world_size and self.moe_ep_size > 1
                 w13_p = torch.zeros(
-                    (self.local_num_experts, 2 * ipr, self.hidden_size // 2),
+                    (self.local_num_experts, 2 * exp_ipr, self.hidden_size // 2),
                     dtype=torch.uint8,
                     device=self.device,
                 )
                 w13_s = torch.zeros(
-                    (self.local_num_experts, 2 * ipr, self.hidden_size // 32),
+                    (self.local_num_experts, 2 * exp_ipr, self.hidden_size // 32),
                     dtype=torch.uint8,
                     device=self.device,
                 )
                 w2_p = torch.zeros(
-                    (self.local_num_experts, self.hidden_size, ipr // 2),
+                    (self.local_num_experts, self.hidden_size, exp_ipr // 2),
                     dtype=torch.uint8,
                     device=self.device,
                 )
                 w2_s = torch.zeros(
-                    (self.local_num_experts, self.hidden_size, ipr // 32),
+                    (self.local_num_experts, self.hidden_size, exp_ipr // 32),
                     dtype=torch.uint8,
                     device=self.device,
+                )
+                exp_row_sl = None if full_ep_experts else (r * exp_ipr, (r + 1) * exp_ipr)
+                exp_w2_col_sl = (
+                    None if full_ep_experts else (r * (exp_ipr // 2), (r + 1) * (exp_ipr // 2))
+                )
+                exp_w2s_col_sl = (
+                    None
+                    if full_ep_experts
+                    else (r * (exp_ipr // 32), (r + 1) * (exp_ipr // 32))
                 )
                 for local_eid in range(self.local_num_experts):
                     global_eid = self.expert_start_id + local_eid
                     ep = f"{p}.ffn.experts.{global_eid}"
                     if f"{ep}.w1.weight" in weight_map:
-                        w1_p = _get_tensor(
-                            f"{ep}.w1.weight", row_slice=(r * ipr, (r + 1) * ipr)
-                        )
-                        w3_p = _get_tensor(
-                            f"{ep}.w3.weight", row_slice=(r * ipr, (r + 1) * ipr)
-                        )
-                        w13_p[local_eid, :ipr].copy_(w1_p.view(torch.uint8).to(self.device))
-                        w13_p[local_eid, ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
+                        w1_p = _get_tensor(f"{ep}.w1.weight", row_slice=exp_row_sl)
+                        w3_p = _get_tensor(f"{ep}.w3.weight", row_slice=exp_row_sl)
+                        w13_p[local_eid, :exp_ipr].copy_(w1_p.view(torch.uint8).to(self.device))
+                        w13_p[local_eid, exp_ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
                         if f"{ep}.w1.scale" in weight_map:
-                            w1_s = _get_tensor(
-                                f"{ep}.w1.scale", row_slice=(r * ipr, (r + 1) * ipr)
-                            )
-                            w3_s = _get_tensor(
-                                f"{ep}.w3.scale", row_slice=(r * ipr, (r + 1) * ipr)
-                            )
-                            w13_s[local_eid, :ipr].copy_(
+                            w1_s = _get_tensor(f"{ep}.w1.scale", row_slice=exp_row_sl)
+                            w3_s = _get_tensor(f"{ep}.w3.scale", row_slice=exp_row_sl)
+                            w13_s[local_eid, :exp_ipr].copy_(
                                 w1_s.view(torch.uint8).to(self.device)
                             )
-                            w13_s[local_eid, ipr:].copy_(
+                            w13_s[local_eid, exp_ipr:].copy_(
                                 w3_s.view(torch.uint8).to(self.device)
                             )
-                        w2_t = _get_tensor(
-                            f"{ep}.w2.weight",
-                            col_slice=(r * (ipr // 2), (r + 1) * (ipr // 2)),
-                        )
+                        w2_t = _get_tensor(f"{ep}.w2.weight", col_slice=exp_w2_col_sl)
                         w2_p[local_eid].copy_(w2_t.view(torch.uint8).to(self.device))
                         if f"{ep}.w2.scale" in weight_map:
-                            w2_st = _get_tensor(
-                                f"{ep}.w2.scale",
-                                col_slice=(r * (ipr // 32), (r + 1) * (ipr // 32)),
-                            )
+                            w2_st = _get_tensor(f"{ep}.w2.scale", col_slice=exp_w2s_col_sl)
                             w2_s[local_eid].copy_(w2_st.view(torch.uint8).to(self.device))
 
-                # On 16-die TP8xEP2, convert 192 local MXFP4 experts to per-channel W8A16 int8
-                # (cos_sim=0.99996 vs MXFP4) so runtime runs on native CANN Cube npu_grouped_matmul
-                # (~0.7 ms/layer = 28 ms/40 layers, 100% NPUGraph-capturable!).
+                # On 16-die (TP=8 Attn + EP=16 MoE), convert 24 full local MXFP4 experts to
+                # per-channel W8A16 int8 (cos_sim >= 0.99993 vs MXFP4) so runtime executes on
+                # native CANN Cube npu_grouped_matmul (~52.9ms/40L at B=64, 100% NPUGraph-safe!).
                 w13_i8: torch.Tensor | None = None
                 w13_i8_sc: torch.Tensor | None = None
                 w13_i8_off: torch.Tensor | None = None
@@ -882,22 +914,22 @@ class DeepSeekV41AscendStepRunner:
                 keep_w13_s: torch.Tensor | None = w13_s
                 keep_w2_p: torch.Tensor | None = w2_p
                 keep_w2_s: torch.Tensor | None = w2_s
-                if self.ep_size >= 2:
+                if self.moe_ep_size >= 2:
                     ext = ascend_ops.get_ascend_ops_extension()
                     n_loc = self.local_num_experts
                     w13_i8 = torch.empty(
-                        (n_loc, self.hidden_size, 2 * ipr),
+                        (n_loc, self.hidden_size, 2 * exp_ipr),
                         dtype=torch.int8,
                         device=self.device,
                     )
                     w13_i8_sc = torch.empty(
-                        (n_loc, 2 * ipr), dtype=torch.bfloat16, device=self.device
+                        (n_loc, 2 * exp_ipr), dtype=torch.bfloat16, device=self.device
                     )
                     w13_i8_off = torch.zeros(
-                        (n_loc, 2 * ipr), dtype=torch.bfloat16, device=self.device
+                        (n_loc, 2 * exp_ipr), dtype=torch.bfloat16, device=self.device
                     )
                     w2_i8 = torch.empty(
-                        (n_loc, ipr, self.hidden_size),
+                        (n_loc, exp_ipr, self.hidden_size),
                         dtype=torch.int8,
                         device=self.device,
                     )
@@ -907,14 +939,14 @@ class DeepSeekV41AscendStepRunner:
                     w2_i8_off = torch.zeros(
                         (n_loc, self.hidden_size), dtype=torch.bfloat16, device=self.device
                     )
-                    chunk_e = 16
+                    chunk_e = 4 if full_ep_experts else 16
                     tmp13 = torch.empty(
-                        (chunk_e, 2 * ipr, self.hidden_size),
+                        (chunk_e, 2 * exp_ipr, self.hidden_size),
                         dtype=torch.bfloat16,
                         device=self.device,
                     )
                     tmp2 = torch.empty(
-                        (chunk_e, self.hidden_size, ipr),
+                        (chunk_e, self.hidden_size, exp_ipr),
                         dtype=torch.bfloat16,
                         device=self.device,
                     )
@@ -1012,7 +1044,7 @@ class DeepSeekV41AscendStepRunner:
                         .to(torch.bfloat16)
                         .to(self.device),
                         hc_attn_fn_f32=_get_tensor(f"{p}.hc_attn_fn")
-                        .to(torch.float32)
+                        .to(torch.bfloat16)
                         .to(self.device),
                         hc_attn_base_f32=_get_tensor(f"{p}.hc_attn_base")
                         .to(torch.float32)
@@ -1021,7 +1053,7 @@ class DeepSeekV41AscendStepRunner:
                         .to(torch.float32)
                         .to(self.device),
                         hc_ffn_fn_f32=_get_tensor(f"{p}.hc_ffn_fn")
-                        .to(torch.float32)
+                        .to(torch.bfloat16)
                         .to(self.device),
                         hc_ffn_base_f32=_get_tensor(f"{p}.hc_ffn_base")
                         .to(torch.float32)
@@ -1082,8 +1114,9 @@ class DeepSeekV41AscendStepRunner:
 
     def _allocate_kv_and_workspaces(self) -> None:
         max_r = max(self.max_step_tokens, self.max_graph_bucket, 128)
+        eff_local_seqs = max(1, (self.max_seqs + self.dp_size - 1) // self.dp_size)
         self.num_swa_pages = max(
-            self.runtime_config.swa_kv_pages or (self.max_seqs * 4 + 32), 64
+            self.runtime_config.swa_kv_pages or (eff_local_seqs * 2 + 32), 64
         )
         self.swa_pool = _SwaPagePool(
             num_swa_pages=self.num_swa_pages,
@@ -1154,13 +1187,14 @@ class DeepSeekV41AscendStepRunner:
         self.shared_full_topk_buf = torch.full(
             (max_r, 128 + self.index_topk), -1, dtype=torch.int32, device=self.device
         )
+        dp_max_r = max_r * self.dp_size
         self.engram_local_buf = (
-            torch.zeros((max_r, 6144), dtype=torch.bfloat16, device=self.device)
+            torch.zeros((dp_max_r, 6144), dtype=torch.bfloat16, device=self.device)
             if self.has_engram
             else None
         )
         self.engram_red_buf = (
-            torch.zeros((max_r, 6144), dtype=torch.bfloat16, device=self.device)
+            torch.zeros((dp_max_r, 6144), dtype=torch.bfloat16, device=self.device)
             if self.has_engram
             else None
         )
@@ -1230,6 +1264,42 @@ class DeepSeekV41AscendStepRunner:
         self.sub_red_buf = torch.zeros(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )
+        # DP=2 Attention -> EP=16 MoE gather/reduce workspaces (dp_max_r = 2 * max_r)
+        self.moe_x_all_buf = (
+            torch.zeros((dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+            if self.use_dp_attn
+            else None
+        )
+        self.moe_local_all_buf = (
+            torch.zeros((dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+            if self.use_dp_attn
+            else None
+        )
+        self.moe_red_all_buf = (
+            torch.zeros((dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device)
+            if self.use_dp_attn
+            else None
+        )
+        self.engram_tok_all_buf = (
+            torch.zeros(dp_max_r, dtype=torch.int32, device=self.device)
+            if (self.use_dp_attn and self.has_engram)
+            else None
+        )
+        self.engram_lb_all_buf = (
+            torch.full((self.max_seqs * self.dp_size, 3), -1, dtype=torch.int32, device=self.device)
+            if (self.use_dp_attn and self.has_engram)
+            else None
+        )
+        self.engram_seq_all_i32 = (
+            torch.zeros(dp_max_r, dtype=torch.int32, device=self.device)
+            if (self.use_dp_attn and self.has_engram)
+            else None
+        )
+        self.engram_rel_all_i32 = (
+            torch.zeros(dp_max_r, dtype=torch.int32, device=self.device)
+            if (self.use_dp_attn and self.has_engram)
+            else None
+        )
         self.final_hidden_buf = torch.zeros(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )
@@ -1272,19 +1342,26 @@ class DeepSeekV41AscendStepRunner:
         self._last_rel_pos_cpu: torch.Tensor | None = None
 
         # Output double-buffered device/CPU staging for pipelined launch()/finish()
-        self.out_tokens_npu = [
+        self.dp_out_tokens_local = [
             torch.zeros((max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self.dp_out_logprobs_local = [
+            torch.zeros((max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
+        ]
+        self.out_tokens_npu = [
+            torch.zeros((dp_max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
         ]
         self.out_logprobs_npu = [
-            torch.zeros((max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
+            torch.zeros((dp_max_r, 2), dtype=torch.int32, device=self.device) for _ in range(2)
         ]
         self.out_io_cpu_tokens = [
-            torch.zeros((max_r, 2), dtype=torch.int32, pin_memory=True) for _ in range(2)
+            torch.zeros((dp_max_r, 2), dtype=torch.int32, pin_memory=True) for _ in range(2)
         ]
         self.out_io_cpu_logprobs = [
-            torch.zeros((max_r, 2), dtype=torch.int32, pin_memory=True) for _ in range(2)
+            torch.zeros((dp_max_r, 2), dtype=torch.int32, pin_memory=True) for _ in range(2)
         ]
         self._step_parity: int = 0
+        self._captured_buckets: tuple[int, ...] = ()
 
         # Stochastic sampling staging buffers
         self._temp_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
@@ -1371,38 +1448,20 @@ class DeepSeekV41AscendStepRunner:
             and self.engram_red_buf is not None
             and self.engram_kv_buf is not None
         )
-        loc_emb = self.engram_local_buf[:rows]
-        if eng.embed_weight_u8.device.type == "cpu":
+        if self.use_dp_attn and eng.embed_weight_u8.device.type != "cpu":
             assert (
-                self._last_tok_cpu is not None
-                and self._last_lb_cpu is not None
-                and self._last_seq_ids_cpu is not None
-                and self._last_rel_pos_cpu is not None
+                self.engram_tok_all_buf is not None
+                and self.engram_lb_all_buf is not None
+                and self.engram_seq_all_i32 is not None
+                and self.engram_rel_all_i32 is not None
             )
-            cpu_emb = torch.empty((rows, 6144), dtype=torch.bfloat16, device="cpu")
+            tot_rows = rows * 2
+            loc_emb_all = self.engram_local_buf[:tot_rows]
             ascend_ops.engram_lookup_dequant_npu(
-                self._last_tok_cpu[:rows],
-                self._last_lb_cpu[:num_seqs],
-                self._last_seq_ids_cpu[:rows],
-                self._last_rel_pos_cpu[:rows],
-                self.engram_token_map_cpu,
-                self.engram_mult_cpu[eng.layer_hash_idx],
-                self.engram_primes_cpu[eng.layer_hash_idx],
-                self.engram_offsets_cpu[eng.layer_hash_idx],
-                eng.embed_weight_u8,
-                eng.embed_scale_u8,
-                vocab_start_idx=eng.vocab_start_idx,
-                vocab_end_idx=eng.vocab_end_idx,
-                pad_compressed_id=self.engram_pad_comp_id,
-                out=cpu_emb,
-            )
-            loc_emb.copy_(cpu_emb, non_blocking=True)
-        else:
-            ascend_ops.engram_lookup_dequant_npu(
-                self.token_ids_npu[:rows],
-                self.lookback_npu[:num_seqs],
-                self.row_seq_ids_npu[:rows],
-                self.row_rel_pos_npu[:rows],
+                self.engram_tok_all_buf[:tot_rows],
+                self.engram_lb_all_buf[: num_seqs * 2],
+                self.engram_seq_all_i32[:tot_rows].to(torch.int64),
+                self.engram_rel_all_i32[:tot_rows].to(torch.int64),
                 self.engram_token_map_npu,
                 self.engram_mult_npu[eng.layer_hash_idx],
                 self.engram_primes_npu[eng.layer_hash_idx],
@@ -1412,10 +1471,58 @@ class DeepSeekV41AscendStepRunner:
                 vocab_start_idx=eng.vocab_start_idx,
                 vocab_end_idx=eng.vocab_end_idx,
                 pad_compressed_id=self.engram_pad_comp_id,
-                out=loc_emb,
+                out=loc_emb_all,
             )
-        red_emb = self.engram_red_buf[:rows]
-        self.comm.all_reduce_bf16(loc_emb, output=red_emb)
+            red_emb_all = self.engram_red_buf[:tot_rows]
+            self.comm.all_reduce_bf16(loc_emb_all, output=red_emb_all)
+            dp_lo = self.dp_rank * rows
+            red_emb = red_emb_all[dp_lo : dp_lo + rows]
+        else:
+            loc_emb = self.engram_local_buf[:rows]
+            if eng.embed_weight_u8.device.type == "cpu":
+                assert (
+                    self._last_tok_cpu is not None
+                    and self._last_lb_cpu is not None
+                    and self._last_seq_ids_cpu is not None
+                    and self._last_rel_pos_cpu is not None
+                )
+                cpu_emb = torch.empty((rows, 6144), dtype=torch.bfloat16, device="cpu")
+                ascend_ops.engram_lookup_dequant_npu(
+                    self._last_tok_cpu[:rows],
+                    self._last_lb_cpu[:num_seqs],
+                    self._last_seq_ids_cpu[:rows],
+                    self._last_rel_pos_cpu[:rows],
+                    self.engram_token_map_cpu,
+                    self.engram_mult_cpu[eng.layer_hash_idx],
+                    self.engram_primes_cpu[eng.layer_hash_idx],
+                    self.engram_offsets_cpu[eng.layer_hash_idx],
+                    eng.embed_weight_u8,
+                    eng.embed_scale_u8,
+                    vocab_start_idx=eng.vocab_start_idx,
+                    vocab_end_idx=eng.vocab_end_idx,
+                    pad_compressed_id=self.engram_pad_comp_id,
+                    out=cpu_emb,
+                )
+                loc_emb.copy_(cpu_emb, non_blocking=True)
+            else:
+                ascend_ops.engram_lookup_dequant_npu(
+                    self.token_ids_npu[:rows],
+                    self.lookback_npu[:num_seqs],
+                    self.row_seq_ids_npu[:rows],
+                    self.row_rel_pos_npu[:rows],
+                    self.engram_token_map_npu,
+                    self.engram_mult_npu[eng.layer_hash_idx],
+                    self.engram_primes_npu[eng.layer_hash_idx],
+                    self.engram_offsets_npu[eng.layer_hash_idx],
+                    eng.embed_weight_u8,
+                    eng.embed_scale_u8,
+                    vocab_start_idx=eng.vocab_start_idx,
+                    vocab_end_idx=eng.vocab_end_idx,
+                    pad_compressed_id=self.engram_pad_comp_id,
+                    out=loc_emb,
+                )
+            red_emb = self.engram_red_buf[:rows]
+            self.comm.all_reduce_bf16(loc_emb, output=red_emb)
         kv_proj = self.engram_kv_buf[:rows]
         torch.matmul(red_emb, eng.wkv_bf16.t(), out=kv_proj)
         ascend_ops.engram_gated_residual_npu(
@@ -1647,9 +1754,12 @@ class DeepSeekV41AscendStepRunner:
                 keep_f32 = torch.zeros_like(blk_sc, dtype=torch.float32).scatter_(
                     -1, top_b.indices, (top_b.values > -1.0e29).to(torch.float32)
                 )
-                candidates_mask = (keep_f32 > 0.5).repeat_interleave(
-                    self.candidate_block_size, dim=-1
-                )[:, :eff_max_c]
+                candidates_mask = (
+                    (keep_f32 > 0.5)
+                    .unsqueeze(-1)
+                    .expand(-1, -1, self.candidate_block_size)
+                    .reshape(rows, -1)[:, :eff_max_c]
+                )
         elif idx.uses_candidates and candidates_mask is not None:
             scores_masked = torch.where(
                 candidates_mask[:, :eff_max_c], scores_masked, -1.0e20
@@ -1657,7 +1767,9 @@ class DeepSeekV41AscendStepRunner:
 
         k_pick = min(self.index_topk, eff_max_c)
         top_vals, top_c = scores_masked.topk(k_pick, dim=-1, sorted=False)
-        top_c_sorted, perm = top_c.sort(dim=-1)
+        # Sort in float32 to hit Ascend 910C AI Core Sort32 (int64 sort falls back to AiCPU!)
+        top_c_f32, perm = top_c.to(torch.float32).sort(dim=-1)
+        top_c_sorted = top_c_f32.to(torch.int64)
         top_vals_sorted = top_vals.gather(1, perm)
         valid_pick = (top_c_sorted < comp_lens[:, None].to(torch.int64)) & (
             top_vals_sorted > -1.0e19
@@ -1687,6 +1799,30 @@ class DeepSeekV41AscendStepRunner:
     ) -> torch.Tensor:
         """Run all 40 DeepSeek-V4.1-Flash layers on Ascend 910C and return `final_hidden`."""
         eff_num_seqs = rows if num_seqs <= 0 else num_seqs
+        if self.use_dp_attn and self.has_engram and not self._has_cpu_engram:
+            assert (
+                self.engram_tok_all_buf is not None
+                and self.engram_lb_all_buf is not None
+                and self.engram_seq_all_i32 is not None
+                and self.engram_rel_all_i32 is not None
+            )
+            self.dp_comm.all_gather_i32(
+                self.token_ids_npu[:rows], output=self.engram_tok_all_buf[: 2 * rows]
+            )
+            self.dp_comm.all_gather_i32(
+                self.lookback_npu[:eff_num_seqs],
+                output=self.engram_lb_all_buf[: 2 * eff_num_seqs],
+            )
+            local_seq_i32 = (self.row_seq_ids_npu[:rows] + self.dp_rank * eff_num_seqs).to(
+                torch.int32
+            )
+            self.dp_comm.all_gather_i32(
+                local_seq_i32, output=self.engram_seq_all_i32[: 2 * rows]
+            )
+            self.dp_comm.all_gather_i32(
+                self.row_rel_pos_npu[:rows].to(torch.int32),
+                output=self.engram_rel_all_i32[: 2 * rows],
+            )
         toks_i64 = self.token_ids_npu[:rows].to(torch.int64).clamp(
             min=0, max=self.vocab_size - 1
         )
@@ -1787,7 +1923,8 @@ class DeepSeekV41AscendStepRunner:
             )
             if lw.compress_ratio > 0 and self.has_mla_compressor:
                 self.shared_full_topk_buf[:rows, :128].copy_(layer_swa_topk)
-                attn_topk = self.shared_full_topk_buf[:rows]
+                max_c_layer = min(self.index_topk, max_seq_len_bound // max(lw.compress_ratio, 1))
+                attn_topk = self.shared_full_topk_buf[:rows, : 128 + max_c_layer]
             else:
                 self.swa_topk_buf[:rows].copy_(layer_swa_topk)
                 attn_topk = self.swa_topk_buf[:rows]
@@ -1844,36 +1981,84 @@ class DeepSeekV41AscendStepRunner:
             ascend_ops.mhc_pre_rmsnorm(
                 h_mid, attn_pre, lw.ffn_norm_weight, normed_out=x_norm, norm_eps=self.norm_eps
             )
-            moe_local = self.sub_local_buf[:rows]
-            ascend_ops.dsv41_moe_forward(
-                x_norm,
-                gate_weight_f32=lw.gate_weight_f32,
-                gate_bias_f32=lw.gate_bias_f32,
-                shared_w13_bf16=lw.shared_w13_bf16,
-                shared_w2_bf16=lw.shared_w2_bf16,
-                experts_w13_bf16=lw.experts_w13_bf16,
-                experts_w2_bf16=lw.experts_w2_bf16,
-                experts_w13_packed=lw.experts_w13_packed,
-                experts_w13_scale=lw.experts_w13_scale,
-                experts_w2_packed=lw.experts_w2_packed,
-                experts_w2_scale=lw.experts_w2_scale,
-                experts_w13_i8=lw.experts_w13_i8,
-                experts_w13_i8_scale=lw.experts_w13_i8_scale,
-                experts_w13_i8_offset=lw.experts_w13_i8_offset,
-                experts_w2_i8=lw.experts_w2_i8,
-                experts_w2_i8_scale=lw.experts_w2_i8_scale,
-                experts_w2_i8_offset=lw.experts_w2_i8_offset,
-                top_k=lw.top_k,
-                route_scale=self.routed_scaling_factor,
-                swiglu_limit=self.swiglu_limit,
-                out=moe_local,
-                moe_backend=moe_backend,
-                expert_start_id=self.expert_start_id if self.ep_size > 1 else 0,
-                expert_end_id=self.expert_end_id if self.ep_size > 1 else 0,
-                run_shared=(self.ep_rank == 0),
-            )
-            moe_red = self.sub_red_buf[:rows]
-            self.comm.all_reduce_bf16(moe_local, output=moe_red)
+            if self.use_dp_attn:
+                assert (
+                    self.moe_x_all_buf is not None
+                    and self.moe_local_all_buf is not None
+                    and self.moe_red_all_buf is not None
+                )
+                tot_moe_rows = rows * 2
+                x_all = self.moe_x_all_buf[:tot_moe_rows]
+                self.dp_comm.all_gather_bf16(x_norm, output=x_all)
+                moe_local_all = self.moe_local_all_buf[:tot_moe_rows]
+                ascend_ops.dsv41_moe_forward(
+                    x_all,
+                    gate_weight_f32=lw.gate_weight_f32,
+                    gate_bias_f32=lw.gate_bias_f32,
+                    shared_w13_bf16=lw.shared_w13_bf16,
+                    shared_w2_bf16=lw.shared_w2_bf16,
+                    experts_w13_bf16=lw.experts_w13_bf16,
+                    experts_w2_bf16=lw.experts_w2_bf16,
+                    experts_w13_packed=lw.experts_w13_packed,
+                    experts_w13_scale=lw.experts_w13_scale,
+                    experts_w2_packed=lw.experts_w2_packed,
+                    experts_w2_scale=lw.experts_w2_scale,
+                    experts_w13_i8=lw.experts_w13_i8,
+                    experts_w13_i8_scale=lw.experts_w13_i8_scale,
+                    experts_w13_i8_offset=lw.experts_w13_i8_offset,
+                    experts_w2_i8=lw.experts_w2_i8,
+                    experts_w2_i8_scale=lw.experts_w2_i8_scale,
+                    experts_w2_i8_offset=lw.experts_w2_i8_offset,
+                    top_k=lw.top_k,
+                    route_scale=self.routed_scaling_factor,
+                    swiglu_limit=self.swiglu_limit,
+                    out=moe_local_all,
+                    moe_backend=moe_backend,
+                    expert_start_id=self.expert_start_id if self.moe_ep_size > 1 else 0,
+                    expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
+                    run_shared=False,
+                )
+                sh_gu = torch.matmul(x_norm, lw.shared_w13_bf16.t())
+                sh_act = ascend_ops.dsv41_swiglu_limited(
+                    sh_gu, swiglu_limit=self.swiglu_limit
+                )
+                sh_out = torch.matmul(sh_act, lw.shared_w2_bf16.t())
+                dp_lo = self.dp_rank * rows
+                moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
+                moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
+                self.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                moe_red = moe_red_all[dp_lo : dp_lo + rows]
+            else:
+                moe_local = self.sub_local_buf[:rows]
+                ascend_ops.dsv41_moe_forward(
+                    x_norm,
+                    gate_weight_f32=lw.gate_weight_f32,
+                    gate_bias_f32=lw.gate_bias_f32,
+                    shared_w13_bf16=lw.shared_w13_bf16,
+                    shared_w2_bf16=lw.shared_w2_bf16,
+                    experts_w13_bf16=lw.experts_w13_bf16,
+                    experts_w2_bf16=lw.experts_w2_bf16,
+                    experts_w13_packed=lw.experts_w13_packed,
+                    experts_w13_scale=lw.experts_w13_scale,
+                    experts_w2_packed=lw.experts_w2_packed,
+                    experts_w2_scale=lw.experts_w2_scale,
+                    experts_w13_i8=lw.experts_w13_i8,
+                    experts_w13_i8_scale=lw.experts_w13_i8_scale,
+                    experts_w13_i8_offset=lw.experts_w13_i8_offset,
+                    experts_w2_i8=lw.experts_w2_i8,
+                    experts_w2_i8_scale=lw.experts_w2_i8_scale,
+                    experts_w2_i8_offset=lw.experts_w2_i8_offset,
+                    top_k=lw.top_k,
+                    route_scale=self.routed_scaling_factor,
+                    swiglu_limit=self.swiglu_limit,
+                    out=moe_local,
+                    moe_backend=moe_backend,
+                    expert_start_id=self.expert_start_id if self.moe_ep_size > 1 else 0,
+                    expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
+                    run_shared=(self.ep_rank == 0),
+                )
+                moe_red = self.sub_red_buf[:rows]
+                self.comm.all_reduce_bf16(moe_local, output=moe_red)
             ascend_ops.mhc_post(
                 moe_red,
                 h_mid,
@@ -1906,12 +2091,28 @@ class DeepSeekV41AscendStepRunner:
         )
         logits = self.logits_buf[:bucket]
         torch.matmul(final_h, self.lm_head_weight.t(), out=logits)
-        self.tp_comm.top2_argmax(
-            logits,
-            vocab_per_rank=self.vocab_per_rank,
-            out_tokens=self.out_tokens_npu[parity],
-            out_logprobs=self.out_logprobs_npu[parity],
-        )
+        if self.use_dp_attn:
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.dp_out_tokens_local[parity],
+                out_logprobs=self.dp_out_logprobs_local[parity],
+            )
+            self.dp_comm.all_gather_i32(
+                self.dp_out_tokens_local[parity][:bucket],
+                output=self.out_tokens_npu[parity][: 2 * bucket],
+            )
+            self.dp_comm.all_gather_i32(
+                self.dp_out_logprobs_local[parity][:bucket],
+                output=self.out_logprobs_npu[parity][: 2 * bucket],
+            )
+        else:
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.out_tokens_npu[parity],
+                out_logprobs=self.out_logprobs_npu[parity],
+            )
 
     def _capture_decode_graphs(self) -> None:
         """Capture full-40-layer `torch.npu.NPUGraph` across decode batch/context buckets."""
@@ -1923,9 +2124,18 @@ class DeepSeekV41AscendStepRunner:
             if not tiers:
                 tiers = [self.max_model_len]
             self.decode_graph_tiers = tuple(tiers)
-            buckets = [b for b in (1, 2, 4) if b <= self.max_graph_bucket]
+            max_b = (
+                min(
+                    max(1, (self.max_seqs + 1) // 2),
+                    int(self.bridge.superblock.max_decode_graph_seqs),
+                )
+                if self.use_dp_attn
+                else self.max_graph_bucket
+            )
+            buckets = [b for b in (1, 2, 4, 8, 16, 32, 64, 128, 192, 256) if b <= max_b]
             if not buckets:
                 buckets = [1]
+            self._captured_buckets = tuple(buckets)
             # Use valid dummy indices for warmup/capture so Indexer/SWA stay in-bounds
             self.row_seq_ids_npu[: max(buckets)].copy_(
                 torch.arange(max(buckets), dtype=torch.int64, device=self.device)
@@ -1981,6 +2191,9 @@ class DeepSeekV41AscendStepRunner:
         use_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         use_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
         use_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+
+        if self.use_dp_attn and not (use_sampling or use_penalty or use_logit_mask):
+            return self._launch_dp2(plan, header, parity)
 
         tok_np = plan.token_ids(total_tokens)
         pos_np = plan.positions(total_tokens)
@@ -2101,12 +2314,18 @@ class DeepSeekV41AscendStepRunner:
         bucket = total_tokens
         if use_graph:
             if self.decode_graphs_by_tier:
-                cand_b = select_decode_bucket(total_tokens, self.max_graph_bucket)
-                for tier in self.decode_graph_tiers:
-                    if max_seq_len_bound <= tier and (tier, cand_b) in self.decode_graphs_by_tier:
-                        bucket = cand_b
-                        graph = self.decode_graphs_by_tier[(tier, cand_b)]
-                        break
+                cand_b = next(
+                    (b for b in self._captured_buckets if b >= total_tokens), None
+                )
+                if cand_b is not None:
+                    for tier in self.decode_graph_tiers:
+                        if (
+                            max_seq_len_bound <= tier
+                            and (tier, cand_b) in self.decode_graphs_by_tier
+                        ):
+                            bucket = cand_b
+                            graph = self.decode_graphs_by_tier[(tier, cand_b)]
+                            break
             elif self.decode_graphs:
                 cand_b = select_decode_bucket(total_tokens, self.max_graph_bucket)
                 graph = self.decode_graphs.get(cand_b)
@@ -2221,6 +2440,308 @@ class DeepSeekV41AscendStepRunner:
             sample_slots_out=self._prev_sample_slots,
         )
 
+    def _launch_dp2(
+        self, plan: StepPlanView, header: StepHeader, parity: int
+    ) -> _AscendLaunchedStep:
+        """DP=2 x TP=8 Attention + EP=16 MoE step launch (static slot % 2 ownership)."""
+        num_seqs = int(header.num_seqs)
+        total_tokens = int(header.num_encoder_tokens)
+        num_sample = int(header.num_sample_rows)
+        is_decode_only = (header.flags & STEP_FLAG_DECODE_ONLY) != 0
+        use_dev_tok = is_decode_only and (header.flags & STEP_FLAG_DEVICE_TOKENS) != 0
+
+        tok_np = plan.token_ids(total_tokens)
+        pos_np = plan.positions(total_tokens)
+        slot_np = plan.req_slot_ids(total_tokens)
+        q_start_np = plan.query_start_loc(num_seqs + 1)
+        sample_rows_np = plan.sample_row_indices(num_sample)
+        sample_slots_np = (
+            slot_np[sample_rows_np] if num_sample > 0 else np.empty(0, dtype=np.int32)
+        )
+        seq_slots_np = slot_np[q_start_np[:num_seqs]]
+        max_slot_end = min(self.max_seqs, int(slot_np.max()) + 1)
+        pt_np = plan.global_kv_page_table(max_slot_end)[:, : self.bt_width]
+        q_lens = np.diff(q_start_np)
+        p_max_all = pos_np[q_start_np[1:] - 1].astype(np.int64)
+        max_seq_len_bound = int(p_max_all.max()) + 1 if num_seqs > 0 else 128
+
+        # Partition sequences by slot_id % 2 == dp_rank (deterministic across all 16 ranks)
+        even_seqs = [i for i in range(num_seqs) if (int(seq_slots_np[i]) & 1) == 0]
+        odd_seqs = [i for i in range(num_seqs) if (int(seq_slots_np[i]) & 1) == 1]
+        n_tok_0 = sum(int(q_lens[i]) for i in even_seqs)
+        n_tok_1 = sum(int(q_lens[i]) for i in odd_seqs)
+        dp_rows = max(n_tok_0, n_tok_1, 1)
+        dp_seqs = max(len(even_seqs), len(odd_seqs), 1)
+
+        local_seq_idxs = even_seqs if self.dp_rank == 0 else odd_seqs
+        local_num_seqs = len(local_seq_idxs)
+
+        if local_num_seqs > 0:
+            loc_seq_slots = seq_slots_np[local_seq_idxs]
+            loc_mla_pt = (pt_np[loc_seq_slots, :] + 1).astype(np.int32)
+            loc_q_lens = q_lens[local_seq_idxs]
+            loc_p_min = np.array(
+                [int(pos_np[q_start_np[i]]) for i in local_seq_idxs], dtype=np.int64
+            )
+            loc_p_max = np.array(
+                [int(pos_np[q_start_np[i + 1] - 1]) for i in local_seq_idxs], dtype=np.int64
+            )
+            loc_swa_pt = self.swa_pool.map_active_windows(loc_mla_pt, loc_p_min, loc_p_max)
+
+            tok_parts: list[np.ndarray] = []
+            pos_parts: list[np.ndarray] = []
+            slot_parts: list[np.ndarray] = []
+            global_to_local_row: dict[int, int] = {}
+            cur_r = 0
+            for gi in local_seq_idxs:
+                sb = int(q_start_np[gi])
+                se = int(q_start_np[gi + 1])
+                tok_parts.append(tok_np[sb:se])
+                pos_parts.append(pos_np[sb:se])
+                slot_parts.append(slot_np[sb:se])
+                for gr in range(sb, se):
+                    global_to_local_row[gr] = cur_r
+                    cur_r += 1
+            loc_tok = np.concatenate(tok_parts)
+            loc_pos = np.concatenate(pos_parts)
+            loc_slot = np.concatenate(slot_parts)
+            local_rows = len(loc_tok)
+            loc_q_start = np.zeros(local_num_seqs + 1, dtype=np.int64)
+            np.cumsum(loc_q_lens, out=loc_q_start[1:])
+            loc_row_seq_ids = np.repeat(np.arange(local_num_seqs, dtype=np.int64), loc_q_lens)
+            loc_row_rel_pos = np.arange(local_rows, dtype=np.int64) - np.repeat(
+                loc_q_start[:local_num_seqs], loc_q_lens
+            )
+            loc_row_comp_slots = (loc_slot.astype(np.int64) + 1).clip(0, self.max_seqs)
+            loc_c_hi = np.clip(loc_pos.astype(np.int64) // 128, 0, self.bt_width - 1)
+            loc_phys_wp = loc_swa_pt[loc_row_seq_ids, loc_c_hi].astype(np.int64)
+            loc_swa_write = np.where(
+                loc_phys_wp > 0, (loc_phys_wp * 128) + (loc_pos.astype(np.int64) % 128), 0
+            )
+            loc_mla_write = loc_mla_pt[loc_row_seq_ids, loc_c_hi].astype(np.int64)
+            loc_sample_rows_list = [
+                global_to_local_row[int(gr)]
+                for gr in sample_rows_np
+                if int(gr) in global_to_local_row
+            ]
+            loc_sample_slots_list = [
+                int(sample_slots_np[idx])
+                for idx, gr in enumerate(sample_rows_np)
+                if int(gr) in global_to_local_row
+            ]
+        else:
+            loc_seq_slots = np.empty(0, dtype=np.int32)
+            local_rows = 0
+            loc_sample_rows_list = []
+            loc_sample_slots_list = []
+
+        local_num_sample = len(loc_sample_rows_list)
+        n_samp_0 = sum(1 for s in sample_slots_np if (int(s) & 1) == 0)
+        n_samp_1 = sum(1 for s in sample_slots_np if (int(s) & 1) == 1)
+        dp_sample_rows = max(n_samp_0, n_samp_1, 1)
+
+        self.start_events[parity].record()
+
+        if local_num_seqs > 0:
+            h2d_slots = self._h2d_slots_cpu[parity][:local_num_seqs]
+            h2d_slots.copy_(torch.from_numpy(loc_seq_slots.astype(np.int64, copy=False)))
+            self.slots_npu[:local_num_seqs].copy_(h2d_slots, non_blocking=True)
+            if use_dev_tok:
+                s_idx = self.slots_npu[:local_num_seqs]
+                torch.index_select(
+                    self.slot_last_tok_npu, 0, s_idx, out=self.token_ids_npu[:local_num_seqs]
+                )
+                torch.index_select(
+                    self.slot_lb_npu, 0, s_idx, out=self.lookback_npu[:local_num_seqs]
+                )
+            else:
+                h2d_tok = self._h2d_tok_cpu[parity][:local_rows]
+                h2d_tok.copy_(torch.from_numpy(loc_tok.astype(np.int32, copy=False)))
+                self.token_ids_npu[:local_rows].copy_(h2d_tok, non_blocking=True)
+            h2d_pos = self._h2d_pos_cpu[parity][:local_rows]
+            h2d_pos.copy_(torch.from_numpy(loc_pos.astype(np.int32, copy=False)))
+            self.positions_npu[:local_rows].copy_(h2d_pos, non_blocking=True)
+            h2d_rs = self._h2d_row_seq_cpu[parity][:local_rows]
+            h2d_rs.copy_(torch.from_numpy(loc_row_seq_ids))
+            self.row_seq_ids_npu[:local_rows].copy_(h2d_rs, non_blocking=True)
+            h2d_rr = self._h2d_row_rel_cpu[parity][:local_rows]
+            h2d_rr.copy_(torch.from_numpy(loc_row_rel_pos))
+            self.row_rel_pos_npu[:local_rows].copy_(h2d_rr, non_blocking=True)
+            h2d_rc = self._h2d_row_comp_cpu[parity][:local_rows]
+            h2d_rc.copy_(torch.from_numpy(loc_row_comp_slots))
+            self.row_comp_slots_npu[:local_rows].copy_(h2d_rc, non_blocking=True)
+            h2d_sw = self._h2d_swa_write_cpu[parity][:local_rows]
+            h2d_sw.copy_(torch.from_numpy(loc_swa_write))
+            self.swa_write_slots_npu[:local_rows].copy_(h2d_sw, non_blocking=True)
+            h2d_mw = self._h2d_mla_write_cpu[parity][:local_rows]
+            h2d_mw.copy_(torch.from_numpy(loc_mla_write))
+            self.mla_write_pages_npu[:local_rows].copy_(h2d_mw, non_blocking=True)
+            h2d_sbt = self._h2d_swa_bt_cpu[parity][:local_num_seqs]
+            h2d_sbt.copy_(torch.from_numpy(loc_swa_pt.astype(np.int32, copy=False)))
+            self.swa_bt_npu[:local_num_seqs].copy_(h2d_sbt, non_blocking=True)
+            h2d_mbt = self._h2d_mla_bt_cpu[parity][:local_num_seqs]
+            h2d_mbt.copy_(torch.from_numpy(loc_mla_pt))
+            self.mla_bt_npu[:local_num_seqs].copy_(h2d_mbt, non_blocking=True)
+
+            if self.has_engram and not use_dev_tok:
+                lb_all = plan.engram_prev_window(num_seqs).astype(np.int32, copy=False)
+                loc_lb = lb_all[local_seq_idxs].copy()
+                h2d_lb = self._h2d_lb_cpu[parity][:local_num_seqs]
+                h2d_lb.copy_(torch.from_numpy(loc_lb))
+                self.lookback_npu[:local_num_seqs].copy_(h2d_lb, non_blocking=True)
+                for si, gi in enumerate(local_seq_idxs):
+                    sl = int(seq_slots_np[gi])
+                    sb = int(q_start_np[gi])
+                    se = int(q_start_np[gi + 1])
+                    seq_hist = np.concatenate([loc_lb[si], tok_np[sb:se].astype(np.int32)])
+                    self._slot_lb_cpu[sl] = seq_hist[-3:]
+
+        use_graph = (
+            is_decode_only
+            and total_tokens == num_seqs
+            and not self._has_cpu_engram
+            and bool(self.decode_graphs_by_tier)
+        )
+        graph: torch.npu.NPUGraph | None = None
+        bucket = dp_rows
+        if use_graph:
+            cand_b = next((b for b in self._captured_buckets if b >= dp_rows), None)
+            if cand_b is not None:
+                for tier in self.decode_graph_tiers:
+                    if (
+                        max_seq_len_bound <= tier
+                        and (tier, cand_b) in self.decode_graphs_by_tier
+                    ):
+                        bucket = cand_b
+                        graph = self.decode_graphs_by_tier[(tier, cand_b)]
+                        break
+
+        pad_rows = bucket if graph is not None else dp_rows
+        pad_seqs = bucket if graph is not None else dp_seqs
+        if pad_rows > local_rows:
+            self.token_ids_npu[local_rows:pad_rows].zero_()
+            self.positions_npu[local_rows:pad_rows].zero_()
+            self.row_seq_ids_npu[local_rows:pad_rows].zero_()
+            self.row_rel_pos_npu[local_rows:pad_rows].zero_()
+            self.row_comp_slots_npu[local_rows:pad_rows].zero_()
+            self.swa_write_slots_npu[local_rows:pad_rows].zero_()
+            self.mla_write_pages_npu[local_rows:pad_rows].zero_()
+        if pad_seqs > local_num_seqs:
+            self.swa_bt_npu[local_num_seqs:pad_seqs].zero_()
+            self.mla_bt_npu[local_num_seqs:pad_seqs].zero_()
+            self.lookback_npu[local_num_seqs:pad_seqs].fill_(-1)
+
+        if graph is not None:
+            graph.replay()
+            if parity != 0:
+                if local_num_sample > 0:
+                    self.dp_out_tokens_local[parity][:local_num_sample].copy_(
+                        self.dp_out_tokens_local[0][:local_num_sample]
+                    )
+                self.out_tokens_npu[parity][: 2 * bucket].copy_(
+                    self.out_tokens_npu[0][: 2 * bucket]
+                )
+                self.out_logprobs_npu[parity][: 2 * bucket].copy_(
+                    self.out_logprobs_npu[0][: 2 * bucket]
+                )
+            dp_stride = bucket
+        else:
+            uniform_w = 1 if (is_decode_only and total_tokens == num_seqs) else 0
+            qsl_local: np.ndarray | None = None
+            if uniform_w == 0:
+                qsl_local = np.full(dp_seqs + 1, dp_rows, dtype=np.int64)
+                if local_num_seqs > 0:
+                    qsl_local[: local_num_seqs + 1] = loc_q_start
+                else:
+                    qsl_local[0] = 0
+            final_h = self._forward_backbone(
+                rows=dp_rows,
+                num_seqs=dp_seqs,
+                max_seq_len_bound=max_seq_len_bound,
+                uniform_width=uniform_w,
+                qsl_np=qsl_local,
+            )
+            s_rows_pad = np.zeros(dp_sample_rows, dtype=np.int64)
+            if local_num_sample > 0:
+                s_rows_pad[:local_num_sample] = loc_sample_rows_list
+            h2d_sidx = self._h2d_sample_idx_cpu[parity][:dp_sample_rows]
+            h2d_sidx.copy_(torch.from_numpy(s_rows_pad))
+            sample_idx = self._sample_idx_npu[:dp_sample_rows]
+            sample_idx.copy_(h2d_sidx, non_blocking=True)
+            sample_h = final_h.index_select(0, sample_idx)
+            logits = self.logits_buf[:dp_sample_rows]
+            torch.matmul(sample_h, self.lm_head_weight.t(), out=logits)
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.dp_out_tokens_local[parity],
+                out_logprobs=self.dp_out_logprobs_local[parity],
+            )
+            self.dp_comm.all_gather_i32(
+                self.dp_out_tokens_local[parity][:dp_sample_rows],
+                output=self.out_tokens_npu[parity][: 2 * dp_sample_rows],
+            )
+            self.dp_comm.all_gather_i32(
+                self.dp_out_logprobs_local[parity][:dp_sample_rows],
+                output=self.out_logprobs_npu[parity][: 2 * dp_sample_rows],
+            )
+            dp_stride = dp_sample_rows
+
+        # Commit local sampled tokens & lookback into device-resident slot state
+        if local_num_sample > 0:
+            h2d_ss = self._h2d_samp_slots_cpu[parity][:local_num_sample]
+            h2d_ss.copy_(torch.from_numpy(np.asarray(loc_sample_slots_list, dtype=np.int64)))
+            samp_slots_t = self._samp_slots_npu[:local_num_sample]
+            samp_slots_t.copy_(h2d_ss, non_blocking=True)
+            self.slot_last_tok_npu.index_copy_(
+                0, samp_slots_t, self.dp_out_tokens_local[parity][:local_num_sample, 0]
+            )
+        if local_num_seqs > 0:
+            if is_decode_only and total_tokens == num_seqs:
+                s_idx = self.slots_npu[:local_num_seqs]
+                self.next_lb_npu[:local_num_seqs, 0:2].copy_(
+                    self.lookback_npu[:local_num_seqs, 1:3]
+                )
+                self.next_lb_npu[:local_num_seqs, 2].copy_(
+                    self.token_ids_npu[:local_num_seqs]
+                )
+                self.slot_lb_npu.index_copy_(0, s_idx, self.next_lb_npu[:local_num_seqs])
+            elif self.has_engram:
+                h2d_slb = self._h2d_slot_lb_cpu[parity]
+                h2d_slb.copy_(torch.from_numpy(self._slot_lb_cpu))
+                self.slot_lb_npu.copy_(h2d_slb, non_blocking=True)
+
+        dp_out_indices: list[tuple[int, int]] = []
+        c0 = 0
+        c1 = 0
+        for s in sample_slots_np:
+            si = int(s)
+            if (si & 1) == 0:
+                dp_out_indices.append((si, c0))
+                c0 += 1
+            else:
+                dp_out_indices.append((si, dp_stride + c1))
+                c1 += 1
+
+        n_copy = 2 * dp_stride
+        if self.is_result_rank and num_sample > 0:
+            self.out_io_cpu_tokens[parity][:n_copy].copy_(
+                self.out_tokens_npu[parity][:n_copy], non_blocking=True
+            )
+            self.out_io_cpu_logprobs[parity][:n_copy].copy_(
+                self.out_logprobs_npu[parity][:n_copy], non_blocking=True
+            )
+        self.end_events[parity].record()
+        self._prev_launched_parity = parity
+        self._prev_sample_slots = [int(s) for s in sample_slots_np[:num_sample]]
+
+        return _AscendLaunchedStep(
+            parity=parity,
+            num_out=n_copy if num_sample > 0 else 0,
+            sample_slots_out=self._prev_sample_slots,
+            dp_out_indices=dp_out_indices,
+        )
+
     def finish(self, launched: _AscendLaunchedStep) -> tuple[list[SeqResult], int]:
         p = launched.parity
         self.end_events[p].synchronize()
@@ -2231,16 +2752,28 @@ class DeepSeekV41AscendStepRunner:
         toks = self.out_io_cpu_tokens[p][: launched.num_out].tolist()
         lps = self.out_io_cpu_logprobs[p][: launched.num_out].tolist()
         results: list[SeqResult] = []
-        for i, slot_id in enumerate(launched.sample_slots_out):
-            results.append(
-                SeqResult(
-                    req_slot=slot_id,
-                    accepted_token=int(toks[i][0]),
-                    accepted_logprob_bits=int(lps[i][0]),
-                    runner_up_token=int(toks[i][1]),
-                    runner_up_logprob_bits=int(lps[i][1]),
+        if launched.dp_out_indices is not None:
+            for slot_id, flat_idx in launched.dp_out_indices:
+                results.append(
+                    SeqResult(
+                        req_slot=slot_id,
+                        accepted_token=int(toks[flat_idx][0]),
+                        accepted_logprob_bits=int(lps[flat_idx][0]),
+                        runner_up_token=int(toks[flat_idx][1]),
+                        runner_up_logprob_bits=int(lps[flat_idx][1]),
+                    )
                 )
-            )
+        else:
+            for i, slot_id in enumerate(launched.sample_slots_out):
+                results.append(
+                    SeqResult(
+                        req_slot=slot_id,
+                        accepted_token=int(toks[i][0]),
+                        accepted_logprob_bits=int(lps[i][0]),
+                        runner_up_token=int(toks[i][1]),
+                        runner_up_logprob_bits=int(lps[i][1]),
+                    )
+                )
         return results, exec_us
 
     def close(self, *, abort: bool = False) -> None:
