@@ -45,19 +45,25 @@ class DeepSeekV41AscendDSparkDrafter:
         max_rows = max(max_b * k, k)
         dev = runner.device
 
-        self.draft_tokens_cpu = torch.full(
-            (max_rows,), self.noise_token_id, dtype=torch.int32, pin_memory=True
-        )
+        self.draft_tokens_cpu = [
+            torch.full((max_rows,), self.noise_token_id, dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
         self.draft_tokens_npu = torch.full(
             (max_rows,), self.noise_token_id, dtype=torch.int32, device=dev
         )
-        self.draft_positions_cpu = torch.zeros(max_rows, dtype=torch.int32, pin_memory=True)
+        self.draft_positions_cpu = [
+            torch.zeros(max_rows, dtype=torch.int32, pin_memory=True) for _ in range(2)
+        ]
         self.draft_positions_npu = torch.zeros(max_rows, dtype=torch.int32, device=dev)
-        self.draft_last_ctx_pos_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+        self.draft_last_ctx_pos_cpu = [
+            torch.zeros(max_b, dtype=torch.int32, pin_memory=True) for _ in range(2)
+        ]
         self.draft_last_ctx_pos_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
-        self.draft_swa_bt_cpu = torch.zeros(
-            (max_b, runner.bt_width), dtype=torch.int32, pin_memory=True
-        )
+        self.draft_swa_bt_cpu = [
+            torch.zeros((max_b, runner.bt_width), dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
         self.draft_swa_bt_npu = torch.zeros(
             (max_b, runner.bt_width), dtype=torch.int32, device=dev
         )
@@ -125,8 +131,11 @@ class DeepSeekV41AscendDSparkDrafter:
         # Device-resident per-slot draft table + host mirror for zero-sync async draft overlap
         self.slot_draft_tokens_npu = torch.zeros((runner.max_seqs, k), dtype=torch.int32, device=dev)
         self._slot_draft_tokens_cpu = np.zeros((runner.max_seqs, k), dtype=np.int32)
-        self._scatter_slots_cpu = torch.zeros(max_b, dtype=torch.int64, pin_memory=True)
+        self._scatter_slots_cpu = [
+            torch.zeros(max_b, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
         self._scatter_slots_npu = torch.zeros(max_b, dtype=torch.int64, device=dev)
+        self._draft_parity: int = 0
         self._draft_d2h_pending: tuple[bool, int, list[int], list[int]] | None = None
 
     def materialize_pending_d2h(self) -> None:
@@ -164,18 +173,28 @@ class DeepSeekV41AscendDSparkDrafter:
             for r in range(sb + 1, se):
                 if out[r] == DEVICE_DRAFT_SENTINEL:
                     out[r] = int(self._slot_draft_tokens_cpu[int(slot_np[r]), r - sb - 1])
+        if np.any(out == DEVICE_DRAFT_SENTINEL):
+            raise RuntimeError(
+                "unresolved DEVICE_DRAFT_SENTINEL (-2) remained after host draft resolution"
+            )
         return out
 
     def resolve_device_tokens(
         self,
         token_ids_npu: torch.Tensor,
-        row_slots_npu: torch.Tensor,
+        row_comp_slots_npu: torch.Tensor,
         row_rel_pos_npu: torch.Tensor,
     ) -> None:
-        """Resolve `DEVICE_DRAFT_SENTINEL` (`-2`) tokens directly on NPU (zero host sync)."""
+        """Resolve `DEVICE_DRAFT_SENTINEL` (`-2`) tokens directly on NPU (zero host sync).
+
+        `row_comp_slots_npu` encodes `req_slot + 1` for active rows and `0` for padding
+        rows, guaranteeing padding rows are never resolved to slot 0.
+        """
+        valid_slot = row_comp_slots_npu > 0
+        row_slots = (row_comp_slots_npu - 1).clamp(min=0, max=self.runner.max_seqs - 1)
         draft_col = (row_rel_pos_npu - 1).clamp(min=0, max=self.num_draft_tokens - 1)
-        dev_drafts = self.slot_draft_tokens_npu[row_slots_npu, draft_col]
-        is_dev = (token_ids_npu == DEVICE_DRAFT_SENTINEL) & (row_rel_pos_npu >= 1)
+        dev_drafts = self.slot_draft_tokens_npu[row_slots, draft_col]
+        is_dev = (token_ids_npu == DEVICE_DRAFT_SENTINEL) & (row_rel_pos_npu >= 1) & valid_slot
         token_ids_npu.copy_(torch.where(is_dev, dev_drafts, token_ids_npu))
 
     @torch.inference_mode()
@@ -601,13 +620,22 @@ class DeepSeekV41AscendDSparkDrafter:
             loc_pos_next = pos_next_list
             loc_anchors = anchors_list
 
+        if self._draft_d2h_pending is not None:
+            # Fail-closed guard: if draft() is ever invoked twice without an intervening
+            # finish() sync, drain the previous async D2H before reusing the staging buffer.
+            self.draft_done_event.synchronize()
+            self.materialize_pending_d2h()
+
+        dp = self._draft_parity
+        self._draft_parity ^= 1
+
         rows = eff_b * k
         actual_rows = n * k
 
-        swa_bt_np = self.draft_swa_bt_cpu[:eff_b].numpy()
-        lcp_np = self.draft_last_ctx_pos_cpu[:eff_b].numpy()
-        tok_np = self.draft_tokens_cpu[:rows].numpy()
-        pos_cpu_np = self.draft_positions_cpu[:rows].numpy()
+        swa_bt_np = self.draft_swa_bt_cpu[dp][:eff_b].numpy()
+        lcp_np = self.draft_last_ctx_pos_cpu[dp][:eff_b].numpy()
+        tok_np = self.draft_tokens_cpu[dp][:rows].numpy()
+        pos_cpu_np = self.draft_positions_cpu[dp][:rows].numpy()
         tok_np[:rows] = self.noise_token_id
 
         if n > 0:
@@ -631,12 +659,14 @@ class DeepSeekV41AscendDSparkDrafter:
             tok_np[actual_rows:rows:k] = 0
             pos_cpu_np[actual_rows:rows] = 1
 
-        self.draft_swa_bt_npu[:eff_b].copy_(self.draft_swa_bt_cpu[:eff_b], non_blocking=True)
+        self.draft_swa_bt_npu[:eff_b].copy_(self.draft_swa_bt_cpu[dp][:eff_b], non_blocking=True)
         self.draft_last_ctx_pos_npu[:eff_b].copy_(
-            self.draft_last_ctx_pos_cpu[:eff_b], non_blocking=True
+            self.draft_last_ctx_pos_cpu[dp][:eff_b], non_blocking=True
         )
-        self.draft_tokens_npu[:rows].copy_(self.draft_tokens_cpu[:rows], non_blocking=True)
-        self.draft_positions_npu[:rows].copy_(self.draft_positions_cpu[:rows], non_blocking=True)
+        self.draft_tokens_npu[:rows].copy_(self.draft_tokens_cpu[dp][:rows], non_blocking=True)
+        self.draft_positions_npu[:rows].copy_(
+            self.draft_positions_cpu[dp][:rows], non_blocking=True
+        )
 
         if use_graph:
             self.draft_graphs[eff_b].replay()
@@ -650,10 +680,12 @@ class DeepSeekV41AscendDSparkDrafter:
         # `draft_graph` is still executing on the NPU!
         if not runner._has_cpu_engram:
             if n > 0:
-                self._scatter_slots_cpu[:n].copy_(
+                self._scatter_slots_cpu[dp][:n].copy_(
                     torch.from_numpy(slots.astype(np.int64, copy=False))
                 )
-                self._scatter_slots_npu[:n].copy_(self._scatter_slots_cpu[:n], non_blocking=True)
+                self._scatter_slots_npu[:n].copy_(
+                    self._scatter_slots_cpu[dp][:n], non_blocking=True
+                )
                 self.slot_draft_tokens_npu.index_copy_(
                     0,
                     self._scatter_slots_npu[:n],
@@ -668,6 +700,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 self.dp_draft_all_flat_cpu[: 2 * flat_n].copy_(
                     self.dp_draft_all_flat_npu[: 2 * flat_n], non_blocking=True
                 )
+                self.draft_done_event.record()
                 self._draft_d2h_pending = (
                     True,
                     eff_b,
@@ -678,6 +711,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 self.draft_out_tokens_cpu[:, :n].copy_(
                     self.draft_out_tokens_npu[:, :n, 0], non_blocking=True
                 )
+                self.draft_done_event.record()
                 self._draft_d2h_pending = (
                     False,
                     eff_b,
