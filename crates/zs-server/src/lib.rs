@@ -180,7 +180,7 @@ Usage:\n\
   zstep serve [OPTIONS]      Start persistent OpenAI-compatible HTTP/SSE server (`zstep serve --help`)\n\
 \n\
 Run options:\n\
-  --world-size N             GPU workers, 1..=8 (default: 8)\n\
+  --world-size N             GPU workers, 1..=16 (default: 8)\n\
   --steps N                  Overlapped micro-steps when --model-dir is omitted (default: 200)\n\
   --token-counts LIST        Runtime rows, comma separated (default: 6,48,192)\n\
   --python PATH              Python executable (default: /opt/venv/bin/python)\n\

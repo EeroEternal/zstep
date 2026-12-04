@@ -151,8 +151,8 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         "apc_gdn_node_tokens must be 64 or 128"
     );
     assert!(
-        parse(&["--model-dir", "/tmp/m", "--world-size", "16"]).is_err(),
-        "world_size > 8 must fail"
+        parse(&["--model-dir", "/tmp/m", "--world-size", "32"]).is_err(),
+        "world_size > 16 must fail"
     );
     assert!(
         parse(&["--model-dir", "/tmp/qwen35", "--kv-cache-dtype", "fp8",]).is_err(),

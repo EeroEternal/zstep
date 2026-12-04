@@ -165,6 +165,17 @@ class DeepSeekV41AscendStepRunner:
         self.bridge = bridge
         self.geometry = bridge.superblock.geometry
         self.world_size = int(self.geometry.world_size)
+        # 16-die Ascend 910C (8 dual-die cards = 1.0 TiB HBM) runs TP=8 x EP=2 so
+        # w2.scale (72 blocks / 8 = 9), o_groups=8, and 64/8=8 heads remain exact while
+        # halving MXFP4 expert HBM & dequant latency and keeping 100% of Engram in HBM!
+        if self.world_size == 16:
+            self.tp_size = 8
+            self.ep_size = 2
+        else:
+            self.tp_size = self.world_size
+            self.ep_size = 1
+        self.tp_rank = self.rank % self.tp_size
+        self.ep_rank = self.rank // self.tp_size
         self.pp_size: int = 1
         self.is_first_pp: bool = True
         self.is_last_pp: bool = True
@@ -191,6 +202,15 @@ class DeepSeekV41AscendStepRunner:
         )
         if self.world_size > 1 and self.hccl_group is not None:
             dist.barrier(group=self.hccl_group)
+        if self.ep_size > 1 and self.hccl_group is not None:
+            tp_groups = [
+                dist.new_group(ranks=list(range(ep_i * self.tp_size, (ep_i + 1) * self.tp_size)))
+                for ep_i in range(self.ep_size)
+            ]
+            self.tp_group = tp_groups[self.ep_rank]
+            dist.barrier(group=self.hccl_group)
+        else:
+            self.tp_group = self.hccl_group
         if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
             ascend_ops.get_ascend_ops_extension()
 
@@ -198,13 +218,13 @@ class DeepSeekV41AscendStepRunner:
         raw_cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
         tcfg: dict[str, Any] = raw_cfg.get("text_config", raw_cfg)
         self.vocab_size = int(tcfg["vocab_size"])
-        self.vocab_per_rank = self.vocab_size // self.world_size
+        self.vocab_per_rank = self.vocab_size // self.tp_size
         self.hidden_size = int(tcfg["hidden_size"])
         self.moe_inter_size = int(tcfg["moe_intermediate_size"])
-        self.inter_per_rank = self.moe_inter_size // self.world_size
+        self.inter_per_rank = self.moe_inter_size // self.tp_size
         self.num_layers = int(tcfg["num_hidden_layers"])
         self.num_heads = int(tcfg["num_attention_heads"])
-        self.local_heads = self.num_heads // self.world_size
+        self.local_heads = self.num_heads // self.tp_size
         self.head_dim = int(tcfg["head_dim"])
         self.rope_dim = int(tcfg["qk_rope_head_dim"])
         self.q_lora_rank = int(tcfg["q_lora_rank"])
@@ -215,6 +235,9 @@ class DeepSeekV41AscendStepRunner:
         self.sm_scale = float(self.head_dim**-0.5)
 
         self.n_routed_experts = int(tcfg["n_routed_experts"])
+        self.local_num_experts = self.n_routed_experts // self.ep_size
+        self.expert_start_id = self.ep_rank * self.local_num_experts
+        self.expert_end_id = self.expert_start_id + self.local_num_experts
         self.num_experts_per_tok = int(tcfg["num_experts_per_tok"])
         self.routed_scaling_factor = float(tcfg.get("routed_scaling_factor", 1.5))
         self.swiglu_limit = float(tcfg.get("swiglu_limit", 10.0))
@@ -233,7 +256,7 @@ class DeepSeekV41AscendStepRunner:
             int(x) for x in tcfg.get("index_source_layer_ids", ())
         )
         self.index_n_heads = int(tcfg.get("index_n_heads", 32))
-        self.index_local_heads = max(1, self.index_n_heads // self.world_size)
+        self.index_local_heads = max(1, self.index_n_heads // self.tp_size)
         self.index_head_dim = int(tcfg.get("index_head_dim", 128))
         self.index_topk = int(tcfg.get("index_topk", 512))
         self.index_weight_scale = float(self.index_head_dim**-0.5)
@@ -283,6 +306,17 @@ class DeepSeekV41AscendStepRunner:
             hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
             max_top2_rows=max(self.max_step_tokens, 512),
         )
+        if self.ep_size > 1:
+            self.tp_comm = AscendHcclCollectives(
+                rank=self.tp_rank,
+                world_size=self.tp_size,
+                device=self.device,
+                hccl_group=self.tp_group,
+                hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
+                max_top2_rows=max(self.max_step_tokens, 512),
+            )
+        else:
+            self.tp_comm = self.comm
 
         # Precompute YaRN RoPE tables
         rope_cfg = tcfg.get("rope_scaling") or {}
@@ -342,8 +376,8 @@ class DeepSeekV41AscendStepRunner:
             free_b, tot_b = torch.npu.mem_get_info(self.device)
             print(
                 f"DeepSeekV41AscendStepRunner ready in {time.monotonic() - t0:.2f}s "
-                f"(world={self.world_size}, layers={self.num_layers}, "
-                f"ascendc={ascend_ops.is_ascendc_available()}, "
+                f"(world={self.world_size}, tp={self.tp_size}, ep={self.ep_size}, "
+                f"layers={self.num_layers}, ascendc={ascend_ops.is_ascendc_available()}, "
                 f"npugraph={len(self.decode_graphs)}, "
                 f"synthetic={self.is_synthetic_weights}, "
                 f"HBM free={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB)",
@@ -496,7 +530,7 @@ class DeepSeekV41AscendStepRunner:
         weight_map: dict[str, str] = json.loads(idx_path.read_text(encoding="utf-8"))[
             "weight_map"
         ]
-        r = self.rank
+        r = self.tp_rank
         vpr = self.vocab_per_rank
         ipr = self.inter_per_rank
         local_q_dim = self.local_heads * self.head_dim
@@ -739,7 +773,7 @@ class DeepSeekV41AscendStepRunner:
                     eh_idx = self.engram_layer_ids.index(lid)
                     tot_rows = self.engram_num_embeddings[eh_idx]
                     part_rows = (tot_rows + self.world_size - 1) // self.world_size
-                    lo_e = r * part_rows
+                    lo_e = self.rank * part_rows
                     hi_e = min(tot_rows, lo_e + part_rows)
                     ew_u8 = (
                         _get_tensor(f"{p}.engram.embed.weight", row_slice=(lo_e, hi_e))
@@ -751,9 +785,10 @@ class DeepSeekV41AscendStepRunner:
                         .view(torch.uint8)
                         .contiguous()
                     )
-                    # Keep huge Engram tables (>10M rows, ~25 GiB/rank at TP=8) in host RAM
-                    # so 40-layer MXFP4 + KV cache fits comfortably in 64 GiB HBM per die.
-                    if (hi_e - lo_e) <= 10_000_000:
+                    # At 16-die TP8xEP2, 1/16 Engram (~12.3 GiB/die) + 192 experts (~17 GiB/die)
+                    # fits 100% in 64 GiB HBM! At 8-die TP8, keep >10M-row tables in host RAM.
+                    max_hbm_engram_rows = 30_000_000 if self.ep_size > 1 else 10_000_000
+                    if (hi_e - lo_e) <= max_hbm_engram_rows:
                         ew_u8 = ew_u8.to(self.device)
                         es_u8 = es_u8.to(self.device)
                     qw = _get_tensor(f"{p}.engram.q_weight").to(torch.float32).to(self.device)
@@ -769,27 +804,28 @@ class DeepSeekV41AscendStepRunner:
                         wkv_bf16=ewkv,
                     )
                 w13_p = torch.zeros(
-                    (self.n_routed_experts, 2 * ipr, self.hidden_size // 2),
+                    (self.local_num_experts, 2 * ipr, self.hidden_size // 2),
                     dtype=torch.uint8,
                     device=self.device,
                 )
                 w13_s = torch.zeros(
-                    (self.n_routed_experts, 2 * ipr, self.hidden_size // 32),
+                    (self.local_num_experts, 2 * ipr, self.hidden_size // 32),
                     dtype=torch.uint8,
                     device=self.device,
                 )
                 w2_p = torch.zeros(
-                    (self.n_routed_experts, self.hidden_size, ipr // 2),
+                    (self.local_num_experts, self.hidden_size, ipr // 2),
                     dtype=torch.uint8,
                     device=self.device,
                 )
                 w2_s = torch.zeros(
-                    (self.n_routed_experts, self.hidden_size, ipr // 32),
+                    (self.local_num_experts, self.hidden_size, ipr // 32),
                     dtype=torch.uint8,
                     device=self.device,
                 )
-                for eid in range(self.n_routed_experts):
-                    ep = f"{p}.ffn.experts.{eid}"
+                for local_eid in range(self.local_num_experts):
+                    global_eid = self.expert_start_id + local_eid
+                    ep = f"{p}.ffn.experts.{global_eid}"
                     if f"{ep}.w1.weight" in weight_map:
                         w1_p = _get_tensor(
                             f"{ep}.w1.weight", row_slice=(r * ipr, (r + 1) * ipr)
@@ -797,8 +833,8 @@ class DeepSeekV41AscendStepRunner:
                         w3_p = _get_tensor(
                             f"{ep}.w3.weight", row_slice=(r * ipr, (r + 1) * ipr)
                         )
-                        w13_p[eid, :ipr].copy_(w1_p.view(torch.uint8).to(self.device))
-                        w13_p[eid, ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
+                        w13_p[local_eid, :ipr].copy_(w1_p.view(torch.uint8).to(self.device))
+                        w13_p[local_eid, ipr:].copy_(w3_p.view(torch.uint8).to(self.device))
                         if f"{ep}.w1.scale" in weight_map:
                             w1_s = _get_tensor(
                                 f"{ep}.w1.scale", row_slice=(r * ipr, (r + 1) * ipr)
@@ -806,19 +842,23 @@ class DeepSeekV41AscendStepRunner:
                             w3_s = _get_tensor(
                                 f"{ep}.w3.scale", row_slice=(r * ipr, (r + 1) * ipr)
                             )
-                            w13_s[eid, :ipr].copy_(w1_s.view(torch.uint8).to(self.device))
-                            w13_s[eid, ipr:].copy_(w3_s.view(torch.uint8).to(self.device))
+                            w13_s[local_eid, :ipr].copy_(
+                                w1_s.view(torch.uint8).to(self.device)
+                            )
+                            w13_s[local_eid, ipr:].copy_(
+                                w3_s.view(torch.uint8).to(self.device)
+                            )
                         w2_t = _get_tensor(
                             f"{ep}.w2.weight",
                             col_slice=(r * (ipr // 2), (r + 1) * (ipr // 2)),
                         )
-                        w2_p[eid].copy_(w2_t.view(torch.uint8).to(self.device))
+                        w2_p[local_eid].copy_(w2_t.view(torch.uint8).to(self.device))
                         if f"{ep}.w2.scale" in weight_map:
                             w2_st = _get_tensor(
                                 f"{ep}.w2.scale",
                                 col_slice=(r * (ipr // 32), (r + 1) * (ipr // 32)),
                             )
-                            w2_s[eid].copy_(w2_st.view(torch.uint8).to(self.device))
+                            w2_s[local_eid].copy_(w2_st.view(torch.uint8).to(self.device))
 
                 sh_w1 = _load_linear_bf16(
                     f"{p}.ffn.shared_experts.w1", row_slice=(r * ipr, (r + 1) * ipr)
@@ -833,12 +873,12 @@ class DeepSeekV41AscendStepRunner:
                     f"{p}.ffn.shared_experts.w2", col_slice=(r * ipr, (r + 1) * ipr)
                 )
 
-                if self.world_size <= self.o_groups:
+                if self.tp_size <= self.o_groups:
                     wo_a_w = _load_linear_bf16(
                         f"{p}.attn.wo_a",
                         row_slice=(
-                            r * (full_o_lora // self.world_size),
-                            (r + 1) * (full_o_lora // self.world_size),
+                            r * (full_o_lora // self.tp_size),
+                            (r + 1) * (full_o_lora // self.tp_size),
                         ),
                         full_rows=full_o_lora,
                         full_cols=o_group_dim,
@@ -846,15 +886,14 @@ class DeepSeekV41AscendStepRunner:
                     wo_b_w = _load_linear_bf16(
                         f"{p}.attn.wo_b",
                         col_slice=(
-                            r * (full_o_lora // self.world_size),
-                            (r + 1) * (full_o_lora // self.world_size),
+                            r * (full_o_lora // self.tp_size),
+                            (r + 1) * (full_o_lora // self.tp_size),
                         ),
                         full_rows=self.hidden_size,
                         full_cols=full_o_lora,
                     )
                 else:
-                    # world_size == 16 > o_groups == 8: 2 ranks share each o_group (col-split wo_a)
-                    sub_per_group = self.world_size // self.o_groups
+                    sub_per_group = self.tp_size // self.o_groups
                     og = r // sub_per_group
                     osub = r % sub_per_group
                     wo_a_full_g = _load_linear_bf16(
@@ -1433,7 +1472,7 @@ class DeepSeekV41AscendStepRunner:
                 ).sum(dim=1)
 
         scores_red = torch.empty_like(scores_local)
-        self.comm.all_reduce_f32(scores_local, output=scores_red)
+        self.tp_comm.all_reduce_f32(scores_local, output=scores_red)
 
         comp_lens = (pos_i32 + 1) // max(cr, 1)
         c_offs = self._comp_arange_npu[:eff_max_c]
@@ -1631,7 +1670,7 @@ class DeepSeekV41AscendStepRunner:
             torch.matmul(o_lora, lw.wo_b_bf16.t(), out=attn_local)
 
             attn_red = self.sub_red_buf[:rows]
-            self.comm.all_reduce_bf16(attn_local, output=attn_red)
+            self.tp_comm.all_reduce_bf16(attn_local, output=attn_red)
             ascend_ops.mhc_post(
                 attn_red,
                 h_cur,
@@ -1677,6 +1716,9 @@ class DeepSeekV41AscendStepRunner:
                 swiglu_limit=self.swiglu_limit,
                 out=moe_local,
                 moe_backend=moe_backend,
+                expert_start_id=self.expert_start_id if self.ep_size > 1 else 0,
+                expert_end_id=self.expert_end_id if self.ep_size > 1 else 0,
+                run_shared=(self.ep_rank == 0),
             )
             moe_red = self.sub_red_buf[:rows]
             self.comm.all_reduce_bf16(moe_local, output=moe_red)
@@ -1704,7 +1746,7 @@ class DeepSeekV41AscendStepRunner:
         final_h = self._forward_backbone(rows=bucket)
         logits = self.logits_buf[:bucket]
         torch.matmul(final_h, self.lm_head_weight.t(), out=logits)
-        self.comm.top2_argmax(
+        self.tp_comm.top2_argmax(
             logits,
             vocab_per_rank=self.vocab_per_rank,
             out_tokens=self.out_tokens_npu[parity],
@@ -1907,8 +1949,8 @@ class DeepSeekV41AscendStepRunner:
                     logits=logits,
                     count=num_sample,
                     vocab_size=self.vocab_size,
-                    world_size=self.world_size,
-                    tp_group=self.hccl_group,
+                    world_size=self.tp_size,
+                    tp_group=self.tp_group,
                     temp_np=self._temp_np,
                     top_p_np=self._top_p_np,
                     top_k_np=self._top_k_np,
@@ -1929,7 +1971,7 @@ class DeepSeekV41AscendStepRunner:
                     use_logit_mask=use_logit_mask,
                 )
             else:
-                self.comm.top2_argmax(
+                self.tp_comm.top2_argmax(
                     logits,
                     vocab_per_rank=self.vocab_per_rank,
                     out_tokens=self.out_tokens_npu[parity],
