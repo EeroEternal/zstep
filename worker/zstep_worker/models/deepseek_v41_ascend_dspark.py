@@ -11,8 +11,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from zstep_worker.ascend_config import select_dspark_draft_bucket
 from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
-from zstep_worker.shm_bridge import DECODE_GRAPH_BUCKETS, select_decode_bucket
+from zstep_worker.shm_bridge import DECODE_GRAPH_BUCKETS
 from zstep_worker.spec_decode import VerifiedSequence
 
 if TYPE_CHECKING:
@@ -455,8 +456,7 @@ class DeepSeekV41AscendDSparkDrafter:
             return {}
 
         k = self.num_draft_tokens
-        max_b_graph = self.draft_buckets[-1] if self.draft_buckets else 0
-        cand_b = select_decode_bucket(n, max_b_graph) if max_b_graph > 0 else 0
+        cand_b = select_dspark_draft_bucket(n, self.draft_buckets)
         use_graph = cand_b in self.draft_graphs
         eff_b = cand_b if use_graph else n
         rows = eff_b * k

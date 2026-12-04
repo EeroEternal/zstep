@@ -229,6 +229,7 @@ class WorkerRuntimeConfig:
     ascend_moe_backend: str = "auto"
     ascend_use_nz_weights: bool = True
     ascend_enable_ascendc_ops: bool = True
+    ascend_enable_dp_attn: bool = True
     ascend_ep_size: int = 1
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
@@ -478,6 +479,7 @@ class WorkerRuntimeConfig:
             ascend_moe_backend=ascend.moe_backend,
             ascend_use_nz_weights=ascend.use_nz_weights,
             ascend_enable_ascendc_ops=ascend.enable_ascendc_ops,
+            ascend_enable_dp_attn=ascend.enable_dp_attn,
             ascend_ep_size=ascend.ep_size,
             ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
             ascend_observe_path=ascend.observe_path,
@@ -557,6 +559,7 @@ class WorkerRuntimeConfig:
             moe_backend=self.ascend_moe_backend,
             use_nz_weights=self.ascend_use_nz_weights,
             enable_ascendc_ops=self.ascend_enable_ascendc_ops,
+            enable_dp_attn=self.ascend_enable_dp_attn,
             ep_size=self.ascend_ep_size,
             allow_synthetic_weights=self.ascend_allow_synthetic_weights,
             observe_path=self.ascend_observe_path,

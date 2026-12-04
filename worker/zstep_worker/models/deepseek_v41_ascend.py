@@ -226,9 +226,9 @@ class DeepSeekV41AscendStepRunner:
         self.spec_method = self.runtime_config.spec_method
         self.num_spec_tokens = int(self.runtime_config.num_spec_tokens)
         self.dspark_enabled = self.spec_method == "dspark" and self.num_spec_tokens > 0
-        if self.dspark_enabled:
-            # Interactive DSpark speculative decoding targets B=1..64 low-latency decode:
-            # use DP=1 x TP=8 Attention + EP=16 MoE (avoids dp2_ag overhead & simplifies MTP KV).
+        if self.dspark_enabled or not self.ascend_cfg.enable_dp_attn:
+            # Interactive DSpark (or explicit ZSTEP_ASCEND_DP_ATTN=0) runs DP=1 x TP=8
+            # Attention + EP=16 MoE (avoids dp2_ag overhead & simplifies MTP KV).
             self.use_dp_attn = False
             self.dp_size = 1
             self.dp_rank = 0
@@ -472,6 +472,7 @@ class DeepSeekV41AscendStepRunner:
             print(
                 f"DeepSeekV41AscendStepRunner ready in {time.monotonic() - t0:.2f}s "
                 f"(world={self.world_size}, tp={self.tp_size}, ep={self.ep_size}, "
+                f"dp_attn={int(self.use_dp_attn)}, dspark={int(self.dspark_enabled)}, "
                 f"layers={self.num_layers}, ascendc={ascend_ops.is_ascendc_available()}, "
                 f"npugraph={n_graphs}, "
                 f"synthetic={self.is_synthetic_weights}, "
