@@ -1124,9 +1124,10 @@ class DeepSeekV41AscendStepRunner:
                         ffn_norm_weight=_get_tensor(f"{p}.ffn_norm.weight")
                         .to(torch.bfloat16)
                         .to(self.device),
-                        hc_attn_fn_f32=_get_tensor(f"{p}.hc_attn_fn")
-                        .to(torch.bfloat16)
-                        .t()
+                        hc_attn_fn_f32=F.pad(
+                            _get_tensor(f"{p}.hc_attn_fn").to(torch.bfloat16).t(),
+                            (0, 8),
+                        )
                         .contiguous()
                         .to(self.device),
                         hc_attn_base_f32=_get_tensor(f"{p}.hc_attn_base")
@@ -1135,9 +1136,10 @@ class DeepSeekV41AscendStepRunner:
                         hc_attn_scale_f32=_get_tensor(f"{p}.hc_attn_scale")
                         .to(torch.float32)
                         .to(self.device),
-                        hc_ffn_fn_f32=_get_tensor(f"{p}.hc_ffn_fn")
-                        .to(torch.bfloat16)
-                        .t()
+                        hc_ffn_fn_f32=F.pad(
+                            _get_tensor(f"{p}.hc_ffn_fn").to(torch.bfloat16).t(),
+                            (0, 8),
+                        )
                         .contiguous()
                         .to(self.device),
                         hc_ffn_base_f32=_get_tensor(f"{p}.hc_ffn_base")
@@ -1350,9 +1352,10 @@ class DeepSeekV41AscendStepRunner:
                             ffn_norm_weight=_get_tensor(f"{mp}.ffn_norm.weight")
                             .to(torch.bfloat16)
                             .to(self.device),
-                            hc_attn_fn_f32=_get_tensor(f"{mp}.hc_attn_fn")
-                            .to(torch.bfloat16)
-                            .t()
+                            hc_attn_fn_f32=F.pad(
+                                _get_tensor(f"{mp}.hc_attn_fn").to(torch.bfloat16).t(),
+                                (0, 8),
+                            )
                             .contiguous()
                             .to(self.device),
                             hc_attn_base_f32=_get_tensor(f"{mp}.hc_attn_base")
@@ -1361,9 +1364,10 @@ class DeepSeekV41AscendStepRunner:
                             hc_attn_scale_f32=_get_tensor(f"{mp}.hc_attn_scale")
                             .to(torch.float32)
                             .to(self.device),
-                            hc_ffn_fn_f32=_get_tensor(f"{mp}.hc_ffn_fn")
-                            .to(torch.bfloat16)
-                            .t()
+                            hc_ffn_fn_f32=F.pad(
+                                _get_tensor(f"{mp}.hc_ffn_fn").to(torch.bfloat16).t(),
+                                (0, 8),
+                            )
                             .contiguous()
                             .to(self.device),
                             hc_ffn_base_f32=_get_tensor(f"{mp}.hc_ffn_base")
@@ -1584,6 +1588,12 @@ class DeepSeekV41AscendStepRunner:
         ]
         self.tmp_pre_buf = torch.zeros(
             (max_r, self.hc_mult), dtype=torch.float32, device=self.device
+        )
+        self.tmp_mhc_rstd_buf = torch.zeros(
+            (max_r, 8), dtype=torch.float32, device=self.device
+        )
+        self.tmp_mhc_proj_buf = torch.zeros(
+            (max_r, 32), dtype=torch.bfloat16, device=self.device
         )
         self.tmp_post_buf = torch.zeros(
             (max_r, self.hc_mult), dtype=torch.float32, device=self.device
@@ -2254,6 +2264,17 @@ class DeepSeekV41AscendStepRunner:
             attn_pre = self.tmp_pre_buf[:rows]
             attn_post = self.tmp_post_buf[:rows]
             attn_comb = self.tmp_comb_buf[:rows]
+            mhc_rstd = self.tmp_mhc_rstd_buf[:rows]
+            mhc_proj = self.tmp_mhc_proj_buf[:rows]
+            x_norm = self.normed_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_cur,
+                pm_cur,
+                lw.attn_norm_weight,
+                normed_out=x_norm,
+                norm_eps=self.norm_eps,
+                rstd_out=mhc_rstd,
+            )
             ascend_ops.mhc_mixes_sinkhorn(
                 h_cur,
                 lw.hc_attn_fn_f32,
@@ -2265,10 +2286,8 @@ class DeepSeekV41AscendStepRunner:
                 norm_eps=self.norm_eps,
                 hc_eps=self.hc_eps,
                 sinkhorn_iters=self.hc_sinkhorn_iters,
-            )
-            x_norm = self.normed_buf[:rows]
-            ascend_ops.mhc_pre_rmsnorm(
-                h_cur, pm_cur, lw.attn_norm_weight, normed_out=x_norm, norm_eps=self.norm_eps
+                rstd_in=mhc_rstd,
+                proj_out=mhc_proj,
             )
 
             cos_sin = self.comp_cos_sin_npu if lw.compress_ratio > 0 else self.swa_cos_sin_npu
@@ -2386,6 +2405,14 @@ class DeepSeekV41AscendStepRunner:
             # --- FFN / Sparse MoE Sub-Block ---
             ffn_post = self.tmp_post_buf[:rows]
             ffn_comb = self.tmp_comb_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_mid,
+                attn_pre,
+                lw.ffn_norm_weight,
+                normed_out=x_norm,
+                norm_eps=self.norm_eps,
+                rstd_out=mhc_rstd,
+            )
             ascend_ops.mhc_mixes_sinkhorn(
                 h_mid,
                 lw.hc_ffn_fn_f32,
@@ -2397,9 +2424,8 @@ class DeepSeekV41AscendStepRunner:
                 norm_eps=self.norm_eps,
                 hc_eps=self.hc_eps,
                 sinkhorn_iters=self.hc_sinkhorn_iters,
-            )
-            ascend_ops.mhc_pre_rmsnorm(
-                h_mid, attn_pre, lw.ffn_norm_weight, normed_out=x_norm, norm_eps=self.norm_eps
+                rstd_in=mhc_rstd,
+                proj_out=mhc_proj,
             )
             if self.use_dp_attn:
                 assert (

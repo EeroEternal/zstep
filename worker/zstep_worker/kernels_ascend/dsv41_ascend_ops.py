@@ -83,6 +83,7 @@ class _AscendCOpsBridge:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_void_p,
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_float,
@@ -115,6 +116,21 @@ class _AscendCOpsBridge:
             ctypes.c_void_p,
         ]
         lib.zstep_launch_mhc_sinkhorn.restype = None
+
+        lib.zstep_launch_mhc_sinkhorn_bf16_rstd.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_mhc_sinkhorn_bf16_rstd.restype = None
 
         lib.zstep_launch_mxfp4_gather_dequant.argtypes = [
             ctypes.c_void_p,
@@ -226,15 +242,18 @@ class _AscendCOpsBridge:
         norm_weight: torch.Tensor,
         out: torch.Tensor,
         eps: float,
+        rstd_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hin_c = h_in.contiguous()
         pre_c = pre_mix.contiguous()
         w_c = norm_weight.contiguous()
+        rstd_ptr = rstd_out.data_ptr() if rstd_out is not None else 0
         self._lib.zstep_launch_mhc_pre_rmsnorm(
             hin_c.data_ptr(),
             pre_c.data_ptr(),
             w_c.data_ptr(),
             out.data_ptr(),
+            rstd_ptr,
             int(hin_c.shape[0]),
             int(hin_c.shape[2]),
             float(eps),
@@ -267,6 +286,38 @@ class _AscendCOpsBridge:
             self._stream_ptr(x.device),
         )
         return x
+
+    def mhc_sinkhorn_bf16_rstd(
+        self,
+        proj_bf16: torch.Tensor,
+        rstd: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        *,
+        sinkhorn_iters: int = 20,
+        hc_eps: float = 1.0e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        proj_c = proj_bf16.contiguous()
+        rstd_c = rstd.contiguous()
+        sc_c = hc_scale.contiguous()
+        bs_c = hc_base.contiguous()
+        self._lib.zstep_launch_mhc_sinkhorn_bf16_rstd(
+            proj_c.data_ptr(),
+            rstd_c.data_ptr(),
+            sc_c.data_ptr(),
+            bs_c.data_ptr(),
+            pre_out.data_ptr(),
+            post_out.data_ptr(),
+            comb_out.data_ptr(),
+            int(proj_c.shape[0]),
+            int(sinkhorn_iters),
+            float(hc_eps),
+            self._stream_ptr(proj_c.device),
+        )
+        return pre_out, post_out, comb_out
 
     def mhc_sinkhorn(
         self,
@@ -602,27 +653,48 @@ def mhc_mixes_sinkhorn(
     norm_eps: float = 1.0e-20,
     hc_eps: float = 1.0e-6,
     sinkhorn_iters: int = 20,
+    rstd_in: torch.Tensor | None = None,
+    proj_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute exact 4-stream mHC `(pre, post, comb)` mixes in FP32 on AI Core."""
     rows = x.shape[0]
     if x.device.type == "npu" and hc_fn_f32.dtype == x.dtype and x.dtype == torch.bfloat16:
         flat_bf16 = x.reshape(rows, -1)
         dim = int(flat_bf16.shape[1])
-        # vector_norm computes exact FP32 L2 norm without materializing [rows, 4*H] FP32
-        # (5.29ms vs 7.87ms for npu_rms_norm across 80 calls); BF16 Cube GEMM is 2.6x
-        # faster than FP32 matmul (max_diff=2.7e-5).
+        w_kn = hc_fn_f32 if hc_fn_f32.shape[0] == dim else hc_fn_f32.t()
+        if rstd_in is not None and int(w_kn.shape[1]) == 32:
+            ext = get_ascend_ops_extension()
+            if ext is not None:
+                # 2-kernel fused path: BF16 Cube GEMM ([rows, 4*H] @ [4*H, 32]) +
+                # Ascend C fused (BF16->FP32 * rstd + 20-iter Sinkhorn). Eliminates
+                # 80x vector_norm + rsqrt + .float() * rstd (560 kernel launches/step).
+                if proj_out is not None:
+                    torch.matmul(flat_bf16, w_kn, out=proj_out)
+                    proj_bf16 = proj_out
+                else:
+                    proj_bf16 = torch.matmul(flat_bf16, w_kn)
+                return ext.mhc_sinkhorn_bf16_rstd(
+                    proj_bf16,
+                    rstd_in,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
+        # Fallback path when rstd_in is not pre-computed
         l2 = torch.linalg.vector_norm(
             flat_bf16, dim=-1, keepdim=True, dtype=torch.float32
         )
         rstd = torch.rsqrt((l2 * l2) * (1.0 / float(dim)) + norm_eps)
-        # Pre-transposed contiguous [4*H, 24] avoids non-contiguous .t() overhead (3.8ms vs 11.2ms)
-        w_kn = hc_fn_f32 if hc_fn_f32.shape[0] == dim else hc_fn_f32.t()
-        proj = torch.matmul(flat_bf16, w_kn).float() * rstd
+        proj = torch.matmul(flat_bf16, w_kn[:, :24]).float() * rstd
     else:
         flat = x.reshape(rows, -1).float()
         rrms = torch.rsqrt((flat * flat).mean(dim=-1, keepdim=True) + norm_eps)
-        # Linearity: (flat * rrms) @ W^T == (flat @ W^T) * rrms avoids [rows, 4*H] norm+cast traffic
-        proj = torch.matmul(flat, hc_fn_f32.t()) * rrms
+        w_24 = hc_fn_f32[:, :24] if hc_fn_f32.shape[0] == flat.shape[1] else hc_fn_f32[:24].t()
+        proj = torch.matmul(flat, w_24) * rrms
     if x.device.type == "npu":
         ext = get_ascend_ops_extension()
         if ext is not None:
@@ -664,8 +736,9 @@ def mhc_pre_rmsnorm(
     normed_out: torch.Tensor,
     norm_eps: float = 1.0e-20,
     use_ascendc: bool = True,
+    rstd_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Weighted sum across 4 mHC streams followed by RMSNorm."""
+    """Weighted sum across 4 mHC streams followed by RMSNorm (+ optional 4-stream L2 rstd)."""
     if (
         use_ascendc
         and h_stream.device.type == "npu"
@@ -675,9 +748,14 @@ def mhc_pre_rmsnorm(
     ):
         ext = get_ascend_ops_extension()
         if ext is not None:
-            ext.mhc_pre_rmsnorm(h_stream, pre_mix, norm_weight, normed_out, norm_eps)
+            ext.mhc_pre_rmsnorm(
+                h_stream, pre_mix, norm_weight, normed_out, norm_eps, rstd_out=rstd_out
+            )
             return normed_out
     mixed = (h_stream.float() * pre_mix.unsqueeze(-1)).sum(dim=1).to(h_stream.dtype)
+    if rstd_out is not None:
+        flat = h_stream.reshape(h_stream.shape[0], -1).float()
+        rstd_out[:, 0] = torch.rsqrt((flat * flat).mean(dim=-1) + norm_eps)
     return rmsnorm_bf16(mixed, norm_weight, eps=norm_eps, out=normed_out)
 
 
