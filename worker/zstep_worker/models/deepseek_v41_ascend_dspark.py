@@ -1,0 +1,521 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Native 3-layer DSpark (`mtp.0..2` + `markov_head`) drafter for Ascend 910C DeepSeek-V4.1."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+from zstep_worker.shm_bridge import DECODE_GRAPH_BUCKETS, select_decode_bucket
+from zstep_worker.spec_decode import VerifiedSequence
+
+if TYPE_CHECKING:
+    from zstep_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
+
+
+class DeepSeekV41AscendDSparkDrafter:
+    """Native 3-layer DSpark MTP + Markov head drafter (`K <= 7`, NPUGraph-captured on Ascend 910C)."""
+
+    def __init__(self, runner: DeepSeekV41AscendStepRunner) -> None:
+        self.runner = runner
+        self.num_draft_tokens: int = runner.num_spec_tokens
+        self.noise_token_id: int = runner.dspark_noise_token_id
+        self.vpr: int = runner.vocab_per_rank
+        k = self.num_draft_tokens
+
+        max_draft_rows = min(256, runner.max_step_tokens)
+        self.draft_buckets: list[int] = [
+            b
+            for b in DECODE_GRAPH_BUCKETS
+            if b <= runner.max_graph_bucket and b * k <= max_draft_rows
+        ]
+        if not self.draft_buckets:
+            self.draft_buckets = [1]
+        max_b = max(self.draft_buckets[-1], runner.max_seqs)
+        max_rows = max(max_b * k, k)
+        dev = runner.device
+
+        self.draft_tokens_cpu = torch.full(
+            (max_rows,), self.noise_token_id, dtype=torch.int32, pin_memory=True
+        )
+        self.draft_tokens_npu = torch.full(
+            (max_rows,), self.noise_token_id, dtype=torch.int32, device=dev
+        )
+        self.draft_positions_cpu = torch.zeros(max_rows, dtype=torch.int32, pin_memory=True)
+        self.draft_positions_npu = torch.zeros(max_rows, dtype=torch.int32, device=dev)
+        self.draft_last_ctx_pos_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+        self.draft_last_ctx_pos_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+        self.draft_swa_bt_cpu = torch.zeros(
+            (max_b, runner.bt_width), dtype=torch.int32, pin_memory=True
+        )
+        self.draft_swa_bt_npu = torch.zeros(
+            (max_b, runner.bt_width), dtype=torch.int32, device=dev
+        )
+
+        self.ctx_positions_cpu = torch.zeros(
+            runner.max_step_tokens, dtype=torch.int32, pin_memory=True
+        )
+        self.ctx_positions_npu = torch.zeros(
+            runner.max_step_tokens, dtype=torch.int32, device=dev
+        )
+        self.ctx_swa_slots_cpu = torch.zeros(
+            runner.max_step_tokens, dtype=torch.int64, pin_memory=True
+        )
+        self.ctx_swa_slots_npu = torch.zeros(
+            runner.max_step_tokens, dtype=torch.int64, device=dev
+        )
+        self.ctx_rows_cpu = torch.zeros(
+            runner.max_step_tokens, dtype=torch.int64, pin_memory=True
+        )
+        self.ctx_rows_npu = torch.zeros(
+            runner.max_step_tokens, dtype=torch.int64, device=dev
+        )
+
+        self.markov_vec_bf16_buf = torch.zeros(
+            (max_b, runner.dspark_markov_rank), dtype=torch.bfloat16, device=dev
+        )
+        self.base_logits_bf16_buf = torch.zeros(
+            (max_rows, self.vpr), dtype=torch.bfloat16, device=dev
+        )
+        self.step_logits_bf16_buf = torch.zeros(
+            (max_b, self.vpr), dtype=torch.bfloat16, device=dev
+        )
+        self.draft_out_tokens_npu = torch.zeros((k, max_b, 2), dtype=torch.int32, device=dev)
+        self.draft_out_logprobs_npu = torch.zeros((k, max_b, 2), dtype=torch.int32, device=dev)
+        self.draft_out_tokens_cpu = torch.zeros((k, max_b), dtype=torch.int32, pin_memory=True)
+        self._draft_out_tokens_np = self.draft_out_tokens_cpu.numpy()
+
+        self._w_offs_128 = torch.arange(128, dtype=torch.int32, device=dev)
+        self._k_offs = torch.arange(k, dtype=torch.int32, device=dev)
+        self._b_arange_i64 = torch.arange(max_b, dtype=torch.int64, device=dev)
+        self.draft_topk_buf = torch.full((max_rows, 128 + k), -1, dtype=torch.int32, device=dev)
+        self.draft_done_event = torch.npu.Event(enable_timing=False)
+        self.draft_graphs: dict[int, torch.npu.NPUGraph] = {}
+
+    @torch.inference_mode()
+    def store_context_kv(
+        self,
+        main_x: torch.Tensor,
+        *,
+        ctx_rows_np: np.ndarray,
+        ctx_slots_np: np.ndarray,
+        positions_np: np.ndarray,
+        page_table_np: np.ndarray,
+    ) -> None:
+        """Project target `main_x` into the 3 MTP SWA KV layers at accepted context slots."""
+        runner = self.runner
+        n_ctx = int(ctx_rows_np.size)
+        if n_ctx <= 0:
+            return
+        pos_sel = positions_np[ctx_rows_np].astype(np.int64, copy=False)
+        c_hi = np.clip(pos_sel // 128, 0, runner.bt_width - 1)
+        mla_vb = (page_table_np[ctx_slots_np, c_hi] + 1).astype(np.int32)
+        phys_vb = runner.swa_pool.lookup(mla_vb).astype(np.int64)
+        base_slots = np.where(phys_vb > 0, phys_vb * 128 + (pos_sel % 128), 0).astype(np.int64)
+
+        np.copyto(self.ctx_positions_cpu[:n_ctx].numpy(), pos_sel.astype(np.int32))
+        np.copyto(self.ctx_swa_slots_cpu[:n_ctx].numpy(), base_slots)
+        self.ctx_positions_npu[:n_ctx].copy_(self.ctx_positions_cpu[:n_ctx], non_blocking=True)
+        self.ctx_swa_slots_npu[:n_ctx].copy_(self.ctx_swa_slots_cpu[:n_ctx], non_blocking=True)
+
+        if n_ctx == main_x.shape[0] and bool(np.array_equal(ctx_rows_np, np.arange(n_ctx))):
+            mx = main_x
+        else:
+            np.copyto(self.ctx_rows_cpu[:n_ctx].numpy(), ctx_rows_np.astype(np.int64))
+            self.ctx_rows_npu[:n_ctx].copy_(self.ctx_rows_cpu[:n_ctx], non_blocking=True)
+            mx = main_x.index_select(0, self.ctx_rows_npu[:n_ctx])
+
+        pos_i32 = self.ctx_positions_npu[:n_ctx]
+        base_s = self.ctx_swa_slots_npu[:n_ctx]
+        kv_2d = runner.kv_arena.view(-1, runner.head_dim)
+        for stage in runner.mtp_layers:
+            kv = runner.kv_buf[:n_ctx]
+            torch.matmul(mx, stage.wkv_bf16.t(), out=kv)
+            ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
+            ascend_ops.apply_rope_inplace(
+                kv.unsqueeze(1),
+                runner.swa_cos_sin_npu,
+                pos_i32,
+                rope_dim=runner.rope_dim,
+                inverse=False,
+            )
+            layer_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
+            kv_2d.index_copy_(0, (layer_base + base_s).to(torch.int64), kv)
+
+    def _run_draft_forward_and_markov(self, b: int) -> None:
+        runner = self.runner
+        k = self.num_draft_tokens
+        rows = b * k
+
+        toks_i64 = self.draft_tokens_npu[:rows].to(torch.int64).clamp(
+            min=0, max=runner.vocab_size - 1
+        )
+        emb = F.embedding(toks_i64, runner.embed_weight)
+        h = runner.h_stream_buf[0][:rows]
+        h.copy_(emb.unsqueeze(1).expand(rows, runner.hc_mult, runner.hidden_size))
+        pre_mix = runner.pre_mix_buf[0][:rows]
+        pre_mix.zero_()
+        pre_mix[:, 0] = 1.0
+
+        # Build `[b, 128]` base SWA context slots for `last_ctx_pos - 127 .. last_ctx_pos`
+        last_p = self.draft_last_ctx_pos_npu[:b]
+        win_p = last_p[:, None] - 127 + self._w_offs_128[None, :]
+        valid_win = win_p >= 0
+        safe_wp = win_p.clamp(min=0)
+        b_arange = self._b_arange_i64[:b, None]
+        phys_p = self.draft_swa_bt_npu[b_arange, (safe_wp // 128).to(torch.int64)]
+        valid_ctx = valid_win & (phys_p > 0)
+        base_ctx_slots = (phys_p * 128 + (safe_wp % 128)).to(torch.int32)
+
+        pos_i32 = self.draft_positions_npu[:rows]
+        use_ascendc = runner.ascend_cfg.enable_ascendc_ops
+        attn_backend = runner.ascend_cfg.sparse_attn_backend
+        moe_backend = runner.ascend_cfg.moe_backend
+        kv_2d = runner.kv_arena.view(-1, runner.head_dim)
+
+        cur_idx = 0
+        for stage_idx, stage in enumerate(runner.mtp_layers):
+            h_cur = runner.h_stream_buf[cur_idx][:rows]
+            h_nxt = runner.h_stream_buf[1 - cur_idx][:rows]
+            pm_cur = runner.pre_mix_buf[cur_idx][:rows]
+            pm_nxt = runner.pre_mix_buf[1 - cur_idx][:rows]
+
+            attn_pre = runner.tmp_pre_buf[:rows]
+            attn_post = runner.tmp_post_buf[:rows]
+            attn_comb = runner.tmp_comb_buf[:rows]
+            ascend_ops.mhc_mixes_sinkhorn(
+                h_cur,
+                stage.hc_attn_fn_f32,
+                stage.hc_attn_scale_f32,
+                stage.hc_attn_base_f32,
+                pre_out=attn_pre,
+                post_out=attn_post,
+                comb_out=attn_comb,
+                norm_eps=runner.norm_eps,
+                hc_eps=runner.hc_eps,
+                sinkhorn_iters=runner.hc_sinkhorn_iters,
+            )
+            x_norm = runner.normed_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_cur, pm_cur, stage.attn_norm_weight, normed_out=x_norm, norm_eps=runner.norm_eps
+            )
+
+            scratch_base = runner.dspark_scratch_arena_base[stage_idx]
+            scratch_slots = (
+                scratch_base
+                + self._b_arange_i64[:b, None] * 8
+                + self._k_offs[None, :].to(torch.int64)
+            ).reshape(-1)
+
+            qr = runner.qr_buf[:rows]
+            torch.matmul(x_norm, stage.wq_a_bf16.t(), out=qr)
+            ascend_ops.rmsnorm_bf16(qr, stage.q_norm_weight, eps=runner.norm_eps, out=qr)
+            q_flat = runner.q_buf[:rows].view(rows, -1)
+            torch.matmul(qr, stage.wq_b_bf16.t(), out=q_flat)
+            q = q_flat.view(rows, runner.local_heads, runner.head_dim)
+            ascend_ops.apply_rope_inplace(
+                q, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=False
+            )
+
+            dkv = runner.kv_buf[:rows]
+            torch.matmul(x_norm, stage.wkv_bf16.t(), out=dkv)
+            ascend_ops.rmsnorm_bf16(dkv, stage.kv_norm_weight, eps=runner.norm_eps, out=dkv)
+            ascend_ops.apply_rope_inplace(
+                dkv.unsqueeze(1),
+                runner.swa_cos_sin_npu,
+                pos_i32,
+                rope_dim=runner.rope_dim,
+                inverse=False,
+            )
+            kv_2d.index_copy_(0, scratch_slots, dkv)
+
+            topk_view = self.draft_topk_buf[:rows]
+            topk_3d = topk_view.view(b, k, 128 + k)
+            ctx_slots = torch.where(
+                valid_ctx,
+                runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
+                torch.full_like(base_ctx_slots, -1),
+            )
+            topk_3d[:, :, :128] = ctx_slots[:, None, :].expand(b, k, 128)
+            draft_s2d = (
+                scratch_base
+                + self._b_arange_i64[:b, None].to(torch.int32) * 8
+                + self._k_offs[None, :]
+            )
+            topk_3d[:, :, 128 : 128 + k] = draft_s2d[:, None, :].expand(b, k, k)
+
+            attn_o = runner.attn_out_buf[:rows]
+            ascend_ops.sparse_mla_forward(
+                q,
+                runner.kv_arena,
+                stage.attn_sink_f32,
+                topk_view,
+                out=attn_o,
+                sm_scale=runner.sm_scale,
+                part_o=runner.mla_part_o,
+                part_m=runner.mla_part_m,
+                part_l=runner.mla_part_l,
+                backend=attn_backend,
+            )
+            ascend_ops.apply_rope_inplace(
+                attn_o, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=True
+            )
+            o_flat = attn_o.view(rows, -1)
+            o_lora = runner.o_lora_buf[:rows]
+            torch.matmul(o_flat, stage.wo_a_bf16.t(), out=o_lora)
+            attn_local = runner.sub_local_buf[:rows]
+            torch.matmul(o_lora, stage.wo_b_bf16.t(), out=attn_local)
+            attn_red = runner.sub_red_buf[:rows]
+            runner.tp_comm.all_reduce_bf16(attn_local, output=attn_red)
+            ascend_ops.mhc_post(
+                attn_red, h_cur, attn_post, attn_comb, out=h_nxt, use_ascendc=use_ascendc
+            )
+
+            ffn_post = runner.tmp_post_buf[:rows]
+            ffn_comb = runner.tmp_comb_buf[:rows]
+            ascend_ops.mhc_mixes_sinkhorn(
+                h_nxt,
+                stage.hc_ffn_fn_f32,
+                stage.hc_ffn_scale_f32,
+                stage.hc_ffn_base_f32,
+                pre_out=pm_nxt,
+                post_out=ffn_post,
+                comb_out=ffn_comb,
+                norm_eps=runner.norm_eps,
+                hc_eps=runner.hc_eps,
+                sinkhorn_iters=runner.hc_sinkhorn_iters,
+            )
+            ascend_ops.mhc_pre_rmsnorm(
+                h_nxt, attn_pre, stage.ffn_norm_weight, normed_out=x_norm, norm_eps=runner.norm_eps
+            )
+            moe_local = runner.sub_local_buf[:rows]
+            ascend_ops.dsv41_moe_forward(
+                x_norm,
+                gate_weight_f32=stage.gate_weight_f32,
+                gate_bias_f32=stage.gate_bias_f32,
+                shared_w13_bf16=stage.shared_w13_bf16,
+                shared_w2_bf16=stage.shared_w2_bf16,
+                experts_w13_bf16=stage.experts_w13_bf16,
+                experts_w2_bf16=stage.experts_w2_bf16,
+                experts_w13_packed=stage.experts_w13_packed,
+                experts_w13_scale=stage.experts_w13_scale,
+                experts_w2_packed=stage.experts_w2_packed,
+                experts_w2_scale=stage.experts_w2_scale,
+                experts_w13_i8=stage.experts_w13_i8,
+                experts_w13_i8_scale=stage.experts_w13_i8_scale,
+                experts_w13_i8_offset=stage.experts_w13_i8_offset,
+                experts_w2_i8=stage.experts_w2_i8,
+                experts_w2_i8_scale=stage.experts_w2_i8_scale,
+                experts_w2_i8_offset=stage.experts_w2_i8_offset,
+                top_k=stage.top_k,
+                route_scale=runner.routed_scaling_factor,
+                swiglu_limit=runner.swiglu_limit,
+                out=moe_local,
+                moe_backend=moe_backend,
+                expert_start_id=runner.dspark_expert_start_id if runner.moe_ep_size > 1 else 0,
+                expert_end_id=runner.dspark_expert_end_id if runner.moe_ep_size > 1 else 0,
+                run_shared=(runner.ep_rank == 0),
+            )
+            moe_red = runner.sub_red_buf[:rows]
+            runner.comm.all_reduce_bf16(moe_local, output=moe_red)
+            ascend_ops.mhc_post(
+                moe_red, h_nxt, ffn_post, ffn_comb, out=h_cur, use_ascendc=use_ascendc
+            )
+            pm_cur.copy_(pm_nxt)
+
+        # Collapse final DSpark stream + norm + base logits + K-step Markov chain
+        head_hidden = runner.normed_buf[:rows]
+        ascend_ops.mhc_pre_rmsnorm(
+            runner.h_stream_buf[0][:rows],
+            runner.pre_mix_buf[0][:rows],
+            runner.dspark_final_norm_weight,
+            normed_out=head_hidden,
+            norm_eps=runner.norm_eps,
+        )
+        base_bf16 = self.base_logits_bf16_buf[:rows]
+        torch.matmul(head_hidden, runner.lm_head_weight.t(), out=base_bf16)
+        base_3d = base_bf16.view(b, k, self.vpr)
+
+        step_bf16 = self.step_logits_bf16_buf[:b]
+        m_vec = self.markov_vec_bf16_buf[:b]
+        w2_t = runner.dspark_markov_head_bf16_t
+        prev_tok = self.draft_tokens_npu[0:rows:k].to(torch.int64).clamp(
+            min=0, max=runner.vocab_size - 1
+        )
+        for s_idx in range(k):
+            torch.index_select(runner.dspark_markov_embed_bf16, 0, prev_tok, out=m_vec)
+            torch.addmm(base_3d[:, s_idx, :], m_vec, w2_t, out=step_bf16)
+            runner.tp_comm.top2_argmax(
+                step_bf16,
+                vocab_per_rank=self.vpr,
+                out_tokens=self.draft_out_tokens_npu[s_idx, :b],
+                out_logprobs=self.draft_out_logprobs_npu[s_idx, :b],
+            )
+            prev_tok = self.draft_out_tokens_npu[s_idx, :b, 0].to(torch.int64).clamp(
+                min=0, max=runner.vocab_size - 1
+            )
+
+    @torch.inference_mode()
+    def capture_graphs(self, graph_pool: Any, capture_stream: Any) -> None:
+        runner = self.runner
+        k = self.num_draft_tokens
+        for b in self.draft_buckets:
+            rows = b * k
+            self.draft_tokens_npu[:rows].fill_(self.noise_token_id)
+            self.draft_tokens_npu[0:rows:k].zero_()
+            self.draft_positions_npu[:rows].copy_(
+                torch.arange(rows, dtype=torch.int32, device=runner.device) % k + 1
+            )
+            self.draft_last_ctx_pos_npu[:b].zero_()
+            self.draft_swa_bt_npu[:b].zero_()
+
+            with torch.npu.stream(capture_stream):
+                for _ in range(2):
+                    self._run_draft_forward_and_markov(b)
+            torch.npu.synchronize(runner.device)
+            torch.npu.empty_cache()
+
+            g = torch.npu.NPUGraph()
+            with torch.npu.graph(g, pool=graph_pool, stream=capture_stream):
+                self._run_draft_forward_and_markov(b)
+            self.draft_graphs[b] = g
+        torch.npu.synchronize(runner.device)
+
+    @torch.inference_mode()
+    def draft(
+        self,
+        verified: list[VerifiedSequence],
+        *,
+        main_x_out: torch.Tensor | None,
+        positions_np: np.ndarray,
+        req_slot_ids_np: np.ndarray,
+        query_start_loc_np: np.ndarray,
+        page_table_np: np.ndarray,
+    ) -> dict[int, list[int]]:
+        runner = self.runner
+        if main_x_out is None:
+            raise RuntimeError("DSpark target forward returned no main_x context tensor")
+
+        by_seq = {seq.batch_index: seq for seq in verified}
+        ctx_row_parts: list[np.ndarray] = []
+        ctx_slot_parts: list[np.ndarray] = []
+        for seq_idx in range(len(query_start_loc_np) - 1):
+            begin = int(query_start_loc_np[seq_idx])
+            end = int(query_start_loc_np[seq_idx + 1])
+            if end <= begin:
+                continue
+            seq = by_seq.get(seq_idx)
+            if seq is None or len(seq.rows) == 1:
+                rows_arr = np.arange(begin, end, dtype=np.intp)
+                req_slot = int(req_slot_ids_np[begin]) if seq is None else seq.req_slot
+            else:
+                acc_cnt = len(seq.accepted_tokens)
+                rows_arr = np.asarray(seq.rows[:acc_cnt], dtype=np.intp)
+                req_slot = seq.req_slot
+            if rows_arr.size > 0:
+                ctx_row_parts.append(rows_arr)
+                ctx_slot_parts.append(np.full(rows_arr.size, req_slot, dtype=np.intp))
+
+        if ctx_row_parts:
+            self.store_context_kv(
+                main_x_out,
+                ctx_rows_np=np.concatenate(ctx_row_parts),
+                ctx_slots_np=np.concatenate(ctx_slot_parts),
+                positions_np=positions_np,
+                page_table_np=page_table_np,
+            )
+
+        max_ctx = runner.max_model_len
+        sequences: list[VerifiedSequence] = []
+        pos_next_list: list[int] = []
+        last_ctx_list: list[int] = []
+        anchors_list: list[int] = []
+        for seq in verified:
+            acc = len(seq.accepted_tokens)
+            if acc <= 0:
+                continue
+            last_acc_row = int(seq.rows[acc - 1])
+            last_ctx_pos = int(positions_np[last_acc_row])
+            pos_next = last_ctx_pos + 1
+            if pos_next >= max_ctx:
+                continue
+            sequences.append(seq)
+            last_ctx_list.append(last_ctx_pos)
+            pos_next_list.append(pos_next)
+            anchors_list.append(int(seq.accepted_tokens[-1]))
+
+        n = len(sequences)
+        if n == 0:
+            return {}
+
+        k = self.num_draft_tokens
+        max_b_graph = self.draft_buckets[-1] if self.draft_buckets else 0
+        cand_b = select_decode_bucket(n, max_b_graph) if max_b_graph > 0 else 0
+        use_graph = cand_b in self.draft_graphs
+        eff_b = cand_b if use_graph else n
+        rows = eff_b * k
+        actual_rows = n * k
+
+        slots = np.array([s.req_slot for s in sequences], dtype=np.intp)
+        last_ctx_pos_arr = np.array(last_ctx_list, dtype=np.int64)
+        pos_next_arr = np.array(pos_next_list, dtype=np.int64)
+        anchors = np.array(anchors_list, dtype=np.int32)
+        active_mla_pt = (page_table_np[slots, : runner.bt_width] + 1).astype(np.int32)
+        p_min = np.maximum(0, last_ctx_pos_arr - 127)
+        swa_pt = runner.swa_pool.map_active_windows(active_mla_pt, p_min, last_ctx_pos_arr)
+
+        swa_bt_np = self.draft_swa_bt_cpu[:eff_b].numpy()
+        swa_bt_np[:n] = swa_pt
+        if eff_b > n:
+            swa_bt_np[n:eff_b] = 0
+
+        lcp_np = self.draft_last_ctx_pos_cpu[:eff_b].numpy()
+        lcp_np[:n] = last_ctx_pos_arr.astype(np.int32)
+        if eff_b > n:
+            lcp_np[n:eff_b] = -1
+
+        tok_np = self.draft_tokens_cpu[:rows].numpy()
+        tok_np[:rows] = self.noise_token_id
+        tok_np[0:actual_rows:k] = anchors
+        if eff_b > n:
+            tok_np[actual_rows:rows:k] = 0
+
+        q_pos_2d = np.minimum(
+            pos_next_arr[:, None] + np.arange(k, dtype=np.int64)[None, :], max_ctx - 1
+        ).astype(np.int32)
+        pos_cpu_np = self.draft_positions_cpu[:rows].numpy()
+        pos_cpu_np[:actual_rows] = q_pos_2d.reshape(-1)
+        if eff_b > n:
+            pos_cpu_np[actual_rows:rows] = 1
+
+        self.draft_swa_bt_npu[:eff_b].copy_(self.draft_swa_bt_cpu[:eff_b], non_blocking=True)
+        self.draft_last_ctx_pos_npu[:eff_b].copy_(
+            self.draft_last_ctx_pos_cpu[:eff_b], non_blocking=True
+        )
+        self.draft_tokens_npu[:rows].copy_(self.draft_tokens_cpu[:rows], non_blocking=True)
+        self.draft_positions_npu[:rows].copy_(self.draft_positions_cpu[:rows], non_blocking=True)
+
+        if use_graph:
+            self.draft_graphs[eff_b].replay()
+        else:
+            self._run_draft_forward_and_markov(eff_b)
+
+        if not runner.is_result_rank:
+            return {}
+        self.draft_out_tokens_cpu[:, :n].copy_(
+            self.draft_out_tokens_npu[:, :n, 0], non_blocking=True
+        )
+        self.draft_done_event.record()
+        self.draft_done_event.synchronize()
+        mat = self._draft_out_tokens_np[:, :n]
+        out_map: dict[int, list[int]] = {}
+        for i in range(n):
+            lim = min(k, max_ctx - int(pos_next_arr[i]))
+            out_map[sequences[i].req_slot] = [int(mat[s, i]) for s in range(lim)]
+        return out_map
