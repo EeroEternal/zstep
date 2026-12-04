@@ -228,3 +228,86 @@ def test_ascend_sparse_mla_and_mhc_parity_on_npu() -> None:
         )
         torch.npu.synchronize()
         assert (out_gm.float() - out_bmm.float()).abs().max().item() < 5e-2
+
+        # 5. W8A16 npu_grouped_matmul EP=2 parity (ep_rank=0 and ep_rank=1, rows > 1)
+        e_loc = 8
+        e_tot = 16
+        w13_p = torch.randint(0, 256, (e_loc, 128, 128), dtype=torch.uint8, device=device)
+        w13_s = torch.randint(120, 128, (e_loc, 128, 8), dtype=torch.uint8, device=device)
+        w2_p = torch.randint(0, 256, (e_loc, 256, 32), dtype=torch.uint8, device=device)
+        w2_s = torch.randint(120, 128, (e_loc, 256, 2), dtype=torch.uint8, device=device)
+
+        def _to_w8(p_u8: torch.Tensor, s_u8: torch.Tensor):
+            d_f = ops.dequant_mxfp4_to_bf16(p_u8, s_u8).float()
+            sc = d_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+            q = torch.round(d_f / sc).clamp(-127.0, 127.0).to(torch.int8)
+            return (
+                q.transpose(1, 2).contiguous(),
+                sc.squeeze(-1).to(torch.bfloat16),
+                torch.zeros((p_u8.shape[0], p_u8.shape[1]), dtype=torch.bfloat16, device=device),
+            )
+
+        w13_i8, w13_sc, w13_off = _to_w8(w13_p, w13_s)
+        w2_i8, w2_sc, w2_off = _to_w8(w2_p, w2_s)
+        for ep_r in (0, 1):
+            lo, hi = ep_r * e_loc, (ep_r + 1) * e_loc
+            y_ref = torch.empty_like(x_m)
+            y_w8 = torch.empty_like(x_m)
+            ops.dsv41_moe_forward(
+                x_m,
+                gate_weight_f32=gw[:e_tot],
+                gate_bias_f32=gb[:e_tot],
+                shared_w13_bf16=sw13,
+                shared_w2_bf16=sw2,
+                experts_w13_bf16=None,
+                experts_w2_bf16=None,
+                experts_w13_packed=w13_p,
+                experts_w13_scale=w13_s,
+                experts_w2_packed=w2_p,
+                experts_w2_scale=w2_s,
+                top_k=4,
+                route_scale=1.5,
+                out=y_ref,
+                expert_start_id=lo,
+                expert_end_id=hi,
+                run_shared=False,
+            )
+            ops.dsv41_moe_forward(
+                x_m,
+                gate_weight_f32=gw[:e_tot],
+                gate_bias_f32=gb[:e_tot],
+                shared_w13_bf16=sw13,
+                shared_w2_bf16=sw2,
+                experts_w13_bf16=None,
+                experts_w2_bf16=None,
+                experts_w13_i8=w13_i8,
+                experts_w13_i8_scale=w13_sc,
+                experts_w13_i8_offset=w13_off,
+                experts_w2_i8=w2_i8,
+                experts_w2_i8_scale=w2_sc,
+                experts_w2_i8_offset=w2_off,
+                top_k=4,
+                route_scale=1.5,
+                out=y_w8,
+                expert_start_id=lo,
+                expert_end_id=hi,
+                run_shared=False,
+            )
+            torch.npu.synchronize()
+            assert torch.isfinite(y_w8).all().item()
+            cos = torch.nn.functional.cosine_similarity(
+                y_ref.float().flatten(), y_w8.float().flatten(), dim=0
+            ).item()
+            assert cos > 0.995, f"W8A16 EP={ep_r} parity cos={cos:.6f}"
+
+        # 6. Multi-row Ascend C RoPE determinism regression (rows * H > 48 AIV cores)
+        q_orig = torch.randn((15, 8, 512), dtype=torch.bfloat16, device=device)
+        cs_r = torch.randn((64, 64), dtype=torch.float32, device=device)
+        pos_r = torch.arange(15, dtype=torch.int32, device=device)
+        q0 = q_orig.clone()
+        ops.apply_rope_inplace(q0, cs_r, pos_r, rope_dim=64, inverse=False)
+        for _ in range(5):
+            q1 = q_orig.clone()
+            ops.apply_rope_inplace(q1, cs_r, pos_r, rope_dim=64, inverse=False)
+            torch.npu.synchronize()
+            assert torch.equal(q0, q1)

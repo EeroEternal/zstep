@@ -323,6 +323,7 @@ class _AscendCOpsBridge:
         )
         return out
 
+
 # Exact IEEE-754 FP4 E2M1 magnitude table (nibble 0..15 -> signed float32)
 _E2M1_TABLE_VALUES: tuple[float, ...] = (
     0.0,
@@ -981,6 +982,12 @@ def dsv41_moe_forward(
     experts_w13_scale: torch.Tensor | None = None,
     experts_w2_packed: torch.Tensor | None = None,
     experts_w2_scale: torch.Tensor | None = None,
+    experts_w13_i8: torch.Tensor | None = None,
+    experts_w13_i8_scale: torch.Tensor | None = None,
+    experts_w13_i8_offset: torch.Tensor | None = None,
+    experts_w2_i8: torch.Tensor | None = None,
+    experts_w2_i8_scale: torch.Tensor | None = None,
+    experts_w2_i8_offset: torch.Tensor | None = None,
     top_k: int,
     route_scale: float,
     swiglu_limit: float = 10.0,
@@ -1028,6 +1035,78 @@ def dsv41_moe_forward(
     flat_ids = local_topk_ids.reshape(-1).to(torch.int64)  # [rows * top_k]
     safe_flat_ids = flat_ids.clamp(min=0)
     x_rep = x_norm.unsqueeze(1).expand(rows, top_k, hidden).reshape(rows * top_k, 1, hidden)
+
+    # Fast path 0: Native CANN W8A16 Hardware Cube npu_grouped_matmul (16-die EP=2!)
+    # Uses npu_moe_init_routing_v2(active_expert_range=[lo, hi]) + W8A16 Cube GMM + unpermute.
+    if (
+        experts_w13_i8 is not None
+        and experts_w13_i8_scale is not None
+        and experts_w13_i8_offset is not None
+        and experts_w2_i8 is not None
+        and experts_w2_i8_scale is not None
+        and experts_w2_i8_offset is not None
+        and x_norm.device.type == "npu"
+    ):
+        import torch_npu
+
+        n_total_exp = int(gate_weight_f32.shape[0])
+        ep_lo = int(expert_start_id) if use_ep_slice else 0
+        ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
+        expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+            x_norm,
+            topk_ids,
+            active_num=rows * top_k,
+            expert_capacity=0,
+            expert_num=n_total_exp,
+            drop_pad_mode=0,
+            expert_tokens_num_type=0,
+            expert_tokens_num_flag=True,
+            active_expert_range=[ep_lo, ep_hi],
+            quant_mode=-1,
+            row_idx_type=0,
+        )
+        gu = torch_npu.npu_grouped_matmul(
+            [expanded_x],
+            [experts_w13_i8],
+            antiquant_scale=[experts_w13_i8_scale],
+            antiquant_offset=[experts_w13_i8_offset],
+            group_list=group_list,
+            split_item=3,
+            group_type=0,
+            group_list_type=0,
+        )[0]
+        inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+        y_sorted = torch_npu.npu_grouped_matmul(
+            [inter],
+            [experts_w2_i8],
+            antiquant_scale=[experts_w2_i8_scale],
+            antiquant_offset=[experts_w2_i8_offset],
+            group_list=group_list,
+            split_item=3,
+            group_type=0,
+            group_list_type=0,
+        )[0]
+        if use_ep_slice:
+            assert local_mask is not None
+            # CANN npu_moe_token_unpermute does not skip -1 sentinel indices in
+            # expanded_row_idx (and 0.0 * NaN from uninitialized tail rows would
+            # poison the sum when 0 local experts are selected). Gather safely
+            # with clamped indices and torch.where masking (100% NPUGraph-safe).
+            safe_eri = expanded_row_idx.clamp(min=0)
+            gathered = y_sorted.index_select(0, safe_eri).view(rows, top_k, hidden)
+            gathered = torch.where(
+                local_mask.unsqueeze(-1), gathered, torch.zeros_like(gathered)
+            )
+            y_routed = (gathered.float() * local_topk_w.unsqueeze(-1)).sum(dim=1)
+            out.copy_((acc + y_routed).to(x_norm.dtype))
+        else:
+            y_routed = torch_npu.npu_moe_token_unpermute(
+                y_sorted,
+                expanded_row_idx,
+                probs=topk_w.to(x_norm.dtype),
+            )
+            out.copy_((acc + y_routed.float()).to(x_norm.dtype))
+        return out
 
     if experts_w13_bf16 is not None and experts_w2_bf16 is not None:
         # Use torch_npu.npu_grouped_matmul for ALL batch sizes (B >= 1):

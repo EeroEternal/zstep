@@ -759,8 +759,7 @@ extern "C" __global__ __aicore__ void dsv41_rope_inplace(
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::DataCopy(xG[x_off], xBf16, 64);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::PipeBarrier<PIPE_ALL>();
     }
 }
 
