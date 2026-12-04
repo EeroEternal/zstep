@@ -257,16 +257,16 @@ fn reasoning_budget(effort: Option<&str>) -> Result<u32> {
         return Ok(75); // DEFAULT_REASONING_EFFORT = "high"
     };
     match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Ok(0),
+        "none" | "off" => Ok(0),
         "minimal" => Ok(25),
         "low" => Ok(50),
         "medium" => Ok(65),
         "high" => Ok(75),
-        "max" => Ok(100),
+        "xhigh" | "max" => Ok(100),
         other => {
             let budget: u32 = other.parse().map_err(|_| {
                 TokenizerError::Invalid(format!(
-                    "invalid reasoning_effort `{raw}`: expected none/minimal/low/medium/high/max or an integer in 1..=100"
+                    "invalid reasoning_effort `{raw}`: expected none/off/minimal/low/medium/high/xhigh/max or an integer in 1..=100"
                 ))
             })?;
             if (1..=100).contains(&budget) {
@@ -952,6 +952,11 @@ mod tests {
         let min = render_chat(&messages, &ChatTemplateOptions::thinking(Some("minimal")))
             .expect("minimal");
         assert!(min.contains("Reasoning Effort: 25 "));
+        let xhigh =
+            render_chat(&messages, &ChatTemplateOptions::thinking(Some("xhigh"))).expect("xhigh");
+        assert!(xhigh.contains("Reasoning Effort: 100 "));
+        let off = render_chat(&messages, &ChatTemplateOptions::thinking(Some("off"))).expect("off");
+        assert!(off.contains("Reasoning Effort: 0 "));
         assert!(matches!(
             render_chat(&messages, &ChatTemplateOptions::thinking(Some("extreme"))),
             Err(TokenizerError::Invalid(_))

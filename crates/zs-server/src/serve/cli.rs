@@ -796,7 +796,12 @@ pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
                 .and_then(|kind| kind.as_str())
                 .map(str::to_owned)
         })
-        .is_some_and(|kind| kind == "qwen4_exp")
+        .is_some_and(|kind| {
+            matches!(
+                kind.as_str(),
+                "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text"
+            )
+        })
 }
 
 pub(super) fn unique_shm_name(label: &str) -> String {

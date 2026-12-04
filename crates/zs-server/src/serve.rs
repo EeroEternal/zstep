@@ -785,7 +785,8 @@ fn resolve_thinking_mode(request: &ChatRequest) -> Result<ThinkingMode, String> 
         }
     }
     if let Some(effort) = request.reasoning_effort.as_deref() {
-        if effort.trim().eq_ignore_ascii_case("none") {
+        let trimmed = effort.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
             return Ok(ThinkingMode::Chat);
         }
         return Ok(ThinkingMode::Thinking);

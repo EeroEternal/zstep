@@ -438,16 +438,64 @@ fn parse_dsml_block(body: &str) -> Vec<ToolCall> {
     calls
 }
 
-/// Parse one ChatML `<tool_call>...</tool_call>` JSON body.
+/// Parse one Qwen4 XML `<function=name>\n<parameter=k>\nv\n</parameter>\n</function>` body.
+fn parse_qwen4_xml_tool_call_body(body: &str) -> Option<ToolCall> {
+    let normalized = body.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    let after_fn_prefix = trimmed.strip_prefix("<function=")?;
+    let fn_tag_end = after_fn_prefix.find('>')?;
+    let name = after_fn_prefix[..fn_tag_end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let after_fn_tag = &after_fn_prefix[fn_tag_end + 1..];
+    let fn_close = after_fn_tag.rfind("</function>")?;
+    let fn_body = &after_fn_tag[..fn_close];
+
+    let mut params = Map::new();
+    let mut cursor = fn_body;
+    while let Some(p_start) = cursor.find("<parameter=") {
+        let after_p_prefix = &cursor[p_start + "<parameter=".len()..];
+        let Some(p_tag_end) = after_p_prefix.find('>') else {
+            break;
+        };
+        let key = after_p_prefix[..p_tag_end].trim();
+        let after_p_tag = &after_p_prefix[p_tag_end + 1..];
+        let Some(p_close) = after_p_tag.find("</parameter>") else {
+            break;
+        };
+        let mut raw_val = &after_p_tag[..p_close];
+        if let Some(stripped) = raw_val.strip_prefix('\n') {
+            raw_val = stripped;
+        }
+        if let Some(stripped) = raw_val.strip_suffix('\n') {
+            raw_val = stripped;
+        }
+        if !key.is_empty() {
+            let value = serde_json::from_str::<Value>(raw_val)
+                .unwrap_or_else(|_| Value::String(raw_val.to_owned()));
+            params.insert(key.to_owned(), value);
+        }
+        cursor = &after_p_tag[p_close + "</parameter>".len()..];
+    }
+
+    let args_json =
+        serde_json::to_string(&Value::Object(params)).unwrap_or_else(|_| "{}".to_owned());
+    Some(ToolCall::function(name, args_json))
+}
+
+/// Parse one ChatML `<tool_call>...</tool_call>` body (Hermes JSON or Qwen4 XML).
 fn parse_chatml_tool_call_body(body: &str) -> Option<ToolCall> {
-    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
-    let name = parsed.get("name")?.as_str()?;
-    let args = match parsed.get("arguments") {
-        None | Some(Value::Null) => "{}".to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
-    };
-    Some(ToolCall::function(name, args))
+    if let Ok(parsed) = serde_json::from_str::<Value>(body.trim()) {
+        let name = parsed.get("name")?.as_str()?;
+        let args = match parsed.get("arguments") {
+            None | Some(Value::Null) => "{}".to_owned(),
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_owned()),
+        };
+        return Some(ToolCall::function(name, args));
+    }
+    parse_qwen4_xml_tool_call_body(body)
 }
 
 fn find_next_dsml_open(text: &str) -> Option<(usize, &'static str, &'static str)> {
@@ -912,5 +960,51 @@ mod tests {
         let stream_args: Value =
             serde_json::from_str(&streamed_calls[0].function.arguments).expect("valid json");
         assert_eq!(stream_args, batch_args);
+    }
+
+    #[test]
+    fn qwen4_xml_tool_calls_parse_batch_and_streaming() {
+        let raw = "Let me check.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nShanghai\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=metrics>\n[\"temp\", \"humidity\"]\n</parameter>\n</function>\n</tool_call>\nDone.";
+        let batch = parse_tool_calls(ChatTemplateFormat::ChatMl, raw);
+        assert_eq!(batch.content, "Let me check.\n\nDone.");
+        assert_eq!(batch.tool_calls.len(), 1);
+        assert_eq!(batch.tool_calls[0].function.name, "get_weather");
+        let args: Value =
+            serde_json::from_str(&batch.tool_calls[0].function.arguments).expect("valid json");
+        assert_eq!(args["city"], "Shanghai");
+        assert_eq!(args["days"], 3);
+        assert_eq!(args["metrics"], serde_json::json!(["temp", "humidity"]));
+
+        // Stream char-by-char and verify exact parity with batch parse.
+        let mut parser = ToolCallStreamParser::new(ChatTemplateFormat::ChatMl);
+        let mut streamed_content = String::new();
+        let mut streamed_calls = Vec::new();
+        for ch in raw.chars() {
+            let mut buf = [0u8; 4];
+            for ev in parser.push(ch.encode_utf8(&mut buf)) {
+                match ev {
+                    StreamToolEvent::Content(t) => streamed_content.push_str(&t),
+                    StreamToolEvent::ToolCall { call, .. } => streamed_calls.push(call),
+                }
+            }
+        }
+        for ev in parser.finish() {
+            match ev {
+                StreamToolEvent::Content(t) => streamed_content.push_str(&t),
+                StreamToolEvent::ToolCall { call, .. } => streamed_calls.push(call),
+            }
+        }
+        assert_eq!(streamed_content, batch.content);
+        assert_eq!(streamed_calls.len(), 1);
+        assert_eq!(streamed_calls[0].function.name, "get_weather");
+        let stream_args: Value =
+            serde_json::from_str(&streamed_calls[0].function.arguments).expect("valid json");
+        assert_eq!(stream_args, args);
+
+        // Empty-name Qwen4 XML block is treated as malformed and kept verbatim.
+        let malformed = "<tool_call>\n<function=>\n</function>\n</tool_call>";
+        let bad = parse_tool_calls(ChatTemplateFormat::ChatMl, malformed);
+        assert!(bad.tool_calls.is_empty());
+        assert_eq!(bad.content, malformed);
     }
 }

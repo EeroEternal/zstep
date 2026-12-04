@@ -221,11 +221,14 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     section = doc_text.split(begin_marker, 1)[1].split(end_marker, 1)[0].strip()
     assert section == render_support_matrix_markdown().strip()
 
-    # Guard against inverted APC / response_format claims for SAIL qwen4_exp.
+    # Guard against inverted APC / response_format claims for SAIL qwen4_exp / qwen4_moe.
     q4 = lookup_capability("sail", "qwen4_exp")
     assert q4.supports_apc is False
     assert q4.supports_response_format is True
-    assert q4.supported_world_sizes == (8,)
+    assert q4.supported_world_sizes == (2, 4, 8)
+    q4_moe = lookup_capability("sail", "qwen4_moe")
+    assert q4_moe.runner_class == "Qwen4ExpSailStepRunner"
+    assert q4_moe.supported_world_sizes == (2, 4, 8)
 
     # Guard against TP4 false-pass regression on Qwen35MoeStepRunner.
     q35 = lookup_capability("sm120", "qwen35_moe")

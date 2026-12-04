@@ -31,7 +31,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from zstep_worker.env_config import WorkerRuntimeConfig
+from zstep_worker.env_config import WorkerRuntimeConfig, env_flag
 from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sail.ppu_collectives import (
     PpuIcnCollectives,
@@ -55,6 +55,7 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     qwen4_paged_gqa_prefill_sparse_varlen_gated,
     qwen4_paged_gqa_prefill_varlen_gated,
     qwen4_ple_dilated_conv,
+    qwen4_ple_masked_embed,
     qwen4_qsa_idx_compress_prefill,
 )
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
@@ -168,20 +169,15 @@ class Qwen4ExpTextConfig:
             max_position_embeddings=int(tc.get("max_position_embeddings", 262144)),
         )
         if (
-            cfg.hidden_size != 2560
+            cfg.hidden_size % 256 != 0
             or cfg.hc_count != 4
-            or cfg.num_attention_heads != 24
-            or cfg.num_key_value_heads != 2
             or cfg.head_dim != 256
-            or cfg.linear_num_key_heads != 16
-            or cfg.linear_num_value_heads != 48
+            or cfg.num_key_value_heads < 1
             or cfg.linear_key_head_dim != 128
             or cfg.linear_value_head_dim != 128
-            or cfg.vocab_size % 8 != 0
-            or cfg.moe_intermediate_size % 8 != 0
-            or cfg.shared_expert_intermediate_size % 8 != 0
+            or cfg.linear_num_value_heads % cfg.linear_num_key_heads != 0
         ):
-            raise ValueError(f"Unsupported Qwen4Exp TP=8 SAIL shape profile: {cfg}")
+            raise ValueError(f"Unsupported Qwen4Exp/Qwen4MoE SAIL shape profile: {cfg}")
         return cfg
 
 
@@ -294,9 +290,9 @@ class Qwen4ExpSailStepRunner:
         self.bridge = bridge
         self.geometry = bridge.superblock.geometry
         self.world_size = int(self.geometry.world_size)
-        if self.world_size != 8:
+        if self.world_size not in (2, 4, 8):
             raise ValueError(
-                f"Qwen4ExpSailStepRunner requires TP=8 world_size=8, got {self.world_size}"
+                f"Qwen4ExpSailStepRunner requires world_size in (2, 4, 8), got {self.world_size}"
             )
         self.is_result_rank: bool = self.rank == 0
         self._closed: bool = False
@@ -338,6 +334,30 @@ class Qwen4ExpSailStepRunner:
 
         # Load config & geometry
         self.cfg = Qwen4ExpTextConfig.from_model_dir(self.model_dir)
+        if (
+            self.cfg.num_attention_heads % self.world_size != 0
+            or self.cfg.linear_num_key_heads % self.world_size != 0
+            or self.cfg.linear_num_value_heads % self.world_size != 0
+            or self.cfg.num_experts % self.world_size != 0
+            or self.cfg.shared_expert_intermediate_size % self.world_size != 0
+            or self.cfg.vocab_size % self.world_size != 0
+            or (
+                self.cfg.ple_layer_ids
+                and self.cfg.split_ngram_parts % self.world_size != 0
+            )
+        ):
+            raise ValueError(
+                f"Model dims not divisible by world_size={self.world_size}: {self.cfg}"
+            )
+        self.n_q_heads_local = self.cfg.num_attention_heads // self.world_size
+        self.q_proj_local_dim = self.n_q_heads_local * self.cfg.head_dim * 2
+        self.q_out_local_dim = self.n_q_heads_local * self.cfg.head_dim
+        self.n_k_heads_local = self.cfg.linear_num_key_heads // self.world_size
+        self.n_v_heads_local = self.cfg.linear_num_value_heads // self.world_size
+        self.gdn_q_dim_global = self.cfg.linear_num_key_heads * self.cfg.linear_key_head_dim
+        self.gdn_q_dim_local = self.n_k_heads_local * self.cfg.linear_key_head_dim
+        self.gdn_v_dim_local = self.n_v_heads_local * self.cfg.linear_value_head_dim
+        self.gdn_conv_dim_local = self.gdn_q_dim_local * 2 + self.gdn_v_dim_local
         self.max_seqs = int(self.geometry.max_seqs)
         self.max_step_tokens = int(self.geometry.max_step_tokens)
         self.max_pages_per_seq = int(self.geometry.max_pages_per_seq)
@@ -489,10 +509,11 @@ class Qwen4ExpSailStepRunner:
             return self._pinned_to_gpu(t)
 
         r = self.rank
-        kv_head_idx = r // 4  # 2 KV heads across 8 ranks
-        self.experts_per_rank = self.cfg.num_experts // self.world_size  # 64 (EP=8)
+        kv_group = max(1, self.world_size // self.cfg.num_key_value_heads)
+        kv_head_idx = (r // kv_group) % self.cfg.num_key_value_heads
+        self.experts_per_rank = self.cfg.num_experts // self.world_size
         self.expert_start = r * self.experts_per_rank
-        shared_local = self.cfg.shared_expert_intermediate_size // self.world_size  # 80
+        shared_local = self.cfg.shared_expert_intermediate_size // self.world_size
 
         self.embed_tokens_w = load_full("model.language_model.embed_tokens.weight")
         self.lm_head_w = self._pinned_to_gpu(
@@ -517,6 +538,7 @@ class Qwen4ExpSailStepRunner:
         self.final_hc = load_hc("model.language_model.hyper_connection_mixer", use_combine=False)
 
         # Load PLE layer (1-indexed `ple_layer_ids`, e.g. [2] -> layer_idx=1)
+        self._ple_offload: bool = env_flag("ZSTEP_QWEN4_PLE_OFFLOAD", default=False)
         self.ple: _PleWeights | None = None
         if self.cfg.ple_layer_ids:
             ple_lidx = self.cfg.ple_layer_ids[0] - 1
@@ -531,15 +553,32 @@ class Qwen4ExpSailStepRunner:
             row_start = sum(shard_shapes[s][0] for s in range(shard_beg))
             local_rows = sum(shard_shapes[s][0] for s in range(shard_beg, shard_end))
             head_dim = shard_shapes[0][1]
-            ngram_shard = torch.empty((local_rows, head_dim), dtype=torch.bfloat16, device=self.device)
+            if self._ple_offload:
+                ngram_shard = torch.empty(
+                    (local_rows, head_dim), dtype=torch.bfloat16, pin_memory=True
+                )
+            else:
+                ngram_shard = torch.empty(
+                    (local_rows, head_dim), dtype=torch.bfloat16, device=self.device
+                )
             cur = 0
             for s in range(shard_beg, shard_end):
                 t_cpu = get_slice(f"{pfx}.ple_embedding.ngram_embedding.shard_{s}.weight")[:].to(
                     torch.bfloat16
                 )
                 n_r = t_cpu.shape[0]
-                ngram_shard[cur : cur + n_r].copy_(self._pinned_to_gpu(t_cpu))
+                if self._ple_offload:
+                    ngram_shard[cur : cur + n_r].copy_(t_cpu)
+                else:
+                    ngram_shard[cur : cur + n_r].copy_(self._pinned_to_gpu(t_cpu))
                 cur += n_r
+            if self._ple_offload and self.rank == 0:
+                gib = (local_rows * head_dim * 2) / (1024**3)
+                print(
+                    f"[PLE] offloaded ngram_shard to pinned host RAM "
+                    f"({gib:.2f} GiB/rank, UVA zero-copy)",
+                    flush=True,
+                )
             conv_raw = get_slice(f"{pfx}.conv1d.weight")[:].to(torch.bfloat16).squeeze(1)
             self.ple = _PleWeights(
                 layer_idx=ple_lidx,
@@ -609,20 +648,24 @@ class Qwen4ExpSailStepRunner:
 
             if self.cfg.layer_types[lidx] == "linear_attention":
                 apfx = f"{lpfx}.linear_attn"
+                qd_g = self.gdn_q_dim_global
+                qd_l = self.gdn_q_dim_local
+                vd_l = self.gdn_v_dim_local
+                vh_l = self.n_v_heads_local
                 qkv_s = get_slice(f"{apfx}.in_proj_qkv.weight")
-                wq = qkv_s[r * 256 : (r + 1) * 256]
-                wk = qkv_s[2048 + r * 256 : 2048 + (r + 1) * 256]
-                wv = qkv_s[4096 + r * 768 : 4096 + (r + 1) * 768]
-                wz = get_slice(f"{apfx}.in_proj_z.weight")[r * 768 : (r + 1) * 768]
-                wb = get_slice(f"{apfx}.in_proj_b.weight")[r * 6 : (r + 1) * 6]
-                wa = get_slice(f"{apfx}.in_proj_a.weight")[r * 6 : (r + 1) * 6]
+                wq = qkv_s[r * qd_l : (r + 1) * qd_l]
+                wk = qkv_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
+                wv = qkv_s[2 * qd_g + r * vd_l : 2 * qd_g + (r + 1) * vd_l]
+                wz = get_slice(f"{apfx}.in_proj_z.weight")[r * vd_l : (r + 1) * vd_l]
+                wb = get_slice(f"{apfx}.in_proj_b.weight")[r * vh_l : (r + 1) * vh_l]
+                wa = get_slice(f"{apfx}.in_proj_a.weight")[r * vh_l : (r + 1) * vh_l]
                 w_qkvzba = self._pinned_to_gpu(
                     torch.cat([wq, wk, wv, wz, wb, wa], dim=0).to(torch.bfloat16)
                 )
                 cw_s = get_slice(f"{apfx}.conv1d.weight")
-                cw_q = cw_s[r * 256 : (r + 1) * 256]
-                cw_k = cw_s[2048 + r * 256 : 2048 + (r + 1) * 256]
-                cw_v = cw_s[4096 + r * 768 : 4096 + (r + 1) * 768]
+                cw_q = cw_s[r * qd_l : (r + 1) * qd_l]
+                cw_k = cw_s[qd_g + r * qd_l : qd_g + (r + 1) * qd_l]
+                cw_v = cw_s[2 * qd_g + r * vd_l : 2 * qd_g + (r + 1) * vd_l]
                 conv_w = self._pinned_to_gpu(
                     torch.cat([cw_q, cw_k, cw_v], dim=0).squeeze(1).to(torch.bfloat16)
                 )
@@ -635,14 +678,16 @@ class Qwen4ExpSailStepRunner:
                         w_qkvzba=w_qkvzba,
                         conv_w=conv_w,
                         a_log=self._pinned_to_gpu(
-                            get_slice(f"{apfx}.A_log")[r * 6 : (r + 1) * 6].to(torch.float32)
+                            get_slice(f"{apfx}.A_log")[r * vh_l : (r + 1) * vh_l].to(torch.float32)
                         ),
                         dt_bias=self._pinned_to_gpu(
-                            get_slice(f"{apfx}.dt_bias")[r * 6 : (r + 1) * 6].to(torch.float32)
+                            get_slice(f"{apfx}.dt_bias")[r * vh_l : (r + 1) * vh_l].to(
+                                torch.float32
+                            )
                         ),
                         gated_norm_w=load_full(f"{apfx}.norm.weight"),
                         w_out_proj=self._pinned_to_gpu(
-                            get_slice(f"{apfx}.out_proj.weight")[:, r * 768 : (r + 1) * 768].to(
+                            get_slice(f"{apfx}.out_proj.weight")[:, r * vd_l : (r + 1) * vd_l].to(
                                 torch.bfloat16
                             )
                         ),
@@ -652,13 +697,12 @@ class Qwen4ExpSailStepRunner:
                 lin_idx += 1
             else:
                 apfx = f"{lpfx}.self_attn"
-                wq = get_slice(f"{apfx}.q_proj.weight")[r * 1536 : (r + 1) * 1536]
-                wk = get_slice(f"{apfx}.k_proj.weight")[
-                    kv_head_idx * 256 : (kv_head_idx + 1) * 256
-                ]
-                wv = get_slice(f"{apfx}.v_proj.weight")[
-                    kv_head_idx * 256 : (kv_head_idx + 1) * 256
-                ]
+                qp_l = self.q_proj_local_dim
+                qo_l = self.q_out_local_dim
+                hd = self.cfg.head_dim
+                wq = get_slice(f"{apfx}.q_proj.weight")[r * qp_l : (r + 1) * qp_l]
+                wk = get_slice(f"{apfx}.k_proj.weight")[kv_head_idx * hd : (kv_head_idx + 1) * hd]
+                wv = get_slice(f"{apfx}.v_proj.weight")[kv_head_idx * hd : (kv_head_idx + 1) * hd]
                 w_idx_qk = get_slice(f"{apfx}.indexer.index_qk_proj.weight")[:]
                 w_qkv_idx = self._pinned_to_gpu(
                     torch.cat([wq, wk, wv, w_idx_qk], dim=0).to(torch.bfloat16)
@@ -673,7 +717,7 @@ class Qwen4ExpSailStepRunner:
                         q_norm_w=load_full(f"{apfx}.q_norm.weight"),
                         k_norm_w=load_full(f"{apfx}.k_norm.weight"),
                         w_o_proj=self._pinned_to_gpu(
-                            get_slice(f"{apfx}.o_proj.weight")[:, r * 768 : (r + 1) * 768].to(
+                            get_slice(f"{apfx}.o_proj.weight")[:, r * qo_l : (r + 1) * qo_l].to(
                                 torch.bfloat16
                             )
                         ),
@@ -697,12 +741,16 @@ class Qwen4ExpSailStepRunner:
         h = self.cfg.hidden_size
         hc_h = self.cfg.hc_count * h
 
-        # GDN recurrent + conv states (36 layers); slot `dummy_slot` absorbs graph padding rows
+        # GDN recurrent + conv states; slot `dummy_slot` absorbs graph padding rows
         self.conv_states = torch.zeros(
-            (self.num_linear_layers, state_slots, 1280, 3), dtype=torch.bfloat16, device=dev
+            (self.num_linear_layers, state_slots, self.gdn_conv_dim_local, 3),
+            dtype=torch.bfloat16,
+            device=dev,
         )
         self.ssm_states = torch.zeros(
-            (self.num_linear_layers, state_slots, 6, 128, 128), dtype=torch.float32, device=dev
+            (self.num_linear_layers, state_slots, self.n_v_heads_local, 128, 128),
+            dtype=torch.float32,
+            device=dev,
         )
 
         # QSA paged KV caches (12 layers, 1 KV head per TP=8 rank, head_dim=256)
@@ -781,23 +829,33 @@ class Qwen4ExpSailStepRunner:
         self.sp_partial_buf = torch.zeros((max_t_pad, h), dtype=torch.bfloat16, device=dev)
         self.sp_gathered_buf = torch.empty((max_t_pad, h), dtype=torch.bfloat16, device=dev)
         self.sp_local_out_buf = torch.empty((max_sp_rows, h), dtype=torch.bfloat16, device=dev)
-        self.qkv_conv_buf = torch.empty((max_t, 1280), dtype=torch.bfloat16, device=dev)
-        self.lin_raw_buf = torch.empty((max_t, 768), dtype=torch.bfloat16, device=dev)
-        self.lin_normed_buf = torch.empty((max_t, 768), dtype=torch.bfloat16, device=dev)
+        self.qkv_conv_buf = torch.empty(
+            (max_t, self.gdn_conv_dim_local), dtype=torch.bfloat16, device=dev
+        )
+        self.lin_raw_buf = torch.empty(
+            (max_t, self.gdn_v_dim_local), dtype=torch.bfloat16, device=dev
+        )
+        self.lin_normed_buf = torch.empty(
+            (max_t, self.gdn_v_dim_local), dtype=torch.bfloat16, device=dev
+        )
         max_gdn_chunk_slots = (max_t + 63) // 64 + max_b + 1
+        n_vh = self.n_v_heads_local
         self.gdn_wy_ws: dict[str, torch.Tensor] = {
-            "q_norm": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
-            "k_norm": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
-            "g_cum": torch.empty((max_t, 6), dtype=torch.float32, device=dev),
-            "w": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
-            "u": torch.empty((max_t, 6, 128), dtype=torch.bfloat16, device=dev),
-            "a_ws": torch.empty((max_gdn_chunk_slots * 6, 64, 64), dtype=torch.float32, device=dev),
+            "q_norm": torch.empty((max_t, n_vh, 128), dtype=torch.bfloat16, device=dev),
+            "k_norm": torch.empty((max_t, n_vh, 128), dtype=torch.bfloat16, device=dev),
+            "g_cum": torch.empty((max_t, n_vh), dtype=torch.float32, device=dev),
+            "w": torch.empty((max_t, n_vh, 128), dtype=torch.bfloat16, device=dev),
+            "u": torch.empty((max_t, n_vh, 128), dtype=torch.bfloat16, device=dev),
+            "a_ws": torch.empty(
+                (max_gdn_chunk_slots * n_vh, 64, 64), dtype=torch.float32, device=dev
+            ),
         }
-        self.q_buf = torch.empty((max_t, 3, 256), dtype=torch.bfloat16, device=dev)
-        self.gate_buf = torch.empty((max_t, 3, 256), dtype=torch.bfloat16, device=dev)
-        self.attn_out_buf = torch.empty((max_t, 3, 256), dtype=torch.bfloat16, device=dev)
-        self.gqa_partial_out = torch.empty((max_b, 3, 8, 256), dtype=torch.float32, device=dev)
-        self.gqa_partial_lse = torch.empty((max_b, 3, 8), dtype=torch.float32, device=dev)
+        n_qh = self.n_q_heads_local
+        self.q_buf = torch.empty((max_t, n_qh, 256), dtype=torch.bfloat16, device=dev)
+        self.gate_buf = torch.empty((max_t, n_qh, 256), dtype=torch.bfloat16, device=dev)
+        self.attn_out_buf = torch.empty((max_t, n_qh, 256), dtype=torch.bfloat16, device=dev)
+        self.gqa_partial_out = torch.empty((max_b, n_qh, 8, 256), dtype=torch.float32, device=dev)
+        self.gqa_partial_lse = torch.empty((max_b, n_qh, 8), dtype=torch.float32, device=dev)
         self.moe_mid_buf = torch.empty(
             (max_b * self.cfg.num_experts_per_tok, self.cfg.moe_intermediate_size),
             dtype=torch.bfloat16,
@@ -851,6 +909,9 @@ class Qwen4ExpSailStepRunner:
             "shared_mid": torch.empty((max_t, shared_inter_local), dtype=torch.bfloat16, device=dev),
             "shared_gate": torch.empty((max_t,), dtype=torch.float32, device=dev),
         }
+        self.ple_local_emb_buf = torch.empty(
+            (max_t, self.cfg.ple_embed_dim), dtype=torch.bfloat16, device=dev
+        )
         self.ple_emb_buf = torch.empty((max_t, self.cfg.ple_embed_dim), dtype=torch.bfloat16, device=dev)
 
         # Host-pinned & GPU step metadata buffers
@@ -999,12 +1060,21 @@ class Qwen4ExpSailStepRunner:
         ids3 = torch.remainder(mix3.unsqueeze(-1), ple.head_vocab_sizes[8:]) + ple.head_offsets[8:]
         ngram_ids = torch.cat([ids2, ids3], dim=-1)  # [rows, 16]
 
-        # TP=8 masked shard lookup + AllReduce
-        in_range = (ngram_ids >= ple.row_start) & (ngram_ids < ple.row_end)
-        local_ids = torch.where(in_range, ngram_ids - ple.row_start, 0)
-        local_emb = (
-            F.embedding(local_ids, ple.ngram_shard) * in_range.unsqueeze(-1)
-        ).reshape(rows, self.cfg.ple_embed_dim)
+        # TP masked shard lookup + AllReduce (supports HBM or UVA pinned-host offload)
+        if self._ple_offload:
+            local_emb = qwen4_ple_masked_embed(
+                ple.ngram_shard,
+                ngram_ids,
+                out=self.ple_local_emb_buf[:rows],
+                row_start=ple.row_start,
+                row_end=ple.row_end,
+            )
+        else:
+            in_range = (ngram_ids >= ple.row_start) & (ngram_ids < ple.row_end)
+            local_ids = torch.where(in_range, ngram_ids - ple.row_start, 0)
+            local_emb = (
+                F.embedding(local_ids, ple.ngram_shard) * in_range.unsqueeze(-1)
+            ).reshape(rows, self.cfg.ple_embed_dim)
         emb = self.icn_comm.all_reduce_bf16(local_emb, output=self.ple_emb_buf[:rows])
 
         key = group_zero_centered_rmsnorm(
@@ -1102,11 +1172,20 @@ class Qwen4ExpSailStepRunner:
         ids3 = torch.remainder(mix3.unsqueeze(-1), ple.head_vocab_sizes[8:]) + ple.head_offsets[8:]
         ngram_ids = torch.cat([ids2, ids3], dim=-1)
 
-        in_range = (ngram_ids >= ple.row_start) & (ngram_ids < ple.row_end)
-        local_ids = torch.where(in_range, ngram_ids - ple.row_start, 0)
-        local_emb = (
-            F.embedding(local_ids, ple.ngram_shard) * in_range.unsqueeze(-1)
-        ).reshape(rows, self.cfg.ple_embed_dim)
+        if self._ple_offload:
+            local_emb = qwen4_ple_masked_embed(
+                ple.ngram_shard,
+                ngram_ids,
+                out=self.ple_local_emb_buf[:rows],
+                row_start=ple.row_start,
+                row_end=ple.row_end,
+            )
+        else:
+            in_range = (ngram_ids >= ple.row_start) & (ngram_ids < ple.row_end)
+            local_ids = torch.where(in_range, ngram_ids - ple.row_start, 0)
+            local_emb = (
+                F.embedding(local_ids, ple.ngram_shard) * in_range.unsqueeze(-1)
+            ).reshape(rows, self.cfg.ple_embed_dim)
         emb = self.icn_comm.all_reduce_bf16(local_emb, output=self.ple_emb_buf[:rows])
 
         key = group_zero_centered_rmsnorm(
@@ -1262,6 +1341,8 @@ class Qwen4ExpSailStepRunner:
                         attn_raw_buf=self.lin_raw_buf,
                         attn_normed_buf=self.lin_normed_buf,
                         eps=self.cfg.rms_norm_eps,
+                        n_k_heads=self.n_k_heads_local,
+                        n_v_heads=self.n_v_heads_local,
                     )
                 else:
                     attn_normed = qwen4_linear_attn_prefill_varlen(
@@ -1282,6 +1363,8 @@ class Qwen4ExpSailStepRunner:
                         eps=self.cfg.rms_norm_eps,
                         max_seq_len=max_seq_len,
                         gdn_wy_ws=self.gdn_wy_ws,
+                        n_k_heads=self.n_k_heads_local,
+                        n_v_heads=self.n_v_heads_local,
                     )
                 if sp_active:
                     sub_partial = torch.mm(
@@ -1314,6 +1397,7 @@ class Qwen4ExpSailStepRunner:
                         write_idx_q=is_longctx,
                         page_size=self.page_block_tokens,
                         eps=self.cfg.rms_norm_eps,
+                        n_q_heads=self.n_q_heads_local,
                     )
                     if is_longctx:
                         attn_out = qwen4_paged_gqa_decode_sparse_gated(
@@ -1337,6 +1421,7 @@ class Qwen4ExpSailStepRunner:
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
+                            n_q_heads=self.n_q_heads_local,
                         )
                     else:
                         attn_out = qwen4_paged_gqa_decode_gated(
@@ -1351,6 +1436,7 @@ class Qwen4ExpSailStepRunner:
                             partial_lse_buf=self.gqa_partial_lse,
                             out_buf=self.attn_out_buf,
                             page_size=self.page_block_tokens,
+                            n_q_heads=self.n_q_heads_local,
                         )
                 else:
                     q, gate = qwen4_attn_prologue(
@@ -1368,6 +1454,7 @@ class Qwen4ExpSailStepRunner:
                         gate_out=self.gate_buf,
                         page_size=self.page_block_tokens,
                         eps=self.cfg.rms_norm_eps,
+                        n_q_heads=self.n_q_heads_local,
                     )
                     qwen4_qsa_idx_compress_prefill(
                         qkv_idx,
@@ -1383,6 +1470,7 @@ class Qwen4ExpSailStepRunner:
                         num_seqs=num_seqs,
                         max_seq_len=max_seq_len,
                         eps=self.cfg.rms_norm_eps,
+                        n_q_heads=self.n_q_heads_local,
                     )
                     if not self._disable_sparse_indexer and max_kv_pos >= self.cfg.indexer_budget:
                         attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
@@ -1406,6 +1494,7 @@ class Qwen4ExpSailStepRunner:
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
+                            n_q_heads=self.n_q_heads_local,
                         )
                     else:
                         attn_out = qwen4_paged_gqa_prefill_varlen_gated(
@@ -1421,15 +1510,18 @@ class Qwen4ExpSailStepRunner:
                             query_start_loc=self.query_start_loc_gpu,
                             num_seqs=num_seqs,
                             max_seq_len=max_seq_len,
+                            n_q_heads=self.n_q_heads_local,
                         )
                 if sp_active:
                     sub_partial = torch.mm(
-                        attn_out.reshape(rows, 768),
+                        attn_out.reshape(rows, self.q_out_local_dim),
                         layer.w_o_proj.T,
                         out=self.sp_partial_buf[:rows],
                     )
                 else:
-                    sub_partial = F.linear(attn_out.reshape(rows, 768), layer.w_o_proj)
+                    sub_partial = F.linear(
+                        attn_out.reshape(rows, self.q_out_local_dim), layer.w_o_proj
+                    )
 
             if sp_active:
                 if rows_pad > rows:
@@ -1606,6 +1698,8 @@ class Qwen4ExpSailStepRunner:
                         eps=self.cfg.rms_norm_eps,
                         max_seq_len=n_rows,
                         gdn_wy_ws=self.gdn_wy_ws,
+                        n_k_heads=self.n_k_heads_local,
+                        n_v_heads=self.n_v_heads_local,
                     )
                     _ = F.linear(attn_n, lin_layer.w_out_proj)
                     qwen4_bf16_moe_ep8_forward(
@@ -1640,6 +1734,7 @@ class Qwen4ExpSailStepRunner:
                             num_seqs=1,
                             max_seq_len=n_rows,
                             eps=self.cfg.rms_norm_eps,
+                            n_q_heads=self.n_q_heads_local,
                         )
                         qwen4_paged_gqa_prefill_varlen_gated(
                             self.q_buf[:n_rows].zero_(),
@@ -1654,6 +1749,7 @@ class Qwen4ExpSailStepRunner:
                             query_start_loc=self.query_start_loc_gpu,
                             num_seqs=1,
                             max_seq_len=n_rows,
+                            n_q_heads=self.n_q_heads_local,
                         )
                         # Pre-compile long-context QSA sparse prefill kernels
                         if (
@@ -1688,6 +1784,7 @@ class Qwen4ExpSailStepRunner:
                                 // self.cfg.indexer_compress_ratio,
                                 budget=self.cfg.indexer_budget,
                                 page_size=self.page_block_tokens,
+                                n_q_heads=self.n_q_heads_local,
                             )
                         # Also pre-compile long-context QSA sparse decode kernels
                         self.seq_lens_gpu[0] = self.cfg.indexer_budget + 8
@@ -1714,6 +1811,7 @@ class Qwen4ExpSailStepRunner:
                             write_idx_q=True,
                             page_size=self.page_block_tokens,
                             eps=self.cfg.rms_norm_eps,
+                            n_q_heads=self.n_q_heads_local,
                         )
                         qwen4_paged_gqa_decode_sparse_gated(
                             self.q_buf[:1],
@@ -1736,9 +1834,10 @@ class Qwen4ExpSailStepRunner:
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
+                            n_q_heads=self.n_q_heads_local,
                         )
                     _ = F.linear(
-                        self.attn_out_buf[:n_rows].zero_().reshape(n_rows, 768),
+                        self.attn_out_buf[:n_rows].zero_().reshape(n_rows, self.q_out_local_dim),
                         full_layer.w_o_proj,
                     )
             # Pre-compile distributed Gumbel-Max sampling kernel
