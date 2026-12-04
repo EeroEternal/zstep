@@ -14,6 +14,7 @@
 #include "aclrtlaunch_dsv41_sparse_mla_splitk_reduce.h"
 #include "aclrtlaunch_dsv41_mhc_post_add.h"
 #include "aclrtlaunch_dsv41_mhc_pre_rmsnorm.h"
+#include "aclrtlaunch_dsv41_mhc_post_pre_rmsnorm.h"
 #include "aclrtlaunch_dsv41_rope_inplace.h"
 #include "aclrtlaunch_dsv41_mhc_sinkhorn.h"
 #include "aclrtlaunch_dsv41_mhc_sinkhorn_bf16_rstd.h"
@@ -148,6 +149,42 @@ void zstep_launch_mhc_pre_rmsnorm(
         pre_mix,
         norm_weight,
         out,
+        rstd_out,
+        num_rows,
+        hidden_size,
+        eps);
+}
+
+void zstep_launch_mhc_post_pre_rmsnorm(
+    void* sub_out,
+    void* h_in,
+    void* post_mix,
+    void* comb_mix,
+    void* pre_mix,
+    void* norm_weight,
+    void* h_out,
+    void* norm_out,
+    void* rstd_out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    void* stream)
+{
+    if (num_rows <= 0 || hidden_size <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_pre_rmsnorm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        sub_out,
+        h_in,
+        post_mix,
+        comb_mix,
+        pre_mix,
+        norm_weight,
+        h_out,
+        norm_out,
         rstd_out,
         num_rows,
         hidden_size,

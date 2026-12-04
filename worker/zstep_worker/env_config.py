@@ -233,6 +233,7 @@ class WorkerRuntimeConfig:
     ascend_ep_size: int = 1
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
+    ascend_graph_tiers: tuple[int, ...] = (512, 2048, 4096, 8192, 16384, 32768, 65536)
 
     @classmethod
     def from_env(
@@ -483,6 +484,7 @@ class WorkerRuntimeConfig:
             ascend_ep_size=ascend.ep_size,
             ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
             ascend_observe_path=ascend.observe_path,
+            ascend_graph_tiers=ascend.graph_tiers,
         )
 
     @property
@@ -563,6 +565,7 @@ class WorkerRuntimeConfig:
             ep_size=self.ascend_ep_size,
             allow_synthetic_weights=self.ascend_allow_synthetic_weights,
             observe_path=self.ascend_observe_path,
+            graph_tiers=self.ascend_graph_tiers,
         )
 
     def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:

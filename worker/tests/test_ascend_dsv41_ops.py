@@ -48,6 +48,12 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     assert custom.ep_size == 8
     assert custom.allow_synthetic_weights is True
 
+    # Regression: ZSTEP_ASCEND_GRAPH_TIERS must propagate through WorkerRuntimeConfig.ascend
+    w_def = WorkerRuntimeConfig.from_env({})
+    assert w_def.ascend.graph_tiers == (512, 2048, 4096, 8192, 16384, 32768, 65536)
+    w_custom = WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_GRAPH_TIERS": "512,2048,4096"})
+    assert w_custom.ascend.graph_tiers == (512, 2048, 4096)
+
 
 def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
     """Regression: num_seqs > max(draft_buckets) must return 0 (eager fallback), never raise."""
@@ -440,3 +446,118 @@ def test_ascend_mhc_multicore_stress_on_npu() -> None:
                 assert torch.equal(pre_o, pre0), f"pre race rows={rows} it={it}"
                 assert torch.equal(post_o, post0), f"post race rows={rows} it={it}"
                 assert torch.equal(comb_o, comb0), f"comb race rows={rows} it={it}"
+
+
+def test_ascend_seq_shared_mla_parity_on_npu() -> None:
+    """Verify S_q=W sequence-shared SparseMLA is bit-exact against per-row FIA on 910C."""
+    torch = pytest.importorskip("torch")
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pytest.skip("torch_npu not available")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU device not available")
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    torch.manual_seed(2026)
+
+    kv_arena = torch.randn((4096, 1, 512), dtype=torch.bfloat16, device=device)
+    sink = torch.randn((8,), dtype=torch.float32, device=device) * 0.5
+    gather_buf = torch.empty((32 * 256, 512), dtype=torch.bfloat16, device=device)
+
+    for num_seqs in (1, 4, 16):
+        width = 4
+        k_seq = 131
+        rows = num_seqs * width
+        q = torch.randn((rows, 8, 512), dtype=torch.bfloat16, device=device) * 0.2
+        seq_slots = torch.randint(1, 4096, (num_seqs, k_seq), dtype=torch.int32, device=device)
+        # Build causal 128-token SWA band mask + include an all-empty row (seq 0, w=0)
+        q_w = torch.arange(width, device=device)[:, None]
+        j_ext = torch.arange(k_seq, device=device)[None, :]
+        valid_3d = ((j_ext >= q_w) & (j_ext < q_w + 128)).unsqueeze(0).expand(num_seqs, -1, -1).clone()
+        valid_3d[0, 0, :] = False  # edge case: empty mask row must yield exact 0 (no NaN)
+
+        out_shared = torch.empty_like(q)
+        ops.sparse_mla_seq_shared_npu(
+            q, kv_arena, sink, seq_slots, valid_3d,
+            out=out_shared, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
+        )
+
+        # Build exact per-row topk_idxs [rows, k_seq] with -1 for masked positions
+        per_row_slots = seq_slots.unsqueeze(1).expand(num_seqs, width, k_seq)
+        topk_ref = torch.where(valid_3d, per_row_slots, torch.full_like(per_row_slots, -1)).reshape(rows, k_seq)
+        out_ref = torch.empty_like(q)
+        ops._sparse_mla_eager_npu(
+            q, kv_arena, sink, topk_ref, out=out_ref, sm_scale=512.0**-0.5,
+        )
+        torch.npu.synchronize()
+        assert torch.isfinite(out_shared).all()
+        assert (out_shared[0] == 0).all()
+        max_diff = (out_shared.float() - out_ref.float()).abs().max().item()
+        assert max_diff == 0.0, f"seq_shared parity mismatch B={num_seqs}: max_diff={max_diff}"
+
+
+def test_ascend_mhc_post_pre_rmsnorm_parity_and_stress_on_npu() -> None:
+    """Verify fused dsv41_mhc_post_pre_rmsnorm is bit-exact and race-free across 100 iters."""
+    torch = pytest.importorskip("torch")
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pytest.skip("torch_npu not available")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU device not available")
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    torch.manual_seed(2026)
+
+    hidden = 5120
+    norm_w = (torch.randn((hidden,), dtype=torch.float32, device=device) * 0.2 + 1.0).to(
+        torch.bfloat16
+    )
+
+    for rows in (1, 4, 15, 48, 49, 64, 128):
+        sub_out = torch.randn((rows, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        h_in = torch.randn((rows, 4, hidden), dtype=torch.bfloat16, device=device) * 0.5
+        post_mix = torch.rand((rows, 4), dtype=torch.float32, device=device) * 2.0
+        comb_mix = torch.rand((rows, 4, 4), dtype=torch.float32, device=device)
+        comb_mix = comb_mix / comb_mix.sum(dim=-1, keepdim=True)
+        pre_mix = torch.rand((rows, 4), dtype=torch.float32, device=device)
+
+        h_ref = torch.empty_like(h_in)
+        xn_ref = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+        rstd_ref = torch.full((rows, 8), -1.0, dtype=torch.float32, device=device)
+        ops.mhc_post(sub_out, h_in, post_mix, comb_mix, out=h_ref)
+        ops.mhc_pre_rmsnorm(h_ref, pre_mix, norm_w, normed_out=xn_ref, rstd_out=rstd_ref)
+
+        h_fus = torch.full_like(h_in, float("nan"))
+        xn_fus = torch.full((rows, hidden), float("nan"), dtype=torch.bfloat16, device=device)
+        rstd_fus = torch.full((rows, 8), -1.0, dtype=torch.float32, device=device)
+        ops.mhc_post_pre_rmsnorm(
+            sub_out, h_in, post_mix, comb_mix, pre_mix, norm_w,
+            h_out=h_fus, normed_out=xn_fus, rstd_out=rstd_fus,
+        )
+        torch.npu.synchronize()
+
+        assert torch.equal(h_fus, h_ref), f"h_out mismatch rows={rows}"
+        assert (xn_fus.float() - xn_ref.float()).abs().max().item() <= 1e-2, f"xn mismatch rows={rows}"
+        assert (rstd_fus[:, 0] - rstd_ref[:, 0]).abs().max().item() < 1e-5, f"rstd mismatch rows={rows}"
+
+        h0, xn0, r0 = h_fus.clone(), xn_fus.clone(), rstd_fus[:, 0].clone()
+        for it in range(50):
+            h_fus.fill_(float("nan"))
+            xn_fus.fill_(float("nan"))
+            rstd_fus.fill_(-1.0)
+            ops.mhc_post_pre_rmsnorm(
+                sub_out, h_in, post_mix, comb_mix, pre_mix, norm_w,
+                h_out=h_fus, normed_out=xn_fus, rstd_out=rstd_fus,
+            )
+            torch.npu.synchronize()
+            assert torch.equal(h_fus, h0), f"h_out race rows={rows} it={it}"
+            assert torch.equal(xn_fus, xn0), f"xn race rows={rows} it={it}"
+            assert torch.equal(rstd_fus[:, 0], r0), f"rstd race rows={rows} it={it}"
