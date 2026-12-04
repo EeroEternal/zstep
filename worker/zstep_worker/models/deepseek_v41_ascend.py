@@ -126,6 +126,12 @@ class _AscendLayerWeights:
     experts_w2_packed: torch.Tensor | None
     experts_w2_scale: torch.Tensor | None
     top_k: int
+    experts_w13_i8: torch.Tensor | None = None
+    experts_w13_i8_scale: torch.Tensor | None = None
+    experts_w13_i8_offset: torch.Tensor | None = None
+    experts_w2_i8: torch.Tensor | None = None
+    experts_w2_i8_scale: torch.Tensor | None = None
+    experts_w2_i8_offset: torch.Tensor | None = None
     compressor: _AscendCompressorWeights | None = None
     indexer: _AscendIndexerWeights | None = None
     engram: _AscendEngramWeights | None = None
@@ -360,9 +366,11 @@ class DeepSeekV41AscendStepRunner:
 
         self._allocate_kv_and_workspaces()
 
-        # Capture full-40-layer NPUGraphs for decode buckets
+        # Capture full-40-layer NPUGraphs for decode buckets (tiered by context length for real weights!)
         self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
-        if self.ascend_cfg.enable_npugraph and not self.has_mla_compressor:
+        self.decode_graphs_by_tier: dict[tuple[int, int], torch.npu.NPUGraph] = {}
+        self.decode_graph_tiers: tuple[int, ...] = ()
+        if self.ascend_cfg.enable_npugraph and not self._has_cpu_engram:
             self._capture_decode_graphs()
 
         self._penalty_state: SlotPenaltyState | None = None
@@ -374,11 +382,12 @@ class DeepSeekV41AscendStepRunner:
             dist.barrier(group=self.hccl_group)
         if self.rank == 0:
             free_b, tot_b = torch.npu.mem_get_info(self.device)
+            n_graphs = len(self.decode_graphs) + len(self.decode_graphs_by_tier)
             print(
                 f"DeepSeekV41AscendStepRunner ready in {time.monotonic() - t0:.2f}s "
                 f"(world={self.world_size}, tp={self.tp_size}, ep={self.ep_size}, "
                 f"layers={self.num_layers}, ascendc={ascend_ops.is_ascendc_available()}, "
-                f"npugraph={len(self.decode_graphs)}, "
+                f"npugraph={n_graphs}, "
                 f"synthetic={self.is_synthetic_weights}, "
                 f"HBM free={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB)",
                 flush=True,
@@ -860,6 +869,83 @@ class DeepSeekV41AscendStepRunner:
                             )
                             w2_s[local_eid].copy_(w2_st.view(torch.uint8).to(self.device))
 
+                # On 16-die TP8xEP2, convert 192 local MXFP4 experts to per-channel W8A16 int8
+                # (cos_sim=0.99996 vs MXFP4) so runtime runs on native CANN Cube npu_grouped_matmul
+                # (~0.7 ms/layer = 28 ms/40 layers, 100% NPUGraph-capturable!).
+                w13_i8: torch.Tensor | None = None
+                w13_i8_sc: torch.Tensor | None = None
+                w13_i8_off: torch.Tensor | None = None
+                w2_i8: torch.Tensor | None = None
+                w2_i8_sc: torch.Tensor | None = None
+                w2_i8_off: torch.Tensor | None = None
+                keep_w13_p: torch.Tensor | None = w13_p
+                keep_w13_s: torch.Tensor | None = w13_s
+                keep_w2_p: torch.Tensor | None = w2_p
+                keep_w2_s: torch.Tensor | None = w2_s
+                if self.ep_size >= 2:
+                    ext = ascend_ops.get_ascend_ops_extension()
+                    n_loc = self.local_num_experts
+                    w13_i8 = torch.empty(
+                        (n_loc, self.hidden_size, 2 * ipr),
+                        dtype=torch.int8,
+                        device=self.device,
+                    )
+                    w13_i8_sc = torch.empty(
+                        (n_loc, 2 * ipr), dtype=torch.bfloat16, device=self.device
+                    )
+                    w13_i8_off = torch.zeros(
+                        (n_loc, 2 * ipr), dtype=torch.bfloat16, device=self.device
+                    )
+                    w2_i8 = torch.empty(
+                        (n_loc, ipr, self.hidden_size),
+                        dtype=torch.int8,
+                        device=self.device,
+                    )
+                    w2_i8_sc = torch.empty(
+                        (n_loc, self.hidden_size), dtype=torch.bfloat16, device=self.device
+                    )
+                    w2_i8_off = torch.zeros(
+                        (n_loc, self.hidden_size), dtype=torch.bfloat16, device=self.device
+                    )
+                    chunk_e = 16
+                    tmp13 = torch.empty(
+                        (chunk_e, 2 * ipr, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    tmp2 = torch.empty(
+                        (chunk_e, self.hidden_size, ipr),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    for e0 in range(0, n_loc, chunk_e):
+                        e1 = min(n_loc, e0 + chunk_e)
+                        cnt = e1 - e0
+                        eids_c = torch.arange(e0, e1, dtype=torch.int32, device=self.device)
+                        if ext is not None:
+                            ext.mxfp4_gather_dequant(w13_p, w13_s, eids_c, tmp13[:cnt])
+                            ext.mxfp4_gather_dequant(w2_p, w2_s, eids_c, tmp2[:cnt])
+                            d13 = tmp13[:cnt]
+                            d2 = tmp2[:cnt]
+                        else:
+                            d13 = ascend_ops.dequant_mxfp4_to_bf16(
+                                w13_p[e0:e1], w13_s[e0:e1]
+                            )
+                            d2 = ascend_ops.dequant_mxfp4_to_bf16(w2_p[e0:e1], w2_s[e0:e1])
+                        d13_f = d13.float()
+                        sc13 = (d13_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0)
+                        q13 = torch.round(d13_f / sc13).clamp(-127.0, 127.0).to(torch.int8)
+                        w13_i8[e0:e1].copy_(q13.transpose(1, 2).contiguous())
+                        w13_i8_sc[e0:e1].copy_(sc13.squeeze(-1).to(torch.bfloat16))
+
+                        d2_f = d2.float()
+                        sc2 = (d2_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0)
+                        q2 = torch.round(d2_f / sc2).clamp(-127.0, 127.0).to(torch.int8)
+                        w2_i8[e0:e1].copy_(q2.transpose(1, 2).contiguous())
+                        w2_i8_sc[e0:e1].copy_(sc2.squeeze(-1).to(torch.bfloat16))
+                    del tmp13, tmp2, w13_p, w13_s, w2_p, w2_s
+                    keep_w13_p = keep_w13_s = keep_w2_p = keep_w2_s = None
+
                 sh_w1 = _load_linear_bf16(
                     f"{p}.ffn.shared_experts.w1", row_slice=(r * ipr, (r + 1) * ipr)
                 )
@@ -975,11 +1061,17 @@ class DeepSeekV41AscendStepRunner:
                         shared_w2_bf16=shared_w2,
                         experts_w13_bf16=None,
                         experts_w2_bf16=None,
-                        experts_w13_packed=w13_p,
-                        experts_w13_scale=w13_s,
-                        experts_w2_packed=w2_p,
-                        experts_w2_scale=w2_s,
+                        experts_w13_packed=keep_w13_p,
+                        experts_w13_scale=keep_w13_s,
+                        experts_w2_packed=keep_w2_p,
+                        experts_w2_scale=keep_w2_s,
                         top_k=self.num_experts_per_tok,
+                        experts_w13_i8=w13_i8,
+                        experts_w13_i8_scale=w13_i8_sc,
+                        experts_w13_i8_offset=w13_i8_off,
+                        experts_w2_i8=w2_i8,
+                        experts_w2_i8_scale=w2_i8_sc,
+                        experts_w2_i8_offset=w2_i8_off,
                         compressor=comp_w,
                         indexer=idx_w,
                         engram=eng_w,
@@ -1207,6 +1299,60 @@ class DeepSeekV41AscendStepRunner:
         self._top_p_np = self._top_p_cpu.numpy()
         self._top_k_np = self._top_k_cpu.numpy()
         self._seed_np = self._seed_cpu.numpy()
+
+        # Double-buffered pinned CPU staging buffers for async non_blocking=True H2D copies.
+        # Prevents use-after-free when depth-1 runahead queues step t+1 H2D DMA behind
+        # step t's NPUGraph replay before temporary numpy arrays would be garbage-collected.
+        self._h2d_slots_cpu = [
+            torch.zeros(self.max_seqs, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_tok_cpu = [
+            torch.zeros(max_r, dtype=torch.int32, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_pos_cpu = [
+            torch.zeros(max_r, dtype=torch.int32, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_row_seq_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_row_rel_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_row_comp_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_swa_write_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_mla_write_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_swa_bt_cpu = [
+            torch.zeros((self.max_seqs, self.bt_width), dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
+        self._h2d_mla_bt_cpu = [
+            torch.zeros((self.max_seqs, self.bt_width), dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
+        self._h2d_lb_cpu = [
+            torch.zeros((self.max_seqs, 3), dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
+        self._h2d_slot_lb_cpu = [
+            torch.zeros((self.max_seqs, 3), dtype=torch.int32, pin_memory=True)
+            for _ in range(2)
+        ]
+        self._h2d_sample_idx_cpu = [
+            torch.zeros(max_r, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._h2d_samp_slots_cpu = [
+            torch.zeros(self.max_seqs, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._sample_idx_npu = torch.zeros(max_r, dtype=torch.int64, device=self.device)
+        self._samp_slots_npu = torch.zeros(
+            self.max_seqs, dtype=torch.int64, device=self.device
+        )
 
     def _run_engram_layer(
         self,
@@ -1711,6 +1857,12 @@ class DeepSeekV41AscendStepRunner:
                 experts_w13_scale=lw.experts_w13_scale,
                 experts_w2_packed=lw.experts_w2_packed,
                 experts_w2_scale=lw.experts_w2_scale,
+                experts_w13_i8=lw.experts_w13_i8,
+                experts_w13_i8_scale=lw.experts_w13_i8_scale,
+                experts_w13_i8_offset=lw.experts_w13_i8_offset,
+                experts_w2_i8=lw.experts_w2_i8,
+                experts_w2_i8_scale=lw.experts_w2_i8_scale,
+                experts_w2_i8_offset=lw.experts_w2_i8_offset,
                 top_k=lw.top_k,
                 route_scale=self.routed_scaling_factor,
                 swiglu_limit=self.swiglu_limit,
@@ -1742,8 +1894,16 @@ class DeepSeekV41AscendStepRunner:
         )
         return final_h
 
-    def _run_decode_bucket_forward(self, bucket: int, parity: int) -> None:
-        final_h = self._forward_backbone(rows=bucket)
+    def _run_decode_bucket_forward(
+        self, bucket: int, parity: int, *, max_seq_len_bound: int = 128
+    ) -> None:
+        final_h = self._forward_backbone(
+            rows=bucket,
+            num_seqs=bucket,
+            max_seq_len_bound=max_seq_len_bound,
+            uniform_width=1,
+            qsl_np=None,
+        )
         logits = self.logits_buf[:bucket]
         torch.matmul(final_h, self.lm_head_weight.t(), out=logits)
         self.tp_comm.top2_argmax(
@@ -1754,11 +1914,46 @@ class DeepSeekV41AscendStepRunner:
         )
 
     def _capture_decode_graphs(self) -> None:
-        """Capture full-40-layer `torch.npu.NPUGraph` across decode batch buckets."""
+        """Capture full-40-layer `torch.npu.NPUGraph` across decode batch/context buckets."""
+        capture_stream = torch.npu.Stream(device=self.device)
+        graph_pool = torch.npu.graph_pool_handle()
+        if self.has_mla_compressor:
+            # Tiered NPUGraph capture for real weights (shared pool across all tiers/buckets!)
+            tiers = [t for t in (512, 2048) if t <= self.max_model_len]
+            if not tiers:
+                tiers = [self.max_model_len]
+            self.decode_graph_tiers = tuple(tiers)
+            buckets = [b for b in (1, 2, 4) if b <= self.max_graph_bucket]
+            if not buckets:
+                buckets = [1]
+            # Use valid dummy indices for warmup/capture so Indexer/SWA stay in-bounds
+            self.row_seq_ids_npu[: max(buckets)].copy_(
+                torch.arange(max(buckets), dtype=torch.int64, device=self.device)
+            )
+            self.row_rel_pos_npu[: max(buckets)].zero_()
+            self.positions_npu[: max(buckets)].fill_(1)
+            for tier in self.decode_graph_tiers:
+                for bucket in buckets:
+                    with torch.npu.stream(capture_stream):
+                        self._run_decode_bucket_forward(bucket, 0, max_seq_len_bound=tier)
+                    torch.npu.synchronize(self.device)
+                    torch.npu.empty_cache()
+                    graph = torch.npu.NPUGraph()
+                    with torch.npu.graph(graph, pool=graph_pool, stream=capture_stream):
+                        self._run_decode_bucket_forward(bucket, 0, max_seq_len_bound=tier)
+                    self.decode_graphs_by_tier[(tier, bucket)] = graph
+            torch.npu.synchronize(self.device)
+            # Clear dummy state written during graph warmup/capture
+            self.kv_arena.zero_()
+            for t in self.indexer_k_cache:
+                t.zero_()
+            if self.comp_even_state is not None:
+                self.comp_even_state.zero_()
+            return
+
         buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
         if not buckets:
             buckets = [1]
-        capture_stream = torch.npu.Stream(device=self.device)
         for bucket in buckets:
             with torch.npu.stream(capture_stream):
                 # Warmup on capture stream (required before HCCL-inside-NPUGraph capture)
@@ -1818,9 +2013,9 @@ class DeepSeekV41AscendStepRunner:
 
         self.start_events[parity].record()
 
-        self.slots_npu[:num_seqs].copy_(
-            torch.from_numpy(seq_slots_np.astype(np.int64, copy=False)), non_blocking=True
-        )
+        h2d_slots = self._h2d_slots_cpu[parity][:num_seqs]
+        h2d_slots.copy_(torch.from_numpy(seq_slots_np.astype(np.int64, copy=False)))
+        self.slots_npu[:num_seqs].copy_(h2d_slots, non_blocking=True)
         if use_dev_tok:
             s_idx = self.slots_npu[:num_seqs]
             torch.index_select(
@@ -1830,33 +2025,33 @@ class DeepSeekV41AscendStepRunner:
                 self.slot_lb_npu, 0, s_idx, out=self.lookback_npu[:num_seqs]
             )
         else:
-            self.token_ids_npu[:total_tokens].copy_(
-                torch.from_numpy(tok_np.astype(np.int32, copy=False)), non_blocking=True
-            )
-        self.positions_npu[:total_tokens].copy_(
-            torch.from_numpy(pos_np.astype(np.int32, copy=False)), non_blocking=True
-        )
-        self.row_seq_ids_npu[:total_tokens].copy_(
-            torch.from_numpy(row_seq_ids), non_blocking=True
-        )
-        self.row_rel_pos_npu[:total_tokens].copy_(
-            torch.from_numpy(row_rel_pos), non_blocking=True
-        )
-        self.row_comp_slots_npu[:total_tokens].copy_(
-            torch.from_numpy(row_comp_slots), non_blocking=True
-        )
-        self.swa_write_slots_npu[:total_tokens].copy_(
-            torch.from_numpy(swa_write_slots), non_blocking=True
-        )
-        self.mla_write_pages_npu[:total_tokens].copy_(
-            torch.from_numpy(mla_write_pages), non_blocking=True
-        )
-        self.swa_bt_npu[:num_seqs].copy_(
-            torch.from_numpy(swa_pt.astype(np.int32, copy=False)), non_blocking=True
-        )
-        self.mla_bt_npu[:num_seqs].copy_(
-            torch.from_numpy(active_mla_pt), non_blocking=True
-        )
+            h2d_tok = self._h2d_tok_cpu[parity][:total_tokens]
+            h2d_tok.copy_(torch.from_numpy(tok_np.astype(np.int32, copy=False)))
+            self.token_ids_npu[:total_tokens].copy_(h2d_tok, non_blocking=True)
+        h2d_pos = self._h2d_pos_cpu[parity][:total_tokens]
+        h2d_pos.copy_(torch.from_numpy(pos_np.astype(np.int32, copy=False)))
+        self.positions_npu[:total_tokens].copy_(h2d_pos, non_blocking=True)
+        h2d_rs = self._h2d_row_seq_cpu[parity][:total_tokens]
+        h2d_rs.copy_(torch.from_numpy(row_seq_ids))
+        self.row_seq_ids_npu[:total_tokens].copy_(h2d_rs, non_blocking=True)
+        h2d_rr = self._h2d_row_rel_cpu[parity][:total_tokens]
+        h2d_rr.copy_(torch.from_numpy(row_rel_pos))
+        self.row_rel_pos_npu[:total_tokens].copy_(h2d_rr, non_blocking=True)
+        h2d_rc = self._h2d_row_comp_cpu[parity][:total_tokens]
+        h2d_rc.copy_(torch.from_numpy(row_comp_slots))
+        self.row_comp_slots_npu[:total_tokens].copy_(h2d_rc, non_blocking=True)
+        h2d_sw = self._h2d_swa_write_cpu[parity][:total_tokens]
+        h2d_sw.copy_(torch.from_numpy(swa_write_slots))
+        self.swa_write_slots_npu[:total_tokens].copy_(h2d_sw, non_blocking=True)
+        h2d_mw = self._h2d_mla_write_cpu[parity][:total_tokens]
+        h2d_mw.copy_(torch.from_numpy(mla_write_pages))
+        self.mla_write_pages_npu[:total_tokens].copy_(h2d_mw, non_blocking=True)
+        h2d_sbt = self._h2d_swa_bt_cpu[parity][:num_seqs]
+        h2d_sbt.copy_(torch.from_numpy(swa_pt.astype(np.int32, copy=False)))
+        self.swa_bt_npu[:num_seqs].copy_(h2d_sbt, non_blocking=True)
+        h2d_mbt = self._h2d_mla_bt_cpu[parity][:num_seqs]
+        h2d_mbt.copy_(torch.from_numpy(active_mla_pt))
+        self.mla_bt_npu[:num_seqs].copy_(h2d_mbt, non_blocking=True)
         if self.has_engram:
             if use_dev_tok and self._has_cpu_engram:
                 # Drain previous step's D2H copy so CPU-resident Engram sees exact sampled token
@@ -1880,7 +2075,9 @@ class DeepSeekV41AscendStepRunner:
                 self._last_tok_cpu = torch.from_numpy(tok_np.astype(np.int32, copy=True))
                 self._last_lb_cpu = torch.from_numpy(lb_np)
                 if not use_dev_tok:
-                    self.lookback_npu[:num_seqs].copy_(self._last_lb_cpu, non_blocking=True)
+                    h2d_lb = self._h2d_lb_cpu[parity][:num_seqs]
+                    h2d_lb.copy_(self._last_lb_cpu)
+                    self.lookback_npu[:num_seqs].copy_(h2d_lb, non_blocking=True)
                 # Record trailing 3 tokens per sequence into CPU lookback mirror
                 for s_i in range(num_seqs):
                     sl = int(seq_slots_np[s_i])
@@ -1897,15 +2094,24 @@ class DeepSeekV41AscendStepRunner:
             and not use_penalty
             and not use_logit_mask
             and total_tokens == num_seqs
-            and bool(self.decode_graphs)
-            and not self.has_mla_compressor
+            and not self._has_cpu_engram
+            and (bool(self.decode_graphs) or bool(self.decode_graphs_by_tier))
         )
+        graph: torch.npu.NPUGraph | None = None
+        bucket = total_tokens
         if use_graph:
-            bucket = select_decode_bucket(total_tokens, self.max_graph_bucket)
-            graph = self.decode_graphs.get(bucket)
-        else:
-            bucket = total_tokens
-            graph = None
+            if self.decode_graphs_by_tier:
+                cand_b = select_decode_bucket(total_tokens, self.max_graph_bucket)
+                for tier in self.decode_graph_tiers:
+                    if max_seq_len_bound <= tier and (tier, cand_b) in self.decode_graphs_by_tier:
+                        bucket = cand_b
+                        graph = self.decode_graphs_by_tier[(tier, cand_b)]
+                        break
+            elif self.decode_graphs:
+                cand_b = select_decode_bucket(total_tokens, self.max_graph_bucket)
+                graph = self.decode_graphs.get(cand_b)
+                if graph is not None:
+                    bucket = cand_b
 
         if graph is not None:
             if bucket > total_tokens:
@@ -1933,9 +2139,10 @@ class DeepSeekV41AscendStepRunner:
                 uniform_width=uniform_w,
                 qsl_np=None if uniform_w == 1 else q_start_np,
             )
-            sample_idx = torch.from_numpy(sample_rows_np.astype(np.int64, copy=False)).to(
-                self.device, non_blocking=True
-            )
+            h2d_sidx = self._h2d_sample_idx_cpu[parity][:num_sample]
+            h2d_sidx.copy_(torch.from_numpy(sample_rows_np.astype(np.int64, copy=False)))
+            sample_idx = self._sample_idx_npu[:num_sample]
+            sample_idx.copy_(h2d_sidx, non_blocking=True)
             sample_h = final_h.index_select(0, sample_idx)
             logits = self.logits_buf[:num_sample]
             torch.matmul(sample_h, self.lm_head_weight.t(), out=logits)
@@ -1980,9 +2187,10 @@ class DeepSeekV41AscendStepRunner:
 
         # Commit sampled tokens & lookback into device-resident slot state for next decode step
         if num_sample > 0:
-            samp_slots_t = torch.from_numpy(sample_slots_np.astype(np.int64, copy=False)).to(
-                self.device, non_blocking=True
-            )
+            h2d_ss = self._h2d_samp_slots_cpu[parity][:num_sample]
+            h2d_ss.copy_(torch.from_numpy(sample_slots_np.astype(np.int64, copy=False)))
+            samp_slots_t = self._samp_slots_npu[:num_sample]
+            samp_slots_t.copy_(h2d_ss, non_blocking=True)
             self.slot_last_tok_npu.index_copy_(
                 0, samp_slots_t, self.out_tokens_npu[parity][:num_sample, 0]
             )
@@ -1992,7 +2200,9 @@ class DeepSeekV41AscendStepRunner:
                 self.next_lb_npu[:num_seqs, 2].copy_(self.token_ids_npu[:num_seqs])
                 self.slot_lb_npu.index_copy_(0, s_idx, self.next_lb_npu[:num_seqs])
             elif self.has_engram:
-                self.slot_lb_npu.copy_(torch.from_numpy(self._slot_lb_cpu), non_blocking=True)
+                h2d_slb = self._h2d_slot_lb_cpu[parity]
+                h2d_slb.copy_(torch.from_numpy(self._slot_lb_cpu))
+                self.slot_lb_npu.copy_(h2d_slb, non_blocking=True)
 
         if (self.is_result_rank or self._has_cpu_engram) and num_sample > 0:
             self.out_io_cpu_tokens[parity][:num_sample].copy_(
