@@ -1464,6 +1464,10 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
     seq.sampling = greedy;
     seq.refresh_draft_tokens(&[100, 101, 102], &spec);
     assert_eq!(seq.pending_draft_tokens, vec![100, 101, 102]);
+
+    // `-2` device-resident draft sentinel is preserved while `-1` padding is filtered out
+    seq.refresh_draft_tokens(&[-2, -2, -1], &spec);
+    assert_eq!(seq.pending_draft_tokens, vec![-2, -2]);
 }
 
 #[test]

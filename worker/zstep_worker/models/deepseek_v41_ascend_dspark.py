@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from zstep_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
 
 
+DEVICE_DRAFT_SENTINEL: int = -2
+
+
 class DeepSeekV41AscendDSparkDrafter:
     """Native 3-layer DSpark MTP + Markov head drafter (`K <= 7`, NPUGraph-captured on Ascend 910C)."""
 
@@ -119,6 +122,61 @@ class DeepSeekV41AscendDSparkDrafter:
         self.draft_topk_buf = torch.full((max_rows, 128 + k), -1, dtype=torch.int32, device=dev)
         self.draft_done_event = torch.npu.Event(enable_timing=False)
         self.draft_graphs: dict[int, torch.npu.NPUGraph] = {}
+        # Device-resident per-slot draft table + host mirror for zero-sync async draft overlap
+        self.slot_draft_tokens_npu = torch.zeros((runner.max_seqs, k), dtype=torch.int32, device=dev)
+        self._slot_draft_tokens_cpu = np.zeros((runner.max_seqs, k), dtype=np.int32)
+        self._scatter_slots_cpu = torch.zeros(max_b, dtype=torch.int64, pin_memory=True)
+        self._scatter_slots_npu = torch.zeros(max_b, dtype=torch.int64, device=dev)
+        self._draft_d2h_pending: tuple[bool, int, list[int], list[int]] | None = None
+
+    def materialize_pending_d2h(self) -> None:
+        """Materialize already-landed async draft D2H tokens into `_slot_draft_tokens_cpu`."""
+        pending = self._draft_d2h_pending
+        if pending is None:
+            return
+        self._draft_d2h_pending = None
+        use_dp, eff_b, slots0, slots1 = pending
+        k = self.num_draft_tokens
+        if use_dp:
+            assert self._dp_draft_all_flat_np is not None
+            flat_n = k * eff_b
+            mat0 = self._dp_draft_all_flat_np[:flat_n].reshape(k, eff_b)
+            mat1 = self._dp_draft_all_flat_np[flat_n : 2 * flat_n].reshape(k, eff_b)
+            if slots0:
+                self._slot_draft_tokens_cpu[slots0, :] = mat0[:, : len(slots0)].T
+            if slots1:
+                self._slot_draft_tokens_cpu[slots1, :] = mat1[:, : len(slots1)].T
+        elif slots0:
+            mat = self._draft_out_tokens_np[:, : len(slots0)]
+            self._slot_draft_tokens_cpu[slots0, :] = mat.T
+
+    def resolve_host_tokens(
+        self, tok_np: np.ndarray, slot_np: np.ndarray, q_start_np: np.ndarray
+    ) -> np.ndarray:
+        """Replace `DEVICE_DRAFT_SENTINEL` (`-2`) entries in `tok_np` with host-mirrored drafts."""
+        if not np.any(tok_np == DEVICE_DRAFT_SENTINEL):
+            return tok_np
+        out = tok_np.copy()
+        num_seqs = len(q_start_np) - 1
+        for seq_idx in range(num_seqs):
+            sb = int(q_start_np[seq_idx])
+            se = int(q_start_np[seq_idx + 1])
+            for r in range(sb + 1, se):
+                if out[r] == DEVICE_DRAFT_SENTINEL:
+                    out[r] = int(self._slot_draft_tokens_cpu[int(slot_np[r]), r - sb - 1])
+        return out
+
+    def resolve_device_tokens(
+        self,
+        token_ids_npu: torch.Tensor,
+        row_slots_npu: torch.Tensor,
+        row_rel_pos_npu: torch.Tensor,
+    ) -> None:
+        """Resolve `DEVICE_DRAFT_SENTINEL` (`-2`) tokens directly on NPU (zero host sync)."""
+        draft_col = (row_rel_pos_npu - 1).clamp(min=0, max=self.num_draft_tokens - 1)
+        dev_drafts = self.slot_draft_tokens_npu[row_slots_npu, draft_col]
+        is_dev = (token_ids_npu == DEVICE_DRAFT_SENTINEL) & (row_rel_pos_npu >= 1)
+        token_ids_npu.copy_(torch.where(is_dev, dev_drafts, token_ids_npu))
 
     @torch.inference_mode()
     def store_context_kv(
@@ -585,6 +643,55 @@ class DeepSeekV41AscendDSparkDrafter:
         else:
             self._run_draft_forward_and_markov(eff_b)
 
+        # Async zero-sync device-side draft path: scatter local drafts into
+        # `slot_draft_tokens_npu`, fire non-blocking D2H for the next step's
+        # `verify_batch`, and return `DEVICE_DRAFT_SENTINEL` (-2) immediately
+        # so Rust streams SSE tokens and stages the next verify step while
+        # `draft_graph` is still executing on the NPU!
+        if not runner._has_cpu_engram:
+            if n > 0:
+                self._scatter_slots_cpu[:n].copy_(
+                    torch.from_numpy(slots.astype(np.int64, copy=False))
+                )
+                self._scatter_slots_npu[:n].copy_(self._scatter_slots_cpu[:n], non_blocking=True)
+                self.slot_draft_tokens_npu.index_copy_(
+                    0,
+                    self._scatter_slots_npu[:n],
+                    self.draft_out_tokens_npu[:k, :n, 0].t().contiguous(),
+                )
+            if runner.use_dp_attn:
+                assert (
+                    self.dp_draft_all_flat_cpu is not None
+                    and self.dp_draft_all_flat_npu is not None
+                )
+                flat_n = k * eff_b
+                self.dp_draft_all_flat_cpu[: 2 * flat_n].copy_(
+                    self.dp_draft_all_flat_npu[: 2 * flat_n], non_blocking=True
+                )
+                self._draft_d2h_pending = (
+                    True,
+                    eff_b,
+                    [sequences[gi].req_slot for gi in even_idxs],
+                    [sequences[gi].req_slot for gi in odd_idxs],
+                )
+            else:
+                self.draft_out_tokens_cpu[:, :n].copy_(
+                    self.draft_out_tokens_npu[:, :n, 0], non_blocking=True
+                )
+                self._draft_d2h_pending = (
+                    False,
+                    eff_b,
+                    [s.req_slot for s in sequences],
+                    [],
+                )
+            if not runner.is_result_rank:
+                return {}
+            out_map: dict[int, list[int]] = {}
+            for gi in range(n_global):
+                lim = min(k, max_ctx - int(pos_next_list[gi]))
+                out_map[sequences[gi].req_slot] = [DEVICE_DRAFT_SENTINEL] * lim
+            return out_map
+
         if not runner.is_result_rank:
             return {}
         if runner.use_dp_attn:
@@ -601,7 +708,7 @@ class DeepSeekV41AscendDSparkDrafter:
             self.draft_done_event.synchronize()
             mat0 = self._dp_draft_all_flat_np[:flat_n].reshape(k, eff_b)
             mat1 = self._dp_draft_all_flat_np[flat_n : 2 * flat_n].reshape(k, eff_b)
-            out_map: dict[int, list[int]] = {}
+            out_map = {}
             for li, gi in enumerate(even_idxs):
                 lim = min(k, max_ctx - int(pos_next_list[gi]))
                 out_map[sequences[gi].req_slot] = [int(mat0[s, li]) for s in range(lim)]
