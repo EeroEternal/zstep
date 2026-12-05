@@ -695,6 +695,7 @@ pub struct ServingEngine {
     init_wall_us: u64,
     worker_numa_nodes: Vec<i32>,
     max_mixed_step_tokens: Option<usize>,
+    spec_mixed_prefill: bool,
     max_prefill_coalesce_wait_ms: u64,
     prefill_chunk_align: usize,
     prefill_policy: PrefillSchedulingPolicy,
@@ -1576,6 +1577,7 @@ impl ServingEngine {
             init_wall_us,
             worker_numa_nodes,
             max_mixed_step_tokens: None,
+            spec_mixed_prefill: false,
             max_prefill_coalesce_wait_ms: DEFAULT_PREFILL_COALESCE_WAIT_MS,
             prefill_chunk_align: 4,
             prefill_policy: PrefillSchedulingPolicy::default(),
@@ -2131,6 +2133,10 @@ impl ServingEngine {
 
     pub fn set_max_mixed_step_tokens(&mut self, max_mixed_step_tokens: Option<usize>) {
         self.max_mixed_step_tokens = max_mixed_step_tokens.filter(|&cap| cap > 0);
+    }
+
+    pub fn set_spec_mixed_prefill(&mut self, enabled: bool) {
+        self.spec_mixed_prefill = enabled;
     }
 
     pub fn set_max_prefill_coalesce_wait_ms(&mut self, wait_ms: u64) {
@@ -3310,12 +3316,40 @@ impl ServingEngine {
         };
 
         // Pass 1 (Region 0): Reserve KV pages and stage all prompt-complete active decode
-        // sequences first (`q_len == 1, pos > 0`) so in-flight decodes never starve.
+        // sequences first so in-flight decodes never starve. When speculative decoding is
+        // active (`spec_mixed_prefill`), stage `1 + num_drafts` tokens per decode sequence.
+        let spec_active = self.speculative.enabled();
+        let max_ctx = self
+            .coordinator
+            .config()
+            .launch
+            .max_model_len
+            .unwrap_or(max_pages_per_seq * page_block_tokens);
+        let mut seq_draft_counts: Vec<usize> = Vec::with_capacity(decode_active_count);
         for seq in active
             .iter_mut()
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
         {
-            let next_seq_len = seq.current_seq_len + 1;
+            let draft_count = if spec_active
+                && !seq.pending_draft_tokens.is_empty()
+                && !seq.sampling.needs_sampler()
+                && seq.constraint.is_none()
+                && seq.generated_tokens.len() + 1 < seq.target_output_len
+            {
+                let rem_ctx = max_ctx.saturating_sub(seq.current_seq_len + 1);
+                let rem_out = seq
+                    .target_output_len
+                    .saturating_sub(seq.generated_tokens.len() + 1);
+                seq.pending_draft_tokens
+                    .len()
+                    .min(self.speculative.num_speculative_tokens)
+                    .min(rem_ctx)
+                    .min(rem_out)
+            } else {
+                0
+            };
+            seq_draft_counts.push(draft_count);
+            let next_seq_len = seq.current_seq_len + 1 + draft_count;
             seq.ensure_kv_pages_with_cache(
                 next_seq_len,
                 page_block_tokens,
@@ -3335,14 +3369,18 @@ impl ServingEngine {
         let mut any_sampling = false;
         let mut any_penalty = false;
         let mut any_logit_mask = false;
+        let mut any_spec_drafts = false;
         let has_recurrent_pool = self.recurrent_pool.is_some();
 
         if decode_active_count > 0 {
-            let mut staged_tokens = Vec::with_capacity(decode_active_count);
-            let mut staged_positions = Vec::with_capacity(decode_active_count);
-            let mut staged_slots = Vec::with_capacity(decode_active_count);
+            let max_dec_tokens: usize = seq_draft_counts.iter().map(|&d| 1 + d).sum();
+            let mut staged_tokens = Vec::with_capacity(max_dec_tokens);
+            let mut staged_positions = Vec::with_capacity(max_dec_tokens);
+            let mut staged_slots = Vec::with_capacity(max_dec_tokens);
             let mut staged_lookbacks = Vec::with_capacity(decode_active_count * 3);
             let mut staged_seq_lens = Vec::with_capacity(decode_active_count);
+            let mut staged_qsl = Vec::with_capacity(decode_active_count);
+            let mut staged_sample_rows = Vec::with_capacity(max_dec_tokens);
             let mut staged_temps = Vec::with_capacity(decode_active_count);
             let mut staged_top_p = Vec::with_capacity(decode_active_count);
             let mut staged_top_k = Vec::with_capacity(decode_active_count);
@@ -3351,21 +3389,26 @@ impl ServingEngine {
             let mut staged_freq_pen = Vec::with_capacity(decode_active_count);
             let mut staged_mask_flags = Vec::with_capacity(decode_active_count);
             let mut staged_masks: Vec<(usize, Vec<u32>)> = Vec::new();
-            for seq in active
+            for (dec_idx, seq) in active
                 .iter_mut()
                 .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                .enumerate()
             {
+                let draft_count = seq_draft_counts[dec_idx];
+                let width = 1 + draft_count;
+                if draft_count > 0 {
+                    any_spec_drafts = true;
+                }
                 let start_pos = seq.current_seq_len;
                 touch_seq_swa_window(
                     self.prefix_tree.as_ref(),
                     &seq.page_ids,
                     start_pos,
-                    start_pos,
+                    start_pos + width - 1,
                     page_block_tokens,
                 );
                 let lookback = seq.lookback_window(start_pos);
-                let pos = start_pos as i32;
-                let next_len = pos + 1;
+                let next_len = (start_pos + width) as i32;
                 let step_idx = start_pos.saturating_sub(seq.prompt_tokens.len()) as u64 + 1;
                 if seq.sampling.needs_sampler() {
                     any_sampling = true;
@@ -3380,30 +3423,43 @@ impl ServingEngine {
                         row_masked = 1;
                         any_logit_mask = true;
                         any_sampling = true;
-                        staged_masks.push((num_sample_rows, buf));
+                        staged_masks.push((num_seqs, buf));
                     }
                 }
-                staged_mask_flags.push(row_masked);
-                staged_tokens.push(seq.last_token);
-                staged_positions.push(pos);
-                staged_slots.push(seq.slot_lease.id() as i32);
+                staged_qsl.push(token_cursor as i32);
                 staged_lookbacks.extend_from_slice(&lookback);
                 staged_seq_lens.push(next_len);
+                staged_mask_flags.push(row_masked);
                 staged_temps.push(seq.sampling.temperature);
                 staged_top_p.push(seq.sampling.top_p);
                 staged_top_k.push(seq.sampling.top_k);
                 staged_seeds.push(seq.sampling.step_seed(step_idx));
                 staged_pres_pen.push(seq.sampling.presence_penalty);
                 staged_freq_pen.push(seq.sampling.frequency_penalty);
+                let slot_i32 = seq.slot_lease.id() as i32;
+                for offset in 0..width {
+                    let tok = if offset == 0 {
+                        seq.last_token
+                    } else {
+                        seq.pending_draft_tokens[offset - 1]
+                    };
+                    staged_tokens.push(tok);
+                    staged_positions.push((start_pos + offset) as i32);
+                    staged_slots.push(slot_i32);
+                    staged_sample_rows.push((token_cursor + offset) as i32);
+                }
+                if spec_active {
+                    seq.staged_verify = Some((start_pos, draft_count));
+                }
                 seq.current_seq_len = next_len as usize;
-                token_cursor += 1;
+                token_cursor += width;
                 num_seqs += 1;
-                num_sample_rows += 1;
+                num_sample_rows += width;
             }
             let mut plan = self.coordinator.plan_slot_mut(step_id)?;
-            plan.token_ids_mut()?[..num_seqs].copy_from_slice(&staged_tokens);
-            plan.positions_mut()?[..num_seqs].copy_from_slice(&staged_positions);
-            plan.req_slot_ids_mut()?[..num_seqs].copy_from_slice(&staged_slots);
+            plan.token_ids_mut()?[..token_cursor].copy_from_slice(&staged_tokens);
+            plan.positions_mut()?[..token_cursor].copy_from_slice(&staged_positions);
+            plan.req_slot_ids_mut()?[..token_cursor].copy_from_slice(&staged_slots);
             plan.engram_prev_window_mut()?[..num_seqs * 3].copy_from_slice(&staged_lookbacks);
             plan.seq_lens_mut()?[..num_seqs].copy_from_slice(&staged_seq_lens);
             plan.temperatures_mut()?[..num_seqs].copy_from_slice(&staged_temps);
@@ -3425,18 +3481,8 @@ impl ServingEngine {
                 plan.compressor_slot_ids_mut()?[..num_seqs].fill(-1);
                 plan.replay_mask_mut()?[..token_cursor].fill(0xFF);
             }
-            {
-                let sample_rows = plan.sample_row_indices_mut()?;
-                for (row, dst) in sample_rows[..num_sample_rows].iter_mut().enumerate() {
-                    *dst = row as i32;
-                }
-            }
-            {
-                let qsl = plan.query_start_loc_mut()?;
-                for (row, dst) in qsl[..num_seqs].iter_mut().enumerate() {
-                    *dst = row as i32;
-                }
-            }
+            plan.sample_row_indices_mut()?[..num_sample_rows].copy_from_slice(&staged_sample_rows);
+            plan.query_start_loc_mut()?[..num_seqs].copy_from_slice(&staged_qsl);
         }
 
         let mut prefill_seqs_staged = 0usize;
@@ -3585,13 +3631,13 @@ impl ServingEngine {
         }
 
         let candidate_decode = prefill_seqs_staged == 0 && decode_active_count == num_seqs;
-        let bucket = if candidate_decode {
+        let bucket = if candidate_decode && !any_spec_drafts {
             select_graph_bucket(num_seqs as u32, &DECODE_GRAPH_BUCKETS)
         } else {
             0
         };
-        let is_pure_decode_fallback = candidate_decode && bucket > 0;
-        let mut flags = if is_pure_decode_fallback {
+        let is_pure_decode_fallback = candidate_decode && (bucket > 0 || any_spec_drafts);
+        let mut flags = if is_pure_decode_fallback && !any_spec_drafts {
             STEP_FLAG_DECODE_ONLY
         } else {
             0
@@ -3763,19 +3809,21 @@ impl ServingEngine {
         let mut row_has_logit_mask = false;
         if let Some(sample_row) = sample_row_index {
             plan.sample_row_indices_mut()?[sample_row] = (token_cursor + chunk_len - 1) as i32;
-            plan.temperatures_mut()?[sample_row] = seq.sampling.temperature;
-            plan.top_p_mut()?[sample_row] = seq.sampling.top_p;
-            plan.top_k_mut()?[sample_row] = seq.sampling.top_k;
-            plan.rng_seeds_mut()?[sample_row] = seq.sampling.step_seed(0);
-            plan.presence_penalties_mut()?[sample_row] = seq.sampling.presence_penalty;
-            plan.frequency_penalties_mut()?[sample_row] = seq.sampling.frequency_penalty;
-            plan.penalty_reset_mask_mut()?[sample_row] = 1;
-            if let Some(constraint) = seq.constraint.as_ref() {
-                let base = sample_row * LOGIT_MASK_WORDS;
-                let bits = &mut plan.logit_mask_bits_mut()?[base..base + LOGIT_MASK_WORDS];
-                row_has_logit_mask = constraint.fill_allowed_mask(bits);
+            if sample_row < plan.temperatures_mut()?.len() {
+                plan.temperatures_mut()?[sample_row] = seq.sampling.temperature;
+                plan.top_p_mut()?[sample_row] = seq.sampling.top_p;
+                plan.top_k_mut()?[sample_row] = seq.sampling.top_k;
+                plan.rng_seeds_mut()?[sample_row] = seq.sampling.step_seed(0);
+                plan.presence_penalties_mut()?[sample_row] = seq.sampling.presence_penalty;
+                plan.frequency_penalties_mut()?[sample_row] = seq.sampling.frequency_penalty;
+                plan.penalty_reset_mask_mut()?[sample_row] = 1;
+                if let Some(constraint) = seq.constraint.as_ref() {
+                    let base = sample_row * LOGIT_MASK_WORDS;
+                    let bits = &mut plan.logit_mask_bits_mut()?[base..base + LOGIT_MASK_WORDS];
+                    row_has_logit_mask = constraint.fill_allowed_mask(bits);
+                }
+                plan.logit_mask_row_flags_mut()?[sample_row] = u8::from(row_has_logit_mask);
             }
-            plan.logit_mask_row_flags_mut()?[sample_row] = u8::from(row_has_logit_mask);
         }
         seq.prefilled_tokens = chunk_end;
         seq.current_seq_len = chunk_end;

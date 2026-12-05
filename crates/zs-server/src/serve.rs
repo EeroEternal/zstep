@@ -2200,6 +2200,7 @@ fn launch_engine(
                 return;
             }
             engine.set_max_mixed_step_tokens(mixed);
+            engine.set_spec_mixed_prefill(args.spec_mixed_prefill);
             if let Some(wait_ms) = args.max_prefill_coalesce_wait_ms {
                 engine.set_max_prefill_coalesce_wait_ms(wait_ms);
             }
