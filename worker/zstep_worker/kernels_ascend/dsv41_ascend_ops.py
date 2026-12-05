@@ -176,6 +176,89 @@ class _AscendCOpsBridge:
             ctypes.c_void_p,
         ]
         lib.zstep_launch_mxfp4_gather_dequant.restype = None
+
+        if hasattr(lib, "zstep_launch_qkv_norm_rope_scatter"):
+            lib.zstep_launch_qkv_norm_rope_scatter.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_qkv_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "zstep_launch_kv_norm_rope_scatter"):
+            lib.zstep_launch_kv_norm_rope_scatter.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_kv_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "zstep_launch_comp_cr2_pool_norm_rope_scatter"):
+            lib.zstep_launch_comp_cr2_pool_norm_rope_scatter.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_comp_cr2_pool_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "zstep_launch_mhc_gemv_bf16_f32"):
+            lib.zstep_launch_mhc_gemv_bf16_f32.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_mhc_gemv_bf16_f32.restype = None
+
+        if hasattr(lib, "zstep_launch_router_topk_bf16"):
+            lib.zstep_launch_router_topk_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_router_topk_bf16.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -492,6 +575,143 @@ class _AscendCOpsBridge:
             self._stream_ptr(p_c.device),
         )
         return out
+
+    def qkv_norm_rope_scatter(
+        self,
+        qkv_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        kv_norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        swa_slots_i64: torch.Tensor,
+        qr_out: torch.Tensor,
+        kv_arena: torch.Tensor,
+        *,
+        q_dim: int,
+        kv_dim: int,
+        layer_swa_base: int,
+        eps: float = 1e-6,
+    ) -> None:
+        self._lib.zstep_launch_qkv_norm_rope_scatter(
+            qkv_in.data_ptr(),
+            q_norm_w.data_ptr(),
+            kv_norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            positions_i32.data_ptr(),
+            swa_slots_i64.data_ptr(),
+            qr_out.data_ptr(),
+            kv_arena.data_ptr(),
+            int(qkv_in.shape[0]),
+            int(q_dim),
+            int(kv_dim),
+            int(layer_swa_base),
+            float(eps),
+            self._stream_ptr(qkv_in.device),
+        )
+
+    def kv_norm_rope_scatter(
+        self,
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        slots_i64: torch.Tensor,
+        arena: torch.Tensor,
+        *,
+        arena_base: int,
+        eps: float = 1e-6,
+    ) -> None:
+        self._lib.zstep_launch_kv_norm_rope_scatter(
+            x.data_ptr(),
+            norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            positions_i32.data_ptr(),
+            slots_i64.data_ptr(),
+            arena.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[1]),
+            int(arena_base),
+            float(eps),
+            self._stream_ptr(x.device),
+        )
+
+    def comp_cr2_pool_norm_rope_scatter(
+        self,
+        c_both: torch.Tensor,
+        state: torch.Tensor,
+        norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        group_pos_i32: torch.Tensor,
+        mla_slots_i64: torch.Tensor,
+        c_slots_i64: torch.Tensor,
+        ring_idx_i64: torch.Tensor,
+        even_cs_i64: torch.Tensor,
+        rel_pos_i64: torch.Tensor,
+        latent_unrot_out: torch.Tensor,
+        kv_arena: torch.Tensor,
+        *,
+        mla_arena_base: int,
+        eps: float = 1e-6,
+    ) -> None:
+        self._lib.zstep_launch_comp_cr2_pool_norm_rope_scatter(
+            c_both.data_ptr(),
+            state.data_ptr(),
+            norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            group_pos_i32.data_ptr(),
+            mla_slots_i64.data_ptr(),
+            c_slots_i64.data_ptr(),
+            ring_idx_i64.data_ptr(),
+            even_cs_i64.data_ptr(),
+            rel_pos_i64.data_ptr(),
+            latent_unrot_out.data_ptr(),
+            kv_arena.data_ptr(),
+            int(c_both.shape[0]),
+            int(mla_arena_base),
+            float(eps),
+            self._stream_ptr(c_both.device),
+        )
+
+    def mhc_gemv_bf16_f32(
+        self,
+        x_bf16: torch.Tensor,
+        w_nk_bf16: torch.Tensor,
+        rstd_f32: torch.Tensor,
+        out_f32: torch.Tensor,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_mhc_gemv_bf16_f32(
+            x_bf16.data_ptr(),
+            w_nk_bf16.data_ptr(),
+            rstd_f32.data_ptr(),
+            out_f32.data_ptr(),
+            int(x_bf16.shape[0]),
+            int(x_bf16.shape[1]),
+            int(w_nk_bf16.shape[0]),
+            self._stream_ptr(x_bf16.device),
+        )
+        return out_f32
+
+    def router_topk_bf16(
+        self,
+        logits_bf16: torch.Tensor,
+        bias_f32: torch.Tensor,
+        topk_w_f32: torch.Tensor,
+        topk_ids_i32: torch.Tensor,
+        *,
+        route_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._lib.zstep_launch_router_topk_bf16(
+            logits_bf16.data_ptr(),
+            bias_f32.data_ptr(),
+            topk_w_f32.data_ptr(),
+            topk_ids_i32.data_ptr(),
+            int(logits_bf16.shape[0]),
+            int(logits_bf16.shape[1]),
+            int(topk_w_f32.shape[1]),
+            float(route_scale),
+            self._stream_ptr(logits_bf16.device),
+        )
+        return topk_w_f32, topk_ids_i32
 
 
 # Exact IEEE-754 FP4 E2M1 magnitude table (nibble 0..15 -> signed float32)
@@ -838,6 +1058,39 @@ def mhc_mixes_sinkhorn(
     if x.device.type == "npu" and hc_fn_f32.dtype == x.dtype and x.dtype == torch.bfloat16:
         flat_bf16 = x.reshape(rows, -1)
         dim = int(flat_bf16.shape[1])
+        if (
+            rstd_in is not None
+            and hc_fn_f32.shape[0] == 24
+            and hc_fn_f32.shape[1] == dim
+            and dim % 1024 == 0
+        ):
+            ext = get_ascend_ops_extension()
+            if ext is not None and hasattr(ext._lib, "zstep_launch_mhc_gemv_bf16_f32"):
+                proj_f32 = (
+                    proj_out
+                    if (
+                        proj_out is not None
+                        and proj_out.dtype == torch.float32
+                        and proj_out.shape == (rows, 24)
+                    )
+                    else torch.empty((rows, 24), dtype=torch.float32, device=x.device)
+                )
+                if rows <= 8:
+                    ext.mhc_gemv_bf16_f32(flat_bf16, hc_fn_f32, rstd_in, proj_f32)
+                else:
+                    proj_f32.copy_(
+                        torch.matmul(flat_bf16, hc_fn_f32.t()).float() * rstd_in[:, :1]
+                    )
+                return ext.mhc_sinkhorn(
+                    proj_f32,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
         w_kn = hc_fn_f32 if hc_fn_f32.shape[0] == dim else hc_fn_f32.t()
         if rstd_in is not None and int(w_kn.shape[1]) == 32:
             ext = get_ascend_ops_extension()
@@ -1450,11 +1703,33 @@ def dsv41_router_topk(
             if gate_weight_f32.dtype == torch.bfloat16
             else gate_weight_f32.to(torch.bfloat16)
         )
-        logits = (
-            torch.mm(x_norm, gw_bf16).float()
+        logits_bf16 = (
+            torch.mm(x_norm, gw_bf16)
             if gw_bf16.shape[0] == x_norm.shape[1]
-            else torch.matmul(x_norm, gw_bf16.t()).float()
+            else torch.matmul(x_norm, gw_bf16.t())
         )
+        num_e = int(logits_bf16.shape[1])
+        if num_e % 64 == 0 and num_e <= 512 and top_k <= 16:
+            ext = get_ascend_ops_extension()
+            if ext is not None and hasattr(ext._lib, "zstep_launch_router_topk_bf16"):
+                topk_w = torch.empty(
+                    (logits_bf16.shape[0], top_k),
+                    dtype=torch.float32,
+                    device=x_norm.device,
+                )
+                topk_ids = torch.empty(
+                    (logits_bf16.shape[0], top_k),
+                    dtype=torch.int32,
+                    device=x_norm.device,
+                )
+                return ext.router_topk_bf16(
+                    logits_bf16,
+                    gate_bias_f32,
+                    topk_w,
+                    topk_ids,
+                    route_scale=route_scale,
+                )
+        logits = logits_bf16.float()
     else:
         logits = torch.matmul(x_norm.float(), gate_weight_f32.t())
     scores = torch.sqrt(F.softplus(logits, beta=1.0, threshold=20.0))

@@ -946,7 +946,10 @@ class DeepSeekV41AscendStepRunner:
                         cwgate = _get_tensor(f"{p}.attn.compressor.wgate.weight").to(
                             torch.bfloat16
                         ).to(self.device)
-                        wboth_t = torch.cat((cwkv.t(), cwgate.t()), dim=1).contiguous()
+                        wboth_t = ascend_ops.cast_weight_nz(
+                            F.pad(torch.cat((cwkv.t(), cwgate.t()), dim=1), (0, 15)).contiguous(),
+                            enable=nz,
+                        )
                     else:
                         cwkv = ascend_ops.cast_weight_nz(
                             _get_tensor(f"{p}.attn.compressor.wkv.weight")
@@ -994,6 +997,8 @@ class DeepSeekV41AscendStepRunner:
                         ascend_ops.cast_weight_nz(
                             _get_tensor(f"{p}.attn.indexer.wk.weight")
                             .to(torch.bfloat16)
+                            .t()
+                            .contiguous()
                             .to(self.device),
                             enable=nz,
                         )
@@ -1394,24 +1399,44 @@ class DeepSeekV41AscendStepRunner:
                         ffn_norm_weight=_get_tensor(f"{p}.ffn_norm.weight")
                         .to(torch.bfloat16)
                         .to(self.device),
-                        hc_attn_fn_f32=F.pad(
-                            _get_tensor(f"{p}.hc_attn_fn").to(torch.bfloat16).t(),
-                            (0, 8),
-                        )
-                        .contiguous()
-                        .to(self.device),
+                        hc_attn_fn_f32=(
+                            _get_tensor(f"{p}.hc_attn_fn")
+                            .to(torch.bfloat16)
+                            .contiguous()
+                            .to(self.device)
+                            if (
+                                self.ascend_cfg.enable_ascendc_ops
+                                and (self.hc_mult * self.hidden_size) % 1024 == 0
+                            )
+                            else F.pad(
+                                _get_tensor(f"{p}.hc_attn_fn").to(torch.bfloat16).t(),
+                                (0, 8),
+                            )
+                            .contiguous()
+                            .to(self.device)
+                        ),
                         hc_attn_base_f32=_get_tensor(f"{p}.hc_attn_base")
                         .to(torch.float32)
                         .to(self.device),
                         hc_attn_scale_f32=_get_tensor(f"{p}.hc_attn_scale")
                         .to(torch.float32)
                         .to(self.device),
-                        hc_ffn_fn_f32=F.pad(
-                            _get_tensor(f"{p}.hc_ffn_fn").to(torch.bfloat16).t(),
-                            (0, 8),
-                        )
-                        .contiguous()
-                        .to(self.device),
+                        hc_ffn_fn_f32=(
+                            _get_tensor(f"{p}.hc_ffn_fn")
+                            .to(torch.bfloat16)
+                            .contiguous()
+                            .to(self.device)
+                            if (
+                                self.ascend_cfg.enable_ascendc_ops
+                                and (self.hc_mult * self.hidden_size) % 1024 == 0
+                            )
+                            else F.pad(
+                                _get_tensor(f"{p}.hc_ffn_fn").to(torch.bfloat16).t(),
+                                (0, 8),
+                            )
+                            .contiguous()
+                            .to(self.device)
+                        ),
                         hc_ffn_base_f32=_get_tensor(f"{p}.hc_ffn_base")
                         .to(torch.float32)
                         .to(self.device),
@@ -1777,24 +1802,44 @@ class DeepSeekV41AscendStepRunner:
                             ffn_norm_weight=_get_tensor(f"{mp}.ffn_norm.weight")
                             .to(torch.bfloat16)
                             .to(self.device),
-                            hc_attn_fn_f32=F.pad(
-                                _get_tensor(f"{mp}.hc_attn_fn").to(torch.bfloat16).t(),
-                                (0, 8),
-                            )
-                            .contiguous()
-                            .to(self.device),
+                            hc_attn_fn_f32=(
+                                _get_tensor(f"{mp}.hc_attn_fn")
+                                .to(torch.bfloat16)
+                                .contiguous()
+                                .to(self.device)
+                                if (
+                                    self.ascend_cfg.enable_ascendc_ops
+                                    and (self.hc_mult * self.hidden_size) % 1024 == 0
+                                )
+                                else F.pad(
+                                    _get_tensor(f"{mp}.hc_attn_fn").to(torch.bfloat16).t(),
+                                    (0, 8),
+                                )
+                                .contiguous()
+                                .to(self.device)
+                            ),
                             hc_attn_base_f32=_get_tensor(f"{mp}.hc_attn_base")
                             .to(torch.float32)
                             .to(self.device),
                             hc_attn_scale_f32=_get_tensor(f"{mp}.hc_attn_scale")
                             .to(torch.float32)
                             .to(self.device),
-                            hc_ffn_fn_f32=F.pad(
-                                _get_tensor(f"{mp}.hc_ffn_fn").to(torch.bfloat16).t(),
-                                (0, 8),
-                            )
-                            .contiguous()
-                            .to(self.device),
+                            hc_ffn_fn_f32=(
+                                _get_tensor(f"{mp}.hc_ffn_fn")
+                                .to(torch.bfloat16)
+                                .contiguous()
+                                .to(self.device)
+                                if (
+                                    self.ascend_cfg.enable_ascendc_ops
+                                    and (self.hc_mult * self.hidden_size) % 1024 == 0
+                                )
+                                else F.pad(
+                                    _get_tensor(f"{mp}.hc_ffn_fn").to(torch.bfloat16).t(),
+                                    (0, 8),
+                                )
+                                .contiguous()
+                                .to(self.device)
+                            ),
                             hc_ffn_base_f32=_get_tensor(f"{mp}.hc_ffn_base")
                             .to(torch.float32)
                             .to(self.device),
@@ -2042,8 +2087,13 @@ class DeepSeekV41AscendStepRunner:
         self.tmp_mhc_rstd_buf = torch.zeros(
             (max_r, 8), dtype=torch.float32, device=self.device
         )
-        self.tmp_mhc_proj_buf = torch.zeros(
-            (max_r, 32), dtype=torch.bfloat16, device=self.device
+        self.tmp_mhc_proj_buf = (
+            torch.zeros((max_r, 24), dtype=torch.float32, device=self.device)
+            if (
+                self.ascend_cfg.enable_ascendc_ops
+                and (self.hc_mult * self.hidden_size) % 1024 == 0
+            )
+            else torch.zeros((max_r, 32), dtype=torch.bfloat16, device=self.device)
         )
         self.tmp_post_buf = torch.zeros(
             (max_r, self.hc_mult), dtype=torch.float32, device=self.device
@@ -2058,6 +2108,9 @@ class DeepSeekV41AscendStepRunner:
             (max_r, self.q_lora_rank), dtype=torch.bfloat16, device=self.device
         )
         self.kv_buf = torch.zeros(
+            (max_r, self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        self.comp_lat_buf = torch.zeros(
             (max_r, self.head_dim), dtype=torch.bfloat16, device=self.device
         )
         self.q_buf = torch.zeros(
@@ -2425,7 +2478,7 @@ class DeepSeekV41AscendStepRunner:
 
         if comp is not None:
             if cr == 1:
-                lat_buf = self.kv_buf[:rows]
+                lat_buf = self.comp_lat_buf[:rows]
                 torch.matmul(x_norm, comp.wkv_weight.t(), out=lat_buf)
                 ascend_ops.rmsnorm_bf16(
                     lat_buf, comp.norm_weight, eps=self.norm_eps, out=lat_buf
@@ -2439,143 +2492,188 @@ class DeepSeekV41AscendStepRunner:
                 )
             else:
                 assert comp.wgate_weight is not None and self.comp_even_state is not None
-                if comp.wboth_bf16_t is not None:
-                    c_both = torch.matmul(x_norm, comp.wboth_bf16_t).float()
-                    c_kv = c_both[:, : self.head_dim]
-                    c_sc = c_both[:, self.head_dim :]
-                else:
-                    x_f32 = x_norm.float()
-                    c_kv = torch.matmul(x_f32, comp.wkv_weight.t())
-                    c_sc = torch.matmul(x_f32, comp.wgate_weight.t())
-                c_slots = self.row_comp_slots_npu[:rows]
-                state = self.comp_even_state[comp.comp_idx]
-                if comp_cr2_ctx is not None:
+                ext_comp = (
+                    ascend_ops.get_ascend_ops_extension()
+                    if self.ascend_cfg.enable_ascendc_ops
+                    else None
+                )
+                fused_cr2_done = False
+                if (
+                    ext_comp is not None
+                    and comp_cr2_ctx is not None
+                    and comp.wboth_bf16_t is not None
+                    and comp.wboth_bf16_t.shape[1] == 528
+                ):
                     (
                         ring_idx,
-                        is_even,
-                        is_odd,
+                        _is_even,
+                        _is_odd,
                         group_pos_i32,
                         mla_in_page_slots,
                         even_cs_pre,
-                        odd_cs_pre,
-                        prev_rows_pre,
-                        is_seq_start_pre,
+                        _odd_cs_pre,
+                        _prev_rows_pre,
+                        _is_seq_start_pre,
                     ) = comp_cr2_ctx
-                    if prev_rows_pre is not None and is_seq_start_pre is not None:
-                        prev_kv = c_kv.index_select(0, prev_rows_pre)
-                        prev_sc = c_sc.index_select(0, prev_rows_pre)
-                        prev_kv = torch.where(
-                            is_seq_start_pre, state[c_slots, ring_idx, 0], prev_kv
-                        )
-                        prev_sc = torch.where(
-                            is_seq_start_pre, state[c_slots, ring_idx, 1], prev_sc
-                        )
-                        assert even_cs_pre is not None
-                        state[even_cs_pre, ring_idx, 0] = c_kv
-                        state[even_cs_pre, ring_idx, 1] = c_sc
-                    else:
-                        assert even_cs_pre is not None and odd_cs_pre is not None
-                        state[even_cs_pre, ring_idx, 0] = c_kv
-                        state[even_cs_pre, ring_idx, 1] = c_sc
-                        prev_kv = state[odd_cs_pre, ring_idx, 0]
-                        prev_sc = state[odd_cs_pre, ring_idx, 1]
-                else:
-                    ring_idx = ((pos_i32 // 2) & 7).to(torch.int64)
-                    is_even = ((pos_i32 & 1) == 0) & valid_write
-                    is_odd = ((pos_i32 & 1) == 1) & valid_write
-                    if mixed_spec is not None:
-                        v_b_m, v_w_m, p_b_m, p_w_m = mixed_spec
-                        v_rows_m = v_b_m * v_w_m
-                        prev_rows = (
-                            torch.arange(rows, dtype=torch.int64, device=self.device) - 1
-                        ).clamp(min=0)
-                        prev_kv = c_kv.index_select(0, prev_rows)
-                        prev_sc = c_sc.index_select(0, prev_rows)
-                        is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
-                        prev_kv = torch.where(is_seq_start, state[c_slots, ring_idx, 0], prev_kv)
-                        prev_sc = torch.where(is_seq_start, state[c_slots, ring_idx, 1], prev_sc)
-                        seq_max_pos_p = (
-                            pos_i32[v_rows_m:]
-                            .view(p_b_m, p_w_m)
-                            .amax(dim=1, keepdim=True)
-                            .expand(p_b_m, p_w_m)
-                            .reshape(-1)
-                        )
-                        is_tail_even_p = is_even[v_rows_m:] & (
-                            pos_i32[v_rows_m:] >= (seq_max_pos_p - 1)
-                        )
-                        is_write_even = torch.cat((is_even[:v_rows_m], is_tail_even_p), dim=0)
-                        even_cs = torch.where(is_write_even, c_slots, torch.zeros_like(c_slots))
-                        state[even_cs, ring_idx, 0] = c_kv
-                        state[even_cs, ring_idx, 1] = c_sc
-                    elif 1 <= uniform_width <= 16:
-                        even_cs = torch.where(is_even, c_slots, torch.zeros_like(c_slots))
-                        state[even_cs, ring_idx, 0] = c_kv
-                        state[even_cs, ring_idx, 1] = c_sc
-                        odd_cs = torch.where(is_odd, c_slots, torch.zeros_like(c_slots))
-                        prev_kv = state[odd_cs, ring_idx, 0]
-                        prev_sc = state[odd_cs, ring_idx, 1]
-                    elif uniform_width > 16:
-                        prev_rows = (
-                            torch.arange(rows, dtype=torch.int64, device=self.device) - 1
-                        ).clamp(min=0)
-                        prev_kv = c_kv.index_select(0, prev_rows)
-                        prev_sc = c_sc.index_select(0, prev_rows)
-                        # Replace sequence-start row (rel_pos == 0) with carried-over even state
-                        is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
-                        start_kv = state[c_slots, ring_idx, 0]
-                        start_sc = state[c_slots, ring_idx, 1]
-                        prev_kv = torch.where(is_seq_start, start_kv, prev_kv)
-                        prev_sc = torch.where(is_seq_start, start_sc, prev_sc)
-                        # Persist only the final even token per sequence (at most 1 per seq ->
-                        # zero ring_idx collision and 100% NPUGraph-capturable for any q_len <= width)
-                        seq_max_pos = (
-                            pos_i32.view(num_seqs, uniform_width)
-                            .amax(dim=1, keepdim=True)
-                            .expand(num_seqs, uniform_width)
-                            .reshape(-1)
-                        )
-                        is_tail_even = is_even & (pos_i32 >= (seq_max_pos - 1))
-                        even_cs = torch.where(is_tail_even, c_slots, torch.zeros_like(c_slots))
-                        state[even_cs, ring_idx, 0] = c_kv
-                        state[even_cs, ring_idx, 1] = c_sc
-                    else:
-                        assert qsl_np is not None
-                        prev_rows = (
-                            torch.arange(rows, dtype=torch.int64, device=self.device) - 1
-                        ).clamp(min=0)
-                        prev_kv = c_kv.index_select(0, prev_rows)
-                        prev_sc = c_sc.index_select(0, prev_rows)
-                        for s_i in range(num_seqs):
-                            s_beg = int(qsl_np[s_i])
-                            s_end = int(qsl_np[s_i + 1])
-                            if s_end <= s_beg:
-                                continue
-                            prev_kv[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 0]
-                            prev_sc[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 1]
-                            tail_lo = max(s_beg, s_end - 16)
-                            for tr in range(tail_lo, s_end):
-                                p_tr = pos_i32[tr]
-                                ev_tr = ((p_tr & 1) == 0) & valid_write[tr]
-                                d_cs = torch.where(
-                                    ev_tr, c_slots[tr], torch.zeros_like(c_slots[tr])
-                                )
-                                state[d_cs, ring_idx[tr], 0] = c_kv[tr]
-                                state[d_cs, ring_idx[tr], 1] = c_sc[tr]
-                    group_pos_i32 = (pos_i32 - 1).clamp(min=0)
-                    mla_in_page_slots = torch.where(
-                        is_odd,
-                        mla_pages * lat_pp + ((group_pos_i32 % 128) // 2).to(torch.int64),
-                        torch.zeros_like(mla_pages),
+                    assert even_cs_pre is not None
+                    c_both_bf16 = torch.mm(x_norm, comp.wboth_bf16_t)
+                    lat_buf = self.comp_lat_buf[:rows]
+                    ext_comp.comp_cr2_pool_norm_rope_scatter(
+                        c_both_bf16,
+                        self.comp_even_state[comp.comp_idx],
+                        comp.norm_weight,
+                        self.comp_cos_sin_npu,
+                        group_pos_i32,
+                        mla_in_page_slots,
+                        self.row_comp_slots_npu[:rows],
+                        ring_idx,
+                        even_cs_pre,
+                        self.row_rel_pos_npu[:rows],
+                        lat_buf,
+                        self.kv_arena,
+                        mla_arena_base=self.mla_arena_base[kv_src],
+                        eps=self.norm_eps,
                     )
+                    latent = lat_buf
+                    fused_cr2_done = True
+                else:
+                    if comp.wboth_bf16_t is not None:
+                        c_both = torch.matmul(x_norm, comp.wboth_bf16_t).float()
+                        c_kv = c_both[:, : self.head_dim]
+                        c_sc = c_both[:, self.head_dim : self.head_dim + 1]
+                    else:
+                        x_f32 = x_norm.float()
+                        c_kv = torch.matmul(x_f32, comp.wkv_weight.t())
+                        c_sc = torch.matmul(x_f32, comp.wgate_weight.t())
+                    c_slots = self.row_comp_slots_npu[:rows]
+                    state = self.comp_even_state[comp.comp_idx]
+                    if comp_cr2_ctx is not None:
+                        (
+                            ring_idx,
+                            is_even,
+                            is_odd,
+                            group_pos_i32,
+                            mla_in_page_slots,
+                            even_cs_pre,
+                            odd_cs_pre,
+                            prev_rows_pre,
+                            is_seq_start_pre,
+                        ) = comp_cr2_ctx
+                        if prev_rows_pre is not None and is_seq_start_pre is not None:
+                            prev_kv = c_kv.index_select(0, prev_rows_pre)
+                            prev_sc = c_sc.index_select(0, prev_rows_pre)
+                            prev_kv = torch.where(
+                                is_seq_start_pre, state[c_slots, ring_idx, 0], prev_kv
+                            )
+                            prev_sc = torch.where(
+                                is_seq_start_pre, state[c_slots, ring_idx, 1], prev_sc
+                            )
+                            assert even_cs_pre is not None
+                            state[even_cs_pre, ring_idx, 0] = c_kv
+                            state[even_cs_pre, ring_idx, 1] = c_sc
+                        else:
+                            assert even_cs_pre is not None and odd_cs_pre is not None
+                            state[even_cs_pre, ring_idx, 0] = c_kv
+                            state[even_cs_pre, ring_idx, 1] = c_sc
+                            prev_kv = state[odd_cs_pre, ring_idx, 0]
+                            prev_sc = state[odd_cs_pre, ring_idx, 1]
+                    else:
+                        ring_idx = ((pos_i32 // 2) & 7).to(torch.int64)
+                        is_even = ((pos_i32 & 1) == 0) & valid_write
+                        is_odd = ((pos_i32 & 1) == 1) & valid_write
+                        if mixed_spec is not None:
+                            v_b_m, v_w_m, p_b_m, p_w_m = mixed_spec
+                            v_rows_m = v_b_m * v_w_m
+                            prev_rows = (
+                                torch.arange(rows, dtype=torch.int64, device=self.device) - 1
+                            ).clamp(min=0)
+                            prev_kv = c_kv.index_select(0, prev_rows)
+                            prev_sc = c_sc.index_select(0, prev_rows)
+                            is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
+                            prev_kv = torch.where(is_seq_start, state[c_slots, ring_idx, 0], prev_kv)
+                            prev_sc = torch.where(is_seq_start, state[c_slots, ring_idx, 1], prev_sc)
+                            seq_max_pos_p = (
+                                pos_i32[v_rows_m:]
+                                .view(p_b_m, p_w_m)
+                                .amax(dim=1, keepdim=True)
+                                .expand(p_b_m, p_w_m)
+                                .reshape(-1)
+                            )
+                            is_tail_even_p = is_even[v_rows_m:] & (
+                                pos_i32[v_rows_m:] >= (seq_max_pos_p - 1)
+                            )
+                            is_write_even = torch.cat((is_even[:v_rows_m], is_tail_even_p), dim=0)
+                            even_cs = torch.where(is_write_even, c_slots, torch.zeros_like(c_slots))
+                            state[even_cs, ring_idx, 0] = c_kv
+                            state[even_cs, ring_idx, 1] = c_sc
+                        elif 1 <= uniform_width <= 16:
+                            even_cs = torch.where(is_even, c_slots, torch.zeros_like(c_slots))
+                            state[even_cs, ring_idx, 0] = c_kv
+                            state[even_cs, ring_idx, 1] = c_sc
+                            odd_cs = torch.where(is_odd, c_slots, torch.zeros_like(c_slots))
+                            prev_kv = state[odd_cs, ring_idx, 0]
+                            prev_sc = state[odd_cs, ring_idx, 1]
+                        elif uniform_width > 16:
+                            prev_rows = (
+                                torch.arange(rows, dtype=torch.int64, device=self.device) - 1
+                            ).clamp(min=0)
+                            prev_kv = c_kv.index_select(0, prev_rows)
+                            prev_sc = c_sc.index_select(0, prev_rows)
+                            # Replace sequence-start row (rel_pos == 0) with carried-over even state
+                            is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
+                            start_kv = state[c_slots, ring_idx, 0]
+                            start_sc = state[c_slots, ring_idx, 1]
+                            prev_kv = torch.where(is_seq_start, start_kv, prev_kv)
+                            prev_sc = torch.where(is_seq_start, start_sc, prev_sc)
+                            # Persist only the final even token per sequence (at most 1 per seq ->
+                            # zero ring_idx collision and 100% NPUGraph-capturable for any q_len <= width)
+                            seq_max_pos = (
+                                pos_i32.view(num_seqs, uniform_width)
+                                .amax(dim=1, keepdim=True)
+                                .expand(num_seqs, uniform_width)
+                                .reshape(-1)
+                            )
+                            is_tail_even = is_even & (pos_i32 >= (seq_max_pos - 1))
+                            even_cs = torch.where(is_tail_even, c_slots, torch.zeros_like(c_slots))
+                            state[even_cs, ring_idx, 0] = c_kv
+                            state[even_cs, ring_idx, 1] = c_sc
+                        else:
+                            assert qsl_np is not None
+                            prev_rows = (
+                                torch.arange(rows, dtype=torch.int64, device=self.device) - 1
+                            ).clamp(min=0)
+                            prev_kv = c_kv.index_select(0, prev_rows)
+                            prev_sc = c_sc.index_select(0, prev_rows)
+                            for s_i in range(num_seqs):
+                                s_beg = int(qsl_np[s_i])
+                                s_end = int(qsl_np[s_i + 1])
+                                if s_end <= s_beg:
+                                    continue
+                                prev_kv[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 0]
+                                prev_sc[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 1]
+                                tail_lo = max(s_beg, s_end - 16)
+                                for tr in range(tail_lo, s_end):
+                                    p_tr = pos_i32[tr]
+                                    ev_tr = ((p_tr & 1) == 0) & valid_write[tr]
+                                    d_cs = torch.where(
+                                        ev_tr, c_slots[tr], torch.zeros_like(c_slots[tr])
+                                    )
+                                    state[d_cs, ring_idx[tr], 0] = c_kv[tr]
+                                    state[d_cs, ring_idx[tr], 1] = c_sc[tr]
+                        group_pos_i32 = (pos_i32 - 1).clamp(min=0)
+                        mla_in_page_slots = torch.where(
+                            is_odd,
+                            mla_pages * lat_pp + ((group_pos_i32 % 128) // 2).to(torch.int64),
+                            torch.zeros_like(mla_pages),
+                        )
 
-                w1 = torch.sigmoid(c_sc - prev_sc)
-                pooled = torch.lerp(prev_kv, c_kv, w1).to(torch.bfloat16)
-                lat_buf = self.kv_buf[:rows]
-                ascend_ops.rmsnorm_bf16(
-                    pooled, comp.norm_weight, eps=self.norm_eps, out=lat_buf
-                )
-                latent = lat_buf
+                    w1 = torch.sigmoid(c_sc - prev_sc)
+                    pooled = torch.lerp(prev_kv, c_kv, w1).to(torch.bfloat16)
+                    lat_buf = self.comp_lat_buf[:rows]
+                    ascend_ops.rmsnorm_bf16(
+                        pooled, comp.norm_weight, eps=self.norm_eps, out=lat_buf
+                    )
+                    latent = lat_buf
 
         # Store Indexer K before rotating `latent` for MLA
         idx = lw.indexer
@@ -2586,23 +2684,44 @@ class DeepSeekV41AscendStepRunner:
                 and group_pos_i32 is not None
                 and mla_in_page_slots is not None
             )
-            k_lat = torch.matmul(latent, idx.wk_bf16.t())
-            ascend_ops.rmsnorm_bf16(
-                k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat
+            k_lat = (
+                torch.mm(latent, idx.wk_bf16)
+                if idx.wk_bf16.shape[0] == self.head_dim
+                else torch.matmul(latent, idx.wk_bf16.t())
             )
-            ascend_ops.apply_rope_inplace(
-                k_lat.unsqueeze(1),
-                self.comp_cos_sin_npu,
-                group_pos_i32,
-                rope_dim=self.rope_dim,
-                inverse=False,
+            ext_idx = (
+                ascend_ops.get_ascend_ops_extension()
+                if self.ascend_cfg.enable_ascendc_ops
+                else None
             )
-            self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
-                0, mla_in_page_slots, k_lat
-            )
+            if ext_idx is not None:
+                ext_idx.kv_norm_rope_scatter(
+                    k_lat,
+                    idx.k_norm_weight,
+                    self.comp_cos_sin_npu,
+                    group_pos_i32,
+                    mla_in_page_slots,
+                    self.indexer_k_cache[kv_src],
+                    arena_base=0,
+                    eps=self.norm_eps,
+                )
+            else:
+                ascend_ops.rmsnorm_bf16(
+                    k_lat, idx.k_norm_weight, eps=self.norm_eps, out=k_lat
+                )
+                ascend_ops.apply_rope_inplace(
+                    k_lat.unsqueeze(1),
+                    self.comp_cos_sin_npu,
+                    group_pos_i32,
+                    rope_dim=self.rope_dim,
+                    inverse=False,
+                )
+                self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
+                    0, mla_in_page_slots, k_lat
+                )
 
         # Rotate `latent` and store into unified `kv_arena`
-        if comp is not None and latent is not None:
+        if comp is not None and latent is not None and not (cr > 1 and fused_cr2_done):
             assert group_pos_i32 is not None and mla_in_page_slots is not None
             ascend_ops.apply_rope_inplace(
                 latent.unsqueeze(1),
@@ -3229,21 +3348,40 @@ class DeepSeekV41AscendStepRunner:
 
             qr = self.qr_buf[:rows]
             wkv_out = self.kv_buf[:rows]
+            ext_attn = ascend_ops.get_ascend_ops_extension() if use_ascendc else None
+            fused_qkv_done = False
             if lw.wq_kv_t_bf16 is not None:
                 qkv_in = self.qkv_in_buf[:rows]
                 torch.mm(x_norm, lw.wq_kv_t_bf16, out=qkv_in)
-                ascend_ops.rmsnorm_bf16(
-                    qkv_in[:, : self.q_lora_rank],
-                    lw.q_norm_weight,
-                    eps=self.norm_eps,
-                    out=qr,
-                )
-                ascend_ops.rmsnorm_bf16(
-                    qkv_in[:, self.q_lora_rank :],
-                    lw.kv_norm_weight,
-                    eps=self.norm_eps,
-                    out=wkv_out,
-                )
+                if ext_attn is not None:
+                    ext_attn.qkv_norm_rope_scatter(
+                        qkv_in,
+                        lw.q_norm_weight,
+                        lw.kv_norm_weight,
+                        cos_sin,
+                        pos_i32,
+                        swa_write_base,
+                        qr,
+                        self.kv_arena,
+                        q_dim=self.q_lora_rank,
+                        kv_dim=self.head_dim,
+                        layer_swa_base=layer_swa_base,
+                        eps=self.norm_eps,
+                    )
+                    fused_qkv_done = True
+                else:
+                    ascend_ops.rmsnorm_bf16(
+                        qkv_in[:, : self.q_lora_rank],
+                        lw.q_norm_weight,
+                        eps=self.norm_eps,
+                        out=qr,
+                    )
+                    ascend_ops.rmsnorm_bf16(
+                        qkv_in[:, self.q_lora_rank :],
+                        lw.kv_norm_weight,
+                        eps=self.norm_eps,
+                        out=wkv_out,
+                    )
             else:
                 torch.matmul(x_norm, lw.wq_a_bf16.t(), out=qr)
                 ascend_ops.rmsnorm_bf16(qr, lw.q_norm_weight, eps=self.norm_eps, out=qr)
@@ -3264,25 +3402,26 @@ class DeepSeekV41AscendStepRunner:
                     comp_cr2_ctx=comp_cr2_ctx if lw.compress_ratio == 2 else None,
                 )
 
-            if lw.wq_kv_t_bf16 is None:
-                torch.matmul(x_norm, lw.wkv_bf16.t(), out=wkv_out)
-                ascend_ops.rmsnorm_bf16(
-                    wkv_out, lw.kv_norm_weight, eps=self.norm_eps, out=wkv_out
+            if not fused_qkv_done:
+                if lw.wq_kv_t_bf16 is None:
+                    torch.matmul(x_norm, lw.wkv_bf16.t(), out=wkv_out)
+                    ascend_ops.rmsnorm_bf16(
+                        wkv_out, lw.kv_norm_weight, eps=self.norm_eps, out=wkv_out
+                    )
+                ascend_ops.apply_rope_inplace(
+                    wkv_out.unsqueeze(1),
+                    cos_sin,
+                    pos_i32,
+                    rope_dim=self.rope_dim,
+                    inverse=False,
+                    cos_interleave=cos_int,
+                    sin_interleave=sin_int,
+                    cos_step=cos_step,
+                    sin_step=sin_step,
                 )
-            ascend_ops.apply_rope_inplace(
-                wkv_out.unsqueeze(1),
-                cos_sin,
-                pos_i32,
-                rope_dim=self.rope_dim,
-                inverse=False,
-                cos_interleave=cos_int,
-                sin_interleave=sin_int,
-                cos_step=cos_step,
-                sin_step=sin_step,
-            )
-            self.kv_arena.view(-1, self.head_dim).index_copy_(
-                0, (layer_swa_base + swa_write_base).to(torch.int64), wkv_out
-            )
+                self.kv_arena.view(-1, self.head_dim).index_copy_(
+                    0, (layer_swa_base + swa_write_base).to(torch.int64), wkv_out
+                )
 
             q_flat = self.q_buf[:rows].view(rows, -1)
             if lw.wq_b_bf16.shape[0] == self.q_lora_rank:
@@ -4152,6 +4291,7 @@ class DeepSeekV41AscendStepRunner:
                     mx, self.dspark_main_norm_weight, eps=self.norm_eps, out=mx
                 )
             if self.mtp_layers:
+                ext_mtp = ascend_ops.get_ascend_ops_extension() if use_ascendc else None
                 kv_2d = self.kv_arena.view(-1, self.head_dim)
                 for stage in self.mtp_layers:
                     mkv = self.kv_buf[:rows]
@@ -4159,18 +4299,30 @@ class DeepSeekV41AscendStepRunner:
                         torch.mm(mx, stage.wkv_bf16, out=mkv)
                     else:
                         torch.matmul(mx, stage.wkv_bf16.t(), out=mkv)
-                    ascend_ops.rmsnorm_bf16(
-                        mkv, stage.kv_norm_weight, eps=self.norm_eps, out=mkv
-                    )
-                    ascend_ops.apply_rope_inplace(
-                        mkv.unsqueeze(1),
-                        self.swa_cos_sin_npu,
-                        pos_i32,
-                        rope_dim=self.rope_dim,
-                        inverse=False,
-                    )
                     m_base = self.swa_arena_base[stage.arena_swa_layer_idx]
-                    kv_2d.index_copy_(0, (m_base + swa_write_base).to(torch.int64), mkv)
+                    if ext_mtp is not None:
+                        ext_mtp.kv_norm_rope_scatter(
+                            mkv,
+                            stage.kv_norm_weight,
+                            self.swa_cos_sin_npu,
+                            pos_i32,
+                            swa_write_base,
+                            self.kv_arena,
+                            arena_base=m_base,
+                            eps=self.norm_eps,
+                        )
+                    else:
+                        ascend_ops.rmsnorm_bf16(
+                            mkv, stage.kv_norm_weight, eps=self.norm_eps, out=mkv
+                        )
+                        ascend_ops.apply_rope_inplace(
+                            mkv.unsqueeze(1),
+                            self.swa_cos_sin_npu,
+                            pos_i32,
+                            rope_dim=self.rope_dim,
+                            inverse=False,
+                        )
+                        kv_2d.index_copy_(0, (m_base + swa_write_base).to(torch.int64), mkv)
         return final_h
 
     def _run_decode_bucket_forward(
