@@ -136,6 +136,7 @@ class _AscendLayerWeights:
     top_k: int
     experts_w13_i8: torch.Tensor | None = None
     experts_w13_i8_scale: torch.Tensor | None = None
+    experts_w13_i8_scale_f32: torch.Tensor | None = None
     experts_w13_i8_offset: torch.Tensor | None = None
     experts_w2_i8: torch.Tensor | None = None
     experts_w2_i8_scale: torch.Tensor | None = None
@@ -1014,6 +1015,7 @@ class DeepSeekV41AscendStepRunner:
                 # native CANN Cube npu_grouped_matmul (~52.9ms/40L at B=64, 100% NPUGraph-safe!).
                 w13_i8: torch.Tensor | None = None
                 w13_i8_sc: torch.Tensor | None = None
+                w13_i8_sc_f32: torch.Tensor | None = None
                 w13_i8_off: torch.Tensor | None = None
                 w2_i8: torch.Tensor | None = None
                 w2_i8_sc: torch.Tensor | None = None
@@ -1032,6 +1034,9 @@ class DeepSeekV41AscendStepRunner:
                     )
                     w13_i8_sc = torch.empty(
                         (n_loc, 2 * exp_ipr), dtype=torch.bfloat16, device=self.device
+                    )
+                    w13_i8_sc_f32 = torch.empty(
+                        (n_loc, 2 * exp_ipr), dtype=torch.float32, device=self.device
                     )
                     w13_i8_off = torch.zeros(
                         (n_loc, 2 * exp_ipr), dtype=torch.bfloat16, device=self.device
@@ -1076,13 +1081,19 @@ class DeepSeekV41AscendStepRunner:
                         sc13 = (d13_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0)
                         q13 = torch.round(d13_f / sc13).clamp(-127.0, 127.0).to(torch.int8)
                         w13_i8[e0:e1].copy_(q13.transpose(1, 2).contiguous())
-                        w13_i8_sc[e0:e1].copy_(sc13.squeeze(-1).to(torch.bfloat16))
+                        sc13_2d = sc13.squeeze(-1)
+                        w13_i8_sc[e0:e1].copy_(sc13_2d.to(torch.bfloat16))
+                        w13_i8_sc_f32[e0:e1].copy_(sc13_2d)
 
                         d2_f = d2.float()
                         sc2 = (d2_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0)
                         q2 = torch.round(d2_f / sc2).clamp(-127.0, 127.0).to(torch.int8)
                         w2_i8[e0:e1].copy_(q2.transpose(1, 2).contiguous())
                         w2_i8_sc[e0:e1].copy_(sc2.squeeze(-1).to(torch.bfloat16))
+                    w13_i8 = ascend_ops.cast_weight_nz(w13_i8, enable=nz)
+                    w2_i8 = ascend_ops.cast_weight_nz(w2_i8, enable=nz)
+                    if not nz:
+                        w13_i8_sc_f32 = None
                     del tmp13, tmp2, w13_p, w13_s, w2_p, w2_s
                     keep_w13_p = keep_w13_s = keep_w2_p = keep_w2_s = None
 
@@ -1236,6 +1247,7 @@ class DeepSeekV41AscendStepRunner:
                         top_k=self.num_experts_per_tok,
                         experts_w13_i8=w13_i8,
                         experts_w13_i8_scale=w13_i8_sc,
+                        experts_w13_i8_scale_f32=w13_i8_sc_f32,
                         experts_w13_i8_offset=w13_i8_off,
                         experts_w2_i8=w2_i8,
                         experts_w2_i8_scale=w2_i8_sc,
@@ -2433,6 +2445,10 @@ class DeepSeekV41AscendStepRunner:
         final_precomputed = False
         final_h = self.final_hidden_buf[:rows]
         n_layers = len(self.layers)
+        # Step-level cache keyed by compress_ratio (only 2-3 distinct values across 40 layers):
+        # hoists MLA block-table lookups, valid masks, and FIA bool attn_mask out of the 40-layer loop.
+        seq_shared_cr_cache: dict[int, tuple[bool, int, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        prefill_cr_cache: dict[int, tuple[bool, list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
         for lid, lw in enumerate(self.layers):
             h_cur = self.h_stream_buf[0][:rows]
             h_mid = self.h_stream_buf[1][:rows]
@@ -2586,145 +2602,241 @@ class DeepSeekV41AscendStepRunner:
                     and seq_ids_1d is not None
                     and pos_2d is not None
                 )
-                seq_swa_safe = torch.where(
-                    seq_valid_swa,
-                    seq_base_swa_slots + layer_swa_base,
-                    torch.zeros_like(seq_base_swa_slots),
-                )
-                if lw.compress_ratio == 0 or not self.has_mla_compressor:
+                cr_l = lw.compress_ratio if self.has_mla_compressor else 0
+                cached_ss = seq_shared_cr_cache.get(cr_l)
+                if cached_ss is None:
+                    if cr_l == 0:
+                        has_any_c = seq_swa_valid_3d.any(dim=-1)
+                        mask_b = ~seq_swa_valid_3d
+                        mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_c
+                        cached_ss = (
+                            True,
+                            0,
+                            None,
+                            None,
+                            seq_swa_valid_3d,
+                            mask_b.unsqueeze(1),
+                            has_any_c,
+                        )
+                    else:
+                        lat_pp_l = 128 // cr_l
+                        max_c_l = max_seq_len_bound // cr_l
+                        pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
+                        eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
+                        if eff_max_c_l <= self.index_topk:
+                            if eff_max_c_l > 0:
+                                c_offs_l = self._comp_arange_npu[:eff_max_c_l]
+                                c_i64_l = c_offs_l.to(torch.int64)
+                                seq_phys_mla = self.mla_bt_npu[
+                                    seq_ids_1d[:, None], (c_i64_l // lat_pp_l)[None, :]
+                                ]
+                                seq_mla_rel = (
+                                    seq_phys_mla * lat_pp_l
+                                    + (c_i64_l % lat_pp_l).to(torch.int32)[None, :]
+                                )
+                                comp_lens_2d = (pos_2d + 1) // cr_l
+                                seq_mla_valid_3d = (
+                                    c_offs_l[None, None, :] < comp_lens_2d[:, :, None]
+                                ) & (seq_phys_mla[:, None, :] > 0)
+                                seq_all_valid_c = torch.cat(
+                                    (seq_swa_valid_3d, seq_mla_valid_3d), dim=-1
+                                )
+                            else:
+                                seq_phys_mla = None
+                                seq_mla_rel = None
+                                seq_all_valid_c = seq_swa_valid_3d
+                            has_any_c = seq_all_valid_c.any(dim=-1)
+                            mask_b = ~seq_all_valid_c
+                            mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_c
+                            cached_ss = (
+                                True,
+                                eff_max_c_l,
+                                seq_phys_mla,
+                                seq_mla_rel,
+                                seq_all_valid_c,
+                                mask_b.unsqueeze(1),
+                                has_any_c,
+                            )
+                        else:
+                            cached_ss = (
+                                False,
+                                eff_max_c_l,
+                                None,
+                                None,
+                                seq_swa_valid_3d,
+                                seq_swa_valid_3d,
+                                seq_swa_valid_3d,
+                            )
+                    seq_shared_cr_cache[cr_l] = cached_ss
+                (
+                    can_ss,
+                    eff_max_c_l,
+                    seq_phys_mla_c,
+                    seq_mla_rel_c,
+                    seq_all_valid_c,
+                    attn_mask_c,
+                    has_any_c,
+                ) = cached_ss
+                if can_ss:
+                    seq_swa_safe = torch.where(
+                        seq_valid_swa,
+                        seq_base_swa_slots + layer_swa_base,
+                        torch.zeros_like(seq_base_swa_slots),
+                    )
+                    if (
+                        eff_max_c_l > 0
+                        and seq_phys_mla_c is not None
+                        and seq_mla_rel_c is not None
+                    ):
+                        seq_mla_safe = torch.where(
+                            seq_phys_mla_c > 0,
+                            self.mla_arena_base[lw.kv_src_idx] + seq_mla_rel_c,
+                            torch.zeros_like(seq_mla_rel_c),
+                        )
+                        seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                    else:
+                        seq_all_slots = seq_swa_safe
                     _, inv_rope_done = ascend_ops.sparse_mla_seq_shared_npu(
                         q,
                         self.kv_arena,
                         lw.attn_sink_f32,
-                        seq_swa_safe,
-                        seq_swa_valid_3d,
+                        seq_all_slots,
+                        seq_all_valid_c,
                         out=attn_o,
                         sm_scale=self.sm_scale,
                         kv_gather_buf=self._mla_gather_kv_buf,
                         cos_sin=cos_sin if use_ascendc else None,
                         positions_i32=pos_i32 if use_ascendc else None,
+                        attn_mask_pre=attn_mask_c,
+                        has_any_pre=has_any_c,
                     )
                     ran_seq_shared = True
-                else:
-                    cr_l = lw.compress_ratio
-                    lat_pp_l = 128 // cr_l
-                    max_c_l = max_seq_len_bound // cr_l
-                    pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
-                    eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
-                    if eff_max_c_l <= self.index_topk:
-                        if eff_max_c_l > 0:
-                            c_offs_l = self._comp_arange_npu[:eff_max_c_l]
-                            c_i64_l = c_offs_l.to(torch.int64)
-                            seq_phys_mla = self.mla_bt_npu[
-                                seq_ids_1d[:, None], (c_i64_l // lat_pp_l)[None, :]
-                            ]
-                            seq_mla_slots = (
-                                self.mla_arena_base[lw.kv_src_idx]
-                                + seq_phys_mla * lat_pp_l
-                                + (c_i64_l % lat_pp_l).to(torch.int32)[None, :]
-                            )
-                            seq_mla_safe = torch.where(
-                                seq_phys_mla > 0,
-                                seq_mla_slots,
-                                torch.zeros_like(seq_mla_slots),
-                            )
-                            comp_lens_2d = (pos_2d + 1) // cr_l
-                            seq_mla_valid_3d = (
-                                c_offs_l[None, None, :] < comp_lens_2d[:, :, None]
-                            ) & (seq_phys_mla[:, None, :] > 0)
-                            seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
-                            seq_all_valid = torch.cat(
-                                (seq_swa_valid_3d, seq_mla_valid_3d), dim=-1
-                            )
-                        else:
-                            seq_all_slots = seq_swa_safe
-                            seq_all_valid = seq_swa_valid_3d
-                        _, inv_rope_done = ascend_ops.sparse_mla_seq_shared_npu(
-                            q,
-                            self.kv_arena,
-                            lw.attn_sink_f32,
-                            seq_all_slots,
-                            seq_all_valid,
-                            out=attn_o,
-                            sm_scale=self.sm_scale,
-                            kv_gather_buf=self._mla_gather_kv_buf,
-                            cos_sin=cos_sin if use_ascendc else None,
-                            positions_i32=pos_i32 if use_ascendc else None,
-                        )
-                        ran_seq_shared = True
 
             if not ran_seq_shared and prefill_seq_specs is not None:
                 cr_l = lw.compress_ratio if self.has_mla_compressor else 0
-                if cr_l == 0:
-                    can_prefill_shared = True
-                    eff_max_c_l = 0
-                    lat_pp_l = 1
-                else:
-                    lat_pp_l = 128 // cr_l
-                    max_c_l = max_seq_len_bound // cr_l
-                    pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
-                    eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
-                    can_prefill_shared = eff_max_c_l <= self.index_topk
+                cached_pf = prefill_cr_cache.get(cr_l)
+                if cached_pf is None:
+                    if cr_l == 0:
+                        can_prefill_shared = True
+                        eff_max_c_l = 0
+                        lat_pp_l = 1
+                    else:
+                        lat_pp_l = 128 // cr_l
+                        max_c_l = max_seq_len_bound // cr_l
+                        pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
+                        eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
+                        can_prefill_shared = eff_max_c_l <= self.index_topk
+                    pf_entries: list[
+                        tuple[
+                            int,
+                            int,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor | None,
+                            torch.Tensor | None,
+                            torch.Tensor,
+                            torch.Tensor,
+                            torch.Tensor,
+                        ]
+                    ] = []
+                    if can_prefill_shared:
+                        for (
+                            s_i,
+                            s_beg,
+                            s_end,
+                            swa_base_2d,
+                            swa_valid_2d,
+                            swa_valid_3d_s,
+                            q_pos_t,
+                        ) in prefill_seq_specs:
+                            if eff_max_c_l > 0:
+                                c_offs_l = self._comp_arange_npu[:eff_max_c_l]
+                                c_i64_l = c_offs_l.to(torch.int64)
+                                seq_phys_mla = self.mla_bt_npu[s_i, c_i64_l // lat_pp_l]
+                                seq_mla_rel = (
+                                    seq_phys_mla * lat_pp_l
+                                    + (c_i64_l % lat_pp_l).to(torch.int32)
+                                ).unsqueeze(0)
+                                seq_phys_mla_2d = seq_phys_mla.unsqueeze(0)
+                                comp_lens_1d = (q_pos_t + 1) // cr_l
+                                seq_mla_valid_3d = (
+                                    (c_offs_l[None, :] < comp_lens_1d[:, None])
+                                    & (seq_phys_mla[None, :] > 0)
+                                ).unsqueeze(0)
+                                seq_all_valid_s = torch.cat(
+                                    (swa_valid_3d_s, seq_mla_valid_3d), dim=-1
+                                )
+                            else:
+                                seq_phys_mla_2d = None
+                                seq_mla_rel = None
+                                seq_all_valid_s = swa_valid_3d_s
+                            has_any_s = seq_all_valid_s.any(dim=-1)
+                            mask_b_s = ~seq_all_valid_s
+                            mask_b_s[:, :, 0] = mask_b_s[:, :, 0] & has_any_s
+                            pf_entries.append(
+                                (
+                                    s_beg,
+                                    s_end,
+                                    swa_base_2d,
+                                    swa_valid_2d,
+                                    seq_phys_mla_2d,
+                                    seq_mla_rel,
+                                    seq_all_valid_s,
+                                    mask_b_s.unsqueeze(1),
+                                    has_any_s,
+                                )
+                            )
+                    cached_pf = (can_prefill_shared, pf_entries)
+                    prefill_cr_cache[cr_l] = cached_pf
+                can_prefill_shared, pf_entries = cached_pf
                 if can_prefill_shared:
                     all_inv_done = True
+                    mla_base_l = self.mla_arena_base[lw.kv_src_idx] if cr_l > 0 else 0
                     for (
-                        s_i,
                         s_beg,
                         s_end,
                         swa_base_2d,
                         swa_valid_2d,
-                        swa_valid_3d_s,
-                        q_pos_t,
-                    ) in prefill_seq_specs:
+                        seq_phys_mla_2d,
+                        seq_mla_rel,
+                        seq_all_valid_s,
+                        attn_mask_s,
+                        has_any_s,
+                    ) in pf_entries:
                         seq_swa_safe = torch.where(
                             swa_valid_2d,
                             swa_base_2d + layer_swa_base,
                             torch.zeros_like(swa_base_2d),
                         )
-                        if eff_max_c_l > 0:
-                            c_offs_l = self._comp_arange_npu[:eff_max_c_l]
-                            c_i64_l = c_offs_l.to(torch.int64)
-                            seq_phys_mla = self.mla_bt_npu[s_i, c_i64_l // lat_pp_l]
-                            seq_mla_slots = (
-                                self.mla_arena_base[lw.kv_src_idx]
-                                + seq_phys_mla * lat_pp_l
-                                + (c_i64_l % lat_pp_l).to(torch.int32)
-                            )
+                        if seq_phys_mla_2d is not None and seq_mla_rel is not None:
                             seq_mla_safe = torch.where(
-                                seq_phys_mla > 0,
-                                seq_mla_slots,
-                                torch.zeros_like(seq_mla_slots),
-                            ).unsqueeze(0)
-                            comp_lens_1d = (q_pos_t + 1) // cr_l
-                            seq_mla_valid_3d = (
-                                (c_offs_l[None, :] < comp_lens_1d[:, None])
-                                & (seq_phys_mla[None, :] > 0)
-                            ).unsqueeze(0)
-                            seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
-                            seq_all_valid = torch.cat(
-                                (swa_valid_3d_s, seq_mla_valid_3d), dim=-1
+                                seq_phys_mla_2d > 0,
+                                mla_base_l + seq_mla_rel,
+                                torch.zeros_like(seq_mla_rel),
                             )
+                            seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
                         else:
                             seq_all_slots = seq_swa_safe
-                            seq_all_valid = swa_valid_3d_s
                         _, done_s = ascend_ops.sparse_mla_seq_shared_npu(
                             q[s_beg:s_end],
                             self.kv_arena,
                             lw.attn_sink_f32,
                             seq_all_slots,
-                            seq_all_valid,
+                            seq_all_valid_s,
                             out=attn_o[s_beg:s_end],
                             sm_scale=self.sm_scale,
                             kv_gather_buf=self._mla_gather_kv_buf,
                             cos_sin=cos_sin if use_ascendc else None,
                             positions_i32=pos_i32[s_beg:s_end] if use_ascendc else None,
+                            attn_mask_pre=attn_mask_s,
+                            has_any_pre=has_any_s,
                         )
                         all_inv_done = all_inv_done and done_s
                     if prefill_active_end < rows:
                         attn_o[prefill_active_end:rows].zero_()
                     ran_seq_shared = True
                     inv_rope_done = all_inv_done and (
-                        len(prefill_seq_specs) > 0 or prefill_active_end == 0
+                        len(pf_entries) > 0 or prefill_active_end == 0
                     )
 
             if not ran_seq_shared:
@@ -2876,6 +2988,7 @@ class DeepSeekV41AscendStepRunner:
                     experts_w2_scale=lw.experts_w2_scale,
                     experts_w13_i8=lw.experts_w13_i8,
                     experts_w13_i8_scale=lw.experts_w13_i8_scale,
+                    experts_w13_i8_scale_f32=lw.experts_w13_i8_scale_f32,
                     experts_w13_i8_offset=lw.experts_w13_i8_offset,
                     experts_w2_i8=lw.experts_w2_i8,
                     experts_w2_i8_scale=lw.experts_w2_i8_scale,
@@ -2913,6 +3026,7 @@ class DeepSeekV41AscendStepRunner:
                     experts_w2_scale=lw.experts_w2_scale,
                     experts_w13_i8=lw.experts_w13_i8,
                     experts_w13_i8_scale=lw.experts_w13_i8_scale,
+                    experts_w13_i8_scale_f32=lw.experts_w13_i8_scale_f32,
                     experts_w13_i8_offset=lw.experts_w13_i8_offset,
                     experts_w2_i8=lw.experts_w2_i8,
                     experts_w2_i8_scale=lw.experts_w2_i8_scale,
