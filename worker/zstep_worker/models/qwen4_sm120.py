@@ -568,10 +568,11 @@ class Qwen4StepRunner:
             threads=allreduce_threads,
             exchange_group=self.exchange_group,
             enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
+            enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
         )
-        default_ar_rows = 512 if self.communicator.pxb_enabled else 384
+        default_ar_rows = 2048 if self.communicator.pxb_enabled else 384
         self.shm_max_ar_numel: int = self.runtime_config.effective_shm_max_ar_numel(
-            default_ar_rows * 5120
+            default_ar_rows * self.config.hidden_size
         )
         self.argmax_channel: _Tp8ArgmaxShmChannel = _Tp8ArgmaxShmChannel(
             name=f"{allreduce_name}_argmax",
