@@ -231,6 +231,7 @@ class WorkerRuntimeConfig:
     ascend_use_nz_weights: bool = True
     ascend_enable_ascendc_ops: bool = True
     ascend_enable_dp_attn: bool = True
+    ascend_dp_size: int = 0
     ascend_enable_mega_moe: bool = True
     ascend_ep_size: int = 1
     ascend_allow_synthetic_weights: bool = False
@@ -485,6 +486,7 @@ class WorkerRuntimeConfig:
             ascend_use_nz_weights=ascend.use_nz_weights,
             ascend_enable_ascendc_ops=ascend.enable_ascendc_ops,
             ascend_enable_dp_attn=ascend.enable_dp_attn,
+            ascend_dp_size=ascend.dp_size,
             ascend_enable_mega_moe=ascend.enable_mega_moe,
             ascend_ep_size=ascend.ep_size,
             ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
@@ -567,6 +569,7 @@ class WorkerRuntimeConfig:
             use_nz_weights=self.ascend_use_nz_weights,
             enable_ascendc_ops=self.ascend_enable_ascendc_ops,
             enable_dp_attn=self.ascend_enable_dp_attn,
+            dp_size=self.ascend_dp_size,
             enable_mega_moe=self.ascend_enable_mega_moe,
             ep_size=self.ascend_ep_size,
             allow_synthetic_weights=self.ascend_allow_synthetic_weights,

@@ -66,6 +66,7 @@ class AscendRuntimeConfig:
     use_nz_weights: bool = True
     enable_ascendc_ops: bool = True
     enable_dp_attn: bool = True
+    dp_size: int = 0
     enable_mega_moe: bool = True
     ep_size: int = 1
     allow_synthetic_weights: bool = False
@@ -105,6 +106,11 @@ class AscendRuntimeConfig:
         use_nz_weights = _parse_flag("ZSTEP_ASCEND_USE_NZ_WEIGHTS", True, environ=env)
         enable_ascendc_ops = _parse_flag("ZSTEP_ASCEND_ENABLE_ASCENDC_OPS", True, environ=env)
         enable_dp_attn = _parse_flag("ZSTEP_ASCEND_DP_ATTN", True, environ=env)
+        dp_size = _parse_int("ZSTEP_ASCEND_DP_SIZE", 0, environ=env)
+        if dp_size not in (0, 1, 2, 4):
+            raise ValueError(
+                f"ZSTEP_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})"
+            )
         enable_mega_moe = _parse_flag("ZSTEP_ASCEND_MEGA_MOE", True, environ=env)
         ep_size = _parse_int("ZSTEP_ASCEND_EP_SIZE", 1, environ=env)
         if ep_size not in (1, 2, 4, 8, 16):
@@ -129,6 +135,7 @@ class AscendRuntimeConfig:
             use_nz_weights=use_nz_weights,
             enable_ascendc_ops=enable_ascendc_ops,
             enable_dp_attn=enable_dp_attn,
+            dp_size=dp_size,
             enable_mega_moe=enable_mega_moe,
             ep_size=ep_size,
             allow_synthetic_weights=allow_synthetic_weights,
@@ -145,6 +152,7 @@ class AscendRuntimeConfig:
             f"ascend_nz={int(self.use_nz_weights)} "
             f"ascend_c={int(self.enable_ascendc_ops)} "
             f"ascend_dp_attn={int(self.enable_dp_attn)} "
+            f"ascend_dp={self.dp_size} "
             f"ascend_mega_moe={int(self.enable_mega_moe)} "
             f"ascend_ep={self.ep_size} "
             f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)}"
