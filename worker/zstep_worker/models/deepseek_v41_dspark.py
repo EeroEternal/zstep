@@ -57,7 +57,10 @@ class DeepSeekV41DSparkDrafter:
         self.markov_w2_shard_t: torch.Tensor = self.markov_w2_shard.t()
 
         k = self.num_draft_tokens
-        max_draft_rows = min(256, runner.max_step_tokens)
+        max_draft_rows = min(
+            max(256, min(runner.max_graph_bucket, 64) * k),
+            runner.max_step_tokens,
+        )
         self.draft_buckets: list[int] = [
             b
             for b in DECODE_GRAPH_BUCKETS
