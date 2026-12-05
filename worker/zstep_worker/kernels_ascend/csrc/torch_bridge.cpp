@@ -23,6 +23,21 @@
 
 extern "C" {
 
+static int32_t g_max_aiv_cores = 40;
+
+void zstep_set_max_aiv_cores(int32_t num_cores)
+{
+    if (num_cores > 0 && num_cores <= 256) {
+        g_max_aiv_cores = num_cores;
+    }
+}
+
+static inline uint32_t zstep_clamp_block_dim(int64_t total)
+{
+    int64_t cap = static_cast<int64_t>(g_max_aiv_cores);
+    return static_cast<uint32_t>(total < cap ? total : cap);
+}
+
 void zstep_launch_sparse_mla_fwd(
     void* q,
     void* kv_arena,
@@ -38,7 +53,7 @@ void zstep_launch_sparse_mla_fwd(
     if (num_rows <= 0 || Hq <= 0 || max_topk <= 0) {
         return;
     }
-    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_fwd)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -115,7 +130,7 @@ void zstep_launch_mhc_post_add(
     }
     int32_t chunks = (hidden_size + 1279) / 1280;
     int32_t total = num_rows * chunks;
-    uint32_t block_dim = static_cast<uint32_t>(total < 48 ? total : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(total);
     ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_add)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -142,7 +157,7 @@ void zstep_launch_mhc_pre_rmsnorm(
     if (num_rows <= 0 || hidden_size <= 0) {
         return;
     }
-    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(dsv41_mhc_pre_rmsnorm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -174,7 +189,7 @@ void zstep_launch_mhc_post_pre_rmsnorm(
     if (num_rows <= 0 || hidden_size <= 0) {
         return;
     }
-    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_pre_rmsnorm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -206,7 +221,7 @@ void zstep_launch_rope_inplace(
         return;
     }
     int32_t total = num_rows * H;
-    uint32_t block_dim = static_cast<uint32_t>(total < 48 ? total : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(total);
     ACLRT_LAUNCH_KERNEL(dsv41_rope_inplace)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -236,7 +251,7 @@ void zstep_launch_mla_sink_inv_rope(
         return;
     }
     int32_t total = (num_rows >= 32 && H > 1) ? num_rows : (num_rows * H);
-    uint32_t block_dim = static_cast<uint32_t>(total < 48 ? total : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(total);
     ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -267,7 +282,7 @@ void zstep_launch_mhc_sinkhorn(
     if (num_rows <= 0) {
         return;
     }
-    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -298,7 +313,7 @@ void zstep_launch_mhc_sinkhorn_bf16_rstd(
     if (num_rows <= 0) {
         return;
     }
-    uint32_t block_dim = static_cast<uint32_t>(num_rows < 48 ? num_rows : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn_bf16_rstd)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -328,7 +343,7 @@ void zstep_launch_mxfp4_gather_dequant(
         return;
     }
     int64_t total_rows = static_cast<int64_t>(num_sel) * rows_per_exp;
-    uint32_t block_dim = static_cast<uint32_t>(total_rows < 48 ? total_rows : 48);
+    uint32_t block_dim = zstep_clamp_block_dim(total_rows);
     ACLRT_LAUNCH_KERNEL(dsv41_mxfp4_gather_dequant)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),

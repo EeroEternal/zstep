@@ -175,6 +175,14 @@ class _AscendCOpsBridge:
             ctypes.c_void_p,
         ]
         lib.zstep_launch_mxfp4_gather_dequant.restype = None
+        if hasattr(lib, "zstep_set_max_aiv_cores"):
+            lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
+            lib.zstep_set_max_aiv_cores.restype = None
+            if hasattr(torch, "npu") and hasattr(torch.npu, "get_device_properties"):
+                props = torch.npu.get_device_properties(0)
+                vec_cores = int(getattr(props, "vector_core_num", 0) or 0)
+                if vec_cores > 0:
+                    lib.zstep_set_max_aiv_cores(vec_cores)
         self._lib = lib
 
     @staticmethod
@@ -917,7 +925,7 @@ def mhc_post_pre_rmsnorm(
     if (
         use_ascendc
         and sub_out.device.type == "npu"
-        and sub_out.shape[0] >= 16
+        and sub_out.shape[0] >= 24
         and h_in.shape[1] == 4
         and h_in.shape[2] <= 5120
         and h_in.shape[2] % 64 == 0
