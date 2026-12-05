@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -655,6 +656,55 @@ def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor
         torch.npu.config.allow_internal_format = True
         return torch_npu.npu_format_cast(weight.contiguous(), 29)
     return weight
+
+
+_MEGA_MOE_OPS_CACHE: tuple[Any, Any] | None = None
+_MEGA_MOE_OPS_PROBED = False
+
+
+def load_cann_mega_moe_ops() -> tuple[Any, Any] | None:
+    """Lazily load CANN 9.2+ `cann_ops_transformer` MegaMoE (`get_symm_buffer_for_mega_moe`, `mega_moe`).
+
+    Stubs top-level `cann_ops_transformer` package namespaces if not yet imported so only
+    `mega_moe` and `comm_context` are compiled/loaded rather than all 35+ ops in the package.
+    Returns `None` on CANN < 9.2 or when `cann_ops_transformer` cannot be built/loaded.
+    """
+    global _MEGA_MOE_OPS_CACHE, _MEGA_MOE_OPS_PROBED
+    if _MEGA_MOE_OPS_PROBED:
+        return _MEGA_MOE_OPS_CACHE
+    _MEGA_MOE_OPS_PROBED = True
+    try:
+        import importlib
+        import importlib.util
+        import sys
+        import types
+
+        spec = importlib.util.find_spec("cann_ops_transformer")
+        if spec is None or not spec.submodule_search_locations:
+            return None
+        root = str(next(iter(spec.submodule_search_locations)))
+        if "cann_ops_transformer" not in sys.modules:
+            for pkg, p in [
+                ("cann_ops_transformer", root),
+                ("cann_ops_transformer.ops", os.path.join(root, "ops")),
+                ("cann_ops_transformer.ops.mc2", os.path.join(root, "ops", "mc2")),
+                (
+                    "cann_ops_transformer.ops.mc2.mega_moe",
+                    os.path.join(root, "ops", "mc2", "mega_moe"),
+                ),
+            ]:
+                if pkg not in sys.modules:
+                    m = types.ModuleType(pkg)
+                    m.__path__ = [p]
+                    sys.modules[pkg] = m
+        mm = importlib.import_module("cann_ops_transformer.ops.mc2.mega_moe.mega_moe")
+        cc = importlib.import_module("cann_ops_transformer.ops.mc2.common.comm_context")
+        if hasattr(cc, "comm_context_op_builder"):
+            cc.comm_context_op_builder.load()
+        _MEGA_MOE_OPS_CACHE = (mm.get_symm_buffer_for_mega_moe, mm.mega_moe)
+    except Exception:
+        _MEGA_MOE_OPS_CACHE = None
+    return _MEGA_MOE_OPS_CACHE
 
 
 # ---------------------------------------------------------------------------
