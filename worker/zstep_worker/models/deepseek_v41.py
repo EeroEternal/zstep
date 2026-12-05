@@ -180,11 +180,41 @@ class _SwaPagePool:
         self.swa_dummy_vb: int = self.num_swa_pages + 1
         self.mla_dummy_vb: int = int(mla_dummy_vb)
         self._mla_to_swa: OrderedDict[int, int] = OrderedDict()
+        self._swa_to_mla: dict[int, int] = {}
         self._free: list[int] = list(range(self.num_swa_pages, 0, -1))
         self._lut: np.ndarray = np.zeros(self.mla_dummy_vb + 2, dtype=np.int32)
         self._lut[self.mla_dummy_vb] = self.swa_dummy_vb
         self._slot_tails: dict[int, tuple[int, ...]] = {}
+        self.observed_max_pinned_per_seq: int = 0
         self.epoch: int = 0
+
+    def resident_mla_for_swa(self, swa_page: int) -> int | None:
+        """Return the MLA page currently mapped to physical SWA page ``swa_page``."""
+        return self._swa_to_mla.get(int(swa_page))
+
+    def assert_identity_invariants(self) -> None:
+        """Verify 1-to-1 MLA<->SWA page identity, LUT parity, and no free/used overlap."""
+        if len(self._mla_to_swa) != len(self._swa_to_mla):
+            raise AssertionError(
+                f"SWA pool bijection broken: fwd={len(self._mla_to_swa)} rev={len(self._swa_to_mla)}"
+            )
+        if len(self._mla_to_swa) + len(self._free) != self.num_swa_pages:
+            raise AssertionError(
+                f"SWA page leak: used={len(self._mla_to_swa)} free={len(self._free)} "
+                f"total={self.num_swa_pages}"
+            )
+        free_set = set(self._free)
+        for mp, sp in self._mla_to_swa.items():
+            if self._swa_to_mla.get(sp) != mp:
+                raise AssertionError(
+                    f"SWA reverse map mismatch: mla={mp} -> swa={sp} -> {self._swa_to_mla.get(sp)}"
+                )
+            if int(self._lut[mp]) != sp:
+                raise AssertionError(
+                    f"SWA LUT mismatch: mla={mp} lut={int(self._lut[mp])} expected={sp}"
+                )
+            if sp in free_set:
+                raise AssertionError(f"SWA page {sp} is both resident (mla={mp}) and free")
 
     def lookup(self, mla_pages: np.ndarray) -> np.ndarray:
         return self._lut[mla_pages]
@@ -249,6 +279,8 @@ class _SwaPagePool:
                     if 0 < int(active_pt[i, c]) < self.mla_dummy_vb
                 )
                 self._slot_tails[slot] = tail
+                if len(tail) > self.observed_max_pinned_per_seq:
+                    self.observed_max_pinned_per_seq = len(tail)
         for tail_pages in self._slot_tails.values():
             pinned.update(tail_pages)
         allocated_any = False
@@ -270,8 +302,10 @@ class _SwaPagePool:
                         "pinned by active SWA windows"
                     )
                 sp = self._mla_to_swa.pop(evicted_mp)
+                self._swa_to_mla.pop(sp, None)
                 self._lut[evicted_mp] = 0
             self._mla_to_swa[mp] = sp
+            self._swa_to_mla[sp] = mp
             self._lut[mp] = sp
         if allocated_any:
             self.epoch += 1
@@ -1182,13 +1216,20 @@ class DeepSeekV41StepRunner:
             if self.b12x_summary.dsa_decode_enabled
             else self.max_model_len
         )
-        max_verify_rows = min(256, self.max_step_tokens)
+        # Cover verify CUDA Graphs up to min(max_graph_bucket, 64) sequences so
+        # mixed long+short traffic (e.g. max_seqs=64, K=5 -> 384 rows) stays on
+        # captured graphs instead of falling back to Eager Python above 32 seqs.
+        verify_width = self.num_spec_tokens + 1
+        max_verify_rows = min(
+            max(256, min(self.max_graph_bucket, 64) * verify_width),
+            self.max_step_tokens,
+        )
         self.verify_buckets: list[int] = (
             [
                 b
                 for b in DECODE_GRAPH_BUCKETS
                 if b <= self.max_graph_bucket
-                and b * (self.num_spec_tokens + 1) <= max_verify_rows
+                and b * verify_width <= max_verify_rows
             ]
             if self.spec_method != "none"
             else []
