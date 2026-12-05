@@ -1088,12 +1088,18 @@ fn online_step(
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
             .count();
         let has_partial_prefill = decode_active_count != online.active.len();
+        let spec_mixed_coalesce_ready = online.waiting.len() >= 2
+            || online.waiting.front().is_some_and(|req| {
+                req.permit_time.elapsed().as_millis()
+                    >= u128::from(engine.max_prefill_coalesce_wait_ms)
+            });
         let use_spec_mixed = engine.speculative.enabled()
             && engine.spec_mixed_prefill
             && decode_active_count > 0
             && decode_active_count <= 32
             && !has_partial_prefill
-            && online.waiting.len() <= 4;
+            && online.waiting.len() <= 4
+            && spec_mixed_coalesce_ready;
         if (!engine.speculative.enabled() || use_spec_mixed)
             && let Some(mixed_cap) = engine.max_mixed_step_tokens
         {

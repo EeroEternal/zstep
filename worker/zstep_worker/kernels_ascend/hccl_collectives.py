@@ -147,27 +147,54 @@ class AscendHcclCollectives:
             return
 
         if rows <= self._max_top2_rows:
-            vals_flat = self._ag_vals_buf[:, :rows, :].contiguous()
-            ids_flat = self._ag_ids_buf[:, :rows, :].contiguous()
+            pack_all = torch.empty(
+                (self.world_size, rows, 4), dtype=torch.int32, device=self.device
+            )
         else:
-            vals_flat = torch.empty(
-                (self.world_size, rows, 2), dtype=torch.float32, device=self.device
+            pack_all = torch.empty(
+                (self.world_size, rows, 4), dtype=torch.int32, device=self.device
             )
-            ids_flat = torch.empty(
-                (self.world_size, rows, 2), dtype=torch.int64, device=self.device
-            )
+        local_pack = torch.cat(
+            (top_vals.view(torch.int32), top_global_idx.to(torch.int32)), dim=-1
+        ).contiguous()
+        dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
 
-        dist.all_gather_into_tensor(vals_flat, top_vals.contiguous(), group=self.hccl_group)
-        dist.all_gather_into_tensor(ids_flat, top_global_idx.contiguous(), group=self.hccl_group)
-
-        # Transpose to [rows, world_size * 2] and select global Top-2.
-        cand_vals = vals_flat.permute(1, 0, 2).reshape(rows, self.world_size * 2)
-        cand_ids = ids_flat.permute(1, 0, 2).reshape(rows, self.world_size * 2)
+        # Unpack [world_size, rows, 4] -> [rows, world_size * 2] and select global Top-2.
+        cand_vals = (
+            pack_all[:, :, :2].contiguous().view(torch.float32).permute(1, 0, 2).reshape(rows, -1)
+        )
+        cand_ids = pack_all[:, :, 2:].permute(1, 0, 2).reshape(rows, -1)
         best_vals, best_pos = torch.topk(cand_vals, k=2, dim=-1, largest=True, sorted=True)
         best_ids = torch.gather(cand_ids, 1, best_pos)
 
         out_tokens[:rows].copy_(best_ids.to(torch.int32))
         out_logprobs[:rows].copy_(best_vals.view(torch.int32))
+
+    def top1_argmax(
+        self,
+        local_logits: torch.Tensor,
+        *,
+        vocab_per_rank: int,
+        out_tokens: torch.Tensor,
+    ) -> None:
+        """Fast global Top-1 argmax across TP ranks (1 packed int32 AllGather, no FP32 full cast)."""
+        rows = local_logits.shape[0]
+        local_max, local_idx = local_logits.max(dim=-1)
+        local_gid = local_idx.to(torch.int32) + (self.rank * vocab_per_rank)
+        if self.world_size == 1 or self.hccl_group is None:
+            out_tokens[:rows].copy_(local_gid)
+            return
+        local_pack = torch.stack(
+            (local_max.float().view(torch.int32), local_gid), dim=-1
+        ).contiguous()
+        pack_all = torch.empty(
+            (self.world_size, rows, 2), dtype=torch.int32, device=self.device
+        )
+        dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
+        cand_vals = pack_all[:, :, 0].contiguous().view(torch.float32).transpose(0, 1)
+        cand_ids = pack_all[:, :, 1].transpose(0, 1)
+        best_pos = cand_vals.argmax(dim=-1, keepdim=True)
+        out_tokens[:rows].copy_(torch.gather(cand_ids, 1, best_pos).squeeze(-1))
 
     def close(self, *, abort: bool = False) -> None:
         del abort
