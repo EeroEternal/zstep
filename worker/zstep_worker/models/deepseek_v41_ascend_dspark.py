@@ -953,11 +953,10 @@ class DeepSeekV41AscendDSparkDrafter:
         for s_idx in range(k):
             torch.index_select(runner.dspark_markov_embed_bf16, 0, prev_tok, out=m_vec)
             torch.addmm(base_3d[:, s_idx, :], m_vec, w2_t, out=step_bf16)
-            runner.tp_comm.top2_argmax(
+            runner.tp_comm.top1_argmax(
                 step_bf16,
                 vocab_per_rank=self.vpr,
-                out_tokens=self.draft_out_tokens_npu[s_idx, :b],
-                out_logprobs=self.draft_out_logprobs_npu[s_idx, :b],
+                out_tokens=self.draft_out_tokens_npu[s_idx, :b, 0],
             )
             prev_tok = self.draft_out_tokens_npu[s_idx, :b, 0].to(torch.int64).clamp(
                 min=0, max=runner.vocab_size - 1
