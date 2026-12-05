@@ -2086,16 +2086,20 @@ fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_a
     assert_eq!(active[victim_idx].request_id, 103);
     let victim_slot = active[victim_idx].slot_lease.id() as usize;
 
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
+        page_block,
+        max_pages_per_seq,
+        dummy_page,
+    );
     let preempted_id = preempt_active_sequence_for_recompute(
         victim_idx,
         &mut active,
         &mut slot_to_active,
         &mut waiting,
-        &mut shadow_pt,
-        &mut dirty,
+        &mut page_table,
         Some(&mut ledger),
-        max_pages_per_seq,
-        dummy_page,
     )
     .expect("preempt victim");
     assert_eq!(preempted_id, 103);
