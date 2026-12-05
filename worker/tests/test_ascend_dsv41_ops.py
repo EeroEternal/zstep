@@ -61,6 +61,7 @@ def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
 
     buckets = [1, 2, 4, 8, 16, 32, 64]
     assert select_dspark_draft_bucket(1, buckets) == 1
+    assert select_dspark_draft_bucket(5, [1, 2, 4, 6, 8]) == 6
     assert select_dspark_draft_bucket(64, buckets) == 64
     assert select_dspark_draft_bucket(65, buckets) == 0
     assert select_dspark_draft_bucket(128, buckets) == 0
