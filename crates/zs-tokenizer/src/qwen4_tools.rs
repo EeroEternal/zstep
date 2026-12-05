@@ -524,12 +524,11 @@ fn validate_against_schema<'a>(
     root: &'a Value,
     open_refs: &mut HashSet<&'a str>,
 ) -> bool {
-    match schema {
+    let obj = match schema {
         Value::Bool(b) => return *b,
-        Value::Object(_) => {}
+        Value::Object(map) => map,
         _ => return true,
-    }
-    let obj = schema.as_object().unwrap();
+    };
 
     if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
         if !open_refs.insert(ref_str) {
@@ -843,8 +842,9 @@ fn read_parameter_lines(
         if let Some(ref cur_key) = active_key {
             if line == "</parameter>" {
                 let joined = value_lines.join("\n");
-                let key_done = active_key.take().unwrap();
-                upsert_param(&mut values, key_done, joined);
+                if let Some(key_done) = active_key.take() {
+                    upsert_param(&mut values, key_done, joined);
+                }
                 value_lines.clear();
                 continue;
             }
@@ -857,16 +857,18 @@ fn read_parameter_lines(
                     .is_none_or(|next| parameter_open_key(next).is_some())
             {
                 let joined = value_lines.join("\n");
-                let key_done = active_key.take().unwrap();
-                upsert_param(&mut values, key_done, joined);
+                if let Some(key_done) = active_key.take() {
+                    upsert_param(&mut values, key_done, joined);
+                }
                 value_lines.clear();
                 continue;
             }
             if let Some(next_key) = parameter_open_key(line) {
                 if split && split_keys.contains(next_key) && !value_lines.is_empty() {
                     let joined = value_lines.join("\n");
-                    let key_done = active_key.take().unwrap();
-                    upsert_param(&mut values, key_done, joined);
+                    if let Some(key_done) = active_key.take() {
+                        upsert_param(&mut values, key_done, joined);
+                    }
                     value_lines.clear();
                     active_key = Some(next_key.to_owned());
                     continue;
@@ -895,7 +897,11 @@ fn read_parameter_lines(
     }
 
     if let Some(cur_key) = active_key {
-        if repair && !value_lines.is_empty() && !value_lines.last().unwrap().starts_with("</") {
+        if repair
+            && value_lines
+                .last()
+                .is_some_and(|last| !last.starts_with("</"))
+        {
             upsert_param(&mut values, cur_key, value_lines.join("\n"));
         } else {
             return Err(Qwen4ToolError::Malformed(

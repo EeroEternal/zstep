@@ -1209,17 +1209,8 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
 
     // Reject drafts back to verified_len = 31 (still within 2 pages: `31.div_ceil(16) == 2`).
     dirty = EMPTY_DIRTY_PT_SLOTS;
-    rewind_rejected_suffix_pages(
-        &mut active[0],
-        31,
-        16,
-        8,
-        99,
-        None,
-        &mut shadow_pt,
-        &mut dirty,
-    )
-    .expect("rewind");
+    let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 8, 99);
+    rewind_rejected_suffix_pages(&mut active[0], 31, None, &mut page_table).expect("rewind");
     let prefix_pages = active[0].prefix_lease.as_ref().unwrap().block_ids().len();
     assert_eq!(active[0].page_ids.len(), 2);
     assert_eq!(active[0].kv_leases.len(), 1);
@@ -2211,17 +2202,15 @@ fn zs_ledger_wired_alloc_promote_dedup_evict_fence_drain_and_quarantine() {
     ledger
         .bind_private_to_fence(fenced_pid, 1, tok0)
         .expect("bind fence");
-    rewind_rejected_suffix_pages(
-        &mut active[0],
-        16,
+    let mut page_table = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
         page_block,
         max_pages_per_seq,
         dummy_page,
-        Some(&mut ledger),
-        &mut shadow_pt,
-        &mut dirty,
-    )
-    .expect("rewind fenced suffix");
+    );
+    rewind_rejected_suffix_pages(&mut active[0], 16, Some(&mut ledger), &mut page_table)
+        .expect("rewind fenced suffix");
     ledger.verify_full_conservation().expect("while draining");
     let c_drain = ledger.counts();
     assert_eq!(c_drain.draining, 1);

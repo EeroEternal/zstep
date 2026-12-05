@@ -597,13 +597,16 @@ fn run_loop(
         let page_block_tokens = geometry.page_block_tokens as usize;
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let dummy_page = dummy_page_value(&engine);
-        if reclaim_stopped_and_cancelled(
+        let mut page_table = ShadowPageTableHandle::new(
             &mut engine.shadow_page_table,
             &mut engine.dirty_pt_slots,
-            Some(&mut engine.ledger),
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
+        );
+        if reclaim_stopped_and_cancelled(
+            &mut page_table,
+            Some(&mut engine.ledger),
             &mut online,
             &metrics,
         ) {
@@ -759,12 +762,8 @@ fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
 
 fn rewind_post_eos_pages(
     seq: &mut ActiveSequence,
-    page_block_tokens: usize,
-    max_pages_per_seq: usize,
-    dummy_page: i32,
     ledger: Option<&mut zs_kv::ZsLedger>,
-    shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    page_table: &mut ShadowPageTableHandle<'_>,
 ) {
     if seq.prefilled_tokens < seq.prompt_tokens.len() {
         return;
@@ -772,39 +771,21 @@ fn rewind_post_eos_pages(
     let committed_len = seq.prefilled_tokens + seq.generated_tokens.len().saturating_sub(1);
     if seq.current_seq_len > committed_len {
         seq.current_seq_len = committed_len;
-        let _ = rewind_rejected_suffix_pages(
-            seq,
-            committed_len,
-            page_block_tokens,
-            max_pages_per_seq,
-            dummy_page,
-            ledger,
-            shadow_page_table,
-            dirty_pt_slots,
-        );
+        let _ = rewind_rejected_suffix_pages(seq, committed_len, ledger, page_table);
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "evolith#60 AN-5a: bundle context handle"
-)]
 fn retire_active_at(
     index: usize,
     active: &mut Vec<ActiveSequence>,
     slot_to_active: &mut [usize],
-    shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    page_table: &mut ShadowPageTableHandle<'_>,
     ledger: Option<&mut zs_kv::ZsLedger>,
-    max_pages_per_seq: usize,
-    dummy_page: i32,
 ) {
     let finished = active.swap_remove(index);
     let slot_id = finished.slot_lease.id() as usize;
     slot_to_active[slot_id] = usize::MAX;
-    let row_start = slot_id * max_pages_per_seq;
-    shadow_page_table[row_start..row_start + max_pages_per_seq].fill(dummy_page);
-    mark_dirty_pt_slot(dirty_pt_slots, slot_id);
+    page_table.clear_row(slot_id);
     if index < active.len() {
         let moved_slot = active[index].slot_lease.id() as usize;
         slot_to_active[moved_slot] = index;
@@ -823,17 +804,9 @@ fn retire_active_at(
 /// Reclaim cancelled or stop-string-completed sequences at a step boundary.
 /// When `online.published_ahead` is in flight on the GPUs, active-sequence reclamation is
 /// deferred into `online.draining_finished` until the in-flight step(s) drain.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "evolith#60 AN-5a: bundle context handle"
-)]
 fn reclaim_stopped_and_cancelled(
-    shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    page_table: &mut ShadowPageTableHandle<'_>,
     mut ledger: Option<&mut zs_kv::ZsLedger>,
-    page_block_tokens: usize,
-    max_pages_per_seq: usize,
-    dummy_page: i32,
     online: &mut OnlineState,
     metrics: &OnlineMetrics,
 ) -> bool {
@@ -902,24 +875,13 @@ fn reclaim_stopped_and_cancelled(
         let is_cancel = online.cancelled.contains(&id);
         let drained = online.draining_finished.remove(&id);
         if is_stop || is_cancel || drained.is_some() {
-            rewind_post_eos_pages(
-                &mut online.active[index],
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page,
-                ledger.as_deref_mut(),
-                shadow_page_table,
-                dirty_pt_slots,
-            );
+            rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table);
             retire_active_at(
                 index,
                 &mut online.active,
                 &mut online.slot_to_active,
-                shadow_page_table,
-                dirty_pt_slots,
+                page_table,
                 ledger.as_deref_mut(),
-                max_pages_per_seq,
-                dummy_page,
             );
             let reason = if let Some(prev) = drained {
                 if prev == LoopFinishReason::Cancelled {
@@ -961,17 +923,9 @@ fn reclaim_stopped_and_cancelled(
 /// Retire active sequences that reached `target_output_len`, emitted an EOS token, or finished
 /// draining an overlapped decode burst.
 /// Returns `true` if any active sequence retired (invalidating any `pre_staged` step).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "evolith#60 AN-5a: bundle context handle"
-)]
 fn retire_completed_sequences(
-    shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    page_table: &mut ShadowPageTableHandle<'_>,
     mut ledger: Option<&mut zs_kv::ZsLedger>,
-    page_block_tokens: usize,
-    max_pages_per_seq: usize,
-    dummy_page: i32,
     online: &mut OnlineState,
     metrics: &OnlineMetrics,
 ) -> bool {
@@ -1016,24 +970,13 @@ fn retire_completed_sequences(
             && generated > 0
             && online.eos_tokens.contains(&(last_token as u32));
         if drained.is_some() || generated >= target || eos {
-            rewind_post_eos_pages(
-                &mut online.active[index],
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page,
-                ledger.as_deref_mut(),
-                shadow_page_table,
-                dirty_pt_slots,
-            );
+            rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table);
             retire_active_at(
                 index,
                 &mut online.active,
                 &mut online.slot_to_active,
-                shadow_page_table,
-                dirty_pt_slots,
+                page_table,
                 ledger.as_deref_mut(),
-                max_pages_per_seq,
-                dummy_page,
             );
             let reason = drained.unwrap_or(if eos {
                 LoopFinishReason::StopToken
@@ -1468,15 +1411,19 @@ fn online_step(
         if let Some((start_pos, num_drafts)) = staged {
             let effective_accepted = seq.generated_tokens.len() - generated_before;
             seq.current_seq_len = start_pos + effective_accepted;
+            let dummy_page = dummy_page_value(engine);
+            let mut page_table = ShadowPageTableHandle::new(
+                &mut engine.shadow_page_table,
+                &mut engine.dirty_pt_slots,
+                page_block_tokens,
+                max_pages_per_seq,
+                dummy_page,
+            );
             rewind_rejected_suffix_pages(
                 seq,
                 seq.current_seq_len,
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page_value(engine),
                 Some(&mut engine.ledger),
-                &mut engine.shadow_page_table,
-                &mut engine.dirty_pt_slots,
+                &mut page_table,
             )?;
             if num_drafts > 0 {
                 metrics
@@ -1505,16 +1452,14 @@ fn online_step(
     }
 
     let dummy_page = dummy_page_value(engine);
-    let _ = retire_completed_sequences(
+    let mut page_table = ShadowPageTableHandle::new(
         &mut engine.shadow_page_table,
         &mut engine.dirty_pt_slots,
-        Some(&mut engine.ledger),
         page_block_tokens,
         max_pages_per_seq,
         dummy_page,
-        online,
-        metrics,
     );
+    let _ = retire_completed_sequences(&mut page_table, Some(&mut engine.ledger), online, metrics);
     Ok(true)
 }
 
@@ -2064,16 +2009,14 @@ mod tests {
                 let id = seq.request_id as u64;
                 online.cancelled.contains(&id) || online.completed_stops.contains(&id)
             });
-            reclaim_stopped_and_cancelled(
+            let mut page_table = ShadowPageTableHandle::new(
                 &mut shadow_pt,
                 &mut dirty_pt_slots,
-                None,
                 page_block_tokens,
                 max_pages_per_seq,
                 dummy_page,
-                &mut online,
-                &metrics,
             );
+            reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics);
             if had_active_cancel {
                 assert!(
                     online.pre_staged.is_none(),
@@ -2081,16 +2024,7 @@ mod tests {
                 );
             }
 
-            retire_completed_sequences(
-                &mut shadow_pt,
-                &mut dirty_pt_slots,
-                None,
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page,
-                &mut online,
-                &metrics,
-            );
+            retire_completed_sequences(&mut page_table, None, &mut online, &metrics);
         }
 
         // Cancel everything left and verify 100% of slots, KV pages, and page-table cells return.
@@ -2100,16 +2034,14 @@ mod tests {
         for seq in &online.active {
             online.cancelled.insert(seq.request_id as u64);
         }
-        reclaim_stopped_and_cancelled(
+        let mut page_table = ShadowPageTableHandle::new(
             &mut shadow_pt,
             &mut dirty_pt_slots,
-            None,
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
-            &mut online,
-            &metrics,
         );
+        reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics);
 
         assert!(online.active.is_empty());
         assert!(online.waiting.is_empty());
@@ -2190,16 +2122,8 @@ mod tests {
             last_token_time: Some(Instant::now()),
         });
 
-        let retired = retire_completed_sequences(
-            &mut shadow_pt,
-            &mut dirty,
-            None,
-            16,
-            4,
-            16,
-            &mut online,
-            &metrics,
-        );
+        let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
+        let retired = retire_completed_sequences(&mut page_table, None, &mut online, &metrics);
         assert!(retired);
         assert!(online.pre_staged.is_none());
         assert!(online.active.is_empty());
@@ -2451,26 +2375,20 @@ mod tests {
                 }
             }
 
+            let mut page_table = ShadowPageTableHandle::new(
+                &mut shadow_pt,
+                &mut dirty_pt_slots,
+                page_block_tokens,
+                max_pages_per_seq,
+                dummy_page,
+            );
             reclaim_stopped_and_cancelled(
-                &mut shadow_pt,
-                &mut dirty_pt_slots,
+                &mut page_table,
                 Some(&mut ledger),
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page,
                 &mut online,
                 &metrics,
             );
-            retire_completed_sequences(
-                &mut shadow_pt,
-                &mut dirty_pt_slots,
-                Some(&mut ledger),
-                page_block_tokens,
-                max_pages_per_seq,
-                dummy_page,
-                &mut online,
-                &metrics,
-            );
+            retire_completed_sequences(&mut page_table, Some(&mut ledger), &mut online, &metrics);
             ledger
                 .verify_full_conservation()
                 .expect("ledger conservation each fuzz step");
@@ -2482,16 +2400,14 @@ mod tests {
         for seq in &online.active {
             online.cancelled.insert(seq.request_id as u64);
         }
-        reclaim_stopped_and_cancelled(
+        let mut page_table = ShadowPageTableHandle::new(
             &mut shadow_pt,
             &mut dirty_pt_slots,
-            Some(&mut ledger),
             page_block_tokens,
             max_pages_per_seq,
             dummy_page,
-            &mut online,
-            &metrics,
         );
+        reclaim_stopped_and_cancelled(&mut page_table, Some(&mut ledger), &mut online, &metrics);
 
         assert!(online.active.is_empty());
         assert!(online.waiting.is_empty());
@@ -2637,23 +2553,16 @@ mod tests {
         online.cancelled.insert(2);
 
         // While `published_ahead` is Some, neither EOS nor Cancel may drop leases prematurely.
+        let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
         assert!(!reclaim_stopped_and_cancelled(
-            &mut shadow_pt,
-            &mut dirty,
+            &mut page_table,
             None,
-            16,
-            4,
-            16,
             &mut online,
             &metrics,
         ));
         assert!(!retire_completed_sequences(
-            &mut shadow_pt,
-            &mut dirty,
+            &mut page_table,
             None,
-            16,
-            4,
-            16,
             &mut online,
             &metrics,
         ));
@@ -2673,12 +2582,8 @@ mod tests {
         // Once step 9 finishes (`published_ahead` becomes None), both sequences rewind & retire cleanly.
         online.published_ahead = None;
         assert!(retire_completed_sequences(
-            &mut shadow_pt,
-            &mut dirty,
+            &mut page_table,
             None,
-            16,
-            4,
-            16,
             &mut online,
             &metrics,
         ));

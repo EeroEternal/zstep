@@ -22,6 +22,8 @@
 //! Automatic Prefix Cache (`PrefixTree`, `PrefixLease`, `KvCacheManager`), and
 //! SWA 128-token bounded replay planning.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod dram_tier;
 mod hybrid_alias;
 pub mod kv_hash;

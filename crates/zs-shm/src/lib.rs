@@ -20,6 +20,8 @@
 
 //! Linux POSIX shared-memory transport and safe typed protocol views.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod arena;
 mod eventfd;
 mod protocol;

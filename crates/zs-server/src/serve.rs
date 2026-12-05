@@ -1801,8 +1801,7 @@ fn emit_pieces(s: &mut StreamState, pieces: Vec<ReasoningPiece>, payloads: &mut 
                 if text.is_empty() {
                     continue;
                 }
-                if s.tool_parser.is_some() {
-                    let events = s.tool_parser.as_mut().unwrap().push(&text);
+                if let Some(events) = s.tool_parser.as_mut().map(|parser| parser.push(&text)) {
                     emit_stream_tool_events(s, events, payloads);
                 } else {
                     let logprobs = take_logprobs(s);
@@ -1831,8 +1830,7 @@ fn emit_generated_text(s: &mut StreamState, text: &str, payloads: &mut Vec<Strin
 fn flush_reasoning_and_tools(s: &mut StreamState, payloads: &mut Vec<String>) {
     let pieces = s.reasoning.finish();
     emit_pieces(s, pieces, payloads);
-    if s.tool_parser.is_some() {
-        let flushed = s.tool_parser.as_mut().unwrap().finish();
+    if let Some(flushed) = s.tool_parser.as_mut().map(|parser| parser.finish()) {
         emit_stream_tool_events(s, flushed, payloads);
     }
 }

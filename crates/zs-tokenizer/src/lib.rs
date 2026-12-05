@@ -8,6 +8,8 @@
 //! into prompt token IDs and turns generated token IDs back into UTF-8 chunks with
 //! cross-chunk `stop` string clipping.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
