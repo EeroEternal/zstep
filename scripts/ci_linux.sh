@@ -214,7 +214,7 @@ run_step() {
 sync_venv_if_needed() {
   local stamp_file=".venv/.deps_sha256"
   local current_hash
-  current_hash="$(cat worker/pyproject.toml worker/uv.lock 2>/dev/null | sha256sum | awk '{print $1}')"
+  current_hash="$({ cat worker/pyproject.toml; [ -f worker/uv.lock ] && cat worker/uv.lock || true; } | sha256sum | awk '{print $1}')"
   if [ ! -x .venv/bin/python ]; then
     run_step "uv venv --python 3.12 .venv" uv venv --python 3.12 .venv
   fi
@@ -328,7 +328,7 @@ run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --
 run_step "cargo test --workspace --quiet" cargo test --workspace --quiet
 
 STAMP_FILE=".venv/.deps_sha256"
-CURRENT_HASH="$(cat worker/pyproject.toml worker/uv.lock 2>/dev/null | sha256sum | awk '{print $1}')"
+CURRENT_HASH="$({ cat worker/pyproject.toml; [ -f worker/uv.lock ] && cat worker/uv.lock || true; } | sha256sum | awk '{print $1}')"
 if [ ! -x .venv/bin/python ]; then
   run_step "uv venv --python 3.12 .venv" uv venv --python 3.12 .venv
 fi
