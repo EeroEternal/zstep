@@ -134,6 +134,25 @@ class _Sm120MegaGateState:
     patched_layers: int
 
 
+def _candidate_mqa_policy_allows_sparse(batch_tokens: int, seq_len: int, compact_width: int) -> bool:
+    """Consult the evolith#51 piecewise policy hook for one candidate-eligible chunk.
+
+    Only contexts long enough for the candidate-sparse kernel to fire are routed
+    through the hook (shorter ones always use the stock dense path), so every
+    recorded resolution corresponds to a real dispatch decision. CPU-only.
+    """
+    if seq_len <= compact_width:
+        return True
+    from zstep_worker.kernels_sm120 import candidate_mqa as _cmqa
+
+    if _cmqa._PIECEWISE_POLICY_HOOK is None:
+        return True
+    return (
+        _cmqa.resolve_candidate_mqa_backend(batch_tokens=batch_tokens, seq_len=seq_len)
+        != _cmqa.DENSE_MQA_BACKEND
+    )
+
+
 def _compute_b12x_source_fingerprint() -> str:
     """Compute a short deterministic hash over loaded `b12x` sources to isolate disk caches."""
     b12x_mod = sys.modules.get("b12x")
@@ -1712,6 +1731,11 @@ def install_sm120_dsa_indexer_patches() -> bool:
                         not self.use_fp4_cache
                         and candidate_blocks is not None
                         and not self.candidate_write
+                        and _candidate_mqa_policy_allows_sparse(
+                            int(chunk.token_end - chunk.token_start),
+                            int(chunk.local_total_seq_lens),
+                            int(candidate_blocks.shape[1]) * 8,
+                        )
                     ):
                         from zstep_worker.kernels_sm120.candidate_mqa import (
                             run_candidate_sparse_prefill_topk,

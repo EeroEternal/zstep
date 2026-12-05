@@ -137,6 +137,36 @@ class PolicyLoadResult:
     piecewise_rules: tuple[PiecewisePolicyRule, ...] = ()
     artifact_fingerprint: RuntimeEnvironmentFingerprint | None = None
 
+    def match_piecewise_rule(
+        self,
+        *,
+        op_name: str,
+        phase: str,
+        batch_tokens: int,
+        seq_len: int = 1024,
+    ) -> PiecewisePolicyRule | None:
+        """Return the validated rule covering this regime, or ``None`` (safe fallback)."""
+        if not self.applied or not self.piecewise_rules:
+            return None
+        phase_norm = phase.strip().lower()
+        candidates = [
+            r
+            for r in self.piecewise_rules
+            if r.op_name == op_name and r.phase == phase_norm
+        ]
+        if not candidates:
+            return None
+        seq_buckets = sorted({r.seq_len for r in candidates})
+        chosen_seq = min(seq_buckets, key=lambda s: abs(s - seq_len))
+        for rule in candidates:
+            if (
+                rule.seq_len == chosen_seq
+                and rule.min_batch_tokens <= batch_tokens <= rule.max_batch_tokens
+                and rule.selected_backend
+            ):
+                return rule
+        return None
+
     def resolve_piecewise_backend(
         self,
         *,
@@ -147,26 +177,10 @@ class PolicyLoadResult:
         default_backend: str,
     ) -> str:
         """Resolve a backend from validated piecewise rules, falling back safely."""
-        if not self.applied or not self.piecewise_rules:
-            return default_backend
-        phase_norm = phase.strip().lower()
-        candidates = [
-            r
-            for r in self.piecewise_rules
-            if r.op_name == op_name and r.phase == phase_norm
-        ]
-        if not candidates:
-            return default_backend
-        seq_buckets = sorted({r.seq_len for r in candidates})
-        chosen_seq = min(seq_buckets, key=lambda s: abs(s - seq_len))
-        for rule in candidates:
-            if (
-                rule.seq_len == chosen_seq
-                and rule.min_batch_tokens <= batch_tokens <= rule.max_batch_tokens
-                and rule.selected_backend
-            ):
-                return rule.selected_backend
-        return default_backend
+        rule = self.match_piecewise_rule(
+            op_name=op_name, phase=phase, batch_tokens=batch_tokens, seq_len=seq_len
+        )
+        return rule.selected_backend if rule is not None else default_backend
 
     def to_audit_dict(self) -> dict[str, Any]:
         return {

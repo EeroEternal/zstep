@@ -65,6 +65,9 @@ class DeepSeekV41DSparkDrafter:
         ]
         max_b = self.draft_buckets[-1] if self.draft_buckets else max(1, runner.max_seqs)
         max_rows = max_b * k
+        # Every per-batch draft buffer below is sized for ``max_b`` sequences; larger
+        # eligible sets must be split (see ``_draft_batch_capped``).
+        self.max_draft_batch: int = max_b
 
         self.draft_qsl_cpu: torch.Tensor = (
             torch.arange(max_b + 1, dtype=torch.int32) * k
@@ -690,6 +693,36 @@ class DeepSeekV41DSparkDrafter:
             [slot_mapping_gpu] * self.num_draft_layers,
         )
 
+    def _draft_batch_capped(
+        self,
+        sequences: list[VerifiedSequence],
+        *,
+        positions: np.ndarray,
+        page_table: np.ndarray,
+    ) -> dict[int, list[int]]:
+        """Run ``_draft_batch`` in slices of at most ``max_draft_batch`` sequences.
+
+        The pinned/device draft buffers hold ``max_draft_batch * k`` rows. Before
+        evolith#51 an eager batch with more eligible sequences (e.g. 53 > 48 at K=5
+        under long+short mixed traffic) overflowed them and faulted the engine.
+        """
+        cap = max(1, int(self.max_draft_batch))
+        if len(sequences) <= cap:
+            return self._draft_batch(sequences, positions=positions, page_table=page_table)
+        merged: dict[int, list[int]] = {}
+        for start in range(0, len(sequences), cap):
+            if start > 0 and (
+                not getattr(self.runner, "is_result_rank", self.runner.rank == 0)
+                and self.runner.device.type == "cuda"
+            ):
+                torch.cuda.current_stream(self.runner.device).synchronize()
+            merged.update(
+                self._draft_batch(
+                    sequences[start : start + cap], positions=positions, page_table=page_table
+                )
+            )
+        return merged
+
     def _draft_batch(
         self,
         sequences: list[VerifiedSequence],
@@ -1021,7 +1054,7 @@ class DeepSeekV41DSparkDrafter:
                 # Batch all non-overflowing sequences together with the first overflowing
                 # sequence (at most 1 sequence touches dummy_page per batch), and only
                 # run the remaining overflowing sequences individually.
-                merged = self._draft_batch(
+                merged = self._draft_batch_capped(
                     safe_seqs + [ovf_seqs[0]],
                     positions=positions,
                     page_table=page_table,
@@ -1037,4 +1070,4 @@ class DeepSeekV41DSparkDrafter:
                     )
                 return merged
 
-        return self._draft_batch(eligible, positions=positions, page_table=page_table)
+        return self._draft_batch_capped(eligible, positions=positions, page_table=page_table)
