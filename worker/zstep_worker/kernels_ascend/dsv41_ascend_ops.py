@@ -1086,6 +1086,8 @@ def sparse_mla_seq_shared_npu(
     kv_gather_buf: torch.Tensor | None = None,
     cos_sin: torch.Tensor | None = None,
     positions_i32: torch.Tensor | None = None,
+    attn_mask_pre: torch.Tensor | None = None,
+    has_any_pre: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
@@ -1110,10 +1112,14 @@ def sparse_mla_seq_shared_npu(
         kv_flat = kv_2d.index_select(0, flat_idx)
     kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
 
-    has_any = valid_3d.any(dim=-1)  # [B, W]
-    mask_bool = ~valid_3d  # [B, W, K_seq]
-    mask_bool[:, :, 0] = mask_bool[:, :, 0] & has_any
-    attn_mask = mask_bool.unsqueeze(1)  # [B, 1, W, K_seq]
+    if attn_mask_pre is not None and has_any_pre is not None:
+        has_any = has_any_pre
+        attn_mask = attn_mask_pre
+    else:
+        has_any = valid_3d.any(dim=-1)  # [B, W]
+        mask_bool = ~valid_3d  # [B, W, K_seq]
+        mask_bool[:, :, 0] = mask_bool[:, :, 0] & has_any
+        attn_mask = mask_bool.unsqueeze(1)  # [B, 1, W, K_seq]
 
     ao_seq, lse_seq = torch_npu.npu_fused_infer_attention_score(
         q.view(num_seqs, width, hq, dim),
@@ -1449,6 +1455,7 @@ def dsv41_moe_forward(
     experts_w2_scale: torch.Tensor | None = None,
     experts_w13_i8: torch.Tensor | None = None,
     experts_w13_i8_scale: torch.Tensor | None = None,
+    experts_w13_i8_scale_f32: torch.Tensor | None = None,
     experts_w13_i8_offset: torch.Tensor | None = None,
     experts_w2_i8: torch.Tensor | None = None,
     experts_w2_i8_scale: torch.Tensor | None = None,
@@ -1527,7 +1534,9 @@ def dsv41_moe_forward(
         # 33.69->28.60ms at rows=32) and avoids the CANN 9.0.1 W8A16 6x perf cliff
         # at active_num >= 2048. Fused quant_mode=1 in npu_moe_init_routing_v2
         # eliminates the separate input npu_dynamic_quant kernel (cos_sim=0.99999).
-        use_w8a8 = rows >= 4 and hasattr(torch_npu, "npu_dynamic_quant")
+        use_w8a8 = (
+            rows >= 4 or experts_w13_i8_scale_f32 is not None
+        ) and hasattr(torch_npu, "npu_dynamic_quant")
         if use_w8a8:
             x_i8, expanded_row_idx, group_list, x_sc = torch_npu.npu_moe_init_routing_v2(
                 x_norm,
@@ -1542,19 +1551,31 @@ def dsv41_moe_forward(
                 quant_mode=1,
                 row_idx_type=0,
             )
-            gu = torch_npu.npu_grouped_matmul(
-                [x_i8],
-                [experts_w13_i8],
-                scale=[experts_w13_i8_scale],
-                per_token_scale=[x_sc],
-                group_list=group_list,
-                split_item=3,
-                group_type=0,
-                group_list_type=0,
-                output_dtype=x_norm.dtype,
-            )[0]
-            inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
-            inter_i8, inter_sc = torch_npu.npu_dynamic_quant(inter)
+            if (
+                experts_w13_i8_scale_f32 is not None
+                and hasattr(torch_npu, "npu_grouped_matmul_swiglu_quant")
+            ):
+                inter_i8, inter_sc, _ = torch_npu.npu_grouped_matmul_swiglu_quant(
+                    x_i8,
+                    experts_w13_i8,
+                    group_list,
+                    experts_w13_i8_scale_f32,
+                    x_sc,
+                )
+            else:
+                gu = torch_npu.npu_grouped_matmul(
+                    [x_i8],
+                    [experts_w13_i8],
+                    scale=[experts_w13_i8_scale],
+                    per_token_scale=[x_sc],
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=0,
+                    group_list_type=0,
+                    output_dtype=x_norm.dtype,
+                )[0]
+                inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+                inter_i8, inter_sc = torch_npu.npu_dynamic_quant(inter)
             y_sorted = torch_npu.npu_grouped_matmul(
                 [inter_i8],
                 [experts_w2_i8],
