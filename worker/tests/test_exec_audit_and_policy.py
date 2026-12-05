@@ -309,10 +309,14 @@ def test_execution_path_auditor_records_routes_fallbacks_and_merges(tmp_path: Pa
     assert report_r0["bypassed_optimizations"][0]["fallback_reason"] == "missing_hggc_symbol"
     assert len(report_r0["dispatch_observations"]) == 3
 
-    merged = merge_rank_audit_reports([report_r0, report_r0])
+    report_r1 = dict(report_r0, rank=1)
+    merged = merge_rank_audit_reports([report_r0, report_r1])
+    assert merged["rank_coverage_complete"] is True
+    assert merged["ranks_merged"] == [0, 1]
     assert merged["graph_audit"]["total_steps"] == 6
     assert merged["graph_audit"]["graph_hits"] == 4
     assert merged["bypassed_optimizations"][0]["calls"] == 6
+    assert merged["bypassed_optimizations"][0]["ranks"] == [0, 1]
 
     # Verify fail-open IO error path
     bad_res = load_policy_file(tmp_path / "does_not_exist.json", fail_open_on_io_error=True)

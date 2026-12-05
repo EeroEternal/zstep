@@ -55,6 +55,7 @@ from zstep_worker.shm_bridge import (
     StepHeader,
     StepPlanView,
 )
+from zstep_worker.step_trace import StepTracer
 
 OPCODE_NORMAL_STEP = 1
 OPCODE_KV_TRANSFER = 4
@@ -418,6 +419,11 @@ class RuntimeLoop:
             )
         self._result_rank: int = (pp_size - 1) * (ws // pp_size)
         self._is_result_rank: bool = args.rank == self._result_rank
+        self._step_tracer = StepTracer(
+            self.runtime_config.step_trace_path,
+            rank=args.rank,
+            enabled_rank=self._is_result_rank,
+        )
         self.runner: object | None = None
         self._watchdog_stop = threading.Event()
         self.bridge.touch_heartbeat(args.rank)
@@ -527,6 +533,11 @@ class RuntimeLoop:
                 auditor = getattr(self.runner, "exec_auditor", None)
                 if auditor is not None and self.runtime_env is not None:
                     auditor.set_environment(self.runtime_env)
+                if auditor is not None and hasattr(auditor, "set_stage"):
+                    # Runner construction (warmup, graph capture, static route
+                    # registration) is complete; only records made from here on
+                    # are attributable to real request steps.
+                    auditor.set_stage("serving")
             else:
                 self.runner = MicroStep(args, self.bridge)
             import torch
@@ -606,6 +617,9 @@ class RuntimeLoop:
     def _complete_step(
         self, step_id: int, outputs: list, gpu_exec_us: int, watched_count: int
     ) -> None:
+        tracer = getattr(self, "_step_tracer", None)
+        if tracer is not None:
+            tracer.on_complete(step_id, outputs, gpu_exec_us)
         if self._is_result_rank:
             self.bridge.result(step_id).write(
                 step_id=step_id,
@@ -690,6 +704,9 @@ class RuntimeLoop:
                             f"expected step {expected_step}, acquired {header.step_id}"
                         )
                     self.current_step = header.step_id
+                    tracer = getattr(self, "_step_tracer", None)
+                    if tracer is not None:
+                        tracer.on_plan(header)
                     self._write_state(
                         status=WORKER_STATUS_RUNNING,
                         error_code=0,
@@ -855,6 +872,9 @@ class RuntimeLoop:
                         except TypeError:
                             self.runner.close()
         finally:
+            tracer = getattr(self, "_step_tracer", None)
+            if tracer is not None:
+                tracer.flush()
             self.bridge.close()
             os.close(self.args.plan_fd)
             os.close(self.args.done_fd)

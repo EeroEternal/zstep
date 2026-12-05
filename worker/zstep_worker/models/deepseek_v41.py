@@ -1233,7 +1233,9 @@ class DeepSeekV41StepRunner:
         self._sm_h2d: SmH2dCopier = SmH2dCopier(
             enabled=self.dram_kv_tier is not None and self.runtime_config.enable_sm_h2d
         )
+        self._install_piecewise_policy_hooks()
         self._warmup_and_capture_decode_graphs()
+        self.exec_auditor.set_stage("init_registration")
         self._register_static_audit_routes()
 
     def _load_flashinfer_autotune_cache(self) -> int:
@@ -2509,6 +2511,8 @@ class DeepSeekV41StepRunner:
         from vllm.forward_context import set_forward_context
         from vllm.model_executor.warmup.cutedsl_warmup import cutedsl_warmup
         from vllm.model_executor.warmup.kernel_warmup import _warmup_ll_bf16_router_gemm
+
+        self.exec_auditor.set_stage("warmup")
         import vllm.utils.flashinfer as fi_utils
         from vllm.v1.worker.workspace import lock_workspace
 
@@ -2841,6 +2845,7 @@ class DeepSeekV41StepRunner:
             self.swa_slot_mapping_gpu.fill_(-1)
         self.seq_lens_gpu.zero_()
 
+        self.exec_auditor.set_stage("graph_capture")
         graph_pool = torch.cuda.graph_pool_handle()
         capture_stream = torch.cuda.Stream(device=self.device)
 
@@ -4833,6 +4838,30 @@ class DeepSeekV41StepRunner:
             self._vllm_config_ctx.__exit__(None, None, None)
             self._vllm_config_ctx = None
 
+    def _install_piecewise_policy_hooks(self) -> None:
+        """Route candidate-MQA prefill dispatch through the validated piecewise policy.
+
+        Installed whenever auditing is on (so baseline runs record unmatched
+        resolutions) or an applied policy carries rules for the op. Otherwise the
+        incumbent dispatch is untouched.
+        """
+        from zstep_worker.exec_audit import make_piecewise_policy_hook
+        from zstep_worker.kernels_sm120.candidate_mqa import (
+            CANDIDATE_MQA_OP,
+            set_candidate_mqa_policy_hook,
+        )
+
+        pol = self.runtime_config.sm120_policy_load_result
+        has_rules = bool(
+            pol is not None
+            and pol.applied
+            and any(r.op_name == CANDIDATE_MQA_OP for r in pol.piecewise_rules)
+        )
+        if self.exec_auditor.enabled or has_rules:
+            set_candidate_mqa_policy_hook(make_piecewise_policy_hook(pol, self.exec_auditor))
+        else:
+            set_candidate_mqa_policy_hook(None)
+
     def _register_static_audit_routes(self) -> None:
         if not self.exec_auditor.enabled:
             return
@@ -4915,6 +4944,12 @@ class DeepSeekV41StepRunner:
 
     def close(self, *, abort: bool = False) -> None:
         if abort:
+            if self.exec_auditor.enabled:
+                # Preserve execution evidence from faulted / signalled runs (CPU-only write).
+                try:
+                    self.exec_auditor.flush_json()
+                except Exception:
+                    _LOG.warning("exec audit flush failed during abort", exc_info=True)
             self._abort_close()
             return
         if self._closed:

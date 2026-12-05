@@ -32,6 +32,39 @@ _EXT: Any | None = None
 _SCRATCH: dict[int, dict[str, torch.Tensor]] = {}
 _LOGGED_FIRST_FIRE: bool = False
 
+# evolith#51 P0: piecewise policy dispatch point. Both backends are exact
+# (candidate-sparse Top-K has 100% parity with stock dense masked prefill), so a
+# validated policy may choose either per regime. The hook (installed by the
+# runner) resolves the policy, records the decision in the exec auditor and
+# returns the backend that will actually execute. ``None`` keeps the incumbent
+# behaviour with zero overhead.
+CANDIDATE_MQA_OP = "sm120_candidate_mqa"
+CANDIDATE_MQA_BACKEND = "candidate_mqa_v2"
+DENSE_MQA_BACKEND = "dense_mqa"
+CANDIDATE_MQA_BACKENDS: tuple[str, ...] = (CANDIDATE_MQA_BACKEND, DENSE_MQA_BACKEND)
+_PIECEWISE_POLICY_HOOK: Any = None
+
+
+def set_candidate_mqa_policy_hook(hook: Any) -> None:
+    """Install (or clear with ``None``) the piecewise policy hook for candidate MQA."""
+    global _PIECEWISE_POLICY_HOOK
+    _PIECEWISE_POLICY_HOOK = hook
+
+
+def resolve_candidate_mqa_backend(*, batch_tokens: int, seq_len: int) -> str:
+    """Return the backend to execute for one candidate-eligible prefill call (CPU only)."""
+    hook = _PIECEWISE_POLICY_HOOK
+    if hook is None:
+        return CANDIDATE_MQA_BACKEND
+    return hook(
+        CANDIDATE_MQA_OP,
+        "prefill",
+        int(batch_tokens),
+        int(seq_len),
+        CANDIDATE_MQA_BACKEND,
+        CANDIDATE_MQA_BACKENDS,
+    )
+
 _CUDA_SRC = r"""
 #include <c10/cuda/CUDAStream.h>
 #include <cuda.h>
@@ -631,6 +664,39 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
             c.local_total_seq_lens > candidate_blocks.shape[1] * 8
             for c in prefill_metadata.chunks
         ):
+            return orig_sparse_attn_indexer(
+                hidden_states,
+                k_cache_prefix,
+                kv_cache,
+                q_quant,
+                q_scale,
+                k,
+                weights,
+                quant_block_size,
+                scale_fmt,
+                topk_tokens,
+                head_dim,
+                max_model_len,
+                total_seq_lens,
+                topk_indices_buffer,
+                skip_k_cache_insert,
+                use_pcp,
+                dense_mha_metadata_layer_name,
+                use_fp4_cache,
+                dcp_rank,
+                dcp_world_size,
+                cp_kv_cache_interleave_size,
+                skip_topk_buffer_clear,
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+                topk_backend,
+            )
+
+        if _PIECEWISE_POLICY_HOOK is not None and resolve_candidate_mqa_backend(
+            batch_tokens=int(hidden_states.shape[0]),
+            seq_len=max(int(c.local_total_seq_lens) for c in prefill_metadata.chunks),
+        ) == DENSE_MQA_BACKEND:
             return orig_sparse_attn_indexer(
                 hidden_states,
                 k_cache_prefix,

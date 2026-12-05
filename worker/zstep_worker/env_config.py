@@ -218,6 +218,7 @@ class WorkerRuntimeConfig:
 
     # Execution-path audit & fingerprinted policy validation
     exec_audit_path: str = ""
+    step_trace_path: str = ""
     policy_strict_source: bool = True
     sail_policy_load_result: PolicyLoadResult | None = None
     sm120_policy_load_result: PolicyLoadResult | None = None
@@ -367,6 +368,7 @@ class WorkerRuntimeConfig:
                 f"expected one of {sorted(VALID_WORKER_BACKENDS)}"
             )
         exec_audit_path = env.get("ZSTEP_EXEC_AUDIT_PATH", "").strip()
+        step_trace_path = env.get("ZSTEP_STEP_TRACE_PATH", "").strip()
         policy_strict_source = env_flag(
             "ZSTEP_POLICY_STRICT_SOURCE", default=True, environ=env
         )
@@ -471,6 +473,7 @@ class WorkerRuntimeConfig:
                 "ZSTEP_QWEN4_DISABLE_SPARSE_INDEXER", default=False, environ=env
             ),
             exec_audit_path=exec_audit_path,
+            step_trace_path=step_trace_path,
             policy_strict_source=policy_strict_source,
             sail_policy_load_result=sail.policy_load_result,
             sm120_policy_load_result=sm120.policy_load_result,
