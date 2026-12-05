@@ -1051,7 +1051,10 @@ enum ObjectPhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(clippy::enum_variant_names)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "mirrors grammar/JSON-schema spec terms"
+)]
 enum ArrayPhase {
     AfterOpen,
     AfterValue,
@@ -1101,7 +1104,10 @@ enum Frame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(clippy::enum_variant_names)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "mirrors grammar/JSON-schema spec terms"
+)]
 enum AnyObjectPhase {
     AfterOpen,
     AfterKey,

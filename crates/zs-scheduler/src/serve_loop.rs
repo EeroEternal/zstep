@@ -757,7 +757,6 @@ fn fail_all(online: &mut OnlineState, metrics: &OnlineMetrics, message: &str) {
     online.waiting.clear();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn rewind_post_eos_pages(
     seq: &mut ActiveSequence,
     page_block_tokens: usize,
@@ -786,7 +785,10 @@ fn rewind_post_eos_pages(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn retire_active_at(
     index: usize,
     active: &mut Vec<ActiveSequence>,
@@ -821,7 +823,10 @@ fn retire_active_at(
 /// Reclaim cancelled or stop-string-completed sequences at a step boundary.
 /// When `online.published_ahead` is in flight on the GPUs, active-sequence reclamation is
 /// deferred into `online.draining_finished` until the in-flight step(s) drain.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn reclaim_stopped_and_cancelled(
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [DirtyPtMask; 2],
@@ -956,7 +961,10 @@ fn reclaim_stopped_and_cancelled(
 /// Retire active sequences that reached `target_output_len`, emitted an EOS token, or finished
 /// draining an overlapped decode burst.
 /// Returns `true` if any active sequence retired (invalidating any `pre_staged` step).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn retire_completed_sequences(
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut [DirtyPtMask; 2],
