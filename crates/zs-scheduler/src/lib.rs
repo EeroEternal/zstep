@@ -23,6 +23,8 @@
 //! Computes both `encoder_rows` (Layers 0..19) and narrowed `decoder_rows`
 //! (Layers 20..39) plus CUDA Graph bucket targets for all 8 RTX 6000D workers.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod coordinator;
 mod serving;
 

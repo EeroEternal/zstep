@@ -1162,7 +1162,9 @@ impl ParserBranch {
         {
             for &alt in alts {
                 let mut b = self.clone();
-                *b.stack.last_mut().unwrap() = Frame::ExpectValue(alt);
+                if let Some(top) = b.stack.last_mut() {
+                    *top = Frame::ExpectValue(alt);
+                }
                 b.expand_expect(schema, out);
                 if out.len() >= MAX_BRANCHES {
                     break;

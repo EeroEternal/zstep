@@ -976,4 +976,16 @@ def test_apologetic_comment_guard_catches_synthetic_slop() -> None:
     assert scan_apologetic_comments(good, "models/good.py") == []
 
 
+def test_docs_benchmarks_have_single_canonical_directory() -> None:
+    """Enforce Issue #60 AN-4a: keep `docs/benchmarks/` as the single canonical benchmark archive."""
+    repo_root = WORKER_PKG.parents[1]
+    legacy_dir = repo_root / "docs" / "assets" / "benchmarks"
+    dupes = sorted(p.name for p in legacy_dir.glob("*.json")) if legacy_dir.is_dir() else []
+    assert not dupes, (
+        f"[ZStep-Garden-01] Found {len(dupes)} duplicate benchmark JSON(s) under "
+        "`docs/assets/benchmarks/` | dual-track benchmark archives cause agents to read/update stale files "
+        "| Fix: store benchmark JSON artifacts exclusively under `docs/benchmarks/` and remove `docs/assets/benchmarks/`."
+    )
+
+
 

@@ -23,7 +23,84 @@
 //!
 //! See `docs/03-shm-protocol.md` for the full memory map and barrier rules.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
+
+/// Zero-overhead strongly typed physical KV page index (`#[repr(transparent)]` over `i32`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PhysPageId(pub i32);
+
+impl PhysPageId {
+    #[inline]
+    pub const fn as_raw(self) -> i32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 >= 0
+    }
+}
+
+/// Zero-overhead strongly typed active request slot index (`#[repr(transparent)]` over `u32`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReqSlotId(pub u32);
+
+impl ReqSlotId {
+    #[inline]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+
+    #[inline]
+    pub const fn as_i32(self) -> i32 {
+        self.0 as i32
+    }
+}
+
+/// Zero-overhead strongly typed vocabulary token ID (`#[repr(transparent)]` over `i32`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TokenId(pub i32);
+
+impl TokenId {
+    pub const DEVICE_BOOTSTRAP: Self = Self(DEVICE_BOOTSTRAP_TOKEN_ID);
+
+    #[inline]
+    pub const fn is_device_bootstrap(self) -> bool {
+        self.0 == DEVICE_BOOTSTRAP_TOKEN_ID
+    }
+}
+
+/// Validated recurrent-state checkpoint restore slot decoded from zero-initialized POSIX SHM.
+///
+/// Prevents the Lesson-3 sentinel collision where untouched SHM (`raw == 0`) was mistakenly
+/// treated as a valid slot `0` restore when `num_recurrent_checkpoints == 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RestoreSlot(u32);
+
+impl RestoreSlot {
+    /// Decode a raw SHM `compressor_slot_ids` entry against the configured checkpoint pool size.
+    #[inline]
+    pub const fn from_shm_raw(raw: i32, num_recurrent_checkpoints: usize) -> Option<Self> {
+        if num_recurrent_checkpoints == 0 || raw < 0 {
+            return None;
+        }
+        let idx = raw as usize;
+        if idx >= num_recurrent_checkpoints {
+            return None;
+        }
+        Some(Self(raw as u32))
+    }
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
 
 /// ASCII `"ZSTEP_V1"` in little-endian (`0x5A53_5445_505F_5631`).
 pub const ZSTEP_SHM_MAGIC: u64 = 0x5A53_5445_505F_5631;
@@ -894,5 +971,32 @@ mod tests {
             spec_verify_width: 1,
         });
         assert_eq!(odd.layout_hash(4096), 0x4711_1444_6e8f_8ce4);
+    }
+
+    #[test]
+    fn strong_wire_newtypes_preserve_abi_and_block_zero_init_sentinel_collision() {
+        assert_eq!(
+            std::mem::size_of::<PhysPageId>(),
+            std::mem::size_of::<i32>()
+        );
+        assert_eq!(std::mem::size_of::<ReqSlotId>(), std::mem::size_of::<u32>());
+        assert_eq!(std::mem::size_of::<TokenId>(), std::mem::size_of::<i32>());
+        assert!(TokenId::DEVICE_BOOTSTRAP.is_device_bootstrap());
+        assert!(!PhysPageId(-1).is_valid());
+        assert!(PhysPageId(0).is_valid());
+        assert_eq!(ReqSlotId(7).as_usize(), 7);
+
+        // Zero-initialized POSIX SHM (`raw == 0`) MUST NOT restore slot 0 when checkpoints == 0.
+        assert_eq!(RestoreSlot::from_shm_raw(0, 0), None);
+        assert_eq!(RestoreSlot::from_shm_raw(-1, 8), None);
+        assert_eq!(RestoreSlot::from_shm_raw(8, 8), None);
+        assert_eq!(
+            RestoreSlot::from_shm_raw(0, 8).map(RestoreSlot::index),
+            Some(0)
+        );
+        assert_eq!(
+            RestoreSlot::from_shm_raw(7, 8).map(RestoreSlot::index),
+            Some(7)
+        );
     }
 }

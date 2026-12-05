@@ -508,27 +508,18 @@ impl ActiveSequence {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "evolith#60 AN-5a: bundle context handle"
-)]
 fn rewind_rejected_suffix_pages(
     seq: &mut ActiveSequence,
     verified_len: usize,
-    page_block_tokens: usize,
-    max_pages_per_seq: usize,
-    dummy_page: i32,
     ledger: Option<&mut ZsLedger>,
-    shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    page_table: &mut ShadowPageTableHandle<'_>,
 ) -> Result<()> {
-    let needed_pages = verified_len.div_ceil(page_block_tokens);
+    let needed_pages = verified_len.div_ceil(page_table.page_block_tokens());
     if needed_pages >= seq.page_ids.len() {
         return Ok(());
     }
     let slot = seq.slot_lease.id() as usize;
-    let row_base = slot * max_pages_per_seq;
-    shadow_page_table[row_base + needed_pages..row_base + seq.page_ids.len()].fill(dummy_page);
+    page_table.clear_suffix(slot, needed_pages, seq.page_ids.len());
     seq.page_ids.truncate(needed_pages);
     let prefix_pages = seq
         .prefix_lease
@@ -544,7 +535,6 @@ fn rewind_rejected_suffix_pages(
         }
     }
     seq.kv_leases.truncate(keep_private);
-    mark_dirty_pt_slot(dirty_pt_slots, slot);
     Ok(())
 }
 
@@ -585,6 +575,53 @@ fn mark_dirty_pt_slot(dirty_pt_slots: &mut [DirtyPtMask; 2], slot_id: usize) {
     let bit = 1u128 << (slot_id & 127);
     dirty_pt_slots[0][word] |= bit;
     dirty_pt_slots[1][word] |= bit;
+}
+
+/// Controlled mutable handle coupling shadow page-table writes with atomic dirty-slot marking.
+///
+/// Prevents forgetting `mark_dirty_pt_slot(...)` after mutating `shadow_page_table` (Issue #60 AN-5a).
+pub(crate) struct ShadowPageTableHandle<'a> {
+    shadow_page_table: &'a mut [i32],
+    dirty_pt_slots: &'a mut [DirtyPtMask; 2],
+    page_block_tokens: usize,
+    max_pages_per_seq: usize,
+    dummy_page: i32,
+}
+
+impl<'a> ShadowPageTableHandle<'a> {
+    #[inline]
+    pub(crate) fn new(
+        shadow_page_table: &'a mut [i32],
+        dirty_pt_slots: &'a mut [DirtyPtMask; 2],
+        page_block_tokens: usize,
+        max_pages_per_seq: usize,
+        dummy_page: i32,
+    ) -> Self {
+        Self {
+            shadow_page_table,
+            dirty_pt_slots,
+            page_block_tokens,
+            max_pages_per_seq,
+            dummy_page,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn page_block_tokens(&self) -> usize {
+        self.page_block_tokens
+    }
+
+    #[inline]
+    pub(crate) fn clear_suffix(&mut self, slot_id: usize, from_col: usize, to_col: usize) {
+        let row_base = slot_id * self.max_pages_per_seq;
+        self.shadow_page_table[row_base + from_col..row_base + to_col].fill(self.dummy_page);
+        mark_dirty_pt_slot(self.dirty_pt_slots, slot_id);
+    }
+
+    #[inline]
+    pub(crate) fn clear_row(&mut self, slot_id: usize) {
+        self.clear_suffix(slot_id, 0, self.max_pages_per_seq);
+    }
 }
 
 #[cfg(test)]
@@ -2857,15 +2894,19 @@ impl ServingEngine {
                 );
                 if let Some((start_pos, _)) = seq.staged_verify.take() {
                     seq.current_seq_len = start_pos + accepted.len();
+                    let dummy_page = self.coordinator.config().launch.num_kv_pages as i32;
+                    let mut page_table = ShadowPageTableHandle::new(
+                        &mut self.shadow_page_table,
+                        &mut self.dirty_pt_slots,
+                        page_block_tokens,
+                        max_pages_per_seq,
+                        dummy_page,
+                    );
                     rewind_rejected_suffix_pages(
                         seq,
                         seq.current_seq_len,
-                        page_block_tokens,
-                        max_pages_per_seq,
-                        self.coordinator.config().launch.num_kv_pages as i32,
                         Some(&mut self.ledger),
-                        &mut self.shadow_page_table,
-                        &mut self.dirty_pt_slots,
+                        &mut page_table,
                     )?;
                 }
                 for (accepted_idx, tok) in accepted.into_iter().enumerate() {
