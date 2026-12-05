@@ -20,6 +20,11 @@
 #include "aclrtlaunch_dsv41_mhc_sinkhorn.h"
 #include "aclrtlaunch_dsv41_mhc_sinkhorn_bf16_rstd.h"
 #include "aclrtlaunch_dsv41_mxfp4_gather_dequant.h"
+#include "aclrtlaunch_dsv41_qkv_norm_rope_scatter.h"
+#include "aclrtlaunch_dsv41_kv_norm_rope_scatter.h"
+#include "aclrtlaunch_dsv41_comp_cr2_pool_norm_rope_scatter.h"
+#include "aclrtlaunch_dsv41_mhc_gemv_bf16_f32.h"
+#include "aclrtlaunch_dsv41_router_topk_bf16.h"
 
 extern "C" {
 
@@ -354,6 +359,173 @@ void zstep_launch_mxfp4_gather_dequant(
         num_sel,
         rows_per_exp,
         K);
+}
+
+void zstep_launch_qkv_norm_rope_scatter(
+    void* qkv_in,
+    void* q_norm_w,
+    void* kv_norm_w,
+    void* cos_sin,
+    void* positions,
+    void* swa_slots,
+    void* qr_out,
+    void* kv_arena,
+    int32_t num_rows,
+    int32_t q_dim,
+    int32_t kv_dim,
+    int64_t layer_swa_base,
+    float eps,
+    void* stream)
+{
+    if (num_rows <= 0 || q_dim <= 0 || kv_dim < 64) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_qkv_norm_rope_scatter)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        qkv_in,
+        q_norm_w,
+        kv_norm_w,
+        cos_sin,
+        positions,
+        swa_slots,
+        qr_out,
+        kv_arena,
+        num_rows,
+        q_dim,
+        kv_dim,
+        layer_swa_base,
+        eps);
+}
+
+void zstep_launch_kv_norm_rope_scatter(
+    void* x,
+    void* norm_w,
+    void* cos_sin,
+    void* positions,
+    void* slots,
+    void* arena,
+    int32_t num_rows,
+    int32_t D,
+    int64_t arena_base,
+    float eps,
+    void* stream)
+{
+    if (num_rows <= 0 || D < 64) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_kv_norm_rope_scatter)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        norm_w,
+        cos_sin,
+        positions,
+        slots,
+        arena,
+        num_rows,
+        D,
+        arena_base,
+        eps);
+}
+
+void zstep_launch_comp_cr2_pool_norm_rope_scatter(
+    void* c_both,
+    void* state,
+    void* norm_w,
+    void* cos_sin,
+    void* group_pos,
+    void* mla_slots,
+    void* c_slots,
+    void* ring_idx,
+    void* even_cs,
+    void* rel_pos,
+    void* latent_unrot_out,
+    void* kv_arena,
+    int32_t num_rows,
+    int64_t mla_arena_base,
+    float eps,
+    void* stream)
+{
+    if (num_rows <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_comp_cr2_pool_norm_rope_scatter)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        c_both,
+        state,
+        norm_w,
+        cos_sin,
+        group_pos,
+        mla_slots,
+        c_slots,
+        ring_idx,
+        even_cs,
+        rel_pos,
+        latent_unrot_out,
+        kv_arena,
+        num_rows,
+        mla_arena_base,
+        eps);
+}
+
+void zstep_launch_mhc_gemv_bf16_f32(
+    void* x,
+    void* w,
+    void* rstd,
+    void* out,
+    int32_t M,
+    int32_t K,
+    int32_t N,
+    void* stream)
+{
+    if (M <= 0 || K <= 0 || N <= 0) {
+        return;
+    }
+    int32_t num_m_tiles = (M + 3) / 4;
+    uint32_t block_dim = zstep_clamp_block_dim(num_m_tiles * N);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_bf16_f32)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        w,
+        rstd,
+        out,
+        M,
+        K,
+        N);
+}
+
+void zstep_launch_router_topk_bf16(
+    void* logits,
+    void* bias,
+    void* topk_w,
+    void* topk_ids,
+    int32_t num_rows,
+    int32_t E,
+    int32_t top_k,
+    float route_scale,
+    void* stream)
+{
+    if (num_rows <= 0 || E <= 0 || top_k <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_router_topk_bf16)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        logits,
+        bias,
+        topk_w,
+        topk_ids,
+        num_rows,
+        E,
+        top_k,
+        route_scale);
 }
 
 } // extern "C"
