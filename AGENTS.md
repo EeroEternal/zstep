@@ -34,3 +34,26 @@
   `dist.barrier()`, host `.item()` / `.cpu()` transfers, and dynamic Triton
   recompilations (`test_hotpath_ast_guards.py`).
 - Do not modify existing services or publish changes without user authorization.
+
+## Default Engineering Ratchet (Agent-Native / pstack)
+
+- **Correction → Deterministic Check**: When fixing a recurring bug or review
+  finding, harden in strict priority order: (1) Rust/Python API or Newtype/ADT
+  signature making the illegal state unrepresentable → (2) `<1s` static/AST
+  guard (`test_hotpath_ast_guards.py`, `cargo clippy`) with 3-part actionable
+  fix guidance (`[Rule-ID] rule | why | Fix: ...`) → (3) SHM parity / PBT /
+  `ZsLedger` invariant test → (4) prose in `AGENTS.md` only as a last resort.
+- **Paved Path & Hardware Isolation**: Maintain strict crate DAG boundaries
+  (`zs-wire` / `zs-tokenizer` → `zs-shm` / `zs-kv` → `zs-scheduler` →
+  `zs-server`) and hardware backend isolation (`sm120` / `sail` / `ascend`
+  never cross-import). Delete superseded workarounds rather than leaving dual
+  tracks for agents to imitate.
+- **Zero Escape Hatches & Zero Workaround Comments**: Never silence checks with
+  `#[allow(...)]` (use `#[expect(..., reason = "...")]` only when unavoidable),
+  non-test `.unwrap()`, `# noqa`, `# type: ignore`, or `# HACK` /
+  `# WORKAROUND` comments. Keep comments strictly for non-obvious hardware,
+  C-ABI, or concurrency invariants.
+- **Verify by Artifact**: Run `./scripts/ci_linux.sh --quiet` on intranet Linux
+  and honor any `[GPU-VERIFY-REQUIRED]` diff gate in the GPU runtime container
+  before merging. For design-first refactors, blast-radius analysis, gardening,
+  or adversarial review, load `.agents/skills/pstack-engineering/SKILL.md`.

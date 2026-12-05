@@ -34,18 +34,28 @@ REMOTE_PORT="${ENV_PORT:-${ZSTEP_CI_PORT:-22}}"
 REMOTE_DIR="${ENV_DIR:-${ZSTEP_CI_DIR:-zstep-ci}}"
 SSH_OPTS="${ENV_SSH_OPTS:-${ZSTEP_CI_SSH_OPTS:--o BatchMode=yes}}"
 FORCE_LOCAL=0
+QUIET_MODE=0
+FORCE_SYNC=0
+FAIL_ON_GPU_GAP=0
+GPU_EVIDENCE_PATH=""
+DIFF_BASE=""
 
 usage() {
   cat <<'EOF'
 Usage: ./scripts/ci_linux.sh [options]
 
 Options:
-  --local              Run CI directly on the current machine (requires Linux; refused on macOS)
-  --host <user@host>   Intranet Linux SSH target (or set ZSTEP_CI_HOST)
-  --port <port>        SSH port (default: 22, or ZSTEP_CI_PORT)
-  --dir <remote_dir>   Remote workspace directory (default: zstep-ci, or ZSTEP_CI_DIR)
-  --ssh-opts <opts>    Extra ssh options (default: "-o BatchMode=yes", or ZSTEP_CI_SSH_OPTS)
-  -h, --help           Show this help message
+  --local                     Run CI directly on the current machine (requires Linux; refused on macOS)
+  --host <user@host>          Intranet Linux SSH target (or set ZSTEP_CI_HOST)
+  --port <port>               SSH port (default: 22, or ZSTEP_CI_PORT)
+  --dir <remote_dir>          Remote workspace directory (default: zstep-ci, or ZSTEP_CI_DIR)
+  --ssh-opts <opts>           Extra ssh options (default: "-o BatchMode=yes", or ZSTEP_CI_SSH_OPTS)
+  --quiet                     Low-token agent mode: hide passing logs, expand full output only on failure
+  --force-sync                Force re-running `uv pip install -e ./worker[test]` even if lockfile hash matches
+  --diff-base <git-ref>       Git ref to diff against for GPU-coverage gap detection (default: HEAD working tree)
+  --fail-on-gpu-gap           Exit non-zero when modified files require GPU suites and no --gpu-evidence is given
+  --gpu-evidence <path>       Non-empty GPU container test receipt satisfying --fail-on-gpu-gap
+  -h, --help                  Show this help message
 
 Config files (optional, lowest precedence):
   ~/.config/zstep/ci_linux.env
@@ -75,6 +85,26 @@ while [ $# -gt 0 ]; do
       SSH_OPTS="${2:?--ssh-opts requires a value}"
       shift 2
       ;;
+    --quiet)
+      QUIET_MODE=1
+      shift
+      ;;
+    --force-sync)
+      FORCE_SYNC=1
+      shift
+      ;;
+    --diff-base)
+      DIFF_BASE="${2:?--diff-base requires a value}"
+      shift 2
+      ;;
+    --fail-on-gpu-gap)
+      FAIL_ON_GPU_GAP=1
+      shift
+      ;;
+    --gpu-evidence)
+      GPU_EVIDENCE_PATH="${2:?--gpu-evidence requires a value}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -87,40 +117,132 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+check_gpu_coverage_gap() {
+  if ! git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    return 0
+  fi
+  local changed_files
+  if [ -n "$DIFF_BASE" ]; then
+    changed_files="$(git -C "$ROOT_DIR" diff --name-only "$DIFF_BASE" 2>/dev/null || true)"
+  else
+    changed_files="$(
+      {
+        git -C "$ROOT_DIR" diff --name-only HEAD 2>/dev/null || true
+        git -C "$ROOT_DIR" ls-files --others --exclude-standard 2>/dev/null || true
+      } | sort -u
+    )"
+  fi
+  [ -z "$changed_files" ] && return 0
+
+  local required_suites=()
+  local need_cuda_driver=0
+  local need_dram_kv=0
+  local need_topk=0
+  local need_phase_gpu=0
+
+  while IFS= read -r f; do
+    [ -z "$f" ] && continue
+    case "$f" in
+      worker/zstep_worker/cuda_driver.py|worker/zstep_worker/runahead.py)
+        need_cuda_driver=1
+        ;;
+      worker/zstep_worker/kv_dram_tier.py|worker/zstep_worker/kernels_sm120/sm_h2d.py)
+        need_dram_kv=1
+        ;;
+      worker/zstep_worker/kernels_sm120/topk_canon.py)
+        need_topk=1
+        ;;
+      worker/zstep_worker/kernels_*/*|worker/zstep_worker/models/*)
+        need_phase_gpu=1
+        ;;
+    esac
+  done <<<"$changed_files"
+
+  [ "$need_cuda_driver" -eq 1 ] && required_suites+=("worker/tests/test_cuda_driver_and_runahead.py")
+  [ "$need_dram_kv" -eq 1 ] && required_suites+=("worker/tests/test_dram_kv_tier.py")
+  [ "$need_topk" -eq 1 ] && required_suites+=("worker/tests/test_topk_canon.py")
+  [ "$need_phase_gpu" -eq 1 ] && required_suites+=("worker/tests/phase0" "worker/tests/phase2" "worker/tests/phase3")
+
+  if [ "${#required_suites[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  echo ""
+  echo "[GPU-VERIFY-REQUIRED] Modified files touch PyTorch/GPU suites skipped by CPU-only ci_linux.sh:"
+  for s in "${required_suites[@]}"; do
+    echo "  - $s"
+  done
+  echo "Run inside the PyTorch/GPU runtime container before promoting/merging:"
+  echo "  pytest -q ${required_suites[*]}"
+
+  if [ "$FAIL_ON_GPU_GAP" -eq 1 ]; then
+    if [ -n "$GPU_EVIDENCE_PATH" ] && [ -s "$GPU_EVIDENCE_PATH" ]; then
+      echo "[GPU-VERIFY-EVIDENCE] Accepted non-empty GPU evidence receipt: $GPU_EVIDENCE_PATH"
+    else
+      echo "Error: --fail-on-gpu-gap set and no non-empty --gpu-evidence receipt provided." >&2
+      return 3
+    fi
+  fi
+}
+
+run_step() {
+  local label="$1"
+  shift
+  local t0 t1 dt
+  t0="$(date +%s)"
+  if [ "$QUIET_MODE" -eq 1 ]; then
+    local log_file
+    log_file="$(mktemp)"
+    if "$@" >"$log_file" 2>&1; then
+      t1="$(date +%s)"
+      dt=$((t1 - t0))
+      echo "[OK] $label (${dt}s)"
+      rm -f "$log_file"
+    else
+      local rc=$?
+      echo "[FAIL] $label (exit $rc)" >&2
+      cat "$log_file" >&2
+      rm -f "$log_file"
+      return "$rc"
+    fi
+  else
+    echo "--- $label"
+    "$@"
+  fi
+}
+
+sync_venv_if_needed() {
+  local stamp_file=".venv/.deps_sha256"
+  local current_hash
+  current_hash="$({ cat worker/pyproject.toml; [ -f worker/uv.lock ] && cat worker/uv.lock || true; } | sha256sum | awk '{print $1}')"
+  if [ ! -x .venv/bin/python ]; then
+    run_step "uv venv --python 3.12 .venv" uv venv --python 3.12 .venv
+  fi
+  if [ "$FORCE_SYNC" -eq 1 ] || [ ! -f "$stamp_file" ] || [ "$(cat "$stamp_file" 2>/dev/null || true)" != "$current_hash" ]; then
+    run_step "uv pip install -e ./worker[test]" uv pip install -q --python .venv/bin/python -e "./worker[test]"
+    printf '%s\n' "$current_hash" >"$stamp_file"
+  elif [ "$QUIET_MODE" -eq 1 ]; then
+    echo "[SKIP] uv pip install -e ./worker[test] (lockfile hash unchanged)"
+  fi
+}
+
 run_ci_steps() {
   local work_dir="$1"
   export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
   cd "$work_dir"
 
-  echo "--- cargo fmt --all --check"
-  cargo fmt --all --check
+  run_step "cargo fmt --all --check" cargo fmt --all --check
+  run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings
+  run_step "cargo test --workspace --quiet" cargo test --workspace --quiet
 
-  echo "--- cargo clippy --workspace --all-targets -- -D warnings"
-  cargo clippy --workspace --all-targets -- -D warnings
+  sync_venv_if_needed
+  run_step "ruff check worker/" .venv/bin/ruff check worker/
 
-  echo "--- cargo test --workspace"
-  cargo test --workspace
-
-  if [ ! -x .venv/bin/python ]; then
-    echo "--- creating Python 3.12 .venv with uv"
-    uv venv --python 3.12 .venv
-  fi
-  echo "--- syncing worker[test] into .venv"
-  uv pip install --python .venv/bin/python -e "./worker[test]"
-
-  echo "--- ruff check worker/"
-  .venv/bin/ruff check worker/
-
-  echo "--- pytest CPU/SHM/AST suites"
   # Note: `worker[test]` on the CPU-only Linux CI host does not install PyTorch or
   # require GPUs. The ignored suites below MUST be run in the PyTorch/GPU container
   # (e.g. SM120 8-GPU / SAIL runtime) whenever touching CUDA driver/runahead,
-  # DRAM KV tiering, canonical Top-K (`topk_canon`), or phase0/2/3 kernels:
-  #   - worker/tests/phase0, phase2, phase3: multi-GPU / CUDA kernel & parity suites
-  #   - test_cuda_driver_and_runahead.py: imports `torch` (CudaDriverGuard & runahead)
-  #   - test_dram_kv_tier.py: imports `torch` (HostDramKvTier & sm_h2d)
-  #   - test_topk_canon.py: imports `torch` (deterministic Top-K tie canonicalization)
-  .venv/bin/pytest -q \
+  # DRAM KV tiering, canonical Top-K (`topk_canon`), or phase0/2/3 kernels.
+  run_step "pytest CPU/SHM/AST suites" .venv/bin/pytest -q --tb=short \
     worker/tests \
     --ignore=worker/tests/phase0 \
     --ignore=worker/tests/phase2 \
@@ -140,10 +262,13 @@ if [ "$FORCE_LOCAL" -eq 1 ] || [ -z "$REMOTE_HOST" ]; then
   fi
   echo "==> Running zstep CI directly on Linux host ($(hostname))"
   run_ci_steps "$ROOT_DIR"
+  check_gpu_coverage_gap
   exit 0
 fi
 
-echo "==> Syncing $ROOT_DIR -> $REMOTE_HOST:$REMOTE_DIR (port $REMOTE_PORT)"
+if [ "$QUIET_MODE" -eq 0 ]; then
+  echo "==> Syncing $ROOT_DIR -> $REMOTE_HOST:$REMOTE_DIR (port $REMOTE_PORT)"
+fi
 rsync -az --delete \
   --exclude '/.git/' \
   --exclude '/target/' \
@@ -156,39 +281,67 @@ rsync -az --delete \
   -e "ssh -p $REMOTE_PORT $SSH_OPTS" \
   "$ROOT_DIR/" "$REMOTE_HOST:$REMOTE_DIR/"
 
-echo "==> Running Linux Rust + Python CI on $REMOTE_HOST"
+if [ "$QUIET_MODE" -eq 0 ]; then
+  echo "==> Running Linux Rust + Python CI on $REMOTE_HOST"
+fi
 # shellcheck disable=SC2086
-ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" <<'EOF'
+ssh -p "$REMOTE_PORT" $SSH_OPTS "$REMOTE_HOST" bash -s -- "$REMOTE_DIR" "$QUIET_MODE" "$FORCE_SYNC" <<'EOF'
 set -euo pipefail
 if [ "$(uname -s)" != "Linux" ]; then
   echo "Error: Target CI host must be Linux, got $(uname -s)" >&2
   exit 2
 fi
 REMOTE_DIR="${1/#\~/$HOME}"
+QUIET_MODE="${2:-0}"
+FORCE_SYNC="${3:-0}"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 cd "$REMOTE_DIR"
 
-echo "--- cargo fmt --all --check"
-cargo fmt --all --check
+run_step() {
+  local label="$1"
+  shift
+  local t0 t1 dt
+  t0="$(date +%s)"
+  if [ "$QUIET_MODE" -eq 1 ]; then
+    local log_file
+    log_file="$(mktemp)"
+    if "$@" >"$log_file" 2>&1; then
+      t1="$(date +%s)"
+      dt=$((t1 - t0))
+      echo "[OK] $label (${dt}s)"
+      rm -f "$log_file"
+    else
+      local rc=$?
+      echo "[FAIL] $label (exit $rc)" >&2
+      cat "$log_file" >&2
+      rm -f "$log_file"
+      return "$rc"
+    fi
+  else
+    echo "--- $label"
+    "$@"
+  fi
+}
 
-echo "--- cargo clippy --workspace --all-targets -- -D warnings"
-cargo clippy --workspace --all-targets -- -D warnings
+run_step "cargo fmt --all --check" cargo fmt --all --check
+run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings
+run_step "cargo test --workspace --quiet" cargo test --workspace --quiet
 
-echo "--- cargo test --workspace"
-cargo test --workspace
-
+STAMP_FILE=".venv/.deps_sha256"
+CURRENT_HASH="$({ cat worker/pyproject.toml; [ -f worker/uv.lock ] && cat worker/uv.lock || true; } | sha256sum | awk '{print $1}')"
 if [ ! -x .venv/bin/python ]; then
-  echo "--- creating Python 3.12 .venv with uv"
-  uv venv --python 3.12 .venv
+  run_step "uv venv --python 3.12 .venv" uv venv --python 3.12 .venv
 fi
-echo "--- syncing worker[test] into .venv"
-uv pip install --python .venv/bin/python -e "./worker[test]"
+if [ "$FORCE_SYNC" -eq 1 ] || [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$CURRENT_HASH" ]; then
+  run_step "uv pip install -e ./worker[test]" uv pip install -q --python .venv/bin/python -e "./worker[test]"
+  printf '%s\n' "$CURRENT_HASH" >"$STAMP_FILE"
+elif [ "$QUIET_MODE" -eq 1 ]; then
+  echo "[SKIP] uv pip install -e ./worker[test] (lockfile hash unchanged)"
+fi
 
-echo "--- ruff check worker/"
-.venv/bin/ruff check worker/
+run_step "ruff check worker/" .venv/bin/ruff check worker/
 
-echo "--- pytest CPU/SHM/AST suites"
-.venv/bin/pytest -q \
+run_step "pytest CPU/SHM/AST suites" .venv/bin/pytest -q --tb=short \
   worker/tests \
   --ignore=worker/tests/phase0 \
   --ignore=worker/tests/phase2 \
@@ -197,3 +350,5 @@ echo "--- pytest CPU/SHM/AST suites"
   --ignore=worker/tests/test_dram_kv_tier.py \
   --ignore=worker/tests/test_topk_canon.py
 EOF
+
+check_gpu_coverage_gap

@@ -505,7 +505,10 @@ fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
     None
 }
 
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "structured OpenAI HTTP error on failure path"
+)]
 fn resolve_sampling_params(
     request: &ChatRequest,
     state: &AppState,
@@ -627,7 +630,10 @@ fn resolve_sampling_params(
     })
 }
 
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "structured OpenAI HTTP error on failure path"
+)]
 fn normalise_stops(stops: Option<StopField>) -> Result<Vec<String>, Response> {
     let Some(stop) = stops else {
         return Ok(Vec::new());

@@ -17,12 +17,14 @@ Enforces the invariants documented in `docs/10-rsi-evolution-lessons.md` and `#3
 from __future__ import annotations
 
 import ast
+from io import StringIO
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
 import textwrap
+import tokenize
 
 WORKER_PKG = Path(__file__).resolve().parents[1] / "zstep_worker"
 CSRC_DIR = WORKER_PKG / "kernels_sm120" / "csrc"
@@ -159,20 +161,31 @@ def scan_hotpath_source(
                     observed_allowed_items.setdefault(key, []).append(node.lineno)
                 else:
                     violations.append(
-                        f"{rel_path}:{node.lineno}: forbidden `.item()` in guarded module"
+                        f"[ZStep-AST-01] {rel_path}:{node.lineno}: forbidden `.item()` in guarded module "
+                        "| forces implicit host-device synchronization on the GPU hot path "
+                        "| Fix: keep scalars on-device or read from pre-allocated pinned CPU staging buffers "
+                        "(`out_io_cpu` / `draft_out_tokens_cpu`)."
                     )
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "cpu":
                 violations.append(
-                    f"{rel_path}:{node.lineno}: forbidden `.cpu()` in guarded module"
+                    f"[ZStep-AST-02] {rel_path}:{node.lineno}: forbidden `.cpu()` in guarded module "
+                    "| stalls the CUDA/PPU stream and breaks CUDA Graph capture "
+                    "| Fix: copy asynchronously into a persistent pinned staging tensor via `.copy_(..., non_blocking=True)`."
                 )
             elif isinstance(node.func, ast.Attribute) and node.func.attr == "tolist":
                 expr_src = ast.unparse(node.func.value)
                 if not any(tok in expr_src for tok in ALLOWED_CPU_STAGING_TOLIST_SUBSTRINGS):
                     violations.append(
-                        f"{rel_path}:{node.lineno}: `.tolist()` on non-staging expression `{expr_src}`"
+                        f"[ZStep-AST-03] {rel_path}:{node.lineno}: `.tolist()` on non-staging expression `{expr_src}` "
+                        "| triggers implicit device-to-host sync when called on GPU tensors "
+                        "| Fix: only call `.tolist()` on audited CPU staging buffers (`out_io_cpu` / `draft_out_tokens_cpu`)."
                     )
             elif chain in {"dist.broadcast", "torch.distributed.broadcast"}:
-                violations.append(f"{rel_path}:{node.lineno}: forbidden `{chain}(...)`")
+                violations.append(
+                    f"[ZStep-AST-04] {rel_path}:{node.lineno}: forbidden `{chain}(...)` "
+                    "| adds ~50us non-P2P PCIe barrier latency per step "
+                    "| Fix: use deterministic all-rank SHM collective argmax/sampling (`shm_allreduce` / `ppu_collectives`)."
+                )
 
             if any(fn in STEP_EXECUTION_METHODS for fn in self._fn_stack) and chain in {
                 "torch.cuda.synchronize",
@@ -180,7 +193,9 @@ def scan_hotpath_source(
                 "torch.distributed.barrier",
             }:
                 violations.append(
-                    f"{rel_path}:{node.lineno}: forbidden `{chain}()` inside `{enclosing}`"
+                    f"[ZStep-AST-05] {rel_path}:{node.lineno}: forbidden `{chain}()` inside `{enclosing}` "
+                    "| breaks asynchronous step overlap and CUDAGraph execution "
+                    "| Fix: synchronize via stream-ordered CUDA Events or move one-time sync out of per-step methods."
                 )
 
             self.generic_visit(node)
@@ -224,7 +239,9 @@ def scan_tensor_api_hazards(source: str, rel_path: str) -> list[str]:
                     and isinstance(kw.value.value, int | float | bool)
                 ):
                     violations.append(
-                        f"{rel_path}:{node.lineno}: scalar literal `out={kw.value.value!r}` in `where(...)`"
+                        f"[ZStep-AST-06] {rel_path}:{node.lineno}: scalar literal `out={kw.value.value!r}` in `where(...)` "
+                        "| PyTorch CUDA `where(..., out=...)` rejects Python scalars "
+                        "| Fix: pass a pre-allocated constant device Tensor instead of a scalar literal."
                     )
 
         if chain in {"torch.index_select", "torch.index_copy"}:
@@ -236,7 +253,9 @@ def scan_tensor_api_hazards(source: str, rel_path: str) -> list[str]:
                         break
             if idx_arg is not None and _is_explicit_int32_expr(idx_arg):
                 violations.append(
-                    f"{rel_path}:{node.lineno}: explicit int32 index in `{chain}(...)`"
+                    f"[ZStep-AST-07] {rel_path}:{node.lineno}: explicit int32 index in `{chain}(...)` "
+                    "| raises CUDA RuntimeError expecting int64 index tensor "
+                    "| Fix: cast the index tensor via `.to(torch.int64)` or `.long()`."
                 )
         elif func_attr in {"index_select", "index_copy_", "index_copy"}:
             idx_arg = node.args[1] if len(node.args) >= 2 else None
@@ -247,7 +266,9 @@ def scan_tensor_api_hazards(source: str, rel_path: str) -> list[str]:
                         break
             if idx_arg is not None and _is_explicit_int32_expr(idx_arg):
                 violations.append(
-                    f"{rel_path}:{node.lineno}: explicit int32 index in `.{func_attr}(...)`"
+                    f"[ZStep-AST-07] {rel_path}:{node.lineno}: explicit int32 index in `.{func_attr}(...)` "
+                    "| raises CUDA RuntimeError expecting int64 index tensor "
+                    "| Fix: cast the index tensor via `.to(torch.int64)` or `.long()`."
                 )
 
     return violations
@@ -270,7 +291,9 @@ def scan_direct_zstep_environ_reads(source: str, rel_path: str) -> list[str]:
         ):
             call_name = _attr_chain(node.func)
             violations.append(
-                f"{rel_path}:{node.lineno}: direct `{call_name}({node.args[0].value!r})` outside `env_config.py`"
+                f"[ZStep-AST-08] {rel_path}:{node.lineno}: direct `{call_name}({node.args[0].value!r})` outside `env_config.py` "
+                "| fragments runtime configuration and breaks SystemIdentity determinism "
+                "| Fix: declare the knob in `zstep_worker/env_config.py` and read it through the typed config object."
             )
         elif (
             isinstance(node, ast.Subscript)
@@ -280,7 +303,9 @@ def scan_direct_zstep_environ_reads(source: str, rel_path: str) -> list[str]:
             and node.slice.value.startswith("ZSTEP_")
         ):
             violations.append(
-                f"{rel_path}:{node.lineno}: direct `os.environ[{node.slice.value!r}]` outside `env_config.py`"
+                f"[ZStep-AST-08] {rel_path}:{node.lineno}: direct `os.environ[{node.slice.value!r}]` outside `env_config.py` "
+                "| fragments runtime configuration and breaks SystemIdentity determinism "
+                "| Fix: declare the knob in `zstep_worker/env_config.py` and read it through the typed config object."
             )
         elif (
             isinstance(node, ast.Compare)
@@ -291,7 +316,9 @@ def scan_direct_zstep_environ_reads(source: str, rel_path: str) -> list[str]:
             and any(_attr_chain(comp) == "os.environ" for comp in node.comparators)
         ):
             violations.append(
-                f"{rel_path}:{node.lineno}: direct `{node.left.value!r} in os.environ` check outside `env_config.py`"
+                f"[ZStep-AST-08] {rel_path}:{node.lineno}: direct `{node.left.value!r} in os.environ` check outside `env_config.py` "
+                "| fragments runtime configuration and breaks SystemIdentity determinism "
+                "| Fix: declare the knob in `zstep_worker/env_config.py` and read it through the typed config object."
             )
     return violations
 
@@ -836,4 +863,117 @@ def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows
         """
     )
     assert scan_decode_graph_sampling_orthogonality(good_post_replay_pattern, "models/good.py") == []
+
+
+_BACKEND_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
+    "sail": frozenset({"kernels_sm120", "kernels_ascend", "cuda_driver", "sm120_config", "ascend_config"}),
+    "ascend": frozenset({"kernels_sm120", "kernels_sail", "cuda_driver", "sm120_config", "sail_config"}),
+    "sm120": frozenset({"kernels_sail", "kernels_ascend", "sail_config", "ascend_config"}),
+}
+
+
+def _classify_backend_owner(rel_path: str) -> str | None:
+    if rel_path.startswith("kernels_sail/") or (
+        rel_path.startswith("models/") and "_sail" in Path(rel_path).stem
+    ):
+        return "sail"
+    if rel_path.startswith("kernels_ascend/") or (
+        rel_path.startswith("models/") and "_ascend" in Path(rel_path).stem
+    ):
+        return "ascend"
+    if rel_path.startswith("kernels_sm120/") or (
+        rel_path.startswith("models/")
+        and not Path(rel_path).stem.startswith("_")
+        and "_sail" not in Path(rel_path).stem
+        and "_ascend" not in Path(rel_path).stem
+    ):
+        return "sm120"
+    return None
+
+
+def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
+    """Enforce physical isolation between SM120, SAIL, and Ascend hardware backends."""
+    owner = _classify_backend_owner(rel_path)
+    if owner is None:
+        return []
+    forbidden = _BACKEND_FORBIDDEN_IMPORTS[owner]
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        imported_roots: list[str] = []
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("zstep_worker."):
+            imported_roots.append(node.module.removeprefix("zstep_worker.").split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("zstep_worker."):
+                    imported_roots.append(alias.name.removeprefix("zstep_worker.").split(".")[0])
+        for target_root in imported_roots:
+            if target_root in forbidden:
+                violations.append(
+                    f"[ZStep-Arch-01] {rel_path}:{node.lineno}: `{owner}` backend module imports "
+                    f"foreign backend module `zstep_worker.{target_root}` "
+                    "| breaks hardware backend isolation and fails on non-matching container stacks "
+                    f"| Fix: move shared helpers into `zstep_worker/models/_*_common.py` or a `{owner}`-specific kernel module."
+                )
+    return violations
+
+
+def test_hardware_backends_do_not_cross_import() -> None:
+    violations: list[str] = []
+    for pattern in ("models/**/*.py", "kernels_*/**/*.py"):
+        for path in sorted(WORKER_PKG.glob(pattern)):
+            rel = path.relative_to(WORKER_PKG).as_posix()
+            violations.extend(scan_cross_backend_imports(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Cross-backend import boundary violations:\n" + "\n".join(violations)
+
+
+def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
+    bad_sail = "from zstep_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce\n"
+    hits = scan_cross_backend_imports(bad_sail, "models/deepseek_v41_sail.py")
+    assert len(hits) == 1 and "[ZStep-Arch-01]" in hits[0] and "kernels_sm120" in hits[0]
+
+    bad_ascend = "import zstep_worker.cuda_driver\n"
+    hits2 = scan_cross_backend_imports(bad_ascend, "kernels_ascend/dsv41_ascend_ops.py")
+    assert len(hits2) == 1 and "[ZStep-Arch-01]" in hits2[0] and "cuda_driver" in hits2[0]
+
+    good_sail = "from zstep_worker.kernels_sail.ppu_collectives import PpuAllReduce\n"
+    assert scan_cross_backend_imports(good_sail, "models/deepseek_v41_sail.py") == []
+
+
+_APOLOGETIC_COMMENT_RE = re.compile(
+    r"#\s*(?:hack|workaround|kludge|quick\s*fix|temporary\s+fix|band-?aid)\b",
+    re.IGNORECASE,
+)
+
+
+def scan_apologetic_comments(source: str, rel_path: str) -> list[str]:
+    """Reject apologetic workaround/hack comments that normalize technical debt for agents."""
+    violations: list[str] = []
+    for tok in tokenize.generate_tokens(StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _APOLOGETIC_COMMENT_RE.search(tok.string):
+            violations.append(
+                f"[ZStep-Slop-01] {rel_path}:{tok.start[0]}: apologetic workaround comment `{tok.string.strip()}` "
+                "| teaches future agents to imitate shortcuts instead of fixing the root cause "
+                "| Fix: fix the underlying API/kernel invariant and keep comments strictly for hardware/ABI facts."
+            )
+    return violations
+
+
+def test_worker_has_zero_apologetic_workaround_comments() -> None:
+    violations: list[str] = []
+    for path in sorted(WORKER_PKG.rglob("*.py")):
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        violations.extend(scan_apologetic_comments(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Apologetic workaround comments found:\n" + "\n".join(violations)
+
+
+def test_apologetic_comment_guard_catches_synthetic_slop() -> None:
+    bad = "buf.zero_()  # WORKAROUND: clear stale state\n"
+    hits = scan_apologetic_comments(bad, "models/bad.py")
+    assert len(hits) == 1 and "[ZStep-Slop-01]" in hits[0]
+
+    good = "# Hardware invariant: 64-byte cacheline aligned ring slot\n"
+    assert scan_apologetic_comments(good, "models/good.py") == []
+
+
 

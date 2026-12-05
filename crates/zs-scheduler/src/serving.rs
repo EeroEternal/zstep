@@ -391,7 +391,10 @@ impl ActiveSequence {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn ensure_kv_pages_with_cache(
         &mut self,
         target_seq_len: usize,
@@ -505,7 +508,10 @@ impl ActiveSequence {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn rewind_rejected_suffix_pages(
     seq: &mut ActiveSequence,
     verified_len: usize,
@@ -726,7 +732,10 @@ fn peek_request_admission_with_mode(
 }
 
 /// Admit `req` into `ActiveSequence`, pinning any matched prefix nodes in `prefix_tree`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn admit_request_into_sequence(
     req: PendingRequest,
     slot_lease: SlotLease,
@@ -822,7 +831,10 @@ fn admit_request_into_sequence(
 }
 
 /// Promote newly completed full prompt prefix nodes of `active` into `prefix_tree`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn promote_completed_prefixes_in_batch(
     active: &mut [ActiveSequence],
     mut prefix_tree: Option<&mut PrefixTree>,
@@ -1060,7 +1072,10 @@ fn select_preemption_victim(active: &[ActiveSequence]) -> Option<usize> {
 /// `ZsLedger`), clear its shadow page-table row, and re-enqueue it at the front of `waiting`
 /// with `prompt_tokens = original_prompt + generated_tokens` and remaining `target_output_len`
 /// so streaming clients observe zero duplicate or dropped tokens upon resumption.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn preempt_active_sequence_for_recompute(
     victim_idx: usize,
     active: &mut Vec<ActiveSequence>,
@@ -1225,7 +1240,10 @@ fn ordered_partial_prefill_indices(
     indices
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn select_next_waiting_candidate(
     active: &[ActiveSequence],
     waiting_permitted: &VecDeque<PendingRequest>,
@@ -1607,7 +1625,10 @@ impl ServingEngine {
     /// running sequences to outgrow physical KV capacity, preempts LIFO victim sequence(s) back to
     /// the front of `waiting` for seamless recomputation and returns the number of preempted
     /// sequences.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn reclaim_kv_for_decode_step(
         &mut self,
         active: &mut Vec<ActiveSequence>,
@@ -2076,7 +2097,10 @@ impl ServingEngine {
         self.device_token_overlap = enabled && pp_size <= 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn stage_decode_or_pp_1f1b(
         &mut self,
         sid: u64,
@@ -2110,7 +2134,10 @@ impl ServingEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn advance_pp_1f1b_decode(
         &mut self,
         step_id: u64,
@@ -2468,7 +2495,10 @@ impl ServingEngine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn drive_requests(
         &mut self,
         concurrency_cap: usize,
@@ -2960,7 +2990,10 @@ impl ServingEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn stage_prefill_step(
         &mut self,
         step_id: u64,
@@ -3163,7 +3196,10 @@ impl ServingEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn stage_mixed_step(
         &mut self,
         step_id: u64,
@@ -3561,7 +3597,10 @@ impl ServingEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evolith#60 AN-5a: bundle context handle"
+    )]
     fn stage_prefill_row(
         &mut self,
         step_id: u64,
@@ -4136,7 +4175,10 @@ fn first_token_latency_us(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
 fn should_schedule_prefill(
     decode_active_count: usize,
     total_active_count: usize,
