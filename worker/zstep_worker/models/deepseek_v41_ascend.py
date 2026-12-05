@@ -141,6 +141,10 @@ class _AscendLayerWeights:
     experts_w2_i8: torch.Tensor | None = None
     experts_w2_i8_scale: torch.Tensor | None = None
     experts_w2_i8_offset: torch.Tensor | None = None
+    mega_moe_w13_list: list[torch.Tensor] | None = None
+    mega_moe_w2_list: list[torch.Tensor] | None = None
+    mega_moe_w13_sc_i64_list: list[torch.Tensor] | None = None
+    mega_moe_w2_sc_i64_list: list[torch.Tensor] | None = None
     compressor: _AscendCompressorWeights | None = None
     indexer: _AscendIndexerWeights | None = None
     engram: _AscendEngramWeights | None = None
@@ -416,6 +420,72 @@ class DeepSeekV41AscendStepRunner:
             self.tp_comm = self.comm
             self.dp_comm = self.comm
 
+        # Optional CANN 9.2+ 16-Die MegaMoE (single-kernel Dispatch + W8A8 GMM1 +
+        # Clipped SwiGLU + Quant + W8A8 GMM2 + Combine). Auto-enabled when
+        # `cann_ops_transformer` loads cleanly on 16-Die DP+EP; set
+        # ZSTEP_ASCEND_MEGA_MOE=0 to disable.
+        self._mega_moe_op: Any | None = None
+        self._mega_moe_sym_buf: Any | None = None
+        self._mega_moe_enabled: bool = False
+        self._mega_moe_max_tok_per_die: int = 0
+        self._mm_x_pad_buf: torch.Tensor | None = None
+        self._mm_out_ag_buf: torch.Tensor | None = None
+        self._mm_sh_red_buf: torch.Tensor | None = None
+        if (
+            self.ascend_cfg.enable_mega_moe
+            and self.use_dp_attn
+            and self.moe_ep_size == self.world_size
+            and self.world_size >= 8
+            and self.hccl_group is not None
+            and self.ascend_cfg.use_nz_weights
+        ):
+            mm_ops = ascend_ops.load_cann_mega_moe_ops()
+            if mm_ops is not None:
+                get_sym_buf, mega_moe_fn = mm_ops
+                max_tok_per_die = max(
+                    128, (self.max_step_tokens + self.tp_size - 1) // self.tp_size
+                )
+                try:
+                    self._mega_moe_sym_buf = get_sym_buf(
+                        self.hccl_group,
+                        num_experts=self.n_routed_experts,
+                        num_max_tokens_per_rank=max_tok_per_die,
+                        num_topk=self.num_experts_per_tok,
+                        hidden=self.hidden_size,
+                        intermediate_hidden=self.moe_inter_size,
+                        dispatch_quant_mode=2,
+                        dispatch_quant_out_dtype=258,
+                    )
+                    self._mega_moe_op = mega_moe_fn
+                    self._mega_moe_enabled = True
+                    self._mega_moe_max_tok_per_die = max_tok_per_die
+                    pad_cap = max_tok_per_die * self.tp_size
+                    self._mm_x_pad_buf = torch.zeros(
+                        (pad_cap, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    self._mm_out_ag_buf = torch.empty(
+                        (pad_cap, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                    self._mm_sh_red_buf = torch.empty(
+                        (self.max_step_tokens, self.hidden_size),
+                        dtype=torch.bfloat16,
+                        device=self.device,
+                    )
+                except Exception as exc:
+                    if self.rank == 0:
+                        print(
+                            f"DeepSeekV41AscendStepRunner: MegaMoE init skipped ({exc!r}); "
+                            "falling back to W8A8 GMM + AllReduce",
+                            flush=True,
+                        )
+                    self._mega_moe_op = None
+                    self._mega_moe_sym_buf = None
+                    self._mega_moe_enabled = False
+
         # Precompute YaRN RoPE tables
         rope_cfg = tcfg.get("rope_scaling") or {}
         swa_cs_np = _precompute_cos_sin_np(
@@ -521,6 +591,7 @@ class DeepSeekV41AscendStepRunner:
                 f"(world={self.world_size}, tp={self.tp_size}, ep={self.ep_size}, "
                 f"dp_attn={int(self.use_dp_attn)}, dspark={int(self.dspark_enabled)}, "
                 f"layers={self.num_layers}, ascendc={ascend_ops.is_ascendc_available()}, "
+                f"megamoe={int(self._mega_moe_enabled)}, "
                 f"npugraph={n_dec + n_ver} [dec={n_dec}, ver={n_ver}], "
                 f"tiers={','.join(str(t) for t in self.decode_graph_tiers) or 'none'}, "
                 f"buckets={','.join(str(b) for b in getattr(self, '_captured_buckets', ())) or 'none'}, "
@@ -1020,6 +1091,10 @@ class DeepSeekV41AscendStepRunner:
                 w2_i8: torch.Tensor | None = None
                 w2_i8_sc: torch.Tensor | None = None
                 w2_i8_off: torch.Tensor | None = None
+                mm_w13_list: list[torch.Tensor] | None = None
+                mm_w2_list: list[torch.Tensor] | None = None
+                mm_w13_sc_i64: list[torch.Tensor] | None = None
+                mm_w2_sc_i64: list[torch.Tensor] | None = None
                 keep_w13_p: torch.Tensor | None = w13_p
                 keep_w13_s: torch.Tensor | None = w13_s
                 keep_w2_p: torch.Tensor | None = w2_p
@@ -1048,6 +1123,15 @@ class DeepSeekV41AscendStepRunner:
                     )
                     w2_i8_sc = torch.empty(
                         (n_loc, self.hidden_size), dtype=torch.bfloat16, device=self.device
+                    )
+                    w2_i8_sc_f32 = (
+                        torch.empty(
+                            (n_loc, self.hidden_size),
+                            dtype=torch.float32,
+                            device=self.device,
+                        )
+                        if self._mega_moe_enabled
+                        else None
                     )
                     w2_i8_off = torch.zeros(
                         (n_loc, self.hidden_size), dtype=torch.bfloat16, device=self.device
@@ -1089,11 +1173,40 @@ class DeepSeekV41AscendStepRunner:
                         sc2 = (d2_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0)
                         q2 = torch.round(d2_f / sc2).clamp(-127.0, 127.0).to(torch.int8)
                         w2_i8[e0:e1].copy_(q2.transpose(1, 2).contiguous())
-                        w2_i8_sc[e0:e1].copy_(sc2.squeeze(-1).to(torch.bfloat16))
-                    w13_i8 = ascend_ops.cast_weight_nz(w13_i8, enable=nz)
-                    w2_i8 = ascend_ops.cast_weight_nz(w2_i8, enable=nz)
-                    if not nz:
-                        w13_i8_sc_f32 = None
+                        sc2_2d = sc2.squeeze(-1)
+                        w2_i8_sc[e0:e1].copy_(sc2_2d.to(torch.bfloat16))
+                        if w2_i8_sc_f32 is not None:
+                            w2_i8_sc_f32[e0:e1].copy_(sc2_2d)
+                    if self._mega_moe_enabled and w2_i8_sc_f32 is not None:
+                        mm_w13_list = [
+                            ascend_ops.cast_weight_nz(w13_i8[e].clone(), enable=True)
+                            for e in range(n_loc)
+                        ]
+                        del w13_i8
+                        w13_i8 = None
+                        mm_w2_list = [
+                            ascend_ops.cast_weight_nz(w2_i8[e].clone(), enable=True)
+                            for e in range(n_loc)
+                        ]
+                        del w2_i8
+                        w2_i8 = None
+                        mm_w13_sc_i64 = [
+                            w13_i8_sc_f32[e].clone().view(torch.int32).to(torch.int64)
+                            for e in range(n_loc)
+                        ]
+                        mm_w2_sc_i64 = [
+                            w2_i8_sc_f32[e].clone().view(torch.int32).to(torch.int64)
+                            for e in range(n_loc)
+                        ]
+                        del w13_i8_sc, w2_i8_sc, w13_i8_sc_f32, w2_i8_sc_f32
+                        del w13_i8_off, w2_i8_off
+                        w13_i8_sc = w2_i8_sc = w13_i8_sc_f32 = None
+                        w13_i8_off = w2_i8_off = None
+                    else:
+                        w13_i8 = ascend_ops.cast_weight_nz(w13_i8, enable=nz)
+                        w2_i8 = ascend_ops.cast_weight_nz(w2_i8, enable=nz)
+                        if not nz:
+                            w13_i8_sc_f32 = None
                     del tmp13, tmp2, w13_p, w13_s, w2_p, w2_s
                     keep_w13_p = keep_w13_s = keep_w2_p = keep_w2_s = None
 
@@ -1252,6 +1365,10 @@ class DeepSeekV41AscendStepRunner:
                         experts_w2_i8=w2_i8,
                         experts_w2_i8_scale=w2_i8_sc,
                         experts_w2_i8_offset=w2_i8_off,
+                        mega_moe_w13_list=mm_w13_list,
+                        mega_moe_w2_list=mm_w2_list,
+                        mega_moe_w13_sc_i64_list=mm_w13_sc_i64,
+                        mega_moe_w2_sc_i64_list=mm_w2_sc_i64,
                         compressor=comp_w,
                         indexer=idx_w,
                         engram=eng_w,
@@ -2972,44 +3089,102 @@ class DeepSeekV41AscendStepRunner:
                         torch.mm(sh_act, lw.shared_w2_bf16, out=sh_out)
                     else:
                         torch.matmul(sh_act, lw.shared_w2_bf16.t(), out=sh_out)
-                self.dp_comm.all_gather_bf16(x_norm, output=x_all)
-                moe_local_all = self.moe_local_all_buf[:tot_moe_rows]
-                ascend_ops.dsv41_moe_forward(
-                    x_all,
-                    gate_weight_f32=lw.gate_weight_f32,
-                    gate_bias_f32=lw.gate_bias_f32,
-                    shared_w13_bf16=lw.shared_w13_bf16,
-                    shared_w2_bf16=lw.shared_w2_bf16,
-                    experts_w13_bf16=lw.experts_w13_bf16,
-                    experts_w2_bf16=lw.experts_w2_bf16,
-                    experts_w13_packed=lw.experts_w13_packed,
-                    experts_w13_scale=lw.experts_w13_scale,
-                    experts_w2_packed=lw.experts_w2_packed,
-                    experts_w2_scale=lw.experts_w2_scale,
-                    experts_w13_i8=lw.experts_w13_i8,
-                    experts_w13_i8_scale=lw.experts_w13_i8_scale,
-                    experts_w13_i8_scale_f32=lw.experts_w13_i8_scale_f32,
-                    experts_w13_i8_offset=lw.experts_w13_i8_offset,
-                    experts_w2_i8=lw.experts_w2_i8,
-                    experts_w2_i8_scale=lw.experts_w2_i8_scale,
-                    experts_w2_i8_offset=lw.experts_w2_i8_offset,
-                    top_k=lw.top_k,
-                    route_scale=self.routed_scaling_factor,
-                    swiglu_limit=self.swiglu_limit,
-                    out=moe_local_all,
-                    moe_backend=moe_backend,
-                    expert_start_id=self.expert_start_id if self.moe_ep_size > 1 else 0,
-                    expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
-                    run_shared=False,
-                    y_pad_buf=self._moe_y_pad_buf,
-                )
-                if self._aux_stream is not None and self._aux_ev_done is not None:
-                    torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
-                dp_lo = self.dp_rank * rows
-                moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
-                moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
-                self.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
-                moe_red = moe_red_all[dp_lo : dp_lo + rows]
+                if (
+                    self._mega_moe_enabled
+                    and self._mega_moe_op is not None
+                    and self._mega_moe_sym_buf is not None
+                    and lw.mega_moe_w13_list is not None
+                    and lw.mega_moe_w2_list is not None
+                    and lw.mega_moe_w13_sc_i64_list is not None
+                    and lw.mega_moe_w2_sc_i64_list is not None
+                    and self._mm_x_pad_buf is not None
+                    and self._mm_out_ag_buf is not None
+                    and self._mm_sh_red_buf is not None
+                ):
+                    m_chunk = (rows + self.tp_size - 1) // self.tp_size
+                    pad_rows = m_chunk * self.tp_size
+                    tok_beg = self.tp_rank * m_chunk
+                    tok_end = tok_beg + m_chunk
+                    if rows == pad_rows:
+                        x_slice = x_norm[tok_beg:tok_end]
+                    else:
+                        x_pad = self._mm_x_pad_buf[:pad_rows]
+                        x_pad[:rows].copy_(x_norm)
+                        x_pad[rows:pad_rows].zero_()
+                        x_slice = x_pad[tok_beg:tok_end]
+                    topk_w_s, topk_ids_s = ascend_ops.dsv41_router_topk(
+                        x_slice,
+                        lw.gate_weight_f32,
+                        lw.gate_bias_f32,
+                        top_k=lw.top_k,
+                        route_scale=self.routed_scaling_factor,
+                    )
+                    if tok_beg >= rows:
+                        topk_w_s = torch.zeros_like(topk_w_s)
+                    elif tok_end > rows:
+                        topk_w_s = topk_w_s.clone()
+                        topk_w_s[rows - tok_beg :].zero_()
+                    moe_slice, _ = self._mega_moe_op(
+                        x_slice,
+                        topk_ids_s,
+                        topk_w_s,
+                        lw.mega_moe_w13_list,
+                        lw.mega_moe_w2_list,
+                        self._mega_moe_sym_buf,
+                        l1_weights_sf=lw.mega_moe_w13_sc_i64_list,
+                        l2_weights_sf=lw.mega_moe_w2_sc_i64_list,
+                        weight1_type=258,
+                        weight2_type=258,
+                        activation="swiglu",
+                        activation_clamp=self.swiglu_limit,
+                    )
+                    moe_ag = self._mm_out_ag_buf[:pad_rows]
+                    self.tp_comm.all_gather_bf16(moe_slice, output=moe_ag)
+                    if self._aux_stream is not None and self._aux_ev_done is not None:
+                        torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
+                    sh_red = self._mm_sh_red_buf[:rows]
+                    self.tp_comm.all_reduce_bf16(sh_out, output=sh_red)
+                    moe_red = moe_ag[:rows]
+                    moe_red.add_(sh_red)
+                else:
+                    self.dp_comm.all_gather_bf16(x_norm, output=x_all)
+                    moe_local_all = self.moe_local_all_buf[:tot_moe_rows]
+                    ascend_ops.dsv41_moe_forward(
+                        x_all,
+                        gate_weight_f32=lw.gate_weight_f32,
+                        gate_bias_f32=lw.gate_bias_f32,
+                        shared_w13_bf16=lw.shared_w13_bf16,
+                        shared_w2_bf16=lw.shared_w2_bf16,
+                        experts_w13_bf16=lw.experts_w13_bf16,
+                        experts_w2_bf16=lw.experts_w2_bf16,
+                        experts_w13_packed=lw.experts_w13_packed,
+                        experts_w13_scale=lw.experts_w13_scale,
+                        experts_w2_packed=lw.experts_w2_packed,
+                        experts_w2_scale=lw.experts_w2_scale,
+                        experts_w13_i8=lw.experts_w13_i8,
+                        experts_w13_i8_scale=lw.experts_w13_i8_scale,
+                        experts_w13_i8_scale_f32=lw.experts_w13_i8_scale_f32,
+                        experts_w13_i8_offset=lw.experts_w13_i8_offset,
+                        experts_w2_i8=lw.experts_w2_i8,
+                        experts_w2_i8_scale=lw.experts_w2_i8_scale,
+                        experts_w2_i8_offset=lw.experts_w2_i8_offset,
+                        top_k=lw.top_k,
+                        route_scale=self.routed_scaling_factor,
+                        swiglu_limit=self.swiglu_limit,
+                        out=moe_local_all,
+                        moe_backend=moe_backend,
+                        expert_start_id=self.expert_start_id if self.moe_ep_size > 1 else 0,
+                        expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
+                        run_shared=False,
+                        y_pad_buf=self._moe_y_pad_buf,
+                    )
+                    if self._aux_stream is not None and self._aux_ev_done is not None:
+                        torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
+                    dp_lo = self.dp_rank * rows
+                    moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
+                    moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
+                    self.comm.all_reduce_bf16(moe_local_all, output=moe_red_all)
+                    moe_red = moe_red_all[dp_lo : dp_lo + rows]
             else:
                 moe_local = self.sub_local_buf[:rows]
                 ascend_ops.dsv41_moe_forward(
