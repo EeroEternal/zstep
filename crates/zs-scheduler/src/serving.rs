@@ -45,11 +45,15 @@ use crate::coordinator::{
 use crate::select_graph_bucket;
 
 struct SlotPoolInner {
-    free_slots: Vec<u32>,
+    /// Free slots partitioned by `slot % 4`, each kept in descending order so `.pop()` yields
+    /// the lowest free slot ID in that residue class.
+    free_by_mod4: [Vec<u32>; 4],
+    active_by_mod4: [usize; 4],
+    available: usize,
     capacity: usize,
 }
 
-/// Free-list pool of active sequence slot IDs `0..max_seqs` with RAII release on `Drop`.
+/// DP-balanced free-list pool of active sequence slot IDs `0..max_seqs` with RAII release on `Drop`.
 #[derive(Clone)]
 pub struct SlotPool {
     inner: Arc<Mutex<SlotPoolInner>>,
@@ -57,10 +61,15 @@ pub struct SlotPool {
 
 impl SlotPool {
     pub fn new(max_seqs: u32) -> Self {
-        let free_slots = (0..max_seqs).rev().collect();
+        let mut free_by_mod4: [Vec<u32>; 4] = Default::default();
+        for slot in (0..max_seqs).rev() {
+            free_by_mod4[(slot % 4) as usize].push(slot);
+        }
         Self {
             inner: Arc::new(Mutex::new(SlotPoolInner {
-                free_slots,
+                free_by_mod4,
+                active_by_mod4: [0; 4],
+                available: max_seqs as usize,
                 capacity: max_seqs as usize,
             })),
         }
@@ -70,8 +79,7 @@ impl SlotPool {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .free_slots
-            .len()
+            .available
     }
 
     pub fn capacity(&self) -> usize {
@@ -86,7 +94,22 @@ impl SlotPool {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = guard.free_slots.pop()?;
+        // Balance `slot % 2` first (DP2), then `slot % 4` (DP4), tie-breaking by lowest slot ID.
+        let mut best: Option<(usize, usize, u32, usize)> = None;
+        for r in 0..4 {
+            if let Some(&cand_slot) = guard.free_by_mod4[r].last() {
+                let mod2_cnt = guard.active_by_mod4[r & 1] + guard.active_by_mod4[(r & 1) + 2];
+                let mod4_cnt = guard.active_by_mod4[r];
+                let key = (mod2_cnt, mod4_cnt, cand_slot, r);
+                if best.is_none_or(|cur| key < cur) {
+                    best = Some(key);
+                }
+            }
+        }
+        let (_, _, _, best_r) = best?;
+        let slot = guard.free_by_mod4[best_r].pop()?;
+        guard.active_by_mod4[best_r] += 1;
+        guard.available = guard.available.saturating_sub(1);
         Some(SlotLease {
             pool: Arc::clone(&self.inner),
             slot: Some(slot),
@@ -113,7 +136,12 @@ impl Drop for SlotLease {
                 .pool
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.free_slots.push(slot);
+            let r = (slot % 4) as usize;
+            guard.active_by_mod4[r] = guard.active_by_mod4[r].saturating_sub(1);
+            let bucket = &mut guard.free_by_mod4[r];
+            let pos = bucket.partition_point(|&x| x > slot);
+            bucket.insert(pos, slot);
+            guard.available += 1;
         }
     }
 }

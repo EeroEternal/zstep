@@ -28,6 +28,42 @@ fn slot_pool_raii_returns_slots_on_drop_and_unwind() {
 }
 
 #[test]
+fn slot_pool_balances_dp2_and_dp4_parities_after_skewed_releases() {
+    let pool = SlotPool::new(16);
+    // Allocate all 16 slots, then release them in skewed parity order (all even first, then odd)
+    // to simulate an arbitrary burst completing before a smaller concurrency wave arrives.
+    let mut all: Vec<SlotLease> = (0..16)
+        .map(|_| pool.allocate().expect("slot within capacity"))
+        .collect();
+    let mut evens = Vec::new();
+    let mut odds = Vec::new();
+    for lease in all.drain(..) {
+        if lease.id() % 2 == 0 {
+            evens.push(lease);
+        } else {
+            odds.push(lease);
+        }
+    }
+    drop(evens);
+    drop(odds);
+
+    // Re-allocating 10 slots must keep DP2 (5+5) and DP4 (3+3+2+2) strictly balanced.
+    let wave: Vec<SlotLease> = (0..10)
+        .map(|_| pool.allocate().expect("wave slot"))
+        .collect();
+    let mut mod2 = [0usize; 2];
+    let mut mod4 = [0usize; 4];
+    for lease in &wave {
+        mod2[(lease.id() % 2) as usize] += 1;
+        mod4[(lease.id() % 4) as usize] += 1;
+    }
+    assert_eq!(mod2, [5, 5]);
+    let max_m4 = mod4.iter().copied().max().unwrap_or(0);
+    let min_m4 = mod4.iter().copied().min().unwrap_or(0);
+    assert!(max_m4 - min_m4 <= 1, "expected balanced mod4, got {mod4:?}");
+}
+
+#[test]
 fn active_sequence_kv_page_growth_and_raii_release() {
     let slot_pool = SlotPool::new(2);
     let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 8);

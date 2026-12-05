@@ -14,8 +14,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import os
 
-from zstep_worker.shm_bridge import select_decode_bucket
-
 VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
 VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16"})
 VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST"})
@@ -163,7 +161,7 @@ def select_dspark_draft_bucket(num_seqs: int, draft_buckets: Sequence[int]) -> i
     """Return smallest captured DSpark draft-graph bucket >= `num_seqs`, or `0` for eager fallback."""
     if num_seqs <= 0 or not draft_buckets:
         return 0
-    max_b_graph = int(draft_buckets[-1])
-    if num_seqs > max_b_graph:
-        return 0
-    return select_decode_bucket(num_seqs, max_b_graph)
+    for b in draft_buckets:
+        if num_seqs <= int(b):
+            return int(b)
+    return 0

@@ -34,9 +34,10 @@ class DeepSeekV41AscendDSparkDrafter:
         k = self.num_draft_tokens
 
         max_draft_rows = min(256, runner.max_step_tokens)
+        draft_candidates = sorted({*DECODE_GRAPH_BUCKETS, 6})
         self.draft_buckets: list[int] = [
             b
-            for b in DECODE_GRAPH_BUCKETS
+            for b in draft_candidates
             if b <= runner.max_graph_bucket and b * k <= max_draft_rows
         ]
         if not self.draft_buckets:
@@ -237,7 +238,10 @@ class DeepSeekV41AscendDSparkDrafter:
         kv_2d = runner.kv_arena.view(-1, runner.head_dim)
         for stage in runner.mtp_layers:
             kv = runner.kv_buf[:n_ctx]
-            torch.matmul(mx, stage.wkv_bf16.t(), out=kv)
+            if stage.wkv_bf16.shape[0] == runner.hidden_size:
+                torch.mm(mx, stage.wkv_bf16, out=kv)
+            else:
+                torch.matmul(mx, stage.wkv_bf16.t(), out=kv)
             ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
             ascend_ops.apply_rope_inplace(
                 kv.unsqueeze(1),
@@ -257,12 +261,22 @@ class DeepSeekV41AscendDSparkDrafter:
         toks_i64 = self.draft_tokens_npu[:rows].to(torch.int64).clamp(
             min=0, max=runner.vocab_size - 1
         )
-        emb = F.embedding(toks_i64, runner.embed_weight)
-        h = runner.h_stream_buf[0][:rows]
-        h.copy_(emb.unsqueeze(1).expand(rows, runner.hc_mult, runner.hidden_size))
-        pre_mix = runner.pre_mix_buf[0][:rows]
-        pre_mix.zero_()
-        pre_mix[:, 0] = 1.0
+        tp_sz = runner.tp_size
+        m_chunk = (rows + tp_sz - 1) // tp_sz
+        rows_pad = m_chunk * tp_sz
+        tok_beg = runner.tp_rank * m_chunk
+        tok_end = tok_beg + m_chunk
+        use_sp8 = (
+            runner._mega_moe_enabled
+            and runner._mega_moe_op is not None
+            and runner._dspark_mega_moe_sym_buf is not None
+            and runner._mm_x_pad_buf is not None
+            and runner._mm_out_ag_buf is not None
+            and m_chunk <= runner._dspark_mega_moe_max_tok_per_die
+            and bool(runner.mtp_layers)
+            and runner.mtp_layers[0].mega_moe_w13_list is not None
+            and runner.mtp_layers[0].shared_w13_i8 is not None
+        )
 
         # Build `[b, 128]` base SWA context slots for `last_ctx_pos - 127 .. last_ctx_pos`
         last_p = self.draft_last_ctx_pos_npu[:b]
@@ -279,42 +293,155 @@ class DeepSeekV41AscendDSparkDrafter:
         attn_backend = runner.ascend_cfg.sparse_attn_backend
         moe_backend = runner.ascend_cfg.moe_backend
         kv_2d = runner.kv_arena.view(-1, runner.head_dim)
+        zero_i32 = torch.zeros((), dtype=torch.int32, device=runner.device)
+        can_aux_overlap = (
+            runner._aux_stream is not None
+            and runner._aux_ev_start is not None
+            and runner._aux_ev_done is not None
+        )
+        use_seq_shared = (
+            k > 1
+            and runner.device.type == "npu"
+            and attn_backend != "eager_bf16"
+        )
+        if use_seq_shared:
+            valid_draft = torch.ones((b, k), dtype=torch.bool, device=runner.device)
+            seq_all_valid_3d = (
+                torch.cat((valid_ctx, valid_draft), dim=-1)[:, None, :].expand(b, k, 128 + k)
+            )
+            has_any_c = seq_all_valid_3d.any(dim=-1)
+            mask_b = ~seq_all_valid_3d
+            mask_b[:, :, 0] = mask_b[:, :, 0] & has_any_c
+            attn_mask_c = mask_b.unsqueeze(1)
+        else:
+            seq_all_valid_3d = None
+            has_any_c = None
+            attn_mask_c = None
+
+        if use_sp8:
+            assert (
+                runner._mm_x_pad_buf is not None
+                and runner._mm_out_ag_buf is not None
+                and runner._mega_moe_op is not None
+                and runner._dspark_mega_moe_sym_buf is not None
+            )
+            if tok_end <= rows:
+                toks_sp = toks_i64[tok_beg:tok_end]
+            elif tok_beg >= rows:
+                toks_sp = torch.zeros(m_chunk, dtype=torch.int64, device=runner.device)
+            else:
+                toks_sp = F.pad(toks_i64[tok_beg:rows], (0, tok_end - rows))
+            emb_sp = F.embedding(toks_sp, runner.embed_weight)
+            h_sp = runner.h_stream_buf[0][:m_chunk]
+            h_sp.copy_(emb_sp.unsqueeze(1).expand(m_chunk, runner.hc_mult, runner.hidden_size))
+            h_mid_sp = runner.h_stream_buf[1][:m_chunk]
+            pm_sp = runner.pre_mix_buf[0][:m_chunk]
+            pm_sp.zero_()
+            pm_sp[:, 0] = 1.0
+            pm_nxt_sp = runner.pre_mix_buf[1][:m_chunk]
+            attn_pre_sp = runner.tmp_pre_buf[:m_chunk]
+            attn_post_sp = runner.tmp_post_buf[:m_chunk]
+            attn_comb_sp = runner.tmp_comb_buf[:m_chunk]
+            mhc_rstd_sp = runner.tmp_mhc_rstd_buf[:m_chunk]
+            mhc_proj_sp = runner.tmp_mhc_proj_buf[:m_chunk]
+            x_norm_sp = runner.normed_buf[:m_chunk]
+            stage0 = runner.mtp_layers[0]
+            ascend_ops.mhc_pre_rmsnorm(
+                h_sp,
+                pm_sp,
+                stage0.attn_norm_weight,
+                normed_out=x_norm_sp,
+                norm_eps=runner.norm_eps,
+                rstd_out=mhc_rstd_sp,
+            )
+            if can_aux_overlap:
+                assert (
+                    runner._aux_stream is not None
+                    and runner._aux_ev_start is not None
+                    and runner._aux_ev_done is not None
+                )
+                cur_s = torch.npu.current_stream(runner.device)
+                runner._aux_ev_start.record(cur_s)
+                with torch.npu.stream(runner._aux_stream):
+                    runner._aux_stream.wait_event(runner._aux_ev_start)
+                    ascend_ops.mhc_mixes_sinkhorn(
+                        h_sp,
+                        stage0.hc_attn_fn_f32,
+                        stage0.hc_attn_scale_f32,
+                        stage0.hc_attn_base_f32,
+                        pre_out=attn_pre_sp,
+                        post_out=attn_post_sp,
+                        comb_out=attn_comb_sp,
+                        norm_eps=runner.norm_eps,
+                        hc_eps=runner.hc_eps,
+                        sinkhorn_iters=runner.hc_sinkhorn_iters,
+                        rstd_in=mhc_rstd_sp,
+                        proj_out=mhc_proj_sp,
+                    )
+                    runner._aux_ev_done.record(runner._aux_stream)
+            else:
+                ascend_ops.mhc_mixes_sinkhorn(
+                    h_sp,
+                    stage0.hc_attn_fn_f32,
+                    stage0.hc_attn_scale_f32,
+                    stage0.hc_attn_base_f32,
+                    pre_out=attn_pre_sp,
+                    post_out=attn_post_sp,
+                    comb_out=attn_comb_sp,
+                    norm_eps=runner.norm_eps,
+                    hc_eps=runner.hc_eps,
+                    sinkhorn_iters=runner.hc_sinkhorn_iters,
+                    rstd_in=mhc_rstd_sp,
+                    proj_out=mhc_proj_sp,
+                )
+            ag_out = runner._mm_out_ag_buf[:rows_pad]
+            runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
+            x_norm = ag_out[:rows]
+        else:
+            emb = F.embedding(toks_i64, runner.embed_weight)
+            h = runner.h_stream_buf[0][:rows]
+            h.copy_(emb.unsqueeze(1).expand(rows, runner.hc_mult, runner.hidden_size))
+            pre_mix = runner.pre_mix_buf[0][:rows]
+            pre_mix.zero_()
+            pre_mix[:, 0] = 1.0
 
         cur_idx = 0
+        n_mtp = len(runner.mtp_layers)
         for stage_idx, stage in enumerate(runner.mtp_layers):
-            h_cur = runner.h_stream_buf[cur_idx][:rows]
-            h_nxt = runner.h_stream_buf[1 - cur_idx][:rows]
-            pm_cur = runner.pre_mix_buf[cur_idx][:rows]
-            pm_nxt = runner.pre_mix_buf[1 - cur_idx][:rows]
+            if not use_sp8:
+                h_cur = runner.h_stream_buf[cur_idx][:rows]
+                h_nxt = runner.h_stream_buf[1 - cur_idx][:rows]
+                pm_cur = runner.pre_mix_buf[cur_idx][:rows]
+                pm_nxt = runner.pre_mix_buf[1 - cur_idx][:rows]
 
-            attn_pre = runner.tmp_pre_buf[:rows]
-            attn_post = runner.tmp_post_buf[:rows]
-            attn_comb = runner.tmp_comb_buf[:rows]
-            mhc_rstd = runner.tmp_mhc_rstd_buf[:rows]
-            mhc_proj = runner.tmp_mhc_proj_buf[:rows]
-            x_norm = runner.normed_buf[:rows]
-            ascend_ops.mhc_pre_rmsnorm(
-                h_cur,
-                pm_cur,
-                stage.attn_norm_weight,
-                normed_out=x_norm,
-                norm_eps=runner.norm_eps,
-                rstd_out=mhc_rstd,
-            )
-            ascend_ops.mhc_mixes_sinkhorn(
-                h_cur,
-                stage.hc_attn_fn_f32,
-                stage.hc_attn_scale_f32,
-                stage.hc_attn_base_f32,
-                pre_out=attn_pre,
-                post_out=attn_post,
-                comb_out=attn_comb,
-                norm_eps=runner.norm_eps,
-                hc_eps=runner.hc_eps,
-                sinkhorn_iters=runner.hc_sinkhorn_iters,
-                rstd_in=mhc_rstd,
-                proj_out=mhc_proj,
-            )
+                attn_pre = runner.tmp_pre_buf[:rows]
+                attn_post = runner.tmp_post_buf[:rows]
+                attn_comb = runner.tmp_comb_buf[:rows]
+                mhc_rstd = runner.tmp_mhc_rstd_buf[:rows]
+                mhc_proj = runner.tmp_mhc_proj_buf[:rows]
+                x_norm = runner.normed_buf[:rows]
+                ascend_ops.mhc_pre_rmsnorm(
+                    h_cur,
+                    pm_cur,
+                    stage.attn_norm_weight,
+                    normed_out=x_norm,
+                    norm_eps=runner.norm_eps,
+                    rstd_out=mhc_rstd,
+                )
+                ascend_ops.mhc_mixes_sinkhorn(
+                    h_cur,
+                    stage.hc_attn_fn_f32,
+                    stage.hc_attn_scale_f32,
+                    stage.hc_attn_base_f32,
+                    pre_out=attn_pre,
+                    post_out=attn_post,
+                    comb_out=attn_comb,
+                    norm_eps=runner.norm_eps,
+                    hc_eps=runner.hc_eps,
+                    sinkhorn_iters=runner.hc_sinkhorn_iters,
+                    rstd_in=mhc_rstd,
+                    proj_out=mhc_proj,
+                )
 
             scratch_base = runner.dspark_scratch_arena_base[stage_idx]
             scratch_slots = (
@@ -324,18 +451,40 @@ class DeepSeekV41AscendDSparkDrafter:
             ).reshape(-1)
 
             qr = runner.qr_buf[:rows]
-            torch.matmul(x_norm, stage.wq_a_bf16.t(), out=qr)
-            ascend_ops.rmsnorm_bf16(qr, stage.q_norm_weight, eps=runner.norm_eps, out=qr)
+            dkv = runner.kv_buf[:rows]
+            if stage.wq_kv_t_bf16 is not None:
+                qkv_in = runner.qkv_in_buf[:rows]
+                torch.mm(x_norm, stage.wq_kv_t_bf16, out=qkv_in)
+                ascend_ops.rmsnorm_bf16(
+                    qkv_in[:, : runner.q_lora_rank],
+                    stage.q_norm_weight,
+                    eps=runner.norm_eps,
+                    out=qr,
+                )
+                ascend_ops.rmsnorm_bf16(
+                    qkv_in[:, runner.q_lora_rank :],
+                    stage.kv_norm_weight,
+                    eps=runner.norm_eps,
+                    out=dkv,
+                )
+            else:
+                torch.matmul(x_norm, stage.wq_a_bf16.t(), out=qr)
+                ascend_ops.rmsnorm_bf16(qr, stage.q_norm_weight, eps=runner.norm_eps, out=qr)
+                if stage.wkv_bf16.shape[0] == runner.hidden_size:
+                    torch.mm(x_norm, stage.wkv_bf16, out=dkv)
+                else:
+                    torch.matmul(x_norm, stage.wkv_bf16.t(), out=dkv)
+                ascend_ops.rmsnorm_bf16(dkv, stage.kv_norm_weight, eps=runner.norm_eps, out=dkv)
+
             q_flat = runner.q_buf[:rows].view(rows, -1)
-            torch.matmul(qr, stage.wq_b_bf16.t(), out=q_flat)
+            if stage.wq_b_bf16.shape[0] == runner.q_lora_rank:
+                torch.mm(qr, stage.wq_b_bf16, out=q_flat)
+            else:
+                torch.matmul(qr, stage.wq_b_bf16.t(), out=q_flat)
             q = q_flat.view(rows, runner.local_heads, runner.head_dim)
             ascend_ops.apply_rope_inplace(
                 q, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=False
             )
-
-            dkv = runner.kv_buf[:rows]
-            torch.matmul(x_norm, stage.wkv_bf16.t(), out=dkv)
-            ascend_ops.rmsnorm_bf16(dkv, stage.kv_norm_weight, eps=runner.norm_eps, out=dkv)
             ascend_ops.apply_rope_inplace(
                 dkv.unsqueeze(1),
                 runner.swa_cos_sin_npu,
@@ -345,39 +494,83 @@ class DeepSeekV41AscendDSparkDrafter:
             )
             kv_2d.index_copy_(0, scratch_slots, dkv)
 
-            topk_view = self.draft_topk_buf[:rows]
-            topk_3d = topk_view.view(b, k, 128 + k)
-            ctx_slots = torch.where(
-                valid_ctx,
-                runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
-                torch.full_like(base_ctx_slots, -1),
-            )
-            topk_3d[:, :, :128] = ctx_slots[:, None, :].expand(b, k, 128)
+            attn_o = runner.attn_out_buf[:rows]
             draft_s2d = (
                 scratch_base
                 + self._b_arange_i64[:b, None].to(torch.int32) * 8
                 + self._k_offs[None, :]
             )
-            topk_3d[:, :, 128 : 128 + k] = draft_s2d[:, None, :].expand(b, k, k)
-
-            attn_o = runner.attn_out_buf[:rows]
-            ascend_ops.sparse_mla_forward(
-                q,
-                runner.kv_arena,
-                stage.attn_sink_f32,
-                topk_view,
-                out=attn_o,
-                sm_scale=runner.sm_scale,
-                part_o=runner.mla_part_o,
-                part_m=runner.mla_part_m,
-                part_l=runner.mla_part_l,
-                backend=attn_backend,
-            )
-            ascend_ops.apply_rope_inplace(
-                attn_o, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=True
-            )
+            if use_seq_shared and seq_all_valid_3d is not None:
+                ctx_slots_safe = torch.where(
+                    valid_ctx,
+                    runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
+                    zero_i32,
+                )
+                seq_all_slots = torch.cat((ctx_slots_safe, draft_s2d), dim=-1)
+                _, inv_done = ascend_ops.sparse_mla_seq_shared_npu(
+                    q,
+                    runner.kv_arena,
+                    stage.attn_sink_f32,
+                    seq_all_slots,
+                    seq_all_valid_3d,
+                    out=attn_o,
+                    sm_scale=runner.sm_scale,
+                    kv_gather_buf=runner._mla_gather_kv_buf,
+                    cos_sin=runner.swa_cos_sin_npu if use_ascendc else None,
+                    positions_i32=pos_i32 if use_ascendc else None,
+                    attn_mask_pre=attn_mask_c,
+                    has_any_pre=has_any_c,
+                )
+            else:
+                topk_view = self.draft_topk_buf[:rows]
+                topk_3d = topk_view.view(b, k, 128 + k)
+                ctx_slots = torch.where(
+                    valid_ctx,
+                    runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
+                    torch.full_like(base_ctx_slots, -1),
+                )
+                topk_3d[:, :, :128] = ctx_slots[:, None, :].expand(b, k, 128)
+                topk_3d[:, :, 128 : 128 + k] = draft_s2d[:, None, :].expand(b, k, k)
+                res_mla = ascend_ops.sparse_mla_forward(
+                    q,
+                    runner.kv_arena,
+                    stage.attn_sink_f32,
+                    topk_view,
+                    out=attn_o,
+                    sm_scale=runner.sm_scale,
+                    part_o=runner.mla_part_o,
+                    part_m=runner.mla_part_m,
+                    part_l=runner.mla_part_l,
+                    backend=attn_backend,
+                    kv_gather_buf=runner._mla_gather_kv_buf,
+                    cos_sin=runner.swa_cos_sin_npu if use_ascendc else None,
+                    positions_i32=pos_i32 if use_ascendc else None,
+                )
+                inv_done = isinstance(res_mla, tuple) and res_mla[1]
+            if not inv_done:
+                ascend_ops.apply_rope_inplace(
+                    attn_o,
+                    runner.swa_cos_sin_npu,
+                    pos_i32,
+                    rope_dim=runner.rope_dim,
+                    inverse=True,
+                )
             o_lora = runner.o_lora_buf[:rows]
-            if stage.wo_a_bf16.dim() == 3:
+            if stage.wo_a_nz_groups is not None:
+                n_og = len(stage.wo_a_nz_groups)
+                heads_per_og = runner.local_heads // n_og
+                for g_i, wg in enumerate(stage.wo_a_nz_groups):
+                    o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                        rows, -1
+                    )
+                    torch.mm(
+                        o_g,
+                        wg,
+                        out=o_lora[
+                            :, g_i * runner.o_lora_rank : (g_i + 1) * runner.o_lora_rank
+                        ],
+                    )
+            elif stage.wo_a_bf16.dim() == 3:
                 n_og = stage.wo_a_bf16.shape[0]
                 o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
                 o_lora.copy_(
@@ -385,23 +578,263 @@ class DeepSeekV41AscendDSparkDrafter:
                 )
             else:
                 o_flat = attn_o.view(rows, -1)
-                torch.matmul(o_flat, stage.wo_a_bf16.t(), out=o_lora)
+                if stage.wo_a_bf16.shape[0] == o_flat.shape[1]:
+                    torch.mm(o_flat, stage.wo_a_bf16, out=o_lora)
+                else:
+                    torch.matmul(o_flat, stage.wo_a_bf16.t(), out=o_lora)
             attn_local = runner.sub_local_buf[:rows]
-            torch.matmul(o_lora, stage.wo_b_bf16.t(), out=attn_local)
+            if stage.wo_b_bf16.shape[1] == runner.hidden_size:
+                torch.mm(o_lora, stage.wo_b_bf16, out=attn_local)
+            else:
+                torch.matmul(o_lora, stage.wo_b_bf16.t(), out=attn_local)
+
+            if use_sp8:
+                assert (
+                    runner._mega_moe_op is not None
+                    and runner._dspark_mega_moe_sym_buf is not None
+                    and runner._mm_x_pad_buf is not None
+                    and runner._mm_out_ag_buf is not None
+                    and stage.mega_moe_w13_list is not None
+                    and stage.mega_moe_w2_list is not None
+                    and stage.mega_moe_w13_sc_i64_list is not None
+                    and stage.mega_moe_w2_sc_i64_list is not None
+                    and stage.shared_w13_i8 is not None
+                    and stage.shared_w13_i8_scale is not None
+                    and stage.shared_w2_i8 is not None
+                    and stage.shared_w2_i8_scale is not None
+                )
+                import torch_npu
+
+                if rows_pad > rows:
+                    rs_in = runner._mm_x_pad_buf[:rows_pad]
+                    rs_in[:rows].copy_(attn_local)
+                    rs_in[rows:].zero_()
+                else:
+                    rs_in = attn_local
+                attn_red_sp = runner.sub_red_buf[:m_chunk]
+                runner.tp_comm.reduce_scatter_bf16(rs_in, output=attn_red_sp)
+                if can_aux_overlap:
+                    assert runner._aux_ev_done is not None
+                    torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
+                ffn_post_sp = runner.tmp_post_buf[:m_chunk]
+                ffn_comb_sp = runner.tmp_comb_buf[:m_chunk]
+                ascend_ops.mhc_post_pre_rmsnorm(
+                    attn_red_sp,
+                    h_sp,
+                    attn_post_sp,
+                    attn_comb_sp,
+                    attn_pre_sp,
+                    stage.ffn_norm_weight,
+                    h_out=h_mid_sp,
+                    normed_out=x_norm_sp,
+                    norm_eps=runner.norm_eps,
+                    use_ascendc=use_ascendc,
+                    rstd_out=mhc_rstd_sp,
+                )
+                sh_sp = runner.shared_out_buf[:m_chunk]
+                if can_aux_overlap:
+                    assert (
+                        runner._aux_stream is not None
+                        and runner._aux_ev_start is not None
+                        and runner._aux_ev_done is not None
+                    )
+                    cur_s = torch.npu.current_stream(runner.device)
+                    runner._aux_ev_start.record(cur_s)
+                    with torch.npu.stream(runner._aux_stream):
+                        runner._aux_stream.wait_event(runner._aux_ev_start)
+                        ascend_ops.mhc_mixes_sinkhorn(
+                            h_mid_sp,
+                            stage.hc_ffn_fn_f32,
+                            stage.hc_ffn_scale_f32,
+                            stage.hc_ffn_base_f32,
+                            pre_out=pm_nxt_sp,
+                            post_out=ffn_post_sp,
+                            comb_out=ffn_comb_sp,
+                            norm_eps=runner.norm_eps,
+                            hc_eps=runner.hc_eps,
+                            sinkhorn_iters=runner.hc_sinkhorn_iters,
+                            rstd_in=mhc_rstd_sp,
+                            proj_out=mhc_proj_sp,
+                        )
+                        qx_sh, sx_sh = torch_npu.npu_dynamic_quant(x_norm_sp)
+                        sh_gu = torch_npu.npu_quant_matmul(
+                            qx_sh,
+                            stage.shared_w13_i8,
+                            stage.shared_w13_i8_scale,
+                            pertoken_scale=sx_sh,
+                            output_dtype=torch.bfloat16,
+                        )
+                        sh_act = ascend_ops.dsv41_swiglu_limited(
+                            sh_gu, swiglu_limit=runner.swiglu_limit
+                        )
+                        qa_sh, sa_sh = torch_npu.npu_dynamic_quant(sh_act)
+                        sh_sp.copy_(
+                            torch_npu.npu_quant_matmul(
+                                qa_sh,
+                                stage.shared_w2_i8,
+                                stage.shared_w2_i8_scale,
+                                pertoken_scale=sa_sh,
+                                output_dtype=torch.bfloat16,
+                            )
+                        )
+                        runner._aux_ev_done.record(runner._aux_stream)
+                else:
+                    ascend_ops.mhc_mixes_sinkhorn(
+                        h_mid_sp,
+                        stage.hc_ffn_fn_f32,
+                        stage.hc_ffn_scale_f32,
+                        stage.hc_ffn_base_f32,
+                        pre_out=pm_nxt_sp,
+                        post_out=ffn_post_sp,
+                        comb_out=ffn_comb_sp,
+                        norm_eps=runner.norm_eps,
+                        hc_eps=runner.hc_eps,
+                        sinkhorn_iters=runner.hc_sinkhorn_iters,
+                        rstd_in=mhc_rstd_sp,
+                        proj_out=mhc_proj_sp,
+                    )
+                    qx_sh, sx_sh = torch_npu.npu_dynamic_quant(x_norm_sp)
+                    sh_gu = torch_npu.npu_quant_matmul(
+                        qx_sh,
+                        stage.shared_w13_i8,
+                        stage.shared_w13_i8_scale,
+                        pertoken_scale=sx_sh,
+                        output_dtype=torch.bfloat16,
+                    )
+                    sh_act = ascend_ops.dsv41_swiglu_limited(
+                        sh_gu, swiglu_limit=runner.swiglu_limit
+                    )
+                    qa_sh, sa_sh = torch_npu.npu_dynamic_quant(sh_act)
+                    sh_sp.copy_(
+                        torch_npu.npu_quant_matmul(
+                            qa_sh,
+                            stage.shared_w2_i8,
+                            stage.shared_w2_i8_scale,
+                            pertoken_scale=sa_sh,
+                            output_dtype=torch.bfloat16,
+                        )
+                    )
+                topk_w_s, topk_ids_s = ascend_ops.dsv41_router_topk(
+                    x_norm_sp,
+                    stage.gate_weight_f32,
+                    stage.gate_bias_f32,
+                    top_k=stage.top_k,
+                    route_scale=runner.routed_scaling_factor,
+                )
+                if tok_beg >= rows:
+                    topk_w_s = torch.zeros_like(topk_w_s)
+                elif tok_end > rows:
+                    topk_w_s = topk_w_s.clone()
+                    topk_w_s[rows - tok_beg :].zero_()
+                moe_slice, _ = runner._mega_moe_op(
+                    x_norm_sp,
+                    topk_ids_s,
+                    topk_w_s,
+                    stage.mega_moe_w13_list,
+                    stage.mega_moe_w2_list,
+                    runner._dspark_mega_moe_sym_buf,
+                    l1_weights_sf=stage.mega_moe_w13_sc_i64_list,
+                    l2_weights_sf=stage.mega_moe_w2_sc_i64_list,
+                    weight1_type=258,
+                    weight2_type=258,
+                    activation="swiglu",
+                    activation_clamp=runner.swiglu_limit,
+                )
+                if runner._aux_stream is not None and runner._aux_ev_done is not None:
+                    torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
+                moe_slice.add_(sh_sp)
+
+                if stage_idx + 1 < n_mtp:
+                    nxt_stage = runner.mtp_layers[stage_idx + 1]
+                    ascend_ops.mhc_post_pre_rmsnorm(
+                        moe_slice,
+                        h_mid_sp,
+                        ffn_post_sp,
+                        ffn_comb_sp,
+                        pm_nxt_sp,
+                        nxt_stage.attn_norm_weight,
+                        h_out=h_sp,
+                        normed_out=x_norm_sp,
+                        norm_eps=runner.norm_eps,
+                        use_ascendc=use_ascendc,
+                        rstd_out=mhc_rstd_sp,
+                    )
+                    if can_aux_overlap:
+                        assert (
+                            runner._aux_stream is not None
+                            and runner._aux_ev_start is not None
+                            and runner._aux_ev_done is not None
+                        )
+                        cur_s = torch.npu.current_stream(runner.device)
+                        runner._aux_ev_start.record(cur_s)
+                        with torch.npu.stream(runner._aux_stream):
+                            runner._aux_stream.wait_event(runner._aux_ev_start)
+                            ascend_ops.mhc_mixes_sinkhorn(
+                                h_sp,
+                                nxt_stage.hc_attn_fn_f32,
+                                nxt_stage.hc_attn_scale_f32,
+                                nxt_stage.hc_attn_base_f32,
+                                pre_out=attn_pre_sp,
+                                post_out=attn_post_sp,
+                                comb_out=attn_comb_sp,
+                                norm_eps=runner.norm_eps,
+                                hc_eps=runner.hc_eps,
+                                sinkhorn_iters=runner.hc_sinkhorn_iters,
+                                rstd_in=mhc_rstd_sp,
+                                proj_out=mhc_proj_sp,
+                            )
+                            runner._aux_ev_done.record(runner._aux_stream)
+                    else:
+                        ascend_ops.mhc_mixes_sinkhorn(
+                            h_sp,
+                            nxt_stage.hc_attn_fn_f32,
+                            nxt_stage.hc_attn_scale_f32,
+                            nxt_stage.hc_attn_base_f32,
+                            pre_out=attn_pre_sp,
+                            post_out=attn_post_sp,
+                            comb_out=attn_comb_sp,
+                            norm_eps=runner.norm_eps,
+                            hc_eps=runner.hc_eps,
+                            sinkhorn_iters=runner.hc_sinkhorn_iters,
+                            rstd_in=mhc_rstd_sp,
+                            proj_out=mhc_proj_sp,
+                        )
+                    ag_out = runner._mm_out_ag_buf[:rows_pad]
+                    runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
+                    x_norm = ag_out[:rows]
+                else:
+                    ascend_ops.mhc_post_pre_rmsnorm(
+                        moe_slice,
+                        h_mid_sp,
+                        ffn_post_sp,
+                        ffn_comb_sp,
+                        pm_nxt_sp,
+                        runner.dspark_final_norm_weight,
+                        h_out=h_sp,
+                        normed_out=x_norm_sp,
+                        norm_eps=runner.norm_eps,
+                        use_ascendc=use_ascendc,
+                    )
+                    ag_out = runner._mm_out_ag_buf[:rows_pad]
+                    runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
+                    head_hidden = ag_out[:rows]
+                continue
+
             attn_red = runner.sub_red_buf[:rows]
             runner.tp_comm.all_reduce_bf16(attn_local, output=attn_red)
-            ascend_ops.mhc_post(
-                attn_red, h_cur, attn_post, attn_comb, out=h_nxt, use_ascendc=use_ascendc
-            )
-
             ffn_post = runner.tmp_post_buf[:rows]
             ffn_comb = runner.tmp_comb_buf[:rows]
-            ascend_ops.mhc_pre_rmsnorm(
-                h_nxt,
+            ascend_ops.mhc_post_pre_rmsnorm(
+                attn_red,
+                h_cur,
+                attn_post,
+                attn_comb,
                 attn_pre,
                 stage.ffn_norm_weight,
+                h_out=h_nxt,
                 normed_out=x_norm,
                 norm_eps=runner.norm_eps,
+                use_ascendc=use_ascendc,
                 rstd_out=mhc_rstd,
             )
             ascend_ops.mhc_mixes_sinkhorn(
@@ -442,6 +875,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     experts_w2_scale=stage.experts_w2_scale,
                     experts_w13_i8=stage.experts_w13_i8,
                     experts_w13_i8_scale=stage.experts_w13_i8_scale,
+                    experts_w13_i8_scale_f32=stage.experts_w13_i8_scale_f32,
                     experts_w13_i8_offset=stage.experts_w13_i8_offset,
                     experts_w2_i8=stage.experts_w2_i8,
                     experts_w2_i8_scale=stage.experts_w2_i8_scale,
@@ -475,6 +909,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     experts_w2_scale=stage.experts_w2_scale,
                     experts_w13_i8=stage.experts_w13_i8,
                     experts_w13_i8_scale=stage.experts_w13_i8_scale,
+                    experts_w13_i8_scale_f32=stage.experts_w13_i8_scale_f32,
                     experts_w13_i8_offset=stage.experts_w13_i8_offset,
                     experts_w2_i8=stage.experts_w2_i8,
                     experts_w2_i8_scale=stage.experts_w2_i8_scale,
@@ -496,14 +931,15 @@ class DeepSeekV41AscendDSparkDrafter:
             pm_cur.copy_(pm_nxt)
 
         # Collapse final DSpark stream + norm + base logits + K-step Markov chain
-        head_hidden = runner.normed_buf[:rows]
-        ascend_ops.mhc_pre_rmsnorm(
-            runner.h_stream_buf[0][:rows],
-            runner.pre_mix_buf[0][:rows],
-            runner.dspark_final_norm_weight,
-            normed_out=head_hidden,
-            norm_eps=runner.norm_eps,
-        )
+        if not use_sp8:
+            head_hidden = runner.normed_buf[:rows]
+            ascend_ops.mhc_pre_rmsnorm(
+                runner.h_stream_buf[0][:rows],
+                runner.pre_mix_buf[0][:rows],
+                runner.dspark_final_norm_weight,
+                normed_out=head_hidden,
+                norm_eps=runner.norm_eps,
+            )
         base_bf16 = self.base_logits_bf16_buf[:rows]
         torch.matmul(head_hidden, runner.lm_head_weight.t(), out=base_bf16)
         base_3d = base_bf16.view(b, k, self.vpr)

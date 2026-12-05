@@ -42,6 +42,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --ready-timeout-secs N         Worker initialization timeout (default: 1800)\n\
   --step-timeout-secs N          Per-step timeout (default: 300)\n\
   --max-mixed-step-tokens N      Piggyback mixed-step cap (default: 3072 on deepseek_v41, 0=off)\n\
+  --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
   --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
   --speculative-method METHOD    none | ngram | mtp | dspark (default: none)\n\
@@ -104,6 +105,7 @@ pub struct ServeArgs {
     pub ready_timeout: Duration,
     pub step_timeout: Duration,
     pub max_mixed_step_tokens: Option<usize>,
+    pub max_prefill_coalesce_wait_ms: Option<u64>,
     pub prefill_policy: zs_scheduler::PrefillSchedulingPolicy,
     pub dram_tier: zs_scheduler::DramTierConfig,
     pub allreduce_blocks: u32,
@@ -170,6 +172,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--ready-timeout-secs",
         "--step-timeout-secs",
         "--max-mixed-step-tokens",
+        "--max-prefill-coalesce-wait-ms",
         "--prefill-policy",
         "--prefill-starvation-cap-ms",
         "--max-consecutive-prefills",
@@ -604,6 +607,11 @@ impl ServeArgs {
                 .map(|raw| raw.parse::<usize>())
                 .transpose()
                 .map_err(|_| "--max-mixed-step-tokens must be an integer".to_owned())?,
+            max_prefill_coalesce_wait_ms: values
+                .get("--max-prefill-coalesce-wait-ms")
+                .map(|raw| raw.parse::<u64>())
+                .transpose()
+                .map_err(|_| "--max-prefill-coalesce-wait-ms must be an integer".to_owned())?,
             prefill_policy,
             dram_tier,
             allreduce_blocks: parse_map_number(&values, "--allreduce-blocks", 8u32)?,

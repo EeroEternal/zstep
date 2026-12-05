@@ -2200,6 +2200,9 @@ fn launch_engine(
                 return;
             }
             engine.set_max_mixed_step_tokens(mixed);
+            if let Some(wait_ms) = args.max_prefill_coalesce_wait_ms {
+                engine.set_max_prefill_coalesce_wait_ms(wait_ms);
+            }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
             engine.set_prefill_chunk_align(if is_dsv41 { 4 } else { 1 });
             engine.set_device_token_overlap(
