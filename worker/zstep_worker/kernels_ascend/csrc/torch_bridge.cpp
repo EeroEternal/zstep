@@ -16,6 +16,7 @@
 #include "aclrtlaunch_dsv41_mhc_pre_rmsnorm.h"
 #include "aclrtlaunch_dsv41_mhc_post_pre_rmsnorm.h"
 #include "aclrtlaunch_dsv41_rope_inplace.h"
+#include "aclrtlaunch_dsv41_mla_sink_inv_rope.h"
 #include "aclrtlaunch_dsv41_mhc_sinkhorn.h"
 #include "aclrtlaunch_dsv41_mhc_sinkhorn_bf16_rstd.h"
 #include "aclrtlaunch_dsv41_mxfp4_gather_dequant.h"
@@ -216,6 +217,39 @@ void zstep_launch_rope_inplace(
         H,
         D,
         inverse);
+}
+
+void zstep_launch_mla_sink_inv_rope(
+    void* ao,
+    void* lse,
+    void* sink,
+    void* has_any,
+    void* cos_sin,
+    void* positions,
+    void* out,
+    int32_t num_rows,
+    int32_t H,
+    int32_t W,
+    void* stream)
+{
+    if (num_rows <= 0 || H <= 0 || W <= 0) {
+        return;
+    }
+    int32_t total = (num_rows >= 32 && H > 1) ? num_rows : (num_rows * H);
+    uint32_t block_dim = static_cast<uint32_t>(total < 48 ? total : 48);
+    ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        ao,
+        lse,
+        sink,
+        has_any,
+        cos_sin,
+        positions,
+        out,
+        num_rows,
+        H,
+        W);
 }
 
 void zstep_launch_mhc_sinkhorn(

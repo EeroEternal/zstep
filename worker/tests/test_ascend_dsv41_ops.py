@@ -561,3 +561,70 @@ def test_ascend_mhc_post_pre_rmsnorm_parity_and_stress_on_npu() -> None:
             assert torch.equal(h_fus, h0), f"h_out race rows={rows} it={it}"
             assert torch.equal(xn_fus, xn0), f"xn race rows={rows} it={it}"
             assert torch.equal(rstd_fus[:, 0], r0), f"rstd race rows={rows} it={it}"
+
+
+def test_ascend_mla_sink_inv_rope_parity_and_stress_on_npu() -> None:
+    """Verify fused dsv41_mla_sink_inv_rope matches separate sink + inverse RoPE & is race-free."""
+    torch = pytest.importorskip("torch")
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pytest.skip("torch_npu not available")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU device not available")
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    torch.manual_seed(2026)
+
+    kv_arena = torch.randn((4096, 1, 512), dtype=torch.bfloat16, device=device)
+    sink = torch.randn((8,), dtype=torch.float32, device=device) * 0.5
+    angles = torch.randn((128, 32), dtype=torch.float32, device=device)
+    cos_sin = torch.stack((torch.cos(angles), torch.sin(angles)), dim=-1).flatten(-2).contiguous()
+    gather_buf = torch.empty((32 * 256, 512), dtype=torch.bfloat16, device=device)
+
+    for num_seqs in (1, 4, 16, 32):
+        width = 4
+        k_seq = 131
+        rows = num_seqs * width
+        q = torch.randn((rows, 8, 512), dtype=torch.bfloat16, device=device) * 0.2
+        pos_i32 = torch.randint(0, 128, (rows,), dtype=torch.int32, device=device)
+        seq_slots = torch.randint(1, 4096, (num_seqs, k_seq), dtype=torch.int32, device=device)
+        q_w = torch.arange(width, device=device)[:, None]
+        j_ext = torch.arange(k_seq, device=device)[None, :]
+        valid_3d = ((j_ext >= q_w) & (j_ext < q_w + 128)).unsqueeze(0).expand(num_seqs, -1, -1).clone()
+        valid_3d[0, 0, :] = False
+
+        out_ref = torch.empty_like(q)
+        _, inv_done_ref = ops.sparse_mla_seq_shared_npu(
+            q, kv_arena, sink, seq_slots, valid_3d,
+            out=out_ref, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
+        )
+        assert inv_done_ref is False
+        ops.apply_rope_inplace(out_ref, cos_sin, pos_i32, rope_dim=64, inverse=True)
+
+        out_fus = torch.full_like(q, float("nan"))
+        _, inv_done_fus = ops.sparse_mla_seq_shared_npu(
+            q, kv_arena, sink, seq_slots, valid_3d,
+            out=out_fus, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
+            cos_sin=cos_sin, positions_i32=pos_i32,
+        )
+        assert inv_done_fus is True
+        torch.npu.synchronize()
+        assert torch.isfinite(out_fus).all()
+        assert (out_fus[0] == 0).all()
+        max_diff = (out_fus.float() - out_ref.float()).abs().max().item()
+        assert max_diff <= 1e-2, f"sink_inv_rope mismatch B={num_seqs}: max_diff={max_diff}"
+
+        out0 = out_fus.clone()
+        for it in range(30):
+            out_fus.fill_(float("nan"))
+            ops.sparse_mla_seq_shared_npu(
+                q, kv_arena, sink, seq_slots, valid_3d,
+                out=out_fus, sm_scale=512.0**-0.5, kv_gather_buf=gather_buf,
+                cos_sin=cos_sin, positions_i32=pos_i32,
+            )
+            torch.npu.synchronize()
+            assert torch.equal(out_fus, out0), f"sink_inv_rope race B={num_seqs} it={it}"

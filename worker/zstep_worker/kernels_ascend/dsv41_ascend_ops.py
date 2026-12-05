@@ -120,6 +120,21 @@ class _AscendCOpsBridge:
         ]
         lib.zstep_launch_rope_inplace.restype = None
 
+        lib.zstep_launch_mla_sink_inv_rope.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_mla_sink_inv_rope.restype = None
+
         lib.zstep_launch_mhc_sinkhorn.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -340,6 +355,47 @@ class _AscendCOpsBridge:
             self._stream_ptr(x.device),
         )
         return x
+
+    def mla_sink_inv_rope(
+        self,
+        ao: torch.Tensor,
+        lse: torch.Tensor,
+        attn_sink: torch.Tensor,
+        has_any: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        width: int,
+    ) -> torch.Tensor:
+        ao_c = ao.contiguous()
+        lse_c = lse.contiguous() if lse.dtype == torch.float32 else lse.float().contiguous()
+        sink_c = (
+            attn_sink.contiguous()
+            if attn_sink.dtype == torch.float32
+            else attn_sink.float().contiguous()
+        )
+        ha_c = has_any.to(torch.uint8).contiguous()
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        self._lib.zstep_launch_mla_sink_inv_rope(
+            ao_c.data_ptr(),
+            lse_c.data_ptr(),
+            sink_c.data_ptr(),
+            ha_c.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out.data_ptr(),
+            int(out.shape[0]),
+            int(out.shape[1]),
+            int(width),
+            self._stream_ptr(out.device),
+        )
+        return out
 
     def mhc_sinkhorn_bf16_rstd(
         self,
@@ -634,6 +690,8 @@ def apply_rope_inplace(
     use_ascendc: bool = True,
     cos_interleave: torch.Tensor | None = None,
     sin_interleave: torch.Tensor | None = None,
+    cos_step: torch.Tensor | None = None,
+    sin_step: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply interleaved YaRN RoPE (`cos_sin: [max_len, rope_dim]` FP32) to `x[..., :rope_dim]`.
 
@@ -645,15 +703,22 @@ def apply_rope_inplace(
         and rope_dim == 64
         and x.device.type == "npu"
         and x.dim() == 3
-        and cos_interleave is not None
-        and sin_interleave is not None
+        and (
+            (cos_step is not None and sin_step is not None)
+            or (cos_interleave is not None and sin_interleave is not None)
+        )
     ):
         import torch_npu
 
-        pos_i64 = positions_i32.to(torch.int64)
-        rows = int(x.shape[0])
-        c = cos_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
-        s = sin_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
+        if cos_step is not None and sin_step is not None:
+            c = cos_step
+            s = sin_step
+        else:
+            assert cos_interleave is not None and sin_interleave is not None
+            pos_i64 = positions_i32.to(torch.int64)
+            rows = int(x.shape[0])
+            c = cos_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
+            s = sin_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
         if inverse:
             s = -s
         rot = torch_npu.npu_rotary_mul(
@@ -898,7 +963,9 @@ def _sparse_mla_eager_npu(
     out: torch.Tensor,
     sm_scale: float,
     kv_gather_buf: torch.Tensor | None = None,
-) -> torch.Tensor:
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
     """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
     rows, hq, dim = q.shape
     max_topk = topk_idxs.shape[1]
@@ -907,9 +974,10 @@ def _sparse_mla_eager_npu(
     # Cap peak temporary KV gather memory during large eager prefills (e.g., rows=1024, K=640
     # would otherwise allocate 671 MiB). Chunking rows by 256 caps peak gather to <= 160 MiB.
     if q.device.type == "npu" and rows > 256 and rows * max_topk > 163840:
+        all_inv_done = True
         for r0 in range(0, rows, 256):
             r1 = min(rows, r0 + 256)
-            _sparse_mla_eager_npu(
+            _, done_c = _sparse_mla_eager_npu(
                 q[r0:r1],
                 kv_arena,
                 attn_sink,
@@ -917,8 +985,11 @@ def _sparse_mla_eager_npu(
                 out=out[r0:r1],
                 sm_scale=sm_scale,
                 kv_gather_buf=kv_gather_buf,
+                cos_sin=cos_sin,
+                positions_i32=positions_i32[r0:r1] if positions_i32 is not None else None,
             )
-        return out
+            all_inv_done = all_inv_done and done_c
+        return out, all_inv_done
 
     valid = topk_idxs >= 0
     safe_idx = torch.where(valid, topk_idxs, torch.zeros_like(topk_idxs)).to(torch.int64)
@@ -949,11 +1020,25 @@ def _sparse_mla_eager_npu(
                 scale=sm_scale,
                 softmax_lse_flag=True,
             )
+            if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
+                ext = get_ascend_ops_extension()
+                if ext is not None:
+                    ext.mla_sink_inv_rope(
+                        ao,
+                        lse,
+                        attn_sink,
+                        has_any.squeeze(-1),
+                        cos_sin,
+                        positions_i32,
+                        out,
+                        width=1,
+                    )
+                    return out, True
             lse_2d = lse.squeeze(-1).squeeze(-1).float()
             sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
             sink_scale = torch.where(has_any, sink_scale, torch.zeros_like(sink_scale))
             out.copy_((ao.squeeze(1).float() * sink_scale.unsqueeze(-1)).to(q.dtype))
-            return out
+            return out, False
 
     # Gather [rows, max_topk, dim] BF16 and run QK^T & PV on 376 TFLOPS BF16 Cube
     # while keeping softmax + attn_sink log-sum-exp in strict FP32.
@@ -978,7 +1063,7 @@ def _sparse_mla_eager_npu(
     else:
         attn_out = torch.bmm(probs, kv.float()).to(q.dtype)
     out.copy_(attn_out)
-    return out
+    return out, False
 
 
 def sparse_mla_seq_shared_npu(
@@ -991,13 +1076,16 @@ def sparse_mla_seq_shared_npu(
     out: torch.Tensor,
     sm_scale: float,
     kv_gather_buf: torch.Tensor | None = None,
-) -> torch.Tensor:
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
     Gathers KV ONCE per sequence (`[B, K_seq, 1, 512]`) instead of `W` times per token,
     and executes `npu_fused_infer_attention_score` with `q: [B, W, Hq, 512]` so Cube M
-    scales by `W` (e.g., `8 -> 32` for `K=3`), achieving bit-exact (`0.0`) parity with
-    per-row FIA at 3.3x lower latency.
+    scales by `W` (e.g., `8 -> 32` for `K=3`). When `cos_sin` and `positions_i32` are
+    provided and Ascend C is available, fuses attention-sink scaling + inverse YaRN RoPE
+    into one single `dsv41_mla_sink_inv_rope` kernel (returns `(out, inv_rope_done)`).
     """
     import torch_npu
 
@@ -1030,6 +1118,20 @@ def sparse_mla_seq_shared_npu(
         scale=sm_scale,
         softmax_lse_flag=True,
     )
+    if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
+        ext = get_ascend_ops_extension()
+        if ext is not None:
+            ext.mla_sink_inv_rope(
+                ao_seq,
+                lse_seq,
+                attn_sink,
+                has_any.reshape(rows),
+                cos_sin,
+                positions_i32,
+                out,
+                width=width,
+            )
+            return out, True
     lse_2d = lse_seq.squeeze(-1).transpose(1, 2).reshape(rows, hq).float()
     sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
     sink_scale = torch.where(
@@ -1038,7 +1140,7 @@ def sparse_mla_seq_shared_npu(
     out.copy_(
         (ao_seq.reshape(rows, hq, dim).float() * sink_scale.unsqueeze(-1)).to(q.dtype)
     )
-    return out
+    return out, False
 
 
 def sparse_mla_forward(
@@ -1054,7 +1156,9 @@ def sparse_mla_forward(
     part_l: torch.Tensor | None = None,
     backend: str = "auto",
     kv_gather_buf: torch.Tensor | None = None,
-) -> torch.Tensor:
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
     Dispatches to custom Ascend C Split-K (48-core decode) or direct Ascend C kernel
@@ -1067,7 +1171,7 @@ def sparse_mla_forward(
     use_ascendc = q.device.type == "npu" and backend == "ascendc"
     ext = get_ascend_ops_extension() if use_ascendc else None
     if ext is None:
-        return _sparse_mla_eager_npu(
+        res_out, inv_done = _sparse_mla_eager_npu(
             q,
             kv_arena,
             attn_sink,
@@ -1075,7 +1179,12 @@ def sparse_mla_forward(
             out=out,
             sm_scale=sm_scale,
             kv_gather_buf=kv_gather_buf,
+            cos_sin=cos_sin,
+            positions_i32=positions_i32,
         )
+        if cos_sin is not None and positions_i32 is not None:
+            return res_out, inv_done
+        return res_out
 
     kv_2d = kv_arena.view(-1, 512)
     idx_i32 = topk_idxs.to(torch.int32) if topk_idxs.dtype != torch.int32 else topk_idxs
@@ -1277,7 +1386,11 @@ def dsv41_router_topk(
             if gate_weight_f32.dtype == torch.bfloat16
             else gate_weight_f32.to(torch.bfloat16)
         )
-        logits = torch.matmul(x_norm, gw_bf16.t()).float()
+        logits = (
+            torch.mm(x_norm, gw_bf16).float()
+            if gw_bf16.shape[0] == x_norm.shape[1]
+            else torch.matmul(x_norm, gw_bf16.t()).float()
+        )
     else:
         logits = torch.matmul(x_norm.float(), gate_weight_f32.t())
     scores = torch.sqrt(F.softplus(logits, beta=1.0, threshold=20.0))
@@ -1340,6 +1453,7 @@ def dsv41_moe_forward(
     expert_start_id: int = 0,
     expert_end_id: int = 0,
     run_shared: bool = True,
+    y_pad_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sparse MoE forward on Ascend 910C (shared expert + routed experts).
 
@@ -1358,9 +1472,17 @@ def dsv41_moe_forward(
 
     # Shared expert (dense Cube GEMM; on EP > 1 only ep_rank == 0 adds it once)
     if run_shared:
-        shared_gu = torch.matmul(x_norm, shared_w13_bf16.t())
+        shared_gu = (
+            torch.mm(x_norm, shared_w13_bf16)
+            if shared_w13_bf16.shape[0] == hidden
+            else torch.matmul(x_norm, shared_w13_bf16.t())
+        )
         shared_inter = dsv41_swiglu_limited(shared_gu, swiglu_limit=swiglu_limit)
-        acc = torch.matmul(shared_inter, shared_w2_bf16.t()).float()
+        acc = (
+            torch.mm(shared_inter, shared_w2_bf16)
+            if shared_w2_bf16.shape[1] == hidden
+            else torch.matmul(shared_inter, shared_w2_bf16.t())
+        ).float()
     else:
         acc = torch.zeros((rows, hidden), dtype=torch.float32, device=x_norm.device)
 
@@ -1389,7 +1511,7 @@ def dsv41_moe_forward(
     ):
         import torch_npu
 
-        n_total_exp = int(gate_weight_f32.shape[0])
+        n_total_exp = int(gate_bias_f32.shape[0])
         ep_lo = int(expert_start_id) if use_ep_slice else 0
         ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
         # Use W8A8 dynamic per-token quant INT8 Cube GMM for all rows >= 4:
@@ -1477,9 +1599,15 @@ def dsv41_moe_forward(
             # indices to it so native `npu_moe_token_unpermute` is 100% immune to
             # out-of-bounds reads and `0.0 * NaN` (even when 0 local experts match),
             # 100% NPUGraph-safe, and 6.8x faster than index_select + where + sum.
-            zero_row = torch.zeros((1, hidden), dtype=y_sorted.dtype, device=y_sorted.device)
-            y_pad = torch.cat((y_sorted, zero_row), dim=0)
-            safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, rows * top_k)
+            n_act = rows * top_k
+            if y_pad_buf is not None and int(y_pad_buf.shape[0]) >= n_act + 1:
+                y_pad = y_pad_buf[: n_act + 1]
+                y_pad[:n_act].copy_(y_sorted)
+                y_pad[n_act:].zero_()
+            else:
+                zero_row = torch.zeros((1, hidden), dtype=y_sorted.dtype, device=y_sorted.device)
+                y_pad = torch.cat((y_sorted, zero_row), dim=0)
+            safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
             y_routed = torch_npu.npu_moe_token_unpermute(
                 y_pad,
                 safe_eri,

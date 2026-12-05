@@ -708,6 +708,7 @@ class DeepSeekV41AscendStepRunner:
             col_slice: tuple[int, int] | None = None,
             full_rows: int = 0,
             full_cols: int = 0,
+            pre_transpose: bool = False,
         ) -> torch.Tensor:
             w_key = f"{base_key}.weight"
             w_sh = weight_map[w_key]
@@ -766,7 +767,10 @@ class DeepSeekV41AscendStepRunner:
                 )
             else:
                 w = w.to(torch.bfloat16)
-            return ascend_ops.cast_weight_nz(w.to(self.device), enable=nz)
+            w_dev = w.to(self.device)
+            if pre_transpose:
+                w_dev = w_dev.t().contiguous()
+            return ascend_ops.cast_weight_nz(w_dev, enable=nz)
 
         try:
             self.embed_weight = _get_tensor("embed.weight").to(torch.bfloat16).to(self.device)
@@ -1089,10 +1093,12 @@ class DeepSeekV41AscendStepRunner:
                     f"{p}.ffn.shared_experts.w3", row_slice=(r * ipr, (r + 1) * ipr)
                 )
                 shared_w13 = ascend_ops.cast_weight_nz(
-                    torch.cat((sh_w1, sh_w3), dim=0), enable=nz
+                    torch.cat((sh_w1, sh_w3), dim=0).t().contiguous(), enable=nz
                 )
                 shared_w2 = _load_linear_bf16(
-                    f"{p}.ffn.shared_experts.w2", col_slice=(r * ipr, (r + 1) * ipr)
+                    f"{p}.ffn.shared_experts.w2",
+                    col_slice=(r * ipr, (r + 1) * ipr),
+                    pre_transpose=True,
                 )
 
                 if self.tp_size <= self.o_groups:
@@ -1104,6 +1110,7 @@ class DeepSeekV41AscendStepRunner:
                         ),
                         full_rows=full_o_lora,
                         full_cols=o_group_dim,
+                        pre_transpose=True,
                     )
                     wo_b_w = _load_linear_bf16(
                         f"{p}.attn.wo_b",
@@ -1113,6 +1120,7 @@ class DeepSeekV41AscendStepRunner:
                         ),
                         full_rows=self.hidden_size,
                         full_cols=full_o_lora,
+                        pre_transpose=True,
                     )
                 else:
                     sub_per_group = self.tp_size // self.o_groups
@@ -1125,7 +1133,9 @@ class DeepSeekV41AscendStepRunner:
                         full_cols=o_group_dim,
                     )
                     wo_a_w = ascend_ops.cast_weight_nz(
-                        wo_a_full_g[:, osub * local_q_dim : (osub + 1) * local_q_dim].contiguous(),
+                        wo_a_full_g[:, osub * local_q_dim : (osub + 1) * local_q_dim]
+                        .t()
+                        .contiguous(),
                         enable=nz,
                     )
                     wo_b_w = _load_linear_bf16(
@@ -1133,6 +1143,7 @@ class DeepSeekV41AscendStepRunner:
                         col_slice=(og * self.o_lora_rank, (og + 1) * self.o_lora_rank),
                         full_rows=self.hidden_size,
                         full_cols=full_o_lora,
+                        pre_transpose=True,
                     )
 
                 wq_a_raw = _load_linear_bf16(f"{p}.attn.wq_a")
@@ -1194,6 +1205,7 @@ class DeepSeekV41AscendStepRunner:
                             row_slice=(r * local_q_dim, (r + 1) * local_q_dim),
                             full_rows=full_q_dim,
                             full_cols=self.q_lora_rank,
+                            pre_transpose=True,
                         ),
                         wkv_bf16=wq_kv_t[:0],
                         wq_kv_t_bf16=wq_kv_t,
@@ -1202,9 +1214,14 @@ class DeepSeekV41AscendStepRunner:
                         .to(self.device),
                         wo_a_bf16=wo_a_w,
                         wo_b_bf16=wo_b_w,
-                        gate_weight_f32=_get_tensor(f"{p}.ffn.gate.weight")
-                        .to(torch.bfloat16)
-                        .to(self.device),
+                        gate_weight_f32=ascend_ops.cast_weight_nz(
+                            _get_tensor(f"{p}.ffn.gate.weight")
+                            .to(torch.bfloat16)
+                            .t()
+                            .contiguous()
+                            .to(self.device),
+                            enable=nz,
+                        ),
                         gate_bias_f32=_get_tensor(f"{p}.ffn.gate.bias")
                         .to(torch.float32)
                         .to(self.device),
@@ -1708,6 +1725,20 @@ class DeepSeekV41AscendStepRunner:
         self.mla_part_l = torch.zeros((48, 8), dtype=torch.float32, device=self.device)
         self.qkv_in_buf = torch.empty(
             (max_r, self.q_lora_rank + self.head_dim), dtype=torch.bfloat16, device=self.device
+        )
+        # Parallel aux stream for Shared Expert overlap + static MoE y_pad workspace
+        self._aux_stream = (
+            torch.npu.Stream(device=self.device) if self.device.type == "npu" else None
+        )
+        self._aux_ev_start = torch.npu.Event() if self.device.type == "npu" else None
+        self._aux_ev_done = torch.npu.Event() if self.device.type == "npu" else None
+        self.shared_out_buf = torch.empty(
+            (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+        )
+        self._moe_y_pad_buf = torch.zeros(
+            (dp_max_r * self.num_experts_per_tok + 1, self.hidden_size),
+            dtype=torch.bfloat16,
+            device=self.device,
         )
         max_w_ext = 128 + max(self.num_spec_tokens, 7)
         self._w_offs_ext = torch.arange(max_w_ext, dtype=torch.int32, device=self.device)
@@ -2279,6 +2310,25 @@ class DeepSeekV41AscendStepRunner:
         moe_backend = self.ascend_cfg.moe_backend
         candidates_mask: torch.Tensor | None = None
 
+        # Pre-gather interleaved RoPE cos/sin once per step for rows >= 48 (avoids 80x
+        # redundant to(int64) + index_select across 40 layers).
+        if rows >= 48 and self.device.type == "npu":
+            pos_i64_step = pos_i32.to(torch.int64)
+            swa_cos_step = self.swa_cos_interleave_npu.index_select(0, pos_i64_step).view(
+                1, rows, 1, 64
+            )
+            swa_sin_step = self.swa_sin_interleave_npu.index_select(0, pos_i64_step).view(
+                1, rows, 1, 64
+            )
+            comp_cos_step = self.comp_cos_interleave_npu.index_select(0, pos_i64_step).view(
+                1, rows, 1, 64
+            )
+            comp_sin_step = self.comp_sin_interleave_npu.index_select(0, pos_i64_step).view(
+                1, rows, 1, 64
+            )
+        else:
+            swa_cos_step = swa_sin_step = comp_cos_step = comp_sin_step = None
+
         # Precompute sequence-shared SWA slots & causal band mask once per step when
         # uniform_width > 1 (DSpark verify): gathers KV 1x/seq instead of Wx/seq and
         # scales FIA Cube M from 8 -> 8*W (bit-exact 0.0 diff, 3.3x faster at B=64!).
@@ -2385,6 +2435,8 @@ class DeepSeekV41AscendStepRunner:
                 if lw.compress_ratio > 0
                 else self.swa_sin_interleave_npu
             )
+            cos_step = comp_cos_step if lw.compress_ratio > 0 else swa_cos_step
+            sin_step = comp_sin_step if lw.compress_ratio > 0 else swa_sin_step
             layer_swa_base = self.swa_arena_base[lw.arena_swa_layer_idx]
 
             qr = self.qr_buf[:rows]
@@ -2434,13 +2486,18 @@ class DeepSeekV41AscendStepRunner:
                 inverse=False,
                 cos_interleave=cos_int,
                 sin_interleave=sin_int,
+                cos_step=cos_step,
+                sin_step=sin_step,
             )
             self.kv_arena.view(-1, self.head_dim).index_copy_(
                 0, (layer_swa_base + swa_write_base).to(torch.int64), wkv_out
             )
 
             q_flat = self.q_buf[:rows].view(rows, -1)
-            torch.matmul(qr, lw.wq_b_bf16.t(), out=q_flat)
+            if lw.wq_b_bf16.shape[0] == self.q_lora_rank:
+                torch.mm(qr, lw.wq_b_bf16, out=q_flat)
+            else:
+                torch.matmul(qr, lw.wq_b_bf16.t(), out=q_flat)
             q = q_flat.view(rows, self.local_heads, self.head_dim)
             ascend_ops.apply_rope_inplace(
                 q,
@@ -2450,10 +2507,13 @@ class DeepSeekV41AscendStepRunner:
                 inverse=False,
                 cos_interleave=cos_int,
                 sin_interleave=sin_int,
+                cos_step=cos_step,
+                sin_step=sin_step,
             )
 
             attn_o = self.attn_out_buf[:rows]
             ran_seq_shared = False
+            inv_rope_done = False
             if use_seq_shared:
                 assert (
                     seq_valid_swa is not None
@@ -2468,7 +2528,7 @@ class DeepSeekV41AscendStepRunner:
                     torch.zeros_like(seq_base_swa_slots),
                 )
                 if lw.compress_ratio == 0 or not self.has_mla_compressor:
-                    ascend_ops.sparse_mla_seq_shared_npu(
+                    _, inv_rope_done = ascend_ops.sparse_mla_seq_shared_npu(
                         q,
                         self.kv_arena,
                         lw.attn_sink_f32,
@@ -2477,6 +2537,8 @@ class DeepSeekV41AscendStepRunner:
                         out=attn_o,
                         sm_scale=self.sm_scale,
                         kv_gather_buf=self._mla_gather_kv_buf,
+                        cos_sin=cos_sin if use_ascendc else None,
+                        positions_i32=pos_i32 if use_ascendc else None,
                     )
                     ran_seq_shared = True
                 else:
@@ -2513,7 +2575,7 @@ class DeepSeekV41AscendStepRunner:
                         else:
                             seq_all_slots = seq_swa_safe
                             seq_all_valid = seq_swa_valid_3d
-                        ascend_ops.sparse_mla_seq_shared_npu(
+                        _, inv_rope_done = ascend_ops.sparse_mla_seq_shared_npu(
                             q,
                             self.kv_arena,
                             lw.attn_sink_f32,
@@ -2522,6 +2584,8 @@ class DeepSeekV41AscendStepRunner:
                             out=attn_o,
                             sm_scale=self.sm_scale,
                             kv_gather_buf=self._mla_gather_kv_buf,
+                            cos_sin=cos_sin if use_ascendc else None,
+                            positions_i32=pos_i32 if use_ascendc else None,
                         )
                         ran_seq_shared = True
 
@@ -2541,7 +2605,7 @@ class DeepSeekV41AscendStepRunner:
                     self.swa_topk_buf[:rows].copy_(layer_swa_topk)
                     attn_topk = self.swa_topk_buf[:rows]
 
-                ascend_ops.sparse_mla_forward(
+                res_mla = ascend_ops.sparse_mla_forward(
                     q,
                     self.kv_arena,
                     lw.attn_sink_f32,
@@ -2553,22 +2617,33 @@ class DeepSeekV41AscendStepRunner:
                     part_l=self.mla_part_l,
                     backend=attn_backend,
                     kv_gather_buf=self._mla_gather_kv_buf,
+                    cos_sin=cos_sin if use_ascendc else None,
+                    positions_i32=pos_i32 if use_ascendc else None,
                 )
+                if isinstance(res_mla, tuple):
+                    inv_rope_done = res_mla[1]
 
-            ascend_ops.apply_rope_inplace(
-                attn_o,
-                cos_sin,
-                pos_i32,
-                rope_dim=self.rope_dim,
-                inverse=True,
-                cos_interleave=cos_int,
-                sin_interleave=sin_int,
-            )
+            if not inv_rope_done:
+                ascend_ops.apply_rope_inplace(
+                    attn_o,
+                    cos_sin,
+                    pos_i32,
+                    rope_dim=self.rope_dim,
+                    inverse=True,
+                    cos_interleave=cos_int,
+                    sin_interleave=sin_int,
+                )
             o_flat = attn_o.view(rows, -1)
             o_lora = self.o_lora_buf[:rows]
-            torch.matmul(o_flat, lw.wo_a_bf16.t(), out=o_lora)
+            if lw.wo_a_bf16.shape[0] == o_flat.shape[1]:
+                torch.mm(o_flat, lw.wo_a_bf16, out=o_lora)
+            else:
+                torch.matmul(o_flat, lw.wo_a_bf16.t(), out=o_lora)
             attn_local = self.sub_local_buf[:rows]
-            torch.matmul(o_lora, lw.wo_b_bf16.t(), out=attn_local)
+            if lw.wo_b_bf16.shape[1] == self.hidden_size:
+                torch.mm(o_lora, lw.wo_b_bf16, out=attn_local)
+            else:
+                torch.matmul(o_lora, lw.wo_b_bf16.t(), out=attn_local)
 
             attn_red = self.sub_red_buf[:rows]
             self.tp_comm.all_reduce_bf16(attn_local, output=attn_red)
@@ -2611,6 +2686,42 @@ class DeepSeekV41AscendStepRunner:
                 )
                 tot_moe_rows = rows * 2
                 x_all = self.moe_x_all_buf[:tot_moe_rows]
+                sh_out = self.shared_out_buf[:rows]
+                if (
+                    self._aux_stream is not None
+                    and self._aux_ev_start is not None
+                    and self._aux_ev_done is not None
+                ):
+                    cur_s = torch.npu.current_stream(self.device)
+                    self._aux_ev_start.record(cur_s)
+                    with torch.npu.stream(self._aux_stream):
+                        self._aux_stream.wait_event(self._aux_ev_start)
+                        sh_gu = (
+                            torch.mm(x_norm, lw.shared_w13_bf16)
+                            if lw.shared_w13_bf16.shape[0] == self.hidden_size
+                            else torch.matmul(x_norm, lw.shared_w13_bf16.t())
+                        )
+                        sh_act = ascend_ops.dsv41_swiglu_limited(
+                            sh_gu, swiglu_limit=self.swiglu_limit
+                        )
+                        if lw.shared_w2_bf16.shape[1] == self.hidden_size:
+                            torch.mm(sh_act, lw.shared_w2_bf16, out=sh_out)
+                        else:
+                            torch.matmul(sh_act, lw.shared_w2_bf16.t(), out=sh_out)
+                        self._aux_ev_done.record(self._aux_stream)
+                else:
+                    sh_gu = (
+                        torch.mm(x_norm, lw.shared_w13_bf16)
+                        if lw.shared_w13_bf16.shape[0] == self.hidden_size
+                        else torch.matmul(x_norm, lw.shared_w13_bf16.t())
+                    )
+                    sh_act = ascend_ops.dsv41_swiglu_limited(
+                        sh_gu, swiglu_limit=self.swiglu_limit
+                    )
+                    if lw.shared_w2_bf16.shape[1] == self.hidden_size:
+                        torch.mm(sh_act, lw.shared_w2_bf16, out=sh_out)
+                    else:
+                        torch.matmul(sh_act, lw.shared_w2_bf16.t(), out=sh_out)
                 self.dp_comm.all_gather_bf16(x_norm, output=x_all)
                 moe_local_all = self.moe_local_all_buf[:tot_moe_rows]
                 ascend_ops.dsv41_moe_forward(
@@ -2639,12 +2750,10 @@ class DeepSeekV41AscendStepRunner:
                     expert_start_id=self.expert_start_id if self.moe_ep_size > 1 else 0,
                     expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
                     run_shared=False,
+                    y_pad_buf=self._moe_y_pad_buf,
                 )
-                sh_gu = torch.matmul(x_norm, lw.shared_w13_bf16.t())
-                sh_act = ascend_ops.dsv41_swiglu_limited(
-                    sh_gu, swiglu_limit=self.swiglu_limit
-                )
-                sh_out = torch.matmul(sh_act, lw.shared_w2_bf16.t())
+                if self._aux_stream is not None and self._aux_ev_done is not None:
+                    torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
                 dp_lo = self.dp_rank * rows
                 moe_local_all[dp_lo : dp_lo + rows].add_(sh_out)
                 moe_red_all = self.moe_red_all_buf[:tot_moe_rows]
