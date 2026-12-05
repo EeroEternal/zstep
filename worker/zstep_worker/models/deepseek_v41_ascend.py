@@ -589,6 +589,8 @@ class DeepSeekV41AscendStepRunner:
         self.verify_graphs_by_tier: dict[tuple[int, int], torch.npu.NPUGraph] = {}
         self.prefill_graphs_by_spec: dict[tuple[int, int, int], torch.npu.NPUGraph] = {}
         self._captured_prefill_specs: tuple[tuple[int, int, int], ...] = ()
+        self.mixed_graphs_by_spec: dict[tuple[int, int, int, int], torch.npu.NPUGraph] = {}
+        self._captured_mixed_specs: tuple[tuple[int, int, int, int], ...] = ()
         self.decode_graph_tiers: tuple[int, ...] = ()
         if self.ascend_cfg.enable_npugraph and not self._has_cpu_engram:
             self._capture_decode_graphs()
@@ -1924,6 +1926,12 @@ class DeepSeekV41AscendStepRunner:
         else:
             self.dspark_aux_cat_buf = None
             self.dspark_main_x_buf = None
+        self._mixed_p_sample_cpu: list[torch.Tensor] = [
+            torch.zeros(16, dtype=torch.int64, pin_memory=True) for _ in range(2)
+        ]
+        self._mixed_p_sample_npu: torch.Tensor = torch.zeros(
+            16, dtype=torch.int64, device=self.device
+        )
 
         self.mla_lat_per_page: list[int] = []
         self.mla_arena_base: list[int] = []
@@ -2386,6 +2394,7 @@ class DeepSeekV41AscendStepRunner:
         uniform_width: int,
         qsl_np: np.ndarray | None,
         candidates_mask: torch.Tensor | None,
+        mixed_spec: tuple[int, int, int, int] | None = None,
     ) -> torch.Tensor | None:
         """Run optional Compressor (`cr=2`/`cr=1`) + DSA Sparse Indexer (`index_topk=512`),
         updating `self.shared_full_topk_buf[:rows, 128:640]` with zero AiCPU fallbacks."""
@@ -2431,7 +2440,32 @@ class DeepSeekV41AscendStepRunner:
                 is_odd = ((pos_i32 & 1) == 1) & valid_write
                 state = self.comp_even_state[comp.comp_idx]
 
-                if 1 <= uniform_width <= 16:
+                if mixed_spec is not None:
+                    v_b_m, v_w_m, p_b_m, p_w_m = mixed_spec
+                    v_rows_m = v_b_m * v_w_m
+                    prev_rows = (
+                        torch.arange(rows, dtype=torch.int64, device=self.device) - 1
+                    ).clamp(min=0)
+                    prev_kv = c_kv.index_select(0, prev_rows)
+                    prev_sc = c_sc.index_select(0, prev_rows)
+                    is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
+                    prev_kv = torch.where(is_seq_start, state[c_slots, ring_idx, 0], prev_kv)
+                    prev_sc = torch.where(is_seq_start, state[c_slots, ring_idx, 1], prev_sc)
+                    seq_max_pos_p = (
+                        pos_i32[v_rows_m:]
+                        .view(p_b_m, p_w_m)
+                        .amax(dim=1, keepdim=True)
+                        .expand(p_b_m, p_w_m)
+                        .reshape(-1)
+                    )
+                    is_tail_even_p = is_even[v_rows_m:] & (
+                        pos_i32[v_rows_m:] >= (seq_max_pos_p - 1)
+                    )
+                    is_write_even = torch.cat((is_even[:v_rows_m], is_tail_even_p), dim=0)
+                    even_cs = torch.where(is_write_even, c_slots, torch.zeros_like(c_slots))
+                    state[even_cs, ring_idx, 0] = c_kv
+                    state[even_cs, ring_idx, 1] = c_sc
+                elif 1 <= uniform_width <= 16:
                     even_cs = torch.where(is_even, c_slots, torch.zeros_like(c_slots))
                     state[even_cs, ring_idx, 0] = c_kv
                     state[even_cs, ring_idx, 1] = c_sc
@@ -2694,6 +2728,7 @@ class DeepSeekV41AscendStepRunner:
         uniform_width: int = 1,
         qsl_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
+        mixed_spec: tuple[int, int, int, int] | None = None,
     ) -> torch.Tensor:
         """Run all 40 DeepSeek-V4.1-Flash layers on Ascend 910C and return `final_hidden`."""
         eff_num_seqs = rows if num_seqs <= 0 else num_seqs
@@ -2795,31 +2830,65 @@ class DeepSeekV41AscendStepRunner:
         # Precompute sequence-shared SWA slots & causal band mask once per step when
         # uniform_width > 1 (DSpark verify): gathers KV 1x/seq instead of Wx/seq and
         # scales FIA Cube M from 8 -> 8*W (bit-exact 0.0 diff, 3.3x faster at B=64!).
+        def _build_seq_shared_region(
+            row_beg: int, n_s: int, w_s: int
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            w_ext = 128 + w_s - 1
+            r_end = row_beg + n_s * w_s
+            p_2d = pos_i32[row_beg:r_end].view(n_s, w_s)
+            p_b = p_2d[:, 0]
+            s_ids = self.row_seq_ids_npu[row_beg:r_end:w_s]
+            s_win_p = p_b[:, None] - 127 + self._w_offs_ext[:w_ext][None, :]
+            s_val_win = s_win_p >= 0
+            s_safe_wp = s_win_p.clamp(min=0)
+            s_phys = self.swa_bt_npu[s_ids[:, None], (s_safe_wp // 128).to(torch.int64)]
+            s_val_swa = s_val_win & (s_phys > 0)
+            s_base = (s_phys * 128 + (s_safe_wp % 128)).to(torch.int32)
+            q_w = self._w_offs_ext[:w_s]
+            j_ext = self._w_offs_ext[:w_ext]
+            q_band = (j_ext[None, :] >= q_w[:, None]) & (j_ext[None, :] < (q_w[:, None] + 128))
+            s_val_3d = s_val_swa[:, None, :] & q_band[None, :, :]
+            return p_2d, s_ids, s_val_swa, s_base, s_val_3d
+
+        use_mixed_shared = (
+            mixed_spec is not None
+            and self.device.type == "npu"
+            and attn_backend == "auto"
+        )
+        mixed_regions: list[
+            tuple[
+                int,
+                int,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ]
+        ] = []
+        if use_mixed_shared and mixed_spec is not None:
+            v_b_m, v_w_m, p_b_m, p_w_m = mixed_spec
+            v_rows_m = v_b_m * v_w_m
+            mixed_regions.append((0, v_rows_m, *_build_seq_shared_region(0, v_b_m, v_w_m)))
+            mixed_regions.append(
+                (v_rows_m, rows, *_build_seq_shared_region(v_rows_m, p_b_m, p_w_m))
+            )
+
         use_seq_shared = (
-            uniform_width > 1
+            not use_mixed_shared
+            and uniform_width > 1
             and rows == eff_num_seqs * uniform_width
             and self.device.type == "npu"
             and attn_backend == "auto"
         )
         if use_seq_shared:
-            w_ext = 128 + uniform_width - 1
-            pos_2d = pos_i32.view(eff_num_seqs, uniform_width)
-            p_base = pos_2d[:, 0]
-            seq_ids_1d = self.row_seq_ids_npu[:rows:uniform_width]
-            seq_win_p = p_base[:, None] - 127 + self._w_offs_ext[:w_ext][None, :]
-            seq_valid_win = seq_win_p >= 0
-            seq_safe_wp = seq_win_p.clamp(min=0)
-            seq_phys_swa = self.swa_bt_npu[
-                seq_ids_1d[:, None], (seq_safe_wp // 128).to(torch.int64)
-            ]
-            seq_valid_swa = seq_valid_win & (seq_phys_swa > 0)
-            seq_base_swa_slots = (seq_phys_swa * 128 + (seq_safe_wp % 128)).to(torch.int32)
-            q_w = self._w_offs_ext[:uniform_width]
-            j_ext = self._w_offs_ext[:w_ext]
-            swa_q_band = (j_ext[None, :] >= q_w[:, None]) & (
-                j_ext[None, :] < (q_w[:, None] + 128)
-            )
-            seq_swa_valid_3d = seq_valid_swa[:, None, :] & swa_q_band[None, :, :]
+            (
+                pos_2d,
+                seq_ids_1d,
+                seq_valid_swa,
+                seq_base_swa_slots,
+                seq_swa_valid_3d,
+            ) = _build_seq_shared_region(0, eff_num_seqs, uniform_width)
         else:
             pos_2d = None
             seq_ids_1d = None
@@ -2899,6 +2968,8 @@ class DeepSeekV41AscendStepRunner:
         # hoists MLA block-table lookups, valid masks, and FIA bool attn_mask out of the 40-layer loop.
         seq_shared_cr_cache: dict[int, tuple[bool, int, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         seq_mla_safe_cache: dict[tuple[int, int], torch.Tensor] = {}
+        mixed_cr_cache: dict[tuple[int, int], tuple[bool, int, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        mixed_mla_safe_cache: dict[tuple[int, int, int], torch.Tensor] = {}
         prefill_cr_cache: dict[int, tuple[bool, list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
         zero_i32_scalar = torch.zeros((), dtype=torch.int32, device=self.device)
         can_aux_overlap = (
@@ -3045,6 +3116,7 @@ class DeepSeekV41AscendStepRunner:
                     uniform_width=uniform_width,
                     qsl_np=qsl_np,
                     candidates_mask=candidates_mask,
+                    mixed_spec=mixed_spec,
                 )
 
             if lw.wq_kv_t_bf16 is None:
@@ -3088,7 +3160,138 @@ class DeepSeekV41AscendStepRunner:
             attn_o = self.attn_out_buf[:rows]
             ran_seq_shared = False
             inv_rope_done = False
-            if use_seq_shared:
+            if use_mixed_shared and mixed_regions:
+                cr_l = lw.compress_ratio if self.has_mla_compressor else 0
+                all_mixed_inv = True
+                all_mixed_ok = True
+                for reg_idx, (
+                    r_beg,
+                    r_end,
+                    reg_pos_2d,
+                    reg_seq_ids,
+                    reg_valid_swa,
+                    reg_base_swa,
+                    reg_swa_valid_3d,
+                ) in enumerate(mixed_regions):
+                    mk = (reg_idx, cr_l)
+                    cached_m = mixed_cr_cache.get(mk)
+                    if cached_m is None:
+                        if cr_l == 0:
+                            has_any_m = reg_swa_valid_3d.any(dim=-1)
+                            mask_m = ~reg_swa_valid_3d
+                            mask_m[:, :, 0] = mask_m[:, :, 0] & has_any_m
+                            cached_m = (
+                                True,
+                                0,
+                                None,
+                                None,
+                                reg_swa_valid_3d,
+                                mask_m.unsqueeze(1),
+                                has_any_m,
+                            )
+                        else:
+                            lat_pp_l = 128 // cr_l
+                            max_c_l = max_seq_len_bound // cr_l
+                            pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
+                            eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
+                            if eff_max_c_l <= self.index_topk:
+                                if eff_max_c_l > 0:
+                                    c_offs_l = self._comp_arange_npu[:eff_max_c_l]
+                                    c_i64_l = c_offs_l.to(torch.int64)
+                                    reg_phys_mla = self.mla_bt_npu[
+                                        reg_seq_ids[:, None], (c_i64_l // lat_pp_l)[None, :]
+                                    ]
+                                    reg_mla_rel = (
+                                        reg_phys_mla * lat_pp_l
+                                        + (c_i64_l % lat_pp_l).to(torch.int32)[None, :]
+                                    )
+                                    comp_lens_2d = (reg_pos_2d + 1) // cr_l
+                                    reg_mla_valid_3d = (
+                                        c_offs_l[None, None, :] < comp_lens_2d[:, :, None]
+                                    ) & (reg_phys_mla[:, None, :] > 0)
+                                    reg_all_valid = torch.cat(
+                                        (reg_swa_valid_3d, reg_mla_valid_3d), dim=-1
+                                    )
+                                else:
+                                    reg_phys_mla = None
+                                    reg_mla_rel = None
+                                    reg_all_valid = reg_swa_valid_3d
+                                has_any_m = reg_all_valid.any(dim=-1)
+                                mask_m = ~reg_all_valid
+                                mask_m[:, :, 0] = mask_m[:, :, 0] & has_any_m
+                                cached_m = (
+                                    True,
+                                    eff_max_c_l,
+                                    reg_phys_mla,
+                                    reg_mla_rel,
+                                    reg_all_valid,
+                                    mask_m.unsqueeze(1),
+                                    has_any_m,
+                                )
+                            else:
+                                cached_m = (
+                                    False,
+                                    eff_max_c_l,
+                                    None,
+                                    None,
+                                    reg_swa_valid_3d,
+                                    reg_swa_valid_3d,
+                                    reg_swa_valid_3d,
+                                )
+                        mixed_cr_cache[mk] = cached_m
+                    (
+                        can_m,
+                        eff_max_c_m,
+                        reg_phys_mla_m,
+                        reg_mla_rel_m,
+                        reg_all_valid_m,
+                        attn_mask_m,
+                        has_any_m,
+                    ) = cached_m
+                    if not can_m:
+                        all_mixed_ok = False
+                        break
+                    reg_swa_safe = torch.where(
+                        reg_valid_swa,
+                        reg_base_swa + layer_swa_base,
+                        zero_i32_scalar,
+                    )
+                    if (
+                        eff_max_c_m > 0
+                        and reg_phys_mla_m is not None
+                        and reg_mla_rel_m is not None
+                    ):
+                        mmk = (reg_idx, cr_l, lw.kv_src_idx)
+                        reg_mla_safe = mixed_mla_safe_cache.get(mmk)
+                        if reg_mla_safe is None:
+                            reg_mla_safe = torch.where(
+                                reg_phys_mla_m > 0,
+                                self.mla_arena_base[lw.kv_src_idx] + reg_mla_rel_m,
+                                zero_i32_scalar,
+                            )
+                            mixed_mla_safe_cache[mmk] = reg_mla_safe
+                        reg_all_slots = torch.cat((reg_swa_safe, reg_mla_safe), dim=-1)
+                    else:
+                        reg_all_slots = reg_swa_safe
+                    _, done_m = ascend_ops.sparse_mla_seq_shared_npu(
+                        q[r_beg:r_end],
+                        self.kv_arena,
+                        lw.attn_sink_f32,
+                        reg_all_slots,
+                        reg_all_valid_m,
+                        out=attn_o[r_beg:r_end],
+                        sm_scale=self.sm_scale,
+                        kv_gather_buf=self._mla_gather_kv_buf,
+                        cos_sin=cos_sin if use_ascendc else None,
+                        positions_i32=pos_i32[r_beg:r_end] if use_ascendc else None,
+                        attn_mask_pre=attn_mask_m,
+                        has_any_pre=has_any_m,
+                    )
+                    all_mixed_inv = all_mixed_inv and done_m
+                if all_mixed_ok:
+                    ran_seq_shared = True
+                    inv_rope_done = all_mixed_inv
+            if not ran_seq_shared and use_seq_shared:
                 assert (
                     seq_valid_swa is not None
                     and seq_base_swa_slots is not None
@@ -3890,6 +4093,55 @@ class DeepSeekV41AscendStepRunner:
                 out_logprobs=self.out_logprobs_npu[parity],
             )
 
+    def _run_mixed_bucket_forward(
+        self,
+        v_bucket: int,
+        v_width: int,
+        p_bucket: int,
+        p_width: int,
+        parity: int,
+        *,
+        max_seq_len_bound: int = 512,
+    ) -> None:
+        v_rows = v_bucket * v_width
+        p_rows = p_bucket * p_width
+        rows = v_rows + p_rows
+        n_out = v_rows + p_bucket
+        final_h = self._forward_backbone(
+            rows=rows,
+            num_seqs=v_bucket + p_bucket,
+            max_seq_len_bound=max_seq_len_bound,
+            uniform_width=0,
+            qsl_np=None,
+            mixed_spec=(v_bucket, v_width, p_bucket, p_width),
+        )
+        p_sample_h = final_h.index_select(0, self._mixed_p_sample_npu[:p_bucket])
+        sample_h = torch.cat((final_h[:v_rows], p_sample_h), dim=0)
+        logits = self.logits_buf[:n_out]
+        torch.matmul(sample_h, self.lm_head_weight.t(), out=logits)
+        if self.use_dp_attn:
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.dp_out_tokens_local[parity],
+                out_logprobs=self.dp_out_logprobs_local[parity],
+            )
+            self.dp_comm.all_gather_i32(
+                self.dp_out_tokens_local[parity][:n_out],
+                output=self.out_tokens_npu[parity][: self.dp_size * n_out],
+            )
+            self.dp_comm.all_gather_i32(
+                self.dp_out_logprobs_local[parity][:n_out],
+                output=self.out_logprobs_npu[parity][: self.dp_size * n_out],
+            )
+        else:
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.out_tokens_npu[parity],
+                out_logprobs=self.out_logprobs_npu[parity],
+            )
+
     def _capture_decode_graphs(self) -> None:
         """Capture full-40-layer `torch.npu.NPUGraph` across decode batch/context buckets."""
         capture_stream = torch.npu.Stream(device=self.device)
@@ -4015,7 +4267,81 @@ class DeepSeekV41AscendStepRunner:
                             pb, pw, 0, max_seq_len_bound=ptier
                         )
                     self.prefill_graphs_by_spec[(ptier, pb, pw)] = pg
-                self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
+                if self.dspark_drafter is not None:
+                    v_w = self.num_spec_tokens + 1
+                    mixed_specs: list[tuple[int, int, int, int]] = []
+                    for vb, pb, pw in (
+                        (2, 1, 128),
+                        (4, 1, 128),
+                        (6, 1, 128),
+                        (8, 1, 128),
+                        (16, 1, 128),
+                        (4, 2, 128),
+                        (6, 2, 128),
+                        (8, 2, 128),
+                    ):
+                        if vb + pb <= max_b and vb * v_w + pb * pw <= self.max_step_tokens:
+                            mixed_specs.append((512, vb, pb, pw))
+                    self._captured_mixed_specs = tuple(
+                        sorted(mixed_specs, key=lambda s: (s[1] * v_w + s[2] * s[3], s[1], s[2]))
+                    )
+                    for mtier, vb, pb, pw in self._captured_mixed_specs:
+                        v_rows = vb * v_w
+                        p_rows = pb * pw
+                        m_rows = v_rows + p_rows
+                        self.row_seq_ids_npu[:v_rows].copy_(
+                            torch.arange(vb, dtype=torch.int64, device=self.device)
+                            .unsqueeze(1)
+                            .expand(vb, v_w)
+                            .reshape(-1)
+                        )
+                        self.row_seq_ids_npu[v_rows:m_rows].copy_(
+                            (torch.arange(pb, dtype=torch.int64, device=self.device) + vb)
+                            .unsqueeze(1)
+                            .expand(pb, pw)
+                            .reshape(-1)
+                        )
+                        self.row_rel_pos_npu[:v_rows].copy_(
+                            torch.arange(v_w, dtype=torch.int64, device=self.device)
+                            .unsqueeze(0)
+                            .expand(vb, v_w)
+                            .reshape(-1)
+                        )
+                        self.row_rel_pos_npu[v_rows:m_rows].copy_(
+                            torch.arange(pw, dtype=torch.int64, device=self.device)
+                            .unsqueeze(0)
+                            .expand(pb, pw)
+                            .reshape(-1)
+                        )
+                        self.positions_npu[:v_rows].copy_(
+                            (torch.arange(v_w, dtype=torch.int32, device=self.device) + 1)
+                            .unsqueeze(0)
+                            .expand(vb, v_w)
+                            .reshape(-1)
+                        )
+                        self.positions_npu[v_rows:m_rows].copy_(
+                            torch.arange(pw, dtype=torch.int32, device=self.device)
+                            .unsqueeze(0)
+                            .expand(pb, pw)
+                            .reshape(-1)
+                        )
+                        self._mixed_p_sample_npu[:pb].copy_(
+                            torch.arange(pb, dtype=torch.int64, device=self.device) * pw
+                            + (v_rows + pw - 1)
+                        )
+                        with torch.npu.stream(capture_stream):
+                            self._run_mixed_bucket_forward(
+                                vb, v_w, pb, pw, 0, max_seq_len_bound=mtier
+                            )
+                        torch.npu.synchronize(self.device)
+                        torch.npu.empty_cache()
+                        mg = torch.npu.NPUGraph()
+                        with torch.npu.graph(mg, pool=graph_pool, stream=capture_stream):
+                            self._run_mixed_bucket_forward(
+                                vb, v_w, pb, pw, 0, max_seq_len_bound=mtier
+                            )
+                        self.mixed_graphs_by_spec[(mtier, vb, pb, pw)] = mg
+                    self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
 
             torch.npu.synchronize(self.device)
             # Clear dummy state written during graph warmup/capture
@@ -4659,6 +4985,13 @@ class DeepSeekV41AscendStepRunner:
         )
         graph: torch.npu.NPUGraph | None = None
         is_verify_graph = False
+        is_mixed_graph = False
+        mixed_v_bucket = 0
+        mixed_p_bucket = 0
+        mixed_p_width = 0
+        mixed_out_stride = 0
+        mixed_v_by_dp: list[list[int]] = []
+        mixed_p_by_dp: list[list[int]] = []
         is_ragged_verify_local = False
         bucket = dp_rows
         graph_seqs = dp_seqs
@@ -4695,7 +5028,70 @@ class DeepSeekV41AscendStepRunner:
                         obs_key = f"graph:decode:t{tier}:b{cand_b}"
                         break
         elif (
-            not is_decode_only
+            is_spec_step
+            and not is_decode_only
+            and not self._has_cpu_engram
+            and num_seqs > 1
+            and bool(self._captured_mixed_specs)
+        ):
+            sample_set = set(int(r) for r in sample_rows_np)
+            v_by_dp: list[list[int]] = [[] for _ in range(self.dp_size)]
+            p_by_dp: list[list[int]] = [[] for _ in range(self.dp_size)]
+            max_p_len = 0
+            valid_mixed = True
+            for d_i, seqs_d in enumerate(dp_seqs_by_rank):
+                for gi in seqs_d:
+                    ql = int(q_lens[gi])
+                    sb = int(q_start_np[gi])
+                    se = int(q_start_np[gi + 1])
+                    is_v = (
+                        ql <= verify_width
+                        and int(pos_np[sb]) > 0
+                        and all(r in sample_set for r in range(sb, se))
+                    )
+                    if is_v:
+                        v_by_dp[d_i].append(gi)
+                    else:
+                        if ql > 0 and (se - 1) in sample_set:
+                            # Prefill sequence completing its prompt in this step
+                            p_by_dp[d_i].append(gi)
+                            if ql > max_p_len:
+                                max_p_len = ql
+                        elif ql > 0 and all(r not in sample_set for r in range(sb, se)):
+                            # Partial prefill chunk (no sample row)
+                            p_by_dp[d_i].append(gi)
+                            if ql > max_p_len:
+                                max_p_len = ql
+                        else:
+                            valid_mixed = False
+                            break
+                if not valid_mixed:
+                    break
+            max_v = max((len(v) for v in v_by_dp), default=0)
+            max_p = max((len(p) for p in p_by_dp), default=0)
+            if valid_mixed and max_v > 0 and max_p > 0:
+                for mtier, vb, pb, pw in self._captured_mixed_specs:
+                    if (
+                        max_seq_len_bound <= mtier
+                        and max_v <= vb
+                        and max_p <= pb
+                        and max_p_len <= pw
+                    ):
+                        graph = self.mixed_graphs_by_spec[(mtier, vb, pb, pw)]
+                        is_mixed_graph = True
+                        mixed_v_bucket = vb
+                        mixed_p_bucket = pb
+                        mixed_p_width = pw
+                        mixed_v_by_dp = v_by_dp
+                        mixed_p_by_dp = p_by_dp
+                        graph_seqs = vb + pb
+                        bucket = vb * verify_width + pb * pw
+                        mixed_out_stride = vb * verify_width + pb
+                        obs_key = f"graph:mixed:t{mtier}:v{vb}:p{pb}:w{pw}"
+                        break
+        if (
+            graph is None
+            and not is_decode_only
             and not self._has_cpu_engram
             and num_seqs > 0
             and bool(self._captured_prefill_specs)
@@ -4730,7 +5126,95 @@ class DeepSeekV41AscendStepRunner:
 
         pad_rows = bucket if graph is not None else dp_rows
         pad_seqs = graph_seqs if graph is not None else dp_seqs
-        if is_verify_graph and is_ragged_verify_local:
+        if is_mixed_graph:
+            v_rows_m = mixed_v_bucket * verify_width
+            loc_v = mixed_v_by_dp[self.dp_rank]
+            loc_p = mixed_p_by_dp[self.dp_rank]
+            gi_to_loc_si = {gi: li for li, gi in enumerate(local_seq_idxs)}
+            gi_to_new_si: dict[int, int] = {}
+            gi_to_row_base: dict[int, int] = {}
+            for vi, gi in enumerate(loc_v):
+                gi_to_new_si[gi] = vi
+                gi_to_row_base[gi] = vi * verify_width
+            for pi, gi in enumerate(loc_p):
+                gi_to_new_si[gi] = mixed_v_bucket + pi
+                gi_to_row_base[gi] = v_rows_m + pi * mixed_p_width
+            if local_rows > 0:
+                pad_map_np = np.empty(local_rows, dtype=np.int64)
+                new_rs_np = np.empty(local_rows, dtype=np.int64)
+                cur_lr = 0
+                for gi in local_seq_idxs:
+                    ql = int(q_lens[gi])
+                    rbase = gi_to_row_base[gi]
+                    nsi = gi_to_new_si[gi]
+                    pad_map_np[cur_lr : cur_lr + ql] = rbase + np.arange(ql, dtype=np.int64)
+                    new_rs_np[cur_lr : cur_lr + ql] = nsi
+                    cur_lr += ql
+                h2d_pm = self._h2d_sample_idx_cpu[parity][:local_rows]
+                h2d_pm.copy_(torch.from_numpy(pad_map_np))
+                ragged_pad_idx_t = self._sample_idx_npu[:local_rows]
+                ragged_pad_idx_t.copy_(h2d_pm, non_blocking=True)
+                h2d_nrs = self._h2d_row_seq_cpu[parity][:local_rows]
+                h2d_nrs.copy_(torch.from_numpy(new_rs_np))
+                p_tok = self.token_ids_npu[:local_rows].clone()
+                p_pos = self.positions_npu[:local_rows].clone()
+                p_rr = self.row_rel_pos_npu[:local_rows].clone()
+                p_rc = self.row_comp_slots_npu[:local_rows].clone()
+                p_sw = self.swa_write_slots_npu[:local_rows].clone()
+                p_mw = self.mla_write_pages_npu[:local_rows].clone()
+                self.token_ids_npu[:pad_rows].zero_()
+                self.positions_npu[:pad_rows].zero_()
+                self.row_seq_ids_npu[:pad_rows].zero_()
+                self.row_rel_pos_npu[:pad_rows].zero_()
+                self.row_comp_slots_npu[:pad_rows].zero_()
+                self.swa_write_slots_npu[:pad_rows].zero_()
+                self.mla_write_pages_npu[:pad_rows].zero_()
+                self.token_ids_npu.index_copy_(0, ragged_pad_idx_t, p_tok)
+                self.positions_npu.index_copy_(0, ragged_pad_idx_t, p_pos)
+                self.row_seq_ids_npu.index_copy_(
+                    0, ragged_pad_idx_t, h2d_nrs.to(self.device, non_blocking=True)
+                )
+                self.row_rel_pos_npu.index_copy_(0, ragged_pad_idx_t, p_rr)
+                self.row_comp_slots_npu.index_copy_(0, ragged_pad_idx_t, p_rc)
+                self.swa_write_slots_npu.index_copy_(0, ragged_pad_idx_t, p_sw)
+                self.mla_write_pages_npu.index_copy_(0, ragged_pad_idx_t, p_mw)
+            else:
+                self.token_ids_npu[:pad_rows].zero_()
+                self.positions_npu[:pad_rows].zero_()
+                self.row_seq_ids_npu[:pad_rows].zero_()
+                self.row_rel_pos_npu[:pad_rows].zero_()
+                self.row_comp_slots_npu[:pad_rows].zero_()
+                self.swa_write_slots_npu[:pad_rows].zero_()
+                self.mla_write_pages_npu[:pad_rows].zero_()
+            # Remap block tables to `[0..vb-1]` (verify) and `[vb..vb+pb-1]` (prefill)
+            if local_num_seqs > 0:
+                old_swa = self.swa_bt_npu[:local_num_seqs].clone()
+                old_mla = self.mla_bt_npu[:local_num_seqs].clone()
+                self.swa_bt_npu[:pad_seqs].zero_()
+                self.mla_bt_npu[:pad_seqs].zero_()
+                for gi, nsi in gi_to_new_si.items():
+                    osi = gi_to_loc_si[gi]
+                    self.swa_bt_npu[nsi].copy_(old_swa[osi])
+                    self.mla_bt_npu[nsi].copy_(old_mla[osi])
+            else:
+                self.swa_bt_npu[:pad_seqs].zero_()
+                self.mla_bt_npu[:pad_seqs].zero_()
+            p_samp_np = np.array(
+                [
+                    v_rows_m + pi * mixed_p_width + (int(q_lens[loc_p[pi]]) - 1)
+                    if pi < len(loc_p)
+                    else v_rows_m + pi * mixed_p_width
+                    for pi in range(mixed_p_bucket)
+                ],
+                dtype=np.int64,
+            )
+            self._mixed_p_sample_cpu[parity][:mixed_p_bucket].copy_(
+                torch.from_numpy(p_samp_np)
+            )
+            self._mixed_p_sample_npu[:mixed_p_bucket].copy_(
+                self._mixed_p_sample_cpu[parity][:mixed_p_bucket], non_blocking=True
+            )
+        elif is_verify_graph and is_ragged_verify_local:
             pad_map_np = (loc_row_seq_ids * verify_width + loc_row_rel_pos).astype(np.int64)
             h2d_pm = self._h2d_sample_idx_cpu[parity][:local_rows]
             h2d_pm.copy_(torch.from_numpy(pad_map_np))
@@ -4765,25 +5249,31 @@ class DeepSeekV41AscendStepRunner:
             self.row_comp_slots_npu[local_rows:pad_rows].zero_()
             self.swa_write_slots_npu[local_rows:pad_rows].zero_()
             self.mla_write_pages_npu[local_rows:pad_rows].zero_()
-        if pad_seqs > local_num_seqs:
+        if not is_mixed_graph and pad_seqs > local_num_seqs:
             self.swa_bt_npu[local_num_seqs:pad_seqs].zero_()
             self.mla_bt_npu[local_num_seqs:pad_seqs].zero_()
             self.lookback_npu[local_num_seqs:pad_seqs].fill_(-1)
 
         if graph is not None:
             graph.replay()
+            graph_out_stride = mixed_out_stride if is_mixed_graph else bucket
             if parity != 0:
-                if local_num_sample > 0 and not is_spec_step and not is_verify_graph:
+                if (
+                    local_num_sample > 0
+                    and not is_spec_step
+                    and not is_verify_graph
+                    and not is_mixed_graph
+                ):
                     self.dp_out_tokens_local[parity][:local_num_sample].copy_(
                         self.dp_out_tokens_local[0][:local_num_sample]
                     )
-                self.out_tokens_npu[parity][: self.dp_size * bucket].copy_(
-                    self.out_tokens_npu[0][: self.dp_size * bucket]
+                self.out_tokens_npu[parity][: self.dp_size * graph_out_stride].copy_(
+                    self.out_tokens_npu[0][: self.dp_size * graph_out_stride]
                 )
-                self.out_logprobs_npu[parity][: self.dp_size * bucket].copy_(
-                    self.out_logprobs_npu[0][: self.dp_size * bucket]
+                self.out_logprobs_npu[parity][: self.dp_size * graph_out_stride].copy_(
+                    self.out_logprobs_npu[0][: self.dp_size * graph_out_stride]
                 )
-            dp_stride = bucket
+            dp_stride = graph_out_stride
         else:
             uniform_w = (
                 int(q_lens[0])
@@ -4877,7 +5367,26 @@ class DeepSeekV41AscendStepRunner:
                 self.slot_lb_npu.copy_(h2d_slb, non_blocking=True)
 
         dp_out_indices: list[tuple[int, int]] = []
-        if is_verify_graph:
+        if is_mixed_graph:
+            v_rows_m = mixed_v_bucket * verify_width
+            v_pos_by_dp = [{gi: vi for vi, gi in enumerate(vs)} for vs in mixed_v_by_dp]
+            p_pos_by_dp = [{gi: pi for pi, gi in enumerate(ps)} for ps in mixed_p_by_dp]
+            row_to_gi = np.repeat(np.arange(num_seqs, dtype=np.intp), q_lens)
+            for gr in sample_rows_np:
+                gr_i = int(gr)
+                gi = int(row_to_gi[gr_i])
+                rel = gr_i - int(q_start_np[gi])
+                si = int(slot_np[gr_i])
+                d = si % self.dp_size
+                if gi in v_pos_by_dp[d]:
+                    dp_out_indices.append(
+                        (si, d * dp_stride + v_pos_by_dp[d][gi] * verify_width + rel)
+                    )
+                else:
+                    dp_out_indices.append(
+                        (si, d * dp_stride + v_rows_m + p_pos_by_dp[d][gi])
+                    )
+        elif is_verify_graph:
             pos_by_dp = [
                 {gi: li for li, gi in enumerate(seqs)} for seqs in dp_seqs_by_rank
             ]

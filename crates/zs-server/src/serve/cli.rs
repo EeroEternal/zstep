@@ -42,6 +42,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --ready-timeout-secs N         Worker initialization timeout (default: 1800)\n\
   --step-timeout-secs N          Per-step timeout (default: 300)\n\
   --max-mixed-step-tokens N      Piggyback mixed-step cap (default: 3072 on deepseek_v41, 0=off)\n\
+  --spec-mixed-prefill           Allow piggybacking prefill onto speculative verify steps\n\
   --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
   --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
@@ -105,6 +106,7 @@ pub struct ServeArgs {
     pub ready_timeout: Duration,
     pub step_timeout: Duration,
     pub max_mixed_step_tokens: Option<usize>,
+    pub spec_mixed_prefill: bool,
     pub max_prefill_coalesce_wait_ms: Option<u64>,
     pub prefill_policy: zs_scheduler::PrefillSchedulingPolicy,
     pub dram_tier: zs_scheduler::DramTierConfig,
@@ -192,6 +194,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--no-allow-remote-metrics",
         "--dynamic-prefill-budget",
         "--no-dynamic-prefill-budget",
+        "--spec-mixed-prefill",
     ];
     let mut values = BTreeMap::new();
     let mut index = 0;
@@ -224,6 +227,11 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         }
         if flag == "--no-dynamic-prefill-budget" {
             values.insert("--dynamic-prefill-budget".to_owned(), "false".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--spec-mixed-prefill" {
+            values.insert("--spec-mixed-prefill".to_owned(), "true".to_owned());
             index += 1;
             continue;
         }
@@ -607,6 +615,9 @@ impl ServeArgs {
                 .map(|raw| raw.parse::<usize>())
                 .transpose()
                 .map_err(|_| "--max-mixed-step-tokens must be an integer".to_owned())?,
+            spec_mixed_prefill: values
+                .get("--spec-mixed-prefill")
+                .is_some_and(|v| v == "true"),
             max_prefill_coalesce_wait_ms: values
                 .get("--max-prefill-coalesce-wait-ms")
                 .map(|raw| raw.parse::<u64>())
