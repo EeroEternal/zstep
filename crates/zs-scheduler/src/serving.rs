@@ -630,6 +630,23 @@ fn is_dirty_pt_slot(mask: &DirtyPtMask, slot_id: usize) -> bool {
     (mask[slot_id >> 7] & (1u128 << (slot_id & 127))) != 0
 }
 
+/// Mutable pipeline state bundled for [`ServingEngine::advance_pp_1f1b_decode`].
+struct Pp1f1bDecodeState<'a> {
+    steps_out: &'a mut u64,
+    published_ahead: &'a mut Option<(u64, bool)>,
+    pp_1f1b_split: &'a mut Option<(usize, bool)>,
+}
+
+/// Output metric accumulators bundled for [`ServingEngine::drive_requests`].
+struct DriveMetricsOut<'a> {
+    ttfts_us: &'a mut Vec<u64>,
+    submit_ttfts_us: &'a mut Vec<u64>,
+    tpots_us: &'a mut Vec<u64>,
+    itls_us: &'a mut Vec<u64>,
+    steps_out: &'a mut u64,
+    overlapped_out: &'a mut u64,
+}
+
 /// Live continuous-batching engine keeping the GPU workers warm across runs.
 pub struct ServingEngine {
     coordinator: WorkerCoordinator,
@@ -1109,27 +1126,18 @@ fn select_preemption_victim(active: &[ActiveSequence]) -> Option<usize> {
 /// `ZsLedger`), clear its shadow page-table row, and re-enqueue it at the front of `waiting`
 /// with `prompt_tokens = original_prompt + generated_tokens` and remaining `target_output_len`
 /// so streaming clients observe zero duplicate or dropped tokens upon resumption.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "evolith#60 AN-5a: bundle context handle"
-)]
 fn preempt_active_sequence_for_recompute(
     victim_idx: usize,
     active: &mut Vec<ActiveSequence>,
     slot_to_active: &mut [usize],
     waiting: &mut VecDeque<PendingRequest>,
-    shadow_page_table: &mut [i32],
-    dirty_pt_slots: &mut [DirtyPtMask; 2],
+    page_table: &mut ShadowPageTableHandle<'_>,
     ledger: Option<&mut ZsLedger>,
-    max_pages_per_seq: usize,
-    dummy_page: i32,
 ) -> Result<u64> {
     let mut victim = active.swap_remove(victim_idx);
     let slot_id = victim.slot_lease.id() as usize;
     slot_to_active[slot_id] = usize::MAX;
-    let row_start = slot_id * max_pages_per_seq;
-    shadow_page_table[row_start..row_start + max_pages_per_seq].fill(dummy_page);
-    mark_dirty_pt_slot(dirty_pt_slots, slot_id);
+    page_table.clear_row(slot_id);
     if victim_idx < active.len() {
         let moved_slot = active[victim_idx].slot_lease.id() as usize;
         slot_to_active[moved_slot] = victim_idx;
@@ -1662,20 +1670,17 @@ impl ServingEngine {
     /// running sequences to outgrow physical KV capacity, preempts LIFO victim sequence(s) back to
     /// the front of `waiting` for seamless recomputation and returns the number of preempted
     /// sequences.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn reclaim_kv_for_decode_step(
         &mut self,
         active: &mut Vec<ActiveSequence>,
         slot_to_active: &mut [usize],
         waiting: &mut VecDeque<PendingRequest>,
-        page_block_tokens: usize,
-        max_pages_per_seq: usize,
         step_tokens_per_seq: usize,
         max_prefill_tokens_this_step: usize,
     ) -> Result<u64> {
+        let geometry = self.coordinator.config().geometry;
+        let page_block_tokens = geometry.page_block_tokens as usize;
+        let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let dummy_page = self.coordinator.config().launch.num_kv_pages as i32;
         let mut preempted = 0u64;
         while active.len() > 1 {
@@ -1691,16 +1696,20 @@ impl ServingEngine {
             let Some(victim_idx) = select_preemption_victim(active) else {
                 break;
             };
+            let mut page_table = ShadowPageTableHandle::new(
+                &mut self.shadow_page_table,
+                &mut self.dirty_pt_slots,
+                page_block_tokens,
+                max_pages_per_seq,
+                dummy_page,
+            );
             preempt_active_sequence_for_recompute(
                 victim_idx,
                 active,
                 slot_to_active,
                 waiting,
-                &mut self.shadow_page_table,
-                &mut self.dirty_pt_slots,
+                &mut page_table,
                 Some(&mut self.ledger),
-                max_pages_per_seq,
-                dummy_page,
             )?;
             preempted += 1;
         }
@@ -2134,10 +2143,6 @@ impl ServingEngine {
         self.device_token_overlap = enabled && pp_size <= 1;
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn stage_decode_or_pp_1f1b(
         &mut self,
         sid: u64,
@@ -2146,9 +2151,10 @@ impl ServingEngine {
         max_ctx: usize,
         has_partial_prefill: bool,
         waiting_admissible: bool,
-        page_block_tokens: usize,
-        max_pages_per_seq: usize,
     ) -> Result<()> {
+        let geometry = self.coordinator.config().geometry;
+        let page_block_tokens = geometry.page_block_tokens as usize;
+        let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let mid = active.len().div_ceil(2);
         let has_prefix_cache = self.has_prefix_cache();
         if self.pp_decode_pipeline
@@ -2171,25 +2177,25 @@ impl ServingEngine {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn advance_pp_1f1b_decode(
         &mut self,
         step_id: u64,
         ahead_promise: Option<bool>,
-        mid: usize,
-        next_is_b: bool,
-        max_ctx: usize,
-        waiting_admissible: bool,
-        page_block_tokens: usize,
-        max_pages_per_seq: usize,
+        cohort: (usize, bool),
+        limits: (usize, bool),
         active: &mut [ActiveSequence],
-        steps_out: &mut u64,
-        published_ahead: &mut Option<(u64, bool)>,
-        pp_1f1b_split: &mut Option<(usize, bool)>,
+        state: Pp1f1bDecodeState<'_>,
     ) -> Result<()> {
+        let (mid, next_is_b) = cohort;
+        let (max_ctx, waiting_admissible) = limits;
+        let Pp1f1bDecodeState {
+            steps_out,
+            published_ahead,
+            pp_1f1b_split,
+        } = state;
+        let geometry = self.coordinator.config().geometry;
+        let page_block_tokens = geometry.page_block_tokens as usize;
+        let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let publish_next = match ahead_promise {
             Some(promise) => promise,
             None => {
@@ -2423,12 +2429,14 @@ impl ServingEngine {
             } else {
                 None
             },
-            &mut ttfts,
-            &mut submit_ttfts,
-            &mut tpots,
-            &mut itls,
-            &mut steps,
-            &mut overlapped,
+            DriveMetricsOut {
+                ttfts_us: &mut ttfts,
+                submit_ttfts_us: &mut submit_ttfts,
+                tpots_us: &mut tpots,
+                itls_us: &mut itls,
+                steps_out: &mut steps,
+                overlapped_out: &mut overlapped,
+            },
         )?;
         Ok((completed, completed_top2))
     }
@@ -2492,12 +2500,14 @@ impl ServingEngine {
             &mut unpermitted_pool,
             &mut completed,
             None,
-            &mut ttfts_us,
-            &mut submit_ttfts_us,
-            &mut tpots_us,
-            &mut itls_us,
-            &mut steps,
-            &mut overlapped_decode_steps,
+            DriveMetricsOut {
+                ttfts_us: &mut ttfts_us,
+                submit_ttfts_us: &mut submit_ttfts_us,
+                tpots_us: &mut tpots_us,
+                itls_us: &mut itls_us,
+                steps_out: &mut steps,
+                overlapped_out: &mut overlapped_decode_steps,
+            },
         )?;
         let wall_elapsed = wall_start.elapsed();
         let wall_secs = wall_elapsed.as_secs_f64();
@@ -2532,10 +2542,6 @@ impl ServingEngine {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn drive_requests(
         &mut self,
         concurrency_cap: usize,
@@ -2543,13 +2549,16 @@ impl ServingEngine {
         unpermitted_pool: &mut VecDeque<(usize, Vec<i32>, usize, Instant)>,
         completed: &mut [Vec<i32>],
         mut completed_top2: Option<&mut [Vec<StepTop2Logits>]>,
-        ttfts_us: &mut Vec<u64>,
-        submit_ttfts_us: &mut Vec<u64>,
-        tpots_us: &mut Vec<u64>,
-        itls_us: &mut Vec<u64>,
-        steps_out: &mut u64,
-        overlapped_out: &mut u64,
+        metrics_out: DriveMetricsOut<'_>,
     ) -> Result<()> {
+        let DriveMetricsOut {
+            ttfts_us,
+            submit_ttfts_us,
+            tpots_us,
+            itls_us,
+            steps_out,
+            overlapped_out,
+        } = metrics_out;
         if self.poisoned {
             return Err(EngineError::Protocol(
                 "serving engine is poisoned after a failed in-flight step".to_owned(),
@@ -2617,8 +2626,6 @@ impl ServingEngine {
                     &mut active,
                     &mut slot_to_active,
                     waiting_permitted,
-                    page_block_tokens,
-                    max_pages_per_seq,
                     step_tokens_per_seq,
                     max_step_tokens,
                 )?;
@@ -2647,8 +2654,6 @@ impl ServingEngine {
                             &mut active,
                             &mut slot_to_active,
                             waiting_permitted,
-                            page_block_tokens,
-                            max_pages_per_seq,
                             step_now,
                         )? {
                             MixedStepOutcome::MixedOrPrefill {
@@ -2686,8 +2691,6 @@ impl ServingEngine {
                             max_ctx,
                             has_partial_prefill,
                             waiting_admissible,
-                            page_block_tokens,
-                            max_pages_per_seq,
                         )?;
                         self.last_generation_schedule.decode_steps += 1;
                         consecutive_prefills = 0;
@@ -2716,8 +2719,6 @@ impl ServingEngine {
                             &mut active,
                             &mut slot_to_active,
                             waiting_permitted,
-                            page_block_tokens,
-                            max_pages_per_seq,
                             step_now,
                         )?;
                         self.last_generation_schedule.prefill_steps += 1;
@@ -2741,8 +2742,6 @@ impl ServingEngine {
                             max_ctx,
                             has_partial_prefill,
                             waiting_admissible,
-                            page_block_tokens,
-                            max_pages_per_seq,
                         )?;
                         self.last_generation_schedule.decode_steps += 1;
                         if has_partial_prefill {
@@ -2768,16 +2767,14 @@ impl ServingEngine {
                 self.advance_pp_1f1b_decode(
                     step_id,
                     ahead_promise,
-                    mid,
-                    next_is_b,
-                    max_ctx,
-                    waiting_admissible,
-                    page_block_tokens,
-                    max_pages_per_seq,
+                    (mid, next_is_b),
+                    (max_ctx, waiting_admissible),
                     &mut active,
-                    steps_out,
-                    &mut published_ahead,
-                    &mut pp_1f1b_split,
+                    Pp1f1bDecodeState {
+                        steps_out,
+                        published_ahead: &mut published_ahead,
+                        pp_1f1b_split: &mut pp_1f1b_split,
+                    },
                 )?;
                 false
             } else {
@@ -3031,23 +3028,19 @@ impl ServingEngine {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn stage_prefill_step(
         &mut self,
         step_id: u64,
         active: &mut Vec<ActiveSequence>,
         slot_to_active: &mut [usize],
         waiting_permitted: &mut VecDeque<PendingRequest>,
-        page_block_tokens: usize,
-        max_pages_per_seq: usize,
         now: Instant,
     ) -> Result<()> {
         let geometry = self.coordinator.config().geometry;
         let max_seqs = geometry.max_seqs as usize;
         let max_step_tokens = geometry.max_step_tokens as usize;
+        let page_block_tokens = geometry.page_block_tokens as usize;
+        let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let decode_active_count = active
             .iter()
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
@@ -3098,11 +3091,8 @@ impl ServingEngine {
                 seq,
                 num_seqs,
                 token_cursor,
-                chunk_start,
-                chunk_end,
+                chunk_start..chunk_end,
                 sample_row_index,
-                page_block_tokens,
-                max_pages_per_seq,
             )? {
                 any_logit_mask = true;
                 any_sampling = true;
@@ -3181,11 +3171,8 @@ impl ServingEngine {
                 &mut seq,
                 num_seqs,
                 token_cursor,
-                chunk_start,
-                chunk_end,
+                chunk_start..chunk_end,
                 sample_row_index,
-                page_block_tokens,
-                max_pages_per_seq,
             )? {
                 any_logit_mask = true;
                 any_sampling = true;
@@ -3237,10 +3224,6 @@ impl ServingEngine {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn stage_mixed_step(
         &mut self,
         step_id: u64,
@@ -3248,11 +3231,11 @@ impl ServingEngine {
         active: &mut Vec<ActiveSequence>,
         slot_to_active: &mut [usize],
         waiting_permitted: &mut VecDeque<PendingRequest>,
-        page_block_tokens: usize,
-        max_pages_per_seq: usize,
         now: Instant,
     ) -> Result<MixedStepOutcome> {
         let geometry = self.coordinator.config().geometry;
+        let page_block_tokens = geometry.page_block_tokens as usize;
+        let max_pages_per_seq = geometry.max_pages_per_seq as usize;
         let max_seqs = geometry.max_seqs as usize;
         let max_step_tokens = geometry.max_step_tokens as usize;
         let decode_active_count = active
@@ -3471,11 +3454,8 @@ impl ServingEngine {
                 seq,
                 num_seqs,
                 token_cursor,
-                chunk_start,
-                chunk_end,
+                chunk_start..chunk_end,
                 sample_row_index,
-                page_block_tokens,
-                max_pages_per_seq,
             )? {
                 any_logit_mask = true;
                 any_sampling = true;
@@ -3557,11 +3537,8 @@ impl ServingEngine {
                 &mut seq,
                 num_seqs,
                 token_cursor,
-                chunk_start,
-                chunk_end,
+                chunk_start..chunk_end,
                 sample_row_index,
-                page_block_tokens,
-                max_pages_per_seq,
             )? {
                 any_logit_mask = true;
                 any_sampling = true;
@@ -3638,22 +3615,20 @@ impl ServingEngine {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "evolith#60 AN-5a: bundle context handle"
-    )]
     fn stage_prefill_row(
         &mut self,
         step_id: u64,
         seq: &mut ActiveSequence,
         seq_batch_pos: usize,
         token_cursor: usize,
-        chunk_start: usize,
-        chunk_end: usize,
+        chunk: std::ops::Range<usize>,
         sample_row_index: Option<usize>,
-        page_block_tokens: usize,
-        max_pages_per_seq: usize,
     ) -> Result<bool> {
+        let geometry = self.coordinator.config().geometry;
+        let page_block_tokens = geometry.page_block_tokens as usize;
+        let max_pages_per_seq = geometry.max_pages_per_seq as usize;
+        let chunk_start = chunk.start;
+        let chunk_end = chunk.end;
         seq.ensure_kv_pages_with_cache(
             chunk_end,
             page_block_tokens,

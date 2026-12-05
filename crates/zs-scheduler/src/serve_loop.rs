@@ -1067,8 +1067,6 @@ fn online_step(
             &mut online.active,
             &mut online.slot_to_active,
             &mut online.waiting,
-            page_block_tokens,
-            max_pages_per_seq,
             step_tokens_per_seq,
             max_step_tokens,
         )?;
@@ -1101,8 +1099,6 @@ fn online_step(
                     &mut online.active,
                     &mut online.slot_to_active,
                     &mut online.waiting,
-                    page_block_tokens,
-                    max_pages_per_seq,
                     step_now,
                 )? {
                     MixedStepOutcome::MixedOrPrefill { .. } => {
@@ -1144,8 +1140,6 @@ fn online_step(
                     &mut online.active,
                     &mut online.slot_to_active,
                     &mut online.waiting,
-                    page_block_tokens,
-                    max_pages_per_seq,
                     step_now,
                 )?;
                 online.consecutive_prefills += 1;
