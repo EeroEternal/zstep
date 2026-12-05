@@ -100,19 +100,20 @@ class DeepSeekV41AscendDSparkDrafter:
         self.draft_out_logprobs_npu = torch.zeros((k, max_b, 2), dtype=torch.int32, device=dev)
         self.draft_out_tokens_cpu = torch.zeros((k, max_b), dtype=torch.int32, pin_memory=True)
         self._draft_out_tokens_np = self.draft_out_tokens_cpu.numpy()
-        # DP=2 gathered draft token staging (`[2 * k * max_b]` flat int32)
+        # DP gathered draft token staging (`[dp_size * k * max_b]` flat int32)
+        dp_sz = runner.dp_size
         self.dp_draft_local_flat_npu = (
             torch.zeros(k * max_b, dtype=torch.int32, device=dev)
             if runner.use_dp_attn
             else None
         )
         self.dp_draft_all_flat_npu = (
-            torch.zeros(2 * k * max_b, dtype=torch.int32, device=dev)
+            torch.zeros(dp_sz * k * max_b, dtype=torch.int32, device=dev)
             if runner.use_dp_attn
             else None
         )
         self.dp_draft_all_flat_cpu = (
-            torch.zeros(2 * k * max_b, dtype=torch.int32, pin_memory=True)
+            torch.zeros(dp_sz * k * max_b, dtype=torch.int32, pin_memory=True)
             if runner.use_dp_attn
             else None
         )
@@ -136,7 +137,7 @@ class DeepSeekV41AscendDSparkDrafter:
         ]
         self._scatter_slots_npu = torch.zeros(max_b, dtype=torch.int64, device=dev)
         self._draft_parity: int = 0
-        self._draft_d2h_pending: tuple[bool, int, list[int], list[int]] | None = None
+        self._draft_d2h_pending: tuple[bool, int, list[list[int]]] | None = None
 
     def materialize_pending_d2h(self) -> None:
         """Materialize already-landed async draft D2H tokens into `_slot_draft_tokens_cpu`."""
@@ -144,20 +145,21 @@ class DeepSeekV41AscendDSparkDrafter:
         if pending is None:
             return
         self._draft_d2h_pending = None
-        use_dp, eff_b, slots0, slots1 = pending
+        use_dp, eff_b, slots_by_dp = pending
         k = self.num_draft_tokens
         if use_dp:
             assert self._dp_draft_all_flat_np is not None
             flat_n = k * eff_b
-            mat0 = self._dp_draft_all_flat_np[:flat_n].reshape(k, eff_b)
-            mat1 = self._dp_draft_all_flat_np[flat_n : 2 * flat_n].reshape(k, eff_b)
-            if slots0:
-                self._slot_draft_tokens_cpu[slots0, :] = mat0[:, : len(slots0)].T
-            if slots1:
-                self._slot_draft_tokens_cpu[slots1, :] = mat1[:, : len(slots1)].T
-        elif slots0:
-            mat = self._draft_out_tokens_np[:, : len(slots0)]
-            self._slot_draft_tokens_cpu[slots0, :] = mat.T
+            for d, d_slots in enumerate(slots_by_dp):
+                if d_slots:
+                    mat_d = self._dp_draft_all_flat_np[d * flat_n : (d + 1) * flat_n].reshape(
+                        k, eff_b
+                    )
+                    self._slot_draft_tokens_cpu[d_slots, :] = mat_d[:, : len(d_slots)].T
+        elif slots_by_dp and slots_by_dp[0]:
+            s0 = slots_by_dp[0]
+            mat = self._draft_out_tokens_np[:, : len(s0)]
+            self._slot_draft_tokens_cpu[s0, :] = mat.T
 
     def resolve_host_tokens(
         self, tok_np: np.ndarray, slot_np: np.ndarray, q_start_np: np.ndarray
@@ -374,9 +376,16 @@ class DeepSeekV41AscendDSparkDrafter:
             ascend_ops.apply_rope_inplace(
                 attn_o, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=True
             )
-            o_flat = attn_o.view(rows, -1)
             o_lora = runner.o_lora_buf[:rows]
-            torch.matmul(o_flat, stage.wo_a_bf16.t(), out=o_lora)
+            if stage.wo_a_bf16.dim() == 3:
+                n_og = stage.wo_a_bf16.shape[0]
+                o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
+                o_lora.copy_(
+                    torch.bmm(o_grp, stage.wo_a_bf16).transpose(0, 1).reshape(rows, -1)
+                )
+            else:
+                o_flat = attn_o.view(rows, -1)
+                torch.matmul(o_flat, stage.wo_a_bf16.t(), out=o_lora)
             attn_local = runner.sub_local_buf[:rows]
             torch.matmul(o_lora, stage.wo_b_bf16.t(), out=attn_local)
             attn_red = runner.sub_red_buf[:rows]
@@ -415,7 +424,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     and runner.moe_local_all_buf is not None
                     and runner.moe_red_all_buf is not None
                 )
-                tot_moe_rows = rows * 2
+                tot_moe_rows = rows * runner.dp_size
                 x_all = runner.moe_x_all_buf[:tot_moe_rows]
                 runner.dp_comm.all_gather_bf16(x_norm, output=x_all)
                 moe_local_all = runner.moe_local_all_buf[:tot_moe_rows]
@@ -528,7 +537,7 @@ class DeepSeekV41AscendDSparkDrafter:
             )
             runner.dp_comm.all_gather_i32(
                 self.dp_draft_local_flat_npu[:flat_n],
-                output=self.dp_draft_all_flat_npu[: 2 * flat_n],
+                output=self.dp_draft_all_flat_npu[: runner.dp_size * flat_n],
             )
 
     @torch.inference_mode()
@@ -596,10 +605,14 @@ class DeepSeekV41AscendDSparkDrafter:
 
         k = self.num_draft_tokens
         if runner.use_dp_attn:
-            even_idxs = [i for i, s in enumerate(sequences) if (s.req_slot & 1) == 0]
-            odd_idxs = [i for i, s in enumerate(sequences) if (s.req_slot & 1) == 1]
-            dp_n = max(len(even_idxs), len(odd_idxs), 1)
-            local_idxs = even_idxs if runner.dp_rank == 0 else odd_idxs
+            dp_sz = runner.dp_size
+            idxs_by_dp = [
+                [i for i, s in enumerate(sequences) if (s.req_slot % dp_sz) == d]
+                for d in range(dp_sz)
+            ]
+            dp_n = max((len(ix) for ix in idxs_by_dp), default=1)
+            dp_n = max(dp_n, 1)
+            local_idxs = idxs_by_dp[runner.dp_rank]
             n = len(local_idxs)
             cand_b = select_dspark_draft_bucket(dp_n, self.draft_buckets)
             use_graph = cand_b in self.draft_graphs
@@ -609,8 +622,7 @@ class DeepSeekV41AscendDSparkDrafter:
             loc_pos_next = [pos_next_list[i] for i in local_idxs]
             loc_anchors = [anchors_list[i] for i in local_idxs]
         else:
-            even_idxs = []
-            odd_idxs = []
+            idxs_by_dp = []
             n = n_global
             cand_b = select_dspark_draft_bucket(n, self.draft_buckets)
             use_graph = cand_b in self.draft_graphs
@@ -697,15 +709,15 @@ class DeepSeekV41AscendDSparkDrafter:
                     and self.dp_draft_all_flat_npu is not None
                 )
                 flat_n = k * eff_b
-                self.dp_draft_all_flat_cpu[: 2 * flat_n].copy_(
-                    self.dp_draft_all_flat_npu[: 2 * flat_n], non_blocking=True
+                tot_flat = runner.dp_size * flat_n
+                self.dp_draft_all_flat_cpu[:tot_flat].copy_(
+                    self.dp_draft_all_flat_npu[:tot_flat], non_blocking=True
                 )
                 self.draft_done_event.record()
                 self._draft_d2h_pending = (
                     True,
                     eff_b,
-                    [sequences[gi].req_slot for gi in even_idxs],
-                    [sequences[gi].req_slot for gi in odd_idxs],
+                    [[sequences[gi].req_slot for gi in ix] for ix in idxs_by_dp],
                 )
             else:
                 self.draft_out_tokens_cpu[:, :n].copy_(
@@ -715,8 +727,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 self._draft_d2h_pending = (
                     False,
                     eff_b,
-                    [s.req_slot for s in sequences],
-                    [],
+                    [[s.req_slot for s in sequences]],
                 )
             if not runner.is_result_rank:
                 return {}
@@ -735,20 +746,20 @@ class DeepSeekV41AscendDSparkDrafter:
                 and self._dp_draft_all_flat_np is not None
             )
             flat_n = k * eff_b
-            self.dp_draft_all_flat_cpu[: 2 * flat_n].copy_(
-                self.dp_draft_all_flat_npu[: 2 * flat_n], non_blocking=True
+            tot_flat = runner.dp_size * flat_n
+            self.dp_draft_all_flat_cpu[:tot_flat].copy_(
+                self.dp_draft_all_flat_npu[:tot_flat], non_blocking=True
             )
             self.draft_done_event.record()
             self.draft_done_event.synchronize()
-            mat0 = self._dp_draft_all_flat_np[:flat_n].reshape(k, eff_b)
-            mat1 = self._dp_draft_all_flat_np[flat_n : 2 * flat_n].reshape(k, eff_b)
             out_map = {}
-            for li, gi in enumerate(even_idxs):
-                lim = min(k, max_ctx - int(pos_next_list[gi]))
-                out_map[sequences[gi].req_slot] = [int(mat0[s, li]) for s in range(lim)]
-            for li, gi in enumerate(odd_idxs):
-                lim = min(k, max_ctx - int(pos_next_list[gi]))
-                out_map[sequences[gi].req_slot] = [int(mat1[s, li]) for s in range(lim)]
+            for d, ix in enumerate(idxs_by_dp):
+                mat_d = self._dp_draft_all_flat_np[d * flat_n : (d + 1) * flat_n].reshape(
+                    k, eff_b
+                )
+                for li, gi in enumerate(ix):
+                    lim = min(k, max_ctx - int(pos_next_list[gi]))
+                    out_map[sequences[gi].req_slot] = [int(mat_d[s, li]) for s in range(lim)]
             return out_map
         self.draft_out_tokens_cpu[:, :n].copy_(
             self.draft_out_tokens_npu[:, :n, 0], non_blocking=True

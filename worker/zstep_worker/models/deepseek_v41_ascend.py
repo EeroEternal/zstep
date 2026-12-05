@@ -153,6 +153,7 @@ class _AscendLayerWeights:
     indexer: _AscendIndexerWeights | None = None
     engram: _AscendEngramWeights | None = None
     wq_kv_t_bf16: torch.Tensor | None = None
+    wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -204,17 +205,35 @@ class DeepSeekV41AscendStepRunner:
         self.bridge = bridge
         self.geometry = bridge.superblock.geometry
         self.world_size = int(self.geometry.world_size)
+        self.runtime_config = (
+            WorkerRuntimeConfig.from_env() if runtime_config is None else runtime_config
+        )
+        self.ascend_cfg = self.runtime_config.ascend
+        self.spec_method = self.runtime_config.spec_method
+        self.num_spec_tokens = int(self.runtime_config.num_spec_tokens)
+        self.dspark_enabled = self.spec_method == "dspark" and self.num_spec_tokens > 0
+
         # 16-die Ascend 910C (8 dual-die cards = 1.0 TiB HBM):
-        # - Attention, Compressor, Indexer, mHC, and LM Head run DP=2 x TP=8
-        #   (Replica 0: ranks 0..7 owns even req_slots; Replica 1: ranks 8..15 owns odd
-        #   req_slots) — 2x Attention compute throughput & 2x effective KV cache capacity!
-        # - Routed MoE runs full EP=16 (24 full I=2048 experts/die, zero TP slicing!)
-        #   via a single lightweight 2-rank dp_group AllGather before MoE + WORLD AllReduce.
+        # - Attention, Compressor, Indexer, mHC, and LM Head run DP=2 x TP=8 (default) or
+        #   DP=4 x TP=4 (`ZSTEP_ASCEND_DP_SIZE=4`, 2x smaller Attention & 4-die TP collectives)
+        # - Routed MoE runs full EP=16 (24 full experts/die, zero TP slicing).
         if self.world_size == 16:
-            self.tp_size = 8
-            self.ep_size = 2  # number of TP=8 DP replicas
-            self.dp_size = 2
-            self.moe_ep_size = 16
+            req_dp = int(self.ascend_cfg.dp_size)
+            if not self.ascend_cfg.enable_dp_attn or req_dp == 1:
+                self.dp_size = 1
+                self.tp_size = 16
+                self.ep_size = 1
+                self.moe_ep_size = 16
+            elif req_dp == 4:
+                self.dp_size = 4
+                self.tp_size = 4
+                self.ep_size = 4
+                self.moe_ep_size = 16
+            else:
+                self.dp_size = 2
+                self.tp_size = 8
+                self.ep_size = 2
+                self.moe_ep_size = 16
         else:
             self.tp_size = self.world_size
             self.ep_size = 1
@@ -224,25 +243,12 @@ class DeepSeekV41AscendStepRunner:
         self.ep_rank = self.rank // self.tp_size
         self.dp_rank = self.ep_rank
         self.moe_ep_rank = self.rank if self.moe_ep_size == self.world_size else self.ep_rank
-        self.use_dp_attn: bool = self.dp_size == 2
+        self.use_dp_attn: bool = self.dp_size >= 2
         self.pp_size: int = 1
         self.is_first_pp: bool = True
         self.is_last_pp: bool = True
         self.is_result_rank: bool = self.rank == 0
         self._closed: bool = False
-
-        self.runtime_config = (
-            WorkerRuntimeConfig.from_env() if runtime_config is None else runtime_config
-        )
-        self.ascend_cfg = self.runtime_config.ascend
-        self.spec_method = self.runtime_config.spec_method
-        self.num_spec_tokens = int(self.runtime_config.num_spec_tokens)
-        self.dspark_enabled = self.spec_method == "dspark" and self.num_spec_tokens > 0
-        if not self.ascend_cfg.enable_dp_attn:
-            # Explicit ZSTEP_ASCEND_DP_ATTN=0 runs DP=1 x TP=8 Attention + EP=16 MoE.
-            self.use_dp_attn = False
-            self.dp_size = 1
-            self.dp_rank = 0
 
         torch.npu.set_device(self.rank)
         self.device = torch.device("npu", self.rank)
@@ -272,7 +278,7 @@ class DeepSeekV41AscendStepRunner:
             ]
             self.tp_group = tp_groups[self.ep_rank]
             dp_groups = [
-                dist.new_group(ranks=[t_i, t_i + self.tp_size])
+                dist.new_group(ranks=[ep_i * self.tp_size + t_i for ep_i in range(self.ep_size)])
                 for t_i in range(self.tp_size)
             ]
             self.dp_group = dp_groups[self.tp_rank]
@@ -564,6 +570,8 @@ class DeepSeekV41AscendStepRunner:
         self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
         self.decode_graphs_by_tier: dict[tuple[int, int], torch.npu.NPUGraph] = {}
         self.verify_graphs_by_tier: dict[tuple[int, int], torch.npu.NPUGraph] = {}
+        self.prefill_graphs_by_spec: dict[tuple[int, int, int], torch.npu.NPUGraph] = {}
+        self._captured_prefill_specs: tuple[tuple[int, int, int], ...] = ()
         self.decode_graph_tiers: tuple[int, ...] = ()
         if self.ascend_cfg.enable_npugraph and not self._has_cpu_engram:
             self._capture_decode_graphs()
@@ -1271,7 +1279,8 @@ class DeepSeekV41AscendStepRunner:
                         pre_transpose=True,
                     )
 
-                if self.tp_size <= self.o_groups:
+                wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
+                if self.tp_size == self.o_groups:
                     wo_a_w = _load_linear_bf16(
                         f"{p}.attn.wo_a",
                         row_slice=(
@@ -1282,6 +1291,36 @@ class DeepSeekV41AscendStepRunner:
                         full_cols=o_group_dim,
                         pre_transpose=True,
                     )
+                    wo_b_w = _load_linear_bf16(
+                        f"{p}.attn.wo_b",
+                        col_slice=(
+                            r * (full_o_lora // self.tp_size),
+                            (r + 1) * (full_o_lora // self.tp_size),
+                        ),
+                        full_rows=self.hidden_size,
+                        full_cols=full_o_lora,
+                        pre_transpose=True,
+                    )
+                elif self.tp_size < self.o_groups:
+                    local_og = self.o_groups // self.tp_size
+                    wo_a_raw = _load_linear_bf16(
+                        f"{p}.attn.wo_a",
+                        row_slice=(
+                            r * (full_o_lora // self.tp_size),
+                            (r + 1) * (full_o_lora // self.tp_size),
+                        ),
+                        full_rows=full_o_lora,
+                        full_cols=o_group_dim,
+                    )
+                    wo_a_3d = wo_a_raw.view(local_og, self.o_lora_rank, o_group_dim)
+                    wo_a_nz_groups = tuple(
+                        ascend_ops.cast_weight_nz(
+                            wo_a_3d[g].t().contiguous(), enable=nz
+                        )
+                        for g in range(local_og)
+                    )
+                    wo_a_w = wo_a_nz_groups[0]
+                    del wo_a_raw, wo_a_3d
                     wo_b_w = _load_linear_bf16(
                         f"{p}.attn.wo_b",
                         col_slice=(
@@ -1384,6 +1423,7 @@ class DeepSeekV41AscendStepRunner:
                         .to(self.device),
                         wo_a_bf16=wo_a_w,
                         wo_b_bf16=wo_b_w,
+                        wo_a_nz_groups=wo_a_nz_groups,
                         gate_weight_f32=ascend_ops.cast_weight_nz(
                             _get_tensor(f"{p}.ffn.gate.weight")
                             .to(torch.bfloat16)
@@ -1532,7 +1572,7 @@ class DeepSeekV41AscendStepRunner:
                     m_sh_w2 = _load_linear_bf16(
                         f"{mp}.ffn.shared_experts.w2", col_slice=(r * ipr, (r + 1) * ipr)
                     )
-                    if self.tp_size <= self.o_groups:
+                    if self.tp_size == self.o_groups:
                         m_wo_a = _load_linear_bf16(
                             f"{mp}.attn.wo_a",
                             row_slice=(
@@ -1541,6 +1581,31 @@ class DeepSeekV41AscendStepRunner:
                             ),
                             full_rows=full_o_lora,
                             full_cols=o_group_dim,
+                        )
+                        m_wo_b = _load_linear_bf16(
+                            f"{mp}.attn.wo_b",
+                            col_slice=(
+                                r * (full_o_lora // self.tp_size),
+                                (r + 1) * (full_o_lora // self.tp_size),
+                            ),
+                            full_rows=self.hidden_size,
+                            full_cols=full_o_lora,
+                        )
+                    elif self.tp_size < self.o_groups:
+                        local_og = self.o_groups // self.tp_size
+                        m_wo_a_raw = _load_linear_bf16(
+                            f"{mp}.attn.wo_a",
+                            row_slice=(
+                                r * (full_o_lora // self.tp_size),
+                                (r + 1) * (full_o_lora // self.tp_size),
+                            ),
+                            full_rows=full_o_lora,
+                            full_cols=o_group_dim,
+                        )
+                        m_wo_a = (
+                            m_wo_a_raw.view(local_og, self.o_lora_rank, o_group_dim)
+                            .transpose(1, 2)
+                            .contiguous()
                         )
                         m_wo_b = _load_linear_bf16(
                             f"{mp}.attn.wo_b",
@@ -1844,8 +1909,13 @@ class DeepSeekV41AscendStepRunner:
         self.attn_out_buf = torch.zeros(
             (max_r, self.local_heads, self.head_dim), dtype=torch.bfloat16, device=self.device
         )
+        local_o_lora_dim = (
+            self.o_lora_rank * (self.o_groups // self.tp_size)
+            if self.tp_size < self.o_groups
+            else self.o_lora_rank
+        )
         self.o_lora_buf = torch.zeros(
-            (max_r, self.o_lora_rank), dtype=torch.bfloat16, device=self.device
+            (max_r, local_o_lora_dim), dtype=torch.bfloat16, device=self.device
         )
         self.sub_local_buf = torch.zeros(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
@@ -1919,7 +1989,7 @@ class DeepSeekV41AscendStepRunner:
             dtype=torch.bfloat16,
             device=self.device,
         )
-        max_w_ext = 128 + max(self.num_spec_tokens, 7)
+        max_w_ext = 128 + max(self.num_spec_tokens, 256)
         self._w_offs_ext = torch.arange(max_w_ext, dtype=torch.int32, device=self.device)
         # Pre-allocate static KV gather workspace (covers seq-shared & per-row graph buckets;
         # ~82 MiB for 81,920 slots x 512 BF16) to avoid dynamic FIA gather allocations.
@@ -2070,11 +2140,11 @@ class DeepSeekV41AscendStepRunner:
                 and self.engram_seq_all_i32 is not None
                 and self.engram_rel_all_i32 is not None
             )
-            tot_rows = rows * 2
+            tot_rows = rows * self.dp_size
             loc_emb_all = self.engram_local_buf[:tot_rows]
             ascend_ops.engram_lookup_dequant_npu(
                 self.engram_tok_all_buf[:tot_rows],
-                self.engram_lb_all_buf[: num_seqs * 2],
+                self.engram_lb_all_buf[: num_seqs * self.dp_size],
                 self.engram_seq_all_i32[:tot_rows].to(torch.int64),
                 self.engram_rel_all_i32[:tot_rows].to(torch.int64),
                 self.engram_token_map_npu,
@@ -2219,6 +2289,30 @@ class DeepSeekV41AscendStepRunner:
                     odd_cs = torch.where(is_odd, c_slots, torch.zeros_like(c_slots))
                     prev_kv = state[odd_cs, ring_idx, 0]
                     prev_sc = state[odd_cs, ring_idx, 1]
+                elif uniform_width > 16:
+                    prev_rows = (
+                        torch.arange(rows, dtype=torch.int64, device=self.device) - 1
+                    ).clamp(min=0)
+                    prev_kv = c_kv.index_select(0, prev_rows)
+                    prev_sc = c_sc.index_select(0, prev_rows)
+                    # Replace sequence-start row (rel_pos == 0) with carried-over even state
+                    is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
+                    start_kv = state[c_slots, ring_idx, 0]
+                    start_sc = state[c_slots, ring_idx, 1]
+                    prev_kv = torch.where(is_seq_start, start_kv, prev_kv)
+                    prev_sc = torch.where(is_seq_start, start_sc, prev_sc)
+                    # Persist only the final even token per sequence (at most 1 per seq ->
+                    # zero ring_idx collision and 100% NPUGraph-capturable for any q_len <= width)
+                    seq_max_pos = (
+                        pos_i32.view(num_seqs, uniform_width)
+                        .amax(dim=1, keepdim=True)
+                        .expand(num_seqs, uniform_width)
+                        .reshape(-1)
+                    )
+                    is_tail_even = is_even & (pos_i32 >= (seq_max_pos - 1))
+                    even_cs = torch.where(is_tail_even, c_slots, torch.zeros_like(c_slots))
+                    state[even_cs, ring_idx, 0] = c_kv
+                    state[even_cs, ring_idx, 1] = c_sc
                 else:
                     assert qsl_np is not None
                     prev_rows = (
@@ -2462,21 +2556,21 @@ class DeepSeekV41AscendStepRunner:
                 and self.engram_rel_all_i32 is not None
             )
             self.dp_comm.all_gather_i32(
-                self.token_ids_npu[:rows], output=self.engram_tok_all_buf[: 2 * rows]
+                self.token_ids_npu[:rows], output=self.engram_tok_all_buf[: self.dp_size * rows]
             )
             self.dp_comm.all_gather_i32(
                 self.lookback_npu[:eff_num_seqs],
-                output=self.engram_lb_all_buf[: 2 * eff_num_seqs],
+                output=self.engram_lb_all_buf[: self.dp_size * eff_num_seqs],
             )
             local_seq_i32 = (self.row_seq_ids_npu[:rows] + self.dp_rank * eff_num_seqs).to(
                 torch.int32
             )
             self.dp_comm.all_gather_i32(
-                local_seq_i32, output=self.engram_seq_all_i32[: 2 * rows]
+                local_seq_i32, output=self.engram_seq_all_i32[: self.dp_size * rows]
             )
             self.dp_comm.all_gather_i32(
                 self.row_rel_pos_npu[:rows].to(torch.int32),
-                output=self.engram_rel_all_i32[: 2 * rows],
+                output=self.engram_rel_all_i32[: self.dp_size * rows],
             )
         use_sp8 = (
             self._mega_moe_enabled
@@ -3108,12 +3202,31 @@ class DeepSeekV41AscendStepRunner:
                     cos_interleave=cos_int,
                     sin_interleave=sin_int,
                 )
-            o_flat = attn_o.view(rows, -1)
             o_lora = self.o_lora_buf[:rows]
-            if lw.wo_a_bf16.shape[0] == o_flat.shape[1]:
-                torch.mm(o_flat, lw.wo_a_bf16, out=o_lora)
+            if lw.wo_a_nz_groups is not None:
+                n_og = len(lw.wo_a_nz_groups)
+                heads_per_og = self.local_heads // n_og
+                for g_i, wg in enumerate(lw.wo_a_nz_groups):
+                    o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                        rows, -1
+                    )
+                    torch.mm(
+                        o_g,
+                        wg,
+                        out=o_lora[:, g_i * self.o_lora_rank : (g_i + 1) * self.o_lora_rank],
+                    )
+            elif lw.wo_a_bf16.dim() == 3:
+                n_og = lw.wo_a_bf16.shape[0]
+                o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
+                o_lora.copy_(
+                    torch.bmm(o_grp, lw.wo_a_bf16).transpose(0, 1).reshape(rows, -1)
+                )
             else:
-                torch.matmul(o_flat, lw.wo_a_bf16.t(), out=o_lora)
+                o_flat = attn_o.view(rows, -1)
+                if lw.wo_a_bf16.shape[0] == o_flat.shape[1]:
+                    torch.mm(o_flat, lw.wo_a_bf16, out=o_lora)
+                else:
+                    torch.matmul(o_flat, lw.wo_a_bf16.t(), out=o_lora)
             attn_local = self.sub_local_buf[:rows]
             if lw.wo_b_bf16.shape[1] == self.hidden_size:
                 torch.mm(o_lora, lw.wo_b_bf16, out=attn_local)
@@ -3270,7 +3383,7 @@ class DeepSeekV41AscendStepRunner:
                     and self.moe_local_all_buf is not None
                     and self.moe_red_all_buf is not None
                 )
-                tot_moe_rows = rows * 2
+                tot_moe_rows = rows * self.dp_size
                 x_all = self.moe_x_all_buf[:tot_moe_rows]
                 sh_out = self.shared_out_buf[:rows]
                 if (
@@ -3499,11 +3612,11 @@ class DeepSeekV41AscendStepRunner:
             )
             self.dp_comm.all_gather_i32(
                 self.dp_out_tokens_local[parity][:bucket],
-                output=self.out_tokens_npu[parity][: 2 * bucket],
+                output=self.out_tokens_npu[parity][: self.dp_size * bucket],
             )
             self.dp_comm.all_gather_i32(
                 self.dp_out_logprobs_local[parity][:bucket],
-                output=self.out_logprobs_npu[parity][: 2 * bucket],
+                output=self.out_logprobs_npu[parity][: self.dp_size * bucket],
             )
         else:
             self.tp_comm.top2_argmax(
@@ -3535,11 +3648,11 @@ class DeepSeekV41AscendStepRunner:
             )
             self.dp_comm.all_gather_i32(
                 self.dp_out_tokens_local[parity][:rows],
-                output=self.out_tokens_npu[parity][: 2 * rows],
+                output=self.out_tokens_npu[parity][: self.dp_size * rows],
             )
             self.dp_comm.all_gather_i32(
                 self.dp_out_logprobs_local[parity][:rows],
-                output=self.out_logprobs_npu[parity][: 2 * rows],
+                output=self.out_logprobs_npu[parity][: self.dp_size * rows],
             )
         else:
             self.tp_comm.top2_argmax(
@@ -3561,7 +3674,7 @@ class DeepSeekV41AscendStepRunner:
             self.decode_graph_tiers = tuple(tiers)
             max_b = (
                 min(
-                    max(1, (self.max_seqs + 1) // 2),
+                    max(1, (self.max_seqs + self.dp_size - 1) // self.dp_size),
                     int(self.bridge.superblock.max_decode_graph_seqs),
                 )
                 if self.use_dp_attn
@@ -3591,7 +3704,7 @@ class DeepSeekV41AscendStepRunner:
             if self.dspark_drafter is not None:
                 width = self.num_spec_tokens + 1
                 v_buckets = [
-                    b for b in (1, 2, 4, 8, 16, 32)
+                    b for b in (1, 2, 4, 6, 8, 16, 32)
                     if b <= max_b and b * width <= self.max_step_tokens
                 ]
                 self._captured_verify_buckets = tuple(v_buckets)
@@ -3630,6 +3743,50 @@ class DeepSeekV41AscendStepRunner:
                                 vb, width, 0, max_seq_len_bound=tier
                             )
                         self.verify_graphs_by_tier[(tier, vb)] = vg
+
+            # Capture short/medium prefill NPUGraph buckets (`tier=512`, w=128/256) sharing
+            # the same graph_pool to eliminate ~240ms eager Python dispatch overhead on
+            # prefill steps interleaved with decode.
+            if 512 in self.decode_graph_tiers:
+                prefill_specs: list[tuple[int, int, int]] = []
+                for pb, pw in ((1, 128), (2, 128), (1, 256), (4, 128), (2, 256), (8, 128)):
+                    if pb <= max_b and pb * pw <= self.max_step_tokens:
+                        prefill_specs.append((512, pb, pw))
+                self._captured_prefill_specs = tuple(
+                    sorted(prefill_specs, key=lambda s: (s[1] * s[2], s[1]))
+                )
+                for ptier, pb, pw in self._captured_prefill_specs:
+                    p_rows = pb * pw
+                    self.row_seq_ids_npu[:p_rows].copy_(
+                        torch.arange(pb, dtype=torch.int64, device=self.device)
+                        .unsqueeze(1)
+                        .expand(pb, pw)
+                        .reshape(-1)
+                    )
+                    self.row_rel_pos_npu[:p_rows].copy_(
+                        torch.arange(pw, dtype=torch.int64, device=self.device)
+                        .unsqueeze(0)
+                        .expand(pb, pw)
+                        .reshape(-1)
+                    )
+                    self.positions_npu[:p_rows].copy_(
+                        torch.arange(pw, dtype=torch.int32, device=self.device)
+                        .unsqueeze(0)
+                        .expand(pb, pw)
+                        .reshape(-1)
+                    )
+                    with torch.npu.stream(capture_stream):
+                        self._run_verify_bucket_forward(
+                            pb, pw, 0, max_seq_len_bound=ptier
+                        )
+                    torch.npu.synchronize(self.device)
+                    torch.npu.empty_cache()
+                    pg = torch.npu.NPUGraph()
+                    with torch.npu.graph(pg, pool=graph_pool, stream=capture_stream):
+                        self._run_verify_bucket_forward(
+                            pb, pw, 0, max_seq_len_bound=ptier
+                        )
+                    self.prefill_graphs_by_spec[(ptier, pb, pw)] = pg
                 self.dspark_drafter.capture_graphs(graph_pool, capture_stream)
 
             torch.npu.synchronize(self.device)
@@ -4097,15 +4254,17 @@ class DeepSeekV41AscendStepRunner:
         p_max_all = pos_np[q_start_np[1:] - 1].astype(np.int64)
         max_seq_len_bound = int(p_max_all.max()) + 1 if num_seqs > 0 else 128
 
-        # Partition sequences by slot_id % 2 == dp_rank (deterministic across all 16 ranks)
-        even_seqs = [i for i in range(num_seqs) if (int(seq_slots_np[i]) & 1) == 0]
-        odd_seqs = [i for i in range(num_seqs) if (int(seq_slots_np[i]) & 1) == 1]
-        n_tok_0 = sum(int(q_lens[i]) for i in even_seqs)
-        n_tok_1 = sum(int(q_lens[i]) for i in odd_seqs)
-        dp_rows = max(n_tok_0, n_tok_1, 1)
-        dp_seqs = max(len(even_seqs), len(odd_seqs), 1)
+        # Partition sequences by slot_id % dp_size == dp_rank (deterministic across all 16 ranks)
+        dp_seqs_by_rank = [
+            [i for i in range(num_seqs) if (int(seq_slots_np[i]) % self.dp_size) == d]
+            for d in range(self.dp_size)
+        ]
+        dp_rows = max((sum(int(q_lens[i]) for i in seqs) for seqs in dp_seqs_by_rank), default=1)
+        dp_rows = max(dp_rows, 1)
+        dp_seqs = max((len(seqs) for seqs in dp_seqs_by_rank), default=1)
+        dp_seqs = max(dp_seqs, 1)
 
-        local_seq_idxs = even_seqs if self.dp_rank == 0 else odd_seqs
+        local_seq_idxs = dp_seqs_by_rank[self.dp_rank]
         local_num_seqs = len(local_seq_idxs)
 
         if local_num_seqs > 0:
@@ -4168,9 +4327,14 @@ class DeepSeekV41AscendStepRunner:
             loc_sample_slots_list = []
 
         local_num_sample = len(loc_sample_rows_list)
-        n_samp_0 = sum(1 for s in sample_slots_np if (int(s) & 1) == 0)
-        n_samp_1 = sum(1 for s in sample_slots_np if (int(s) & 1) == 1)
-        dp_sample_rows = max(n_samp_0, n_samp_1, 1)
+        dp_sample_rows = max(
+            (
+                sum(1 for s in sample_slots_np if (int(s) % self.dp_size) == d)
+                for d in range(self.dp_size)
+            ),
+            default=1,
+        )
+        dp_sample_rows = max(dp_sample_rows, 1)
 
         self.start_events[parity].record()
 
@@ -4302,6 +4466,26 @@ class DeepSeekV41AscendStepRunner:
                         graph = self.decode_graphs_by_tier[(tier, cand_b)]
                         obs_key = f"graph:decode:t{tier}:b{cand_b}"
                         break
+        elif (
+            not is_decode_only
+            and not self._has_cpu_engram
+            and num_seqs > 0
+            and bool(self._captured_prefill_specs)
+        ):
+            max_qlen = int(q_lens.max())
+            for ptier, pb, pw in self._captured_prefill_specs:
+                if max_seq_len_bound <= ptier and dp_seqs <= pb and max_qlen <= pw:
+                    graph_seqs = pb
+                    bucket = pb * pw
+                    verify_width = pw
+                    graph = self.prefill_graphs_by_spec[(ptier, pb, pw)]
+                    is_verify_graph = True
+                    is_ragged_verify_local = (
+                        local_num_seqs > 0
+                        and not bool(np.all(loc_q_lens == pw))
+                    )
+                    obs_key = f"graph:prefill:t{ptier}:b{pb}:w{pw}"
+                    break
         if not obs_key:
             if is_decode_only:
                 mode_tag = "decode"
@@ -4361,15 +4545,15 @@ class DeepSeekV41AscendStepRunner:
         if graph is not None:
             graph.replay()
             if parity != 0:
-                if local_num_sample > 0 and not is_spec_step:
+                if local_num_sample > 0 and not is_spec_step and not is_verify_graph:
                     self.dp_out_tokens_local[parity][:local_num_sample].copy_(
                         self.dp_out_tokens_local[0][:local_num_sample]
                     )
-                self.out_tokens_npu[parity][: 2 * bucket].copy_(
-                    self.out_tokens_npu[0][: 2 * bucket]
+                self.out_tokens_npu[parity][: self.dp_size * bucket].copy_(
+                    self.out_tokens_npu[0][: self.dp_size * bucket]
                 )
-                self.out_logprobs_npu[parity][: 2 * bucket].copy_(
-                    self.out_logprobs_npu[0][: 2 * bucket]
+                self.out_logprobs_npu[parity][: self.dp_size * bucket].copy_(
+                    self.out_logprobs_npu[0][: self.dp_size * bucket]
                 )
             dp_stride = bucket
         else:
@@ -4380,7 +4564,7 @@ class DeepSeekV41AscendStepRunner:
                     and num_seqs > 0
                     and 1 <= int(q_lens[0]) <= 16
                     and bool(np.all(q_lens == q_lens[0]))
-                    and len(even_seqs) == len(odd_seqs)
+                    and len({len(s) for s in dp_seqs_by_rank}) == 1
                 )
                 else (1 if (is_decode_only and total_tokens == num_seqs) else 0)
             )
@@ -4419,11 +4603,11 @@ class DeepSeekV41AscendStepRunner:
             )
             self.dp_comm.all_gather_i32(
                 self.dp_out_tokens_local[parity][:dp_sample_rows],
-                output=self.out_tokens_npu[parity][: 2 * dp_sample_rows],
+                output=self.out_tokens_npu[parity][: self.dp_size * dp_sample_rows],
             )
             self.dp_comm.all_gather_i32(
                 self.dp_out_logprobs_local[parity][:dp_sample_rows],
-                output=self.out_logprobs_npu[parity][: 2 * dp_sample_rows],
+                output=self.out_logprobs_npu[parity][: self.dp_size * dp_sample_rows],
             )
             dp_stride = dp_sample_rows
 
@@ -4433,9 +4617,22 @@ class DeepSeekV41AscendStepRunner:
             h2d_ss.copy_(torch.from_numpy(np.asarray(loc_sample_slots_list, dtype=np.int64)))
             samp_slots_t = self._samp_slots_npu[:local_num_sample]
             samp_slots_t.copy_(h2d_ss, non_blocking=True)
-            self.slot_last_tok_npu.index_copy_(
-                0, samp_slots_t, self.dp_out_tokens_local[parity][:local_num_sample, 0]
-            )
+            if is_verify_graph:
+                samp_pad_np = np.asarray(
+                    [
+                        int(loc_row_seq_ids[lr]) * verify_width + int(loc_row_rel_pos[lr])
+                        for lr in loc_sample_rows_list
+                    ],
+                    dtype=np.int64,
+                )
+                h2d_sp = self._h2d_sample_idx_cpu[parity][:local_num_sample]
+                h2d_sp.copy_(torch.from_numpy(samp_pad_np))
+                sp_idx = self._sample_idx_npu[:local_num_sample]
+                sp_idx.copy_(h2d_sp, non_blocking=True)
+                samp_toks = self.dp_out_tokens_local[0].index_select(0, sp_idx)[:, 0]
+            else:
+                samp_toks = self.dp_out_tokens_local[parity][:local_num_sample, 0]
+            self.slot_last_tok_npu.index_copy_(0, samp_slots_t, samp_toks)
         if local_num_seqs > 0 and not is_spec_step:
             if is_decode_only and total_tokens == num_seqs:
                 s_idx = self.slots_npu[:local_num_seqs]
@@ -4453,31 +4650,26 @@ class DeepSeekV41AscendStepRunner:
 
         dp_out_indices: list[tuple[int, int]] = []
         if is_verify_graph:
-            even_pos = {gi: li for li, gi in enumerate(even_seqs)}
-            odd_pos = {gi: li for li, gi in enumerate(odd_seqs)}
+            pos_by_dp = [
+                {gi: li for li, gi in enumerate(seqs)} for seqs in dp_seqs_by_rank
+            ]
             row_to_gi = np.repeat(np.arange(num_seqs, dtype=np.intp), q_lens)
             for gr in sample_rows_np:
                 gr_i = int(gr)
                 gi = int(row_to_gi[gr_i])
                 rel = gr_i - int(q_start_np[gi])
                 si = int(slot_np[gr_i])
-                if (si & 1) == 0:
-                    dp_out_indices.append((si, even_pos[gi] * verify_width + rel))
-                else:
-                    dp_out_indices.append((si, dp_stride + odd_pos[gi] * verify_width + rel))
+                d = si % self.dp_size
+                dp_out_indices.append((si, d * dp_stride + pos_by_dp[d][gi] * verify_width + rel))
         else:
-            c0 = 0
-            c1 = 0
+            counts_by_dp = [0] * self.dp_size
             for s in sample_slots_np:
                 si = int(s)
-                if (si & 1) == 0:
-                    dp_out_indices.append((si, c0))
-                    c0 += 1
-                else:
-                    dp_out_indices.append((si, dp_stride + c1))
-                    c1 += 1
+                d = si % self.dp_size
+                dp_out_indices.append((si, d * dp_stride + counts_by_dp[d]))
+                counts_by_dp[d] += 1
 
-        n_copy = 2 * dp_stride
+        n_copy = self.dp_size * dp_stride
         if (self.is_result_rank or is_spec_step) and num_sample > 0:
             self.out_io_cpu_tokens[parity][:n_copy].copy_(
                 self.out_tokens_npu[parity][:n_copy], non_blocking=True
