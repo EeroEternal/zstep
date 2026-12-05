@@ -2259,6 +2259,7 @@ class DeepSeekV41AscendStepRunner:
         max_seq_len_bound: int = 128,
         uniform_width: int = 1,
         qsl_np: np.ndarray | None = None,
+        pos_np: np.ndarray | None = None,
     ) -> torch.Tensor:
         """Run all 40 DeepSeek-V4.1-Flash layers on Ascend 910C and return `final_hidden`."""
         eff_num_seqs = rows if num_seqs <= 0 else num_seqs
@@ -2363,6 +2364,69 @@ class DeepSeekV41AscendStepRunner:
             seq_valid_swa = None
             seq_base_swa_slots = None
             seq_swa_valid_3d = None
+
+        # Precompute per-sequence shared SWA slots & causal band masks for eager prefill
+        # chunks (`uniform_width == 0`), avoiding O(q_len * 640) redundant per-token KV gathers
+        # and skipping padded trailing rows on shorter/empty DP replicas.
+        prefill_seq_specs: list[
+            tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] | None = None
+        prefill_active_end = 0
+        if (
+            not use_seq_shared
+            and qsl_np is not None
+            and pos_np is not None
+            and self.device.type == "npu"
+            and attn_backend == "auto"
+        ):
+            specs: list[
+                tuple[int, int, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+            ] = []
+            all_contiguous = True
+            active_end = 0
+            for s_i in range(eff_num_seqs):
+                s_beg = int(qsl_np[s_i])
+                s_end = int(qsl_np[s_i + 1])
+                if s_end <= s_beg:
+                    continue
+                if s_end > len(pos_np):
+                    all_contiguous = False
+                    break
+                q_len = s_end - s_beg
+                p_beg = int(pos_np[s_beg])
+                p_end = int(pos_np[s_end - 1])
+                if p_beg < 0 or p_end != p_beg + q_len - 1:
+                    all_contiguous = False
+                    break
+                swa_lo = max(0, p_beg - 127)
+                k_pos_t = torch.arange(
+                    swa_lo, p_end + 1, dtype=torch.int32, device=self.device
+                )
+                q_pos_t = torch.arange(
+                    p_beg, p_end + 1, dtype=torch.int32, device=self.device
+                )
+                phys_p = self.swa_bt_npu[s_i, (k_pos_t // 128).to(torch.int64)]
+                swa_valid_1d = phys_p > 0
+                swa_base_1d = (phys_p * 128 + (k_pos_t % 128)).to(torch.int32)
+                band_2d = (k_pos_t[None, :] <= q_pos_t[:, None]) & (
+                    k_pos_t[None, :] > (q_pos_t[:, None] - 128)
+                )
+                swa_valid_3d = (band_2d & swa_valid_1d[None, :]).unsqueeze(0)
+                specs.append(
+                    (
+                        s_i,
+                        s_beg,
+                        s_end,
+                        swa_base_1d.unsqueeze(0),
+                        swa_valid_1d.unsqueeze(0),
+                        swa_valid_3d,
+                        q_pos_t,
+                    )
+                )
+                active_end = max(active_end, s_end)
+            if all_contiguous:
+                prefill_seq_specs = specs
+                prefill_active_end = active_end
 
         dspark_slot_idx = 0
         next_attn_precomputed = False
@@ -2588,6 +2652,80 @@ class DeepSeekV41AscendStepRunner:
                             positions_i32=pos_i32 if use_ascendc else None,
                         )
                         ran_seq_shared = True
+
+            if not ran_seq_shared and prefill_seq_specs is not None:
+                cr_l = lw.compress_ratio if self.has_mla_compressor else 0
+                if cr_l == 0:
+                    can_prefill_shared = True
+                    eff_max_c_l = 0
+                    lat_pp_l = 1
+                else:
+                    lat_pp_l = 128 // cr_l
+                    max_c_l = max_seq_len_bound // cr_l
+                    pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
+                    eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
+                    can_prefill_shared = eff_max_c_l <= self.index_topk
+                if can_prefill_shared:
+                    all_inv_done = True
+                    for (
+                        s_i,
+                        s_beg,
+                        s_end,
+                        swa_base_2d,
+                        swa_valid_2d,
+                        swa_valid_3d_s,
+                        q_pos_t,
+                    ) in prefill_seq_specs:
+                        seq_swa_safe = torch.where(
+                            swa_valid_2d,
+                            swa_base_2d + layer_swa_base,
+                            torch.zeros_like(swa_base_2d),
+                        )
+                        if eff_max_c_l > 0:
+                            c_offs_l = self._comp_arange_npu[:eff_max_c_l]
+                            c_i64_l = c_offs_l.to(torch.int64)
+                            seq_phys_mla = self.mla_bt_npu[s_i, c_i64_l // lat_pp_l]
+                            seq_mla_slots = (
+                                self.mla_arena_base[lw.kv_src_idx]
+                                + seq_phys_mla * lat_pp_l
+                                + (c_i64_l % lat_pp_l).to(torch.int32)
+                            )
+                            seq_mla_safe = torch.where(
+                                seq_phys_mla > 0,
+                                seq_mla_slots,
+                                torch.zeros_like(seq_mla_slots),
+                            ).unsqueeze(0)
+                            comp_lens_1d = (q_pos_t + 1) // cr_l
+                            seq_mla_valid_3d = (
+                                (c_offs_l[None, :] < comp_lens_1d[:, None])
+                                & (seq_phys_mla[None, :] > 0)
+                            ).unsqueeze(0)
+                            seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                            seq_all_valid = torch.cat(
+                                (swa_valid_3d_s, seq_mla_valid_3d), dim=-1
+                            )
+                        else:
+                            seq_all_slots = seq_swa_safe
+                            seq_all_valid = swa_valid_3d_s
+                        _, done_s = ascend_ops.sparse_mla_seq_shared_npu(
+                            q[s_beg:s_end],
+                            self.kv_arena,
+                            lw.attn_sink_f32,
+                            seq_all_slots,
+                            seq_all_valid,
+                            out=attn_o[s_beg:s_end],
+                            sm_scale=self.sm_scale,
+                            kv_gather_buf=self._mla_gather_kv_buf,
+                            cos_sin=cos_sin if use_ascendc else None,
+                            positions_i32=pos_i32[s_beg:s_end] if use_ascendc else None,
+                        )
+                        all_inv_done = all_inv_done and done_s
+                    if prefill_active_end < rows:
+                        attn_o[prefill_active_end:rows].zero_()
+                    ran_seq_shared = True
+                    inv_rope_done = all_inv_done and (
+                        len(prefill_seq_specs) > 0 or prefill_active_end == 0
+                    )
 
             if not ran_seq_shared:
                 layer_swa_topk = torch.where(
@@ -3268,7 +3406,17 @@ class DeepSeekV41AscendStepRunner:
                     bucket = cand_b
                     obs_key = f"graph:decode:b{cand_b}"
         if not obs_key:
-            mode_tag = "verify" if is_spec_step else ("decode" if is_decode_only else "prefill")
+            if is_decode_only:
+                mode_tag = "decode"
+            elif is_spec_step:
+                if is_uniform_verify or is_ragged_verify:
+                    mode_tag = "verify"
+                elif num_seqs > 1 and bool(np.any(q_lens <= verify_width)):
+                    mode_tag = "mixed"
+                else:
+                    mode_tag = "prefill"
+            else:
+                mode_tag = "prefill"
             obs_key = f"eager:{mode_tag}"
 
         main_x_out: torch.Tensor | None = None
@@ -3346,6 +3494,7 @@ class DeepSeekV41AscendStepRunner:
                 max_seq_len_bound=max_seq_len_bound,
                 uniform_width=uniform_w,
                 qsl_np=None if uniform_w >= 1 else q_start_np,
+                pos_np=None if uniform_w >= 1 else pos_np,
             )
             if self.dspark_main_x_buf is not None:
                 main_x_out = self.dspark_main_x_buf[:total_tokens]
@@ -3684,7 +3833,17 @@ class DeepSeekV41AscendStepRunner:
                         obs_key = f"graph:decode:t{tier}:b{cand_b}"
                         break
         if not obs_key:
-            mode_tag = "verify" if is_spec_step else ("decode" if is_decode_only else "prefill")
+            if is_decode_only:
+                mode_tag = "decode"
+            elif is_spec_step:
+                if use_verify_graph:
+                    mode_tag = "verify"
+                elif num_seqs > 1 and bool(np.any(q_lens <= verify_width)):
+                    mode_tag = "mixed"
+                else:
+                    mode_tag = "prefill"
+            else:
+                mode_tag = "prefill"
             obs_key = f"eager:{mode_tag}"
 
         pad_rows = bucket if graph is not None else dp_rows
@@ -3756,18 +3915,21 @@ class DeepSeekV41AscendStepRunner:
                 else (1 if (is_decode_only and total_tokens == num_seqs) else 0)
             )
             qsl_local: np.ndarray | None = None
+            pos_local: np.ndarray | None = None
             if uniform_w == 0:
-                qsl_local = np.full(dp_seqs + 1, dp_rows, dtype=np.int64)
+                qsl_local = np.full(dp_seqs + 1, local_rows, dtype=np.int64)
                 if local_num_seqs > 0:
                     qsl_local[: local_num_seqs + 1] = loc_q_start
                 else:
                     qsl_local[0] = 0
+                pos_local = loc_pos if local_num_seqs > 0 else np.zeros(0, dtype=np.int32)
             final_h = self._forward_backbone(
                 rows=dp_rows,
                 num_seqs=dp_seqs,
                 max_seq_len_bound=max_seq_len_bound,
                 uniform_width=uniform_w,
                 qsl_np=qsl_local,
+                pos_np=pos_local,
             )
             s_rows_pad = np.zeros(dp_sample_rows, dtype=np.int64)
             if local_num_sample > 0:

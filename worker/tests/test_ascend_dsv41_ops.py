@@ -628,3 +628,70 @@ def test_ascend_mla_sink_inv_rope_parity_and_stress_on_npu() -> None:
             )
             torch.npu.synchronize()
             assert torch.equal(out_fus, out0), f"sink_inv_rope race B={num_seqs} it={it}"
+
+
+def test_ascend_prefill_seq_shared_mla_parity_on_npu() -> None:
+    """Verify S_q=q_len sequence-shared prefill MLA matches per-row FIA + inv RoPE on 910C."""
+    torch = pytest.importorskip("torch")
+    try:
+        import torch_npu  # noqa: F401
+    except ImportError:
+        pytest.skip("torch_npu not available")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU device not available")
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    device = torch.device("npu:0")
+    torch.npu.set_device(device)
+    torch.manual_seed(2026)
+
+    kv_arena = torch.randn((8192, 1, 512), dtype=torch.bfloat16, device=device)
+    sink = torch.randn((8,), dtype=torch.float32, device=device) * 0.5
+    angles = torch.randn((1024, 32), dtype=torch.float32, device=device)
+    cos_sin = torch.stack((torch.cos(angles), torch.sin(angles)), dim=-1).flatten(-2).contiguous()
+
+    for q_len in (128, 512):
+        swa_len = q_len + 127
+        comp_len = q_len // 2
+        q = torch.randn((q_len, 8, 512), dtype=torch.bfloat16, device=device) * 0.2
+        pos_i32 = torch.arange(128, 128 + q_len, dtype=torch.int32, device=device)
+        swa_slots = torch.randint(1, 4096, (1, swa_len), dtype=torch.int32, device=device)
+        comp_slots = torch.randint(4096, 8192, (1, comp_len), dtype=torch.int32, device=device)
+        q_idx = torch.arange(q_len, device=device)[:, None]
+        k_idx = torch.arange(swa_len, device=device)[None, :]
+        swa_valid = ((k_idx >= q_idx) & (k_idx < q_idx + 128)).unsqueeze(0)
+        c_idx = torch.arange(comp_len, device=device)[None, :]
+        comp_valid = (c_idx < ((q_idx + 1) // 2)).unsqueeze(0)
+        all_slots = torch.cat((swa_slots, comp_slots), dim=-1)
+        all_valid = torch.cat((swa_valid, comp_valid), dim=-1)
+
+        out_seq = torch.empty_like(q)
+        _, inv_done = ops.sparse_mla_seq_shared_npu(
+            q, kv_arena, sink, all_slots, all_valid,
+            out=out_seq, sm_scale=512.0**-0.5, cos_sin=cos_sin, positions_i32=pos_i32,
+        )
+        assert inv_done is True
+
+        # Check exact parity on a strided subset of 32 query rows against per-row FIA
+        sample_rows = list(range(0, q_len, q_len // 32))
+        topk_ref = torch.stack(
+            [
+                torch.where(all_valid[0, r], all_slots[0], torch.full_like(all_slots[0], -1))
+                for r in sample_rows
+            ],
+            dim=0,
+        )
+        out_ref = torch.empty((len(sample_rows), 8, 512), dtype=torch.bfloat16, device=device)
+        ops._sparse_mla_eager_npu(
+            q[sample_rows], kv_arena, sink, topk_ref,
+            out=out_ref, sm_scale=512.0**-0.5,
+            cos_sin=cos_sin, positions_i32=pos_i32[sample_rows],
+        )
+        torch.npu.synchronize()
+        cos_sim = torch.nn.functional.cosine_similarity(
+            out_seq[sample_rows].float().flatten(), out_ref.float().flatten(), dim=0
+        ).item()
+        max_diff = (out_seq[sample_rows].float() - out_ref.float()).abs().max().item()
+        assert cos_sim >= 0.99999, f"prefill cos_sim={cos_sim} q_len={q_len}"
+        assert max_diff <= 1e-2, f"prefill max_diff={max_diff} q_len={q_len}"
