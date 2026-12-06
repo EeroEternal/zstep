@@ -388,6 +388,14 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_hccs_p2p_allreduce_bf16.restype = None
+
+        if hasattr(lib, "zstep_launch_mix_w8a8_moe"):
+            lib.zstep_launch_mix_w8a8_moe.argtypes = (
+                [ctypes.c_void_p] * 25
+                + [ctypes.c_int32] * 9
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.zstep_launch_mix_w8a8_moe.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -921,6 +929,87 @@ class _AscendCOpsBridge:
             self._stream_ptr(local_in.device),
         )
         return out
+
+    def has_mix_w8a8_moe(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mix_w8a8_moe")
+
+    def mix_w8a8_moe(
+        self,
+        x_slice: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        w13_nz: torch.Tensor,
+        w13_sc: torch.Tensor,
+        w2_nz: torch.Tensor,
+        w2_sc: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        x_pack: torch.Tensor,
+        x_ag: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_cnt: torch.Tensor,
+        slot_tok: torch.Tensor,
+        slot_xsc: torch.Tensor,
+        tok_map: torch.Tensor,
+        num_act: torch.Tensor,
+        route_ws: torch.Tensor,
+        a13_zz: torch.Tensor,
+        c13_i32: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        c2_i32: torch.Tensor,
+        y_all: torch.Tensor,
+        moe_out: torch.Tensor,
+        *,
+        hidden_size: int,
+        inter_dim: int,
+        rank: int,
+        world_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+        swiglu_limit: float = 10.0,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_mix_w8a8_moe(
+            x_slice.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            w13_nz.data_ptr(),
+            w13_sc.data_ptr(),
+            w2_nz.data_ptr(),
+            w2_sc.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            x_pack.data_ptr(),
+            x_ag.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_cnt.data_ptr(),
+            slot_tok.data_ptr(),
+            slot_xsc.data_ptr(),
+            tok_map.data_ptr(),
+            num_act.data_ptr(),
+            route_ws.data_ptr(),
+            a13_zz.data_ptr(),
+            c13_i32.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            c2_i32.data_ptr(),
+            y_all.data_ptr(),
+            moe_out.data_ptr(),
+            int(x_slice.shape[0]),
+            int(hidden_size),
+            int(inter_dim),
+            int(rank),
+            int(world_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            float(swiglu_limit),
+            self._stream_ptr(x_slice.device),
+        )
+        return moe_out
 
     def cube_w8a8_gmm(
         self,
