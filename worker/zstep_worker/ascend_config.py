@@ -66,6 +66,7 @@ class AscendRuntimeConfig:
     enable_dp_attn: bool = True
     dp_size: int = 0
     enable_mega_moe: bool = True
+    enable_mega_w4a8: bool = True
     enable_cube_moe: bool = False
     enable_cube_w4a8_moe: bool = False
     ep_size: int = 1
@@ -112,6 +113,15 @@ class AscendRuntimeConfig:
                 f"ZSTEP_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})"
             )
         enable_mega_moe = _parse_flag("ZSTEP_ASCEND_MEGA_MOE", True, environ=env)
+        raw_w4a8 = env.get("ZSTEP_ASCEND_W4A8_MOE")
+        mega_w4a8_default = (
+            _parse_flag("ZSTEP_ASCEND_W4A8_MOE", True, environ=env)
+            if raw_w4a8 is not None and raw_w4a8.strip()
+            else True
+        )
+        enable_mega_w4a8 = _parse_flag(
+            "ZSTEP_ASCEND_MEGA_W4A8", mega_w4a8_default, environ=env
+        )
         enable_cube_moe = _parse_flag("ZSTEP_ASCEND_CUBE_MOE", False, environ=env)
         enable_cube_w4a8_moe = _parse_flag("ZSTEP_ASCEND_W4A8_MOE", False, environ=env)
         ep_size = _parse_int("ZSTEP_ASCEND_EP_SIZE", 1, environ=env)
@@ -139,6 +149,7 @@ class AscendRuntimeConfig:
             enable_dp_attn=enable_dp_attn,
             dp_size=dp_size,
             enable_mega_moe=enable_mega_moe,
+            enable_mega_w4a8=enable_mega_w4a8,
             enable_cube_moe=enable_cube_moe,
             enable_cube_w4a8_moe=enable_cube_w4a8_moe,
             ep_size=ep_size,
@@ -158,6 +169,7 @@ class AscendRuntimeConfig:
             f"ascend_dp_attn={int(self.enable_dp_attn)} "
             f"ascend_dp={self.dp_size} "
             f"ascend_mega_moe={int(self.enable_mega_moe)} "
+            f"ascend_mega_w4a8={int(self.enable_mega_w4a8)} "
             f"ascend_cube_moe={int(self.enable_cube_moe)} "
             f"ascend_w4a8_moe={int(self.enable_cube_w4a8_moe)} "
             f"ascend_ep={self.ep_size} "

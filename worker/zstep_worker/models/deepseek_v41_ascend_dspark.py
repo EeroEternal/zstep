@@ -94,6 +94,9 @@ class DeepSeekV41AscendDSparkDrafter:
         self.base_logits_bf16_buf = torch.zeros(
             (max_rows, self.vpr), dtype=torch.bfloat16, device=dev
         )
+        self.base_kb_bf16_buf = torch.zeros(
+            (k, max_b, self.vpr), dtype=torch.bfloat16, device=dev
+        )
         self.step_logits_bf16_buf = torch.zeros(
             (max_b, self.vpr), dtype=torch.bfloat16, device=dev
         )
@@ -299,11 +302,9 @@ class DeepSeekV41AscendDSparkDrafter:
             and runner._aux_ev_start is not None
             and runner._aux_ev_done is not None
         )
-        can_aux_overlap = (
-            has_aux_stream
-            and not runner.tp_comm._p2p_enabled
-            and not runner.comm._p2p_enabled
-        )
+        # Schedule Attention Sinkhorn strictly between tp_comm.all_gather_bf16 and
+        # tp_comm.reduce_scatter_bf16 so it never contends with 40-AIV HCCS P2P.
+        can_aux_overlap_attn = has_aux_stream
         # FFN Sinkhorn + Shared Experts overlap strictly with MegaMoE (non-P2P) and sync before P2P.
         can_aux_overlap_ffn = has_aux_stream
         use_seq_shared = (
@@ -361,7 +362,10 @@ class DeepSeekV41AscendDSparkDrafter:
                 norm_eps=runner.norm_eps,
                 rstd_out=mhc_rstd_sp,
             )
-            if can_aux_overlap:
+            ag_out = runner._mm_out_ag_buf[:rows_pad]
+            runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
+            x_norm = ag_out[:rows]
+            if can_aux_overlap_attn:
                 assert (
                     runner._aux_stream is not None
                     and runner._aux_ev_start is not None
@@ -401,9 +405,6 @@ class DeepSeekV41AscendDSparkDrafter:
                     rstd_in=mhc_rstd_sp,
                     proj_out=mhc_proj_sp,
                 )
-            ag_out = runner._mm_out_ag_buf[:rows_pad]
-            runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
-            x_norm = ag_out[:rows]
         else:
             emb = F.embedding(toks_i64, runner.embed_weight)
             h = runner.h_stream_buf[0][:rows]
@@ -414,6 +415,10 @@ class DeepSeekV41AscendDSparkDrafter:
 
         cur_idx = 0
         n_mtp = len(runner.mtp_layers)
+        ext_attn = ascend_ops.get_ascend_ops_extension() if use_ascendc else None
+        scratch_rel = (
+            self._b_arange_i64[:b, None] * 8 + self._k_offs[None, :].to(torch.int64)
+        ).reshape(-1)
         for stage_idx, stage in enumerate(runner.mtp_layers):
             if not use_sp8:
                 h_cur = runner.h_stream_buf[cur_idx][:rows]
@@ -451,29 +456,41 @@ class DeepSeekV41AscendDSparkDrafter:
                 )
 
             scratch_base = runner.dspark_scratch_arena_base[stage_idx]
-            scratch_slots = (
-                scratch_base
-                + self._b_arange_i64[:b, None] * 8
-                + self._k_offs[None, :].to(torch.int64)
-            ).reshape(-1)
-
             qr = runner.qr_buf[:rows]
             dkv = runner.kv_buf[:rows]
+            fused_qkv_done = False
             if stage.wq_kv_t_bf16 is not None:
                 qkv_in = runner.qkv_in_buf[:rows]
                 torch.mm(x_norm, stage.wq_kv_t_bf16, out=qkv_in)
-                ascend_ops.rmsnorm_bf16(
-                    qkv_in[:, : runner.q_lora_rank],
-                    stage.q_norm_weight,
-                    eps=runner.norm_eps,
-                    out=qr,
-                )
-                ascend_ops.rmsnorm_bf16(
-                    qkv_in[:, runner.q_lora_rank :],
-                    stage.kv_norm_weight,
-                    eps=runner.norm_eps,
-                    out=dkv,
-                )
+                if ext_attn is not None:
+                    ext_attn.qkv_norm_rope_scatter(
+                        qkv_in,
+                        stage.q_norm_weight,
+                        stage.kv_norm_weight,
+                        runner.swa_cos_sin_npu,
+                        pos_i32,
+                        scratch_rel,
+                        qr,
+                        runner.kv_arena,
+                        q_dim=runner.q_lora_rank,
+                        kv_dim=runner.head_dim,
+                        layer_swa_base=scratch_base,
+                        eps=runner.norm_eps,
+                    )
+                    fused_qkv_done = True
+                else:
+                    ascend_ops.rmsnorm_bf16(
+                        qkv_in[:, : runner.q_lora_rank],
+                        stage.q_norm_weight,
+                        eps=runner.norm_eps,
+                        out=qr,
+                    )
+                    ascend_ops.rmsnorm_bf16(
+                        qkv_in[:, runner.q_lora_rank :],
+                        stage.kv_norm_weight,
+                        eps=runner.norm_eps,
+                        out=dkv,
+                    )
             else:
                 torch.matmul(x_norm, stage.wq_a_bf16.t(), out=qr)
                 ascend_ops.rmsnorm_bf16(qr, stage.q_norm_weight, eps=runner.norm_eps, out=qr)
@@ -492,14 +509,15 @@ class DeepSeekV41AscendDSparkDrafter:
             ascend_ops.apply_rope_inplace(
                 q, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=False
             )
-            ascend_ops.apply_rope_inplace(
-                dkv.unsqueeze(1),
-                runner.swa_cos_sin_npu,
-                pos_i32,
-                rope_dim=runner.rope_dim,
-                inverse=False,
-            )
-            kv_2d.index_copy_(0, scratch_slots, dkv)
+            if not fused_qkv_done:
+                ascend_ops.apply_rope_inplace(
+                    dkv.unsqueeze(1),
+                    runner.swa_cos_sin_npu,
+                    pos_i32,
+                    rope_dim=runner.rope_dim,
+                    inverse=False,
+                )
+                kv_2d.index_copy_(0, scratch_base + scratch_rel, dkv)
 
             attn_o = runner.attn_out_buf[:rows]
             draft_s2d = (
@@ -618,11 +636,11 @@ class DeepSeekV41AscendDSparkDrafter:
                     rs_in[rows:].zero_()
                 else:
                     rs_in = attn_local
-                attn_red_sp = runner.sub_red_buf[:m_chunk]
-                runner.tp_comm.reduce_scatter_bf16(rs_in, output=attn_red_sp)
-                if can_aux_overlap:
+                if can_aux_overlap_attn:
                     assert runner._aux_ev_done is not None
                     torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
+                attn_red_sp = runner.sub_red_buf[:m_chunk]
+                runner.tp_comm.reduce_scatter_bf16(rs_in, output=attn_red_sp)
                 ffn_post_sp = runner.tmp_post_buf[:m_chunk]
                 ffn_comb_sp = runner.tmp_comb_buf[:m_chunk]
                 ascend_ops.mhc_post_pre_rmsnorm(
@@ -767,7 +785,10 @@ class DeepSeekV41AscendDSparkDrafter:
                         use_ascendc=use_ascendc,
                         rstd_out=mhc_rstd_sp,
                     )
-                    if can_aux_overlap:
+                    ag_out = runner._mm_out_ag_buf[:rows_pad]
+                    runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
+                    x_norm = ag_out[:rows]
+                    if can_aux_overlap_attn:
                         assert (
                             runner._aux_stream is not None
                             and runner._aux_ev_start is not None
@@ -807,9 +828,6 @@ class DeepSeekV41AscendDSparkDrafter:
                             rstd_in=mhc_rstd_sp,
                             proj_out=mhc_proj_sp,
                         )
-                    ag_out = runner._mm_out_ag_buf[:rows_pad]
-                    runner.tp_comm.all_gather_bf16(x_norm_sp, output=ag_out)
-                    x_norm = ag_out[:rows]
                 else:
                     ascend_ops.mhc_post_pre_rmsnorm(
                         moe_slice,
@@ -951,6 +969,8 @@ class DeepSeekV41AscendDSparkDrafter:
         base_bf16 = self.base_logits_bf16_buf[:rows]
         torch.matmul(head_hidden, runner.lm_head_weight.t(), out=base_bf16)
         base_3d = base_bf16.view(b, k, self.vpr)
+        base_kb = self.base_kb_bf16_buf[:, :b, :]
+        base_kb.copy_(base_3d.transpose(0, 1))
 
         step_bf16 = self.step_logits_bf16_buf[:b]
         m_vec = self.markov_vec_bf16_buf[:b]
@@ -960,7 +980,8 @@ class DeepSeekV41AscendDSparkDrafter:
         )
         for s_idx in range(k):
             torch.index_select(runner.dspark_markov_embed_bf16, 0, prev_tok, out=m_vec)
-            torch.addmm(base_3d[:, s_idx, :], m_vec, w2_t, out=step_bf16)
+            torch.mm(m_vec, w2_t, out=step_bf16)
+            step_bf16.add_(base_kb[s_idx])
             runner.tp_comm.top1_argmax(
                 step_bf16,
                 vocab_per_rank=self.vpr,

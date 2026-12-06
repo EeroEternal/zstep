@@ -2727,3 +2727,26 @@ def pack_cube_w4a8_nz(w_nk_i4: torch.Tensor) -> torch.Tensor:
     u = (w.to(torch.int32) & 0xF).to(torch.uint8)
     packed = (u[..., 0::2] | (u[..., 1::2] << 4)).view(torch.int8)
     return packed.contiguous()
+
+
+def pack_mega_moe_w4a8_expert(
+    q_nk_i4: torch.Tensor, scale_n_f32: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack one `[N, K]` signed INT4 (`[-8, 7]`) expert matrix for CANN A3 `MegaMoe` W4A8.
+
+    Atlas A3 (`arch22`) `MegaMoe` splits dynamic per-token INT8 activations via
+    `x_i8 = 16 * x_hi + x_lo + 8` (`x_hi, x_lo in [-8, 7]`) and accumulates `l1_bias` /
+    `l2_bias` scaled by per-token `x_scale`. Passing `bias[n] = 8.0 * sum_k(W_q[k, n]) * s_w[n]`
+    cancels the `+8` bit-split offset identically. `FRACTAL_NZ` (`ACL_FORMAT_FRACTAL_NZ=29`)
+    must be applied on `[K, N]` `int32` BEFORE `npu_convert_weight_to_int4pack`.
+    """
+    import torch_npu
+
+    q_kn_i32 = q_nk_i4.to(torch.int32).t().contiguous()
+    sc_f32 = scale_n_f32.to(torch.float32).contiguous()
+    bias_f32 = (8.0 * q_kn_i32.float().sum(dim=0) * sc_f32).contiguous()
+    w_packed = torch_npu.npu_convert_weight_to_int4pack(
+        cast_weight_nz(q_kn_i32, enable=True)
+    )
+    sc_i64 = sc_f32.view(torch.int32).to(torch.int64).contiguous()
+    return w_packed, sc_i64, bias_f32

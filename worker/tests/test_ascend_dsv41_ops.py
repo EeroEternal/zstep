@@ -22,6 +22,10 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     assert cfg.use_nz_weights is True
     assert cfg.enable_ascendc_ops is True
     assert cfg.enable_dp_attn is True
+    assert cfg.enable_mega_moe is True
+    assert cfg.enable_mega_w4a8 is True
+    assert cfg.enable_cube_moe is False
+    assert cfg.enable_cube_w4a8_moe is False
     assert cfg.ep_size == 1
     assert cfg.allow_synthetic_weights is False
 
@@ -53,6 +57,12 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     assert w_def.ascend.graph_tiers == (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     w_custom = WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_GRAPH_TIERS": "512,2048,4096"})
     assert w_custom.ascend.graph_tiers == (512, 2048, 4096)
+
+    assert AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W4A8_MOE": "0"}).enable_mega_w4a8 is False
+    assert AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_MEGA_W4A8": "0"}).enable_mega_w4a8 is False
+    w4_on = AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W4A8_MOE": "1"})
+    assert w4_on.enable_mega_w4a8 is True
+    assert w4_on.enable_cube_w4a8_moe is True
 
 
 def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
@@ -696,3 +706,65 @@ def test_ascend_prefill_seq_shared_mla_parity_on_npu() -> None:
         max_diff = (out_seq[sample_rows].float() - out_ref.float()).abs().max().item()
         assert cos_sim >= 0.99999, f"prefill cos_sim={cos_sim} q_len={q_len}"
         assert max_diff <= 1e-2, f"prefill max_diff={max_diff} q_len={q_len}"
+
+
+def test_ascend_mega_moe_w4a8_bitsplit_bias_and_pack() -> None:
+    """Verify A3 MegaMoe W4A8 bit-split bias cancellation and FRACTAL_NZ -> int4pack order."""
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    # 1. Exhaustive [-128, 127] bit-split identity: 16 * x_hi + x_lo + 8 == x_i8
+    x_all = torch.arange(-128, 128, dtype=torch.int32)
+    x_hi = x_all >> 4  # signed high nibble in [-8, 7]
+    x_lo = (x_all & 0xF) - 8  # unsigned low nibble [0..15] shifted into [-8, 7]
+    assert int(x_hi.min()) == -8 and int(x_hi.max()) == 7
+    assert int(x_lo.min()) == -8 and int(x_lo.max()) == 7
+    assert torch.equal(16 * x_hi + x_lo + 8, x_all)
+
+    # 2. Exact algebraic offset cancellation with l_bias = 8 * sum_k(W_q) * s_w
+    torch.manual_seed(2026)
+    m, k, n = 16, 256, 128
+    w_ref = torch.randn((n, k), dtype=torch.float32) * 0.25
+    q_nk, sc_n = ops.quant_per_row_mse_s4(w_ref)
+    q_kn = q_nk.to(torch.int32).t().contiguous()
+    bias_n = 8.0 * q_kn.float().sum(dim=0) * sc_n
+
+    x_f32 = torch.randn((m, k), dtype=torch.float32)
+    s_x = x_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) / 127.0
+    x_i8 = torch.round(x_f32 / s_x).clamp(-128.0, 127.0).to(torch.int32)
+    xh = (x_i8 >> 4).float()
+    xl = ((x_i8 & 0xF) - 8).float()
+
+    y_bitsplit = ((16.0 * (xh @ q_kn.float()) + (xl @ q_kn.float())) * sc_n.unsqueeze(0) + bias_n.unsqueeze(0)) * s_x
+    y_exact = (x_i8.float() @ q_kn.float()) * sc_n.unsqueeze(0) * s_x
+    assert (y_bitsplit - y_exact).abs().max().item() < 1e-4
+
+    # 3. NPU FRACTAL_NZ -> int4pack layout & MXFP4 reconstruction check
+    if _has_npu():
+        import torch_npu
+
+        if hasattr(torch_npu, "npu_convert_weight_to_int4pack"):
+            dev = torch.device("npu:0")
+            w_gauss = w_ref.to(dev)
+            qg_dev, scg_dev = ops.quant_per_row_mse_s4(w_gauss)
+            cos_g = torch.nn.functional.cosine_similarity(
+                w_gauss.flatten(), (qg_dev.float() * scg_dev.unsqueeze(-1)).flatten(), dim=0
+            ).item()
+            assert cos_g > 0.99, f"Gaussian -> MSE s4 cosine={cos_g:.6f}"
+
+            p_u8 = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=dev)
+            s_u8 = torch.randint(125, 128, (n, k // 32), dtype=torch.uint8, device=dev)
+            d_f32 = ops.dequant_mxfp4_to_bf16(p_u8, s_u8).float()
+            q_dev, sc_dev = ops.quant_per_row_mse_s4(d_f32)
+            w_pk, sc_i64, b_f32 = ops.pack_mega_moe_w4a8_expert(q_dev, sc_dev)
+            torch.npu.synchronize()
+            assert w_pk.dtype == torch.int32
+            assert tuple(w_pk.shape) == (k, n // 8)
+            assert sc_i64.dtype == torch.int64 and tuple(sc_i64.shape) == (n,)
+            assert b_f32.dtype == torch.float32 and tuple(b_f32.shape) == (n,)
+            assert torch_npu.get_npu_format(w_pk) == 29  # ACL_FORMAT_FRACTAL_NZ
+            w_rec = q_dev.float() * sc_dev.unsqueeze(-1)
+            cos = torch.nn.functional.cosine_similarity(
+                d_f32.flatten(), w_rec.flatten(), dim=0
+            ).item()
+            assert cos > 0.985, f"Uniform MXFP4 -> MSE s4 cosine={cos:.6f}"
