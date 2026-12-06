@@ -36,6 +36,7 @@ import triton
 import triton.language as tl
 from torch.utils.cpp_extension import load_inline
 
+from zstep_worker.kernels_sm120.primitives import rmsnorm as _prim_rmsnorm
 from zstep_worker.env_config import (
     parse_qwen_fused_gdn_enabled,
     parse_qwen_gdn_decode_mode,
@@ -84,49 +85,10 @@ def get_qwen35_cuda_ext():
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
-def _zero_centered_rmsnorm_kernel(
-    x_ptr,
-    w_ptr,
-    out_ptr,
-    stride_x_row,
-    stride_out_row,
-    eps,
-    HIDDEN_SIZE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, HIDDEN_SIZE)
-    x = tl.load(x_ptr + row * stride_x_row + cols).to(tl.float32)
-    w = tl.load(w_ptr + cols).to(tl.float32)
-    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / HIDDEN_SIZE) + eps)
-    y = (x * inv_rms) * (1.0 + w)
-    tl.store(out_ptr + row * stride_out_row + cols, y.to(tl.bfloat16))
-
-
-@triton.jit
-def _fused_add_zero_centered_rmsnorm_kernel(
-    x_ptr,
-    residual_ptr,
-    w_ptr,
-    normed_out_ptr,
-    stride_row,
-    eps,
-    HIDDEN_SIZE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, HIDDEN_SIZE)
-    off = row * stride_row + cols
-    x = tl.load(x_ptr + off).to(tl.float32)
-    res = tl.load(residual_ptr + off).to(tl.float32)
-    summed = x + res
-    tl.store(residual_ptr + off, summed.to(tl.bfloat16))
-    summed_bf16_f32 = summed.to(tl.bfloat16).to(tl.float32)
-    w = tl.load(w_ptr + cols).to(tl.float32)
-    inv_rms = tl.rsqrt(
-        tl.sum(summed_bf16_f32 * summed_bf16_f32, axis=0) * (1.0 / HIDDEN_SIZE) + eps
-    )
-    y = (summed_bf16_f32 * inv_rms) * (1.0 + w)
-    tl.store(normed_out_ptr + off, y.to(tl.bfloat16))
+_zero_centered_rmsnorm_kernel = _prim_rmsnorm._rmsnorm_gemma_unit_offset_kernel
+_fused_add_zero_centered_rmsnorm_kernel = (
+    _prim_rmsnorm._fused_add_rmsnorm_gemma_unit_offset_kernel
+)
 
 
 def zero_centered_rmsnorm(
@@ -137,20 +99,10 @@ def zero_centered_rmsnorm(
     eps: float,
 ) -> torch.Tensor:
     """Compute `(x.float() * rsqrt(mean(x^2) + eps) * (1 + weight.float())).to(bf16)`."""
-    rows, hidden_size = x.shape
+    _, hidden_size = x.shape
     if hidden_size != 2048:
         raise ValueError(f"Expected hidden_size=2048, got {hidden_size}")
-    _zero_centered_rmsnorm_kernel[(rows,)](
-        x,
-        weight,
-        out,
-        x.stride(0),
-        out.stride(0),
-        eps,
-        HIDDEN_SIZE=2048,
-        num_warps=8,
-    )
-    return out
+    return _prim_rmsnorm.rmsnorm_gemma_unit_offset(x, weight, out=out, eps=eps)
 
 
 def fused_add_zero_centered_rmsnorm(
@@ -162,20 +114,12 @@ def fused_add_zero_centered_rmsnorm(
     eps: float,
 ) -> torch.Tensor:
     """Update `residual += delta` in-place (BF16) and write zero-centered RMSNorm to `normed_out`."""
-    rows, hidden_size = delta.shape
+    _, hidden_size = delta.shape
     if hidden_size != 2048:
         raise ValueError(f"Expected hidden_size=2048, got {hidden_size}")
-    _fused_add_zero_centered_rmsnorm_kernel[(rows,)](
-        delta,
-        residual,
-        weight,
-        normed_out,
-        residual.stride(0),
-        eps,
-        HIDDEN_SIZE=2048,
-        num_warps=8,
+    return _prim_rmsnorm.fused_add_rmsnorm_gemma_unit_offset(
+        delta, residual, weight, normed_out=normed_out, eps=eps
     )
-    return normed_out
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,9 @@ import torch
 import triton
 import triton.language as tl
 
+from zstep_worker.kernels_sm120.primitives import rmsnorm as _prim_rmsnorm
+from zstep_worker.kernels_sm120.primitives import stream_widen as _prim_stream_widen
+
 QSA_DENSE_MAX_SEQ_LEN = 2051  # 512 blocks * 4 + 3 open tail tokens
 
 
@@ -33,52 +36,18 @@ QSA_DENSE_MAX_SEQ_LEN = 2051  # 512 blocks * 4 + 3 open tail tokens
 # ---------------------------------------------------------------------------
 
 
-@triton.jit
-def _widen_streams_4x_kernel(
-    embed_ptr,
-    out_ptr,
-    stride_in_row,
-    stride_out_row,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, 2048)
-    x = tl.load(embed_ptr + row * stride_in_row + cols)
-    out_base = out_ptr + row * stride_out_row
-    for b in tl.static_range(0, 4):
-        tl.store(out_base + b * 2048 + cols, x)
+_widen_streams_4x_kernel = _prim_stream_widen._widen_streams_4x_kernel
+_grouped_zero_centered_rmsnorm_kernel = (
+    _prim_rmsnorm._grouped_rmsnorm_gemma_unit_offset_kernel
+)
+_ungrouped_zero_centered_rmsnorm_8192_kernel = (
+    _prim_rmsnorm._rmsnorm_gemma_unit_offset_kernel
+)
 
 
 def widen_streams_4x(embed: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """Tile `[rows, 2048]` BF16 token embeddings into `[rows, 8192]` 4-stream HC tensor."""
-    rows = embed.shape[0]
-    if rows > 0:
-        _widen_streams_4x_kernel[(rows,)](
-            embed,
-            out,
-            embed.stride(0),
-            out.stride(0),
-            num_warps=8,
-        )
-    return out
-
-
-@triton.jit
-def _grouped_zero_centered_rmsnorm_kernel(
-    x_ptr,
-    w_ptr,
-    out_ptr,
-    stride_x_row,
-    stride_out_row,
-    eps,
-):
-    row = tl.program_id(0).to(tl.int64)
-    branch = tl.program_id(1).to(tl.int64)
-    cols = branch * 2048 + tl.arange(0, 2048)
-    x = tl.load(x_ptr + row * stride_x_row + cols).to(tl.float32)
-    w = tl.load(w_ptr + cols).to(tl.float32)
-    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / 2048.0) + eps)
-    y = (x * inv_rms) * (1.0 + w)
-    tl.store(out_ptr + row * stride_out_row + cols, y.to(tl.bfloat16))
+    return _prim_stream_widen.widen_streams_4x(embed, out=out)
 
 
 def grouped_zero_centered_rmsnorm(
@@ -89,45 +58,9 @@ def grouped_zero_centered_rmsnorm(
     eps: float,
 ) -> torch.Tensor:
     """`GroupedGemmaRMSNorm` across 4 independent 2048-dim streams (`[rows, 8192]`)."""
-    rows = x.shape[0]
-    if rows > 0:
-        _grouped_zero_centered_rmsnorm_kernel[(rows, 4)](
-            x,
-            weight,
-            out,
-            x.stride(0),
-            out.stride(0),
-            eps,
-            num_warps=8,
-        )
-    return out
-
-
-@triton.jit
-def _ungrouped_zero_centered_rmsnorm_8192_kernel(
-    x_ptr,
-    w_ptr,
-    out_ptr,
-    stride_x_row,
-    stride_out_row,
-    eps,
-):
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, 2048)
-    x_base = x_ptr + row * stride_x_row
-    out_base = out_ptr + row * stride_out_row
-
-    sq_sum = 0.0
-    for b in tl.static_range(0, 4):
-        xb = tl.load(x_base + b * 2048 + cols).to(tl.float32)
-        sq_sum += tl.sum(xb * xb, axis=0)
-    inv_rms = tl.rsqrt(sq_sum * (1.0 / 8192.0) + eps)
-
-    for b in tl.static_range(0, 4):
-        xb = tl.load(x_base + b * 2048 + cols).to(tl.float32)
-        wb = tl.load(w_ptr + b * 2048 + cols).to(tl.float32)
-        yb = (xb * inv_rms) * (1.0 + wb)
-        tl.store(out_base + b * 2048 + cols, yb.to(tl.bfloat16))
+    return _prim_rmsnorm.grouped_rmsnorm_gemma_unit_offset(
+        x, weight, num_groups=4, out=out, eps=eps
+    )
 
 
 def ungrouped_zero_centered_rmsnorm_8192(
@@ -138,18 +71,7 @@ def ungrouped_zero_centered_rmsnorm_8192(
     eps: float,
 ) -> torch.Tensor:
     """Full-width 8192-dim `GemmaRMSNorm` for `mtp.pre_fc_norm_hidden`."""
-    rows = x.shape[0]
-    if rows > 0:
-        _ungrouped_zero_centered_rmsnorm_8192_kernel[(rows,)](
-            x,
-            weight,
-            out,
-            x.stride(0),
-            out.stride(0),
-            eps,
-            num_warps=8,
-        )
-    return out
+    return _prim_rmsnorm.rmsnorm_gemma_unit_offset(x, weight, out=out, eps=eps)
 
 
 @triton.jit
