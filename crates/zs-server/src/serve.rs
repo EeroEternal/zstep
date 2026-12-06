@@ -108,6 +108,7 @@ impl AppState {
             "deepseek_v41" => ChatTemplateFormat::DeepSeekV41,
             "chatml" => ChatTemplateFormat::ChatMl,
             "qwen4" => ChatTemplateFormat::Qwen4,
+            "hy_v4_flash" | "hy4_flash" => ChatTemplateFormat::HyV4Flash,
             _ => self.tokenizer.default_template_format(),
         }
     }
@@ -891,6 +892,40 @@ fn resolve_thinking_controls(
         } else {
             (None, None, None, None)
         };
+
+    if format == ChatTemplateFormat::HyV4Flash {
+        let mode_toggle = match kw_mode {
+            Some("thinking") => Some(true),
+            Some("chat") => Some(false),
+            Some(other) => {
+                return Err(format!(
+                    "invalid chat_template_kwargs.thinking_mode `{other}`"
+                ));
+            }
+            None => None,
+        };
+        let resolved_enable = kw_enable.or(mode_toggle).or(top_thinking);
+        let raw_eff = kw_effort.as_deref().or(top_effort.as_deref());
+        let final_eff =
+            zs_tokenizer::normalize_hy4_thinking(resolved_enable, raw_eff, ThinkingMode::Thinking)
+                .map_err(|e| e.to_string())?;
+        let preserve = kw_preserve.or_else(|| {
+            request
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|k| k.drop_thinking.map(|d| !d))
+        });
+        return Ok(ResolvedThinkingControls {
+            mode: if final_eff == "no_think" {
+                ThinkingMode::Chat
+            } else {
+                ThinkingMode::Thinking
+            },
+            effort: Some(final_eff.to_owned()),
+            enable_thinking: Some(final_eff != "no_think"),
+            preserve_thinking: preserve,
+        });
+    }
 
     if format == ChatTemplateFormat::Qwen4 {
         let mode_toggle = match kw_mode {

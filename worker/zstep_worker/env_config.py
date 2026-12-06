@@ -215,6 +215,8 @@ class WorkerRuntimeConfig:
     sail_indexer_candidate_sparse: int = 0
     sail_observe_path: str = ""
     qwen4_disable_sparse_indexer: bool = False
+    hy4_engram_host_offload: bool = True
+    hy4_enable_fused_ihc: bool = True
 
     # Execution-path audit & fingerprinted policy validation
     exec_audit_path: str = ""
@@ -475,6 +477,12 @@ class WorkerRuntimeConfig:
             sail_observe_path=sail.observe_path,
             qwen4_disable_sparse_indexer=env_flag(
                 "ZSTEP_QWEN4_DISABLE_SPARSE_INDEXER", default=False, environ=env
+            ),
+            hy4_engram_host_offload=env_flag(
+                "ZSTEP_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
+            ),
+            hy4_enable_fused_ihc=env_flag(
+                "ZSTEP_HY4_ENABLE_FUSED_IHC", default=True, environ=env
             ),
             exec_audit_path=exec_audit_path,
             step_trace_path=step_trace_path,

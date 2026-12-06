@@ -22,7 +22,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --page-block-tokens N          Physical KV page size (default: 128 on deepseek_v41, 16 otherwise)\n\
   --num-kv-pages N               Explicit physical KV pages per GPU (overrides calibration)\n\
   --kv-cache-dtype DTYPE         KV dtype auto|fp8|bf16 (default: auto)\n\
-  --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 (default: auto)\n\
+  --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 | hy_v4_flash (default: auto)\n\
   --enable-prefix-caching        Enable Automatic Prefix Caching (APC, default: enabled)\n\
   --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n\
   --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64 | 128 (default: 128)\n\
@@ -328,7 +328,8 @@ impl ServeArgs {
             return Err("--max-model-len must be positive".to_owned());
         }
         let is_dsv41 = is_deepseek_v41_dir(&model_dir);
-        let default_page_block = if is_dsv41 { 128 } else { 16 };
+        let is_hy4 = is_hy4_flash_dir(&model_dir);
+        let default_page_block = if is_dsv41 || is_hy4 { 128 } else { 16 };
         let page_block_tokens: u32 =
             parse_map_number(&values, "--page-block-tokens", default_page_block)?;
         if page_block_tokens == 0 {
@@ -391,7 +392,7 @@ impl ServeArgs {
             .unwrap_or_else(|| "auto".to_owned());
         if !matches!(
             tokenizer_mode.as_str(),
-            "auto" | "deepseek_v41" | "chatml" | "qwen4"
+            "auto" | "deepseek_v41" | "chatml" | "qwen4" | "hy_v4_flash" | "hy4_flash"
         ) {
             return Err(format!("unsupported --tokenizer-mode `{tokenizer_mode}`"));
         }
@@ -522,7 +523,7 @@ impl ServeArgs {
         if speculative_method == SpeculativeMethod::Dspark && !is_dsv41 {
             return Err("--speculative-method dspark requires a deepseek_v41 model".to_owned());
         }
-        if speculative_method == SpeculativeMethod::Mtp && is_dsv41 {
+        if speculative_method == SpeculativeMethod::Mtp && (is_dsv41 || is_hy4) {
             return Err("--speculative-method mtp requires a Qwen3.5 or Qwen4 runner".to_owned());
         }
         if speculative.enabled()
@@ -670,9 +671,9 @@ impl ServeArgs {
                 ));
             }
             Ok((1, 0))
-        } else if is_qwen4_exp_dir(&self.model_dir) {
-            // Qwen4ExpSailStepRunner does not yet save/restore 36-layer GDN + PLE
-            // recurrent checkpoints; auto-disable APC so prefix hits never corrupt state.
+        } else if is_qwen4_exp_dir(&self.model_dir) || is_hy4_flash_dir(&self.model_dir) {
+            // Qwen4 and HY-V4-Flash (decoupled 6-page SWA ring + Indexed MLA pools)
+            // auto-disable APC so prefix hits never corrupt recurrent/ring state.
             Ok((0, 0))
         } else {
             let gdn_node_tokens = self.apc_gdn_node_tokens;
@@ -710,6 +711,8 @@ impl ServeArgs {
                 } else {
                     4_096.0
                 }
+            } else if is_hy4_flash_dir(&self.model_dir) {
+                4_096.0
             } else {
                 49_152.0
             };
@@ -825,6 +828,21 @@ pub(super) fn is_qwen4_exp_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| zs_tokenizer::is_qwen4_model_type(&kind))
+}
+
+pub(super) fn is_hy4_flash_dir(model_dir: &Path) -> bool {
+    let config = model_dir.join("config.json");
+    std::fs::read_to_string(config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("model_type")
+                .or_else(|| value.get("text_config").and_then(|tc| tc.get("model_type")))
+                .and_then(|kind| kind.as_str())
+                .map(str::to_owned)
+        })
+        .is_some_and(|kind| zs_tokenizer::is_hy4_flash_model_type(&kind))
 }
 
 pub(super) fn unique_shm_name(label: &str) -> String {

@@ -40,6 +40,7 @@ __all__ = [
     "DeepSeekV41AscendStepRunner",
     "DeepSeekV41SailStepRunner",
     "DeepSeekV41StepRunner",
+    "Hy4FlashStepRunner",
     "Qwen35MoeStepRunner",
     "Qwen4ExpSailStepRunner",
     "Qwen4StepRunner",
@@ -125,4 +126,8 @@ def __getattr__(name: str):
         from zstep_worker.models.qwen4_sm120 import Qwen4StepRunner
 
         return Qwen4StepRunner
+    if name == "Hy4FlashStepRunner":
+        from zstep_worker.models.hy4_flash_sm120 import Hy4FlashStepRunner
+
+        return Hy4FlashStepRunner
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
