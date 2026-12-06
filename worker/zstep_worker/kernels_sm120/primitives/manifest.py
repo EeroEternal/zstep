@@ -59,4 +59,8 @@ REGISTERED_PRIMITIVES: dict[str, dict[str, str]] = {
         "ring0_math_sha256": "3d48f3dc43ab12e66382a74919ef17293d40efc464e84b3bea82c9e477357d41",
         "entrypoint": "zstep_worker.kernels_sm120.qwen4_ops:hc_mix_from_normed",
     },
+    "hc4.ihc_sigmoid": {
+        "ring0_math_sha256": "6d657ed4cc738a67e71b448e9ee5c8a6fd6dd8cf7d709681e24ef8ceda2ef92b",
+        "entrypoint": "zstep_worker.kernels_sm120.hy4_ops:hy4_ihc_prologue",
+    },
 }

@@ -204,7 +204,7 @@ Run options:\n\
   --repeats N                Interleaved repeat count across all tiers (default: 3)\n\
   --max-prefill-chunk N      Maximum prompt tokens per sequence per prefill step (default: 2048)\n\
   --max-mixed-step-tokens N  Piggyback decode+prefill token cap (default: 3072 on deepseek_v41, 0=off)\n\
-  --speculative-method M     none|ngram|mtp|dspark (or ZSTEP_SPEC_METHOD env)\n\
+  --speculative-method M     none|ngram|mtp|dspark|dfly2 (or ZSTEP_SPEC_METHOD env)\n\
   --num-speculative-tokens K Draft tokens per step, 1..=7 (or ZSTEP_NUM_SPEC_TOKENS env)\n\
   --prompt-lookup-max N      Max ngram prompt-lookup suffix (default: 5)\n\
   --prompt-lookup-min N      Min ngram prompt-lookup suffix (default: 2)\n\
@@ -603,10 +603,18 @@ fn run_greedy_verification(
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ModelTextConfigProbe {
+    #[serde(default)]
+    model_type: String,
+}
+
 #[derive(Debug, Deserialize)]
 struct ModelConfigProbe {
     #[serde(default)]
     model_type: String,
+    #[serde(default)]
+    text_config: Option<ModelTextConfigProbe>,
 }
 
 fn is_deepseek_v41_model_dir(model_dir: Option<&PathBuf>) -> bool {
@@ -618,6 +626,22 @@ fn is_deepseek_v41_model_dir(model_dir: Option<&PathBuf>) -> bool {
     };
     serde_json::from_slice::<ModelConfigProbe>(&bytes)
         .is_ok_and(|probe| probe.model_type == "deepseek_v41")
+}
+
+fn is_hy4_flash_model_dir(model_dir: Option<&PathBuf>) -> bool {
+    let Some(dir) = model_dir else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(dir.join("config.json")) else {
+        return false;
+    };
+    serde_json::from_slice::<ModelConfigProbe>(&bytes).is_ok_and(|probe| {
+        zs_tokenizer::is_hy4_flash_model_type(&probe.model_type)
+            || probe
+                .text_config
+                .as_ref()
+                .is_some_and(|tc| zs_tokenizer::is_hy4_flash_model_type(&tc.model_type))
+    })
 }
 
 #[derive(Debug, Default)]
@@ -711,6 +735,7 @@ fn validate_greedy_report_gate(
 fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let has_model = args.model_dir.is_some();
     let is_dsv41 = is_deepseek_v41_model_dir(args.model_dir.as_ref());
+    let is_hy4 = is_hy4_flash_model_dir(args.model_dir.as_ref());
     let max_seqs = args.max_seqs.unwrap_or(if has_model { 128 } else { 8 });
     if max_seqs == 0 || (has_model && max_seqs > MAX_DECODE_GRAPH_SEQS) {
         return Err(format!(
@@ -727,7 +752,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     let max_pages_per_seq = args
         .max_pages_per_seq
         .unwrap_or(if has_model { 256 } else { 16 });
-    let page_block_tokens = args.page_block_tokens.unwrap_or(if is_dsv41 {
+    let page_block_tokens = args.page_block_tokens.unwrap_or(if is_dsv41 || is_hy4 {
         128
     } else if has_model {
         16
@@ -736,13 +761,14 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
     });
     let num_kv_pages = args
         .num_kv_pages
-        .unwrap_or(if is_dsv41 { 4_096 } else { 49_152 });
+        .unwrap_or(if is_dsv41 || is_hy4 { 4_096 } else { 49_152 });
     let env_spec_method = std::env::var("ZSTEP_SPEC_METHOD").ok();
     let env_num_spec_tokens = std::env::var("ZSTEP_NUM_SPEC_TOKENS").ok();
     let speculative = resolve_run_speculative_config(
         &args,
         has_model,
         is_dsv41,
+        is_hy4,
         max_seqs,
         max_step_tokens,
         env_spec_method.as_deref(),
@@ -1083,10 +1109,15 @@ fn parse_number<T: std::str::FromStr>(option: &str, value: &str) -> Result<T, St
         .map_err(|_| format!("{option} expects a valid integer, got {value}"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI/env speculative config resolution over validated model flags"
+)]
 fn resolve_run_speculative_config(
     args: &Arguments,
     has_model: bool,
     is_dsv41: bool,
+    is_hy4: bool,
     max_seqs: u32,
     max_step_tokens: u32,
     env_spec_method: Option<&str>,
@@ -1107,11 +1138,12 @@ fn resolve_run_speculative_config(
         "ngram" => SpeculativeMethod::Ngram,
         "mtp" => SpeculativeMethod::Mtp,
         "dspark" => SpeculativeMethod::Dspark,
+        "dfly2" | "dfly" => SpeculativeMethod::Dfly2,
         other => return Err(format!("unsupported --speculative-method `{other}`")),
     };
     if method == SpeculativeMethod::None && args.num_speculative_tokens.is_some() {
         return Err(
-            "--num-speculative-tokens requires --speculative-method dspark, mtp, or ngram"
+            "--num-speculative-tokens requires --speculative-method dspark, dfly2, mtp, or ngram"
                 .to_owned(),
         );
     }
@@ -1128,7 +1160,7 @@ fn resolve_run_speculative_config(
     }
     let default_k = match method {
         SpeculativeMethod::None => 0,
-        SpeculativeMethod::Dspark => 5,
+        SpeculativeMethod::Dspark | SpeculativeMethod::Dfly2 => 5,
         SpeculativeMethod::Ngram => 3,
         SpeculativeMethod::Mtp => 1,
     };
@@ -1152,7 +1184,10 @@ fn resolve_run_speculative_config(
     if method == SpeculativeMethod::Dspark && !is_dsv41 {
         return Err("--speculative-method dspark requires a deepseek_v41 model".to_owned());
     }
-    if method == SpeculativeMethod::Mtp && is_dsv41 {
+    if method == SpeculativeMethod::Dfly2 && !is_hy4 {
+        return Err("--speculative-method dfly2 requires a hy_v4_flash model".to_owned());
+    }
+    if method == SpeculativeMethod::Mtp && (is_dsv41 || is_hy4) {
         return Err("--speculative-method mtp requires the Qwen3.5 runner".to_owned());
     }
     if max_step_tokens < max_seqs * (cfg.num_speculative_tokens as u32 + 1) {
@@ -1447,6 +1482,7 @@ mod tests {
             &bench_args,
             true,
             true,
+            false,
             128,
             4096,
             Some("dspark"),
@@ -1471,6 +1507,7 @@ mod tests {
             &cli_args,
             true,
             true,
+            false,
             128,
             4096,
             Some("dspark"),
@@ -1493,6 +1530,7 @@ mod tests {
             &greedy_args,
             true,
             true,
+            false,
             16,
             4096,
             Some("dspark"),

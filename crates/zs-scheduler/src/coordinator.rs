@@ -49,6 +49,7 @@ pub enum SpeculativeMethod {
     Ngram,
     Mtp,
     Dspark,
+    Dfly2,
 }
 
 impl SpeculativeMethod {
@@ -58,11 +59,12 @@ impl SpeculativeMethod {
             Self::Ngram => "ngram",
             Self::Mtp => "mtp",
             Self::Dspark => "dspark",
+            Self::Dfly2 => "dfly2",
         }
     }
 
     pub fn is_neural(self) -> bool {
-        matches!(self, Self::Mtp | Self::Dspark)
+        matches!(self, Self::Mtp | Self::Dspark | Self::Dfly2)
     }
 }
 

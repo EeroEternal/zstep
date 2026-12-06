@@ -39,6 +39,7 @@ _SUBMODULES: frozenset[str] = frozenset(
     {
         "b12x_dsv41",
         "candidate_mqa",
+        "hy4_ops",
         "kv_rans_codec",
         "mla_prefill_patch",
         "moe_router",
@@ -57,6 +58,7 @@ __all__ = [
     "SM120_OPERATOR_FAMILIES",
     "b12x_dsv41",
     "candidate_mqa",
+    "hy4_ops",
     "kv_rans_codec",
     "mla_prefill_patch",
     "moe_router",
@@ -159,6 +161,11 @@ def watched_sm120_triton_kernels(
                     ),
                 ]
             )
+        if model_type in {"hy_v4_flash", "hy_v4_flash_text", "hy4_flash"}:
+            from zstep_worker.kernels_sm120 import hy4_ops
+
+            watched.extend(hy4_ops.watched_hy4_triton_kernels())
+
     try:
         from zstep_worker.kernels_sm120.primitives import watched_primitive_triton_kernels
 
