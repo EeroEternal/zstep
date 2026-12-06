@@ -5,7 +5,7 @@
 
 Each module implements a mathematically exact `PrimitiveAlgebraId` contract with:
 - 64-bit (`tl.int64`) global pointer arithmetic on all runtime row/page/expert indices;
-- Static shape-bucket specialization (zero `@triton.autotune`, zero host syncs);
+- Static shape-bucket specialization (zero `Triton runtime autotuning`, zero host syncs);
 - Strict separation of non-equivalent algebras (e.g. Gemma `(1 + w)` FP32 RMSNorm vs
   T5 `bf16(norm) * w` RMSNorm; `mHC` vs `Qwen4-HC` vs `iHC` kept separate).
 """
