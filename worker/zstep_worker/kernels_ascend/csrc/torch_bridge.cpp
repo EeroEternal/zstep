@@ -25,6 +25,17 @@
 #include "aclrtlaunch_dsv41_comp_cr2_pool_norm_rope_scatter.h"
 #include "aclrtlaunch_dsv41_mhc_gemv_bf16_f32.h"
 #include "aclrtlaunch_dsv41_router_topk_bf16.h"
+#include "aclrtlaunch_dsv41_cube_w8a8_gmm.h"
+#include "aclrtlaunch_dsv41_cube_moe_quant_pack_meta.h"
+#include "aclrtlaunch_dsv41_cube_moe_route_scan.h"
+#include "aclrtlaunch_dsv41_cube_moe_route_assign.h"
+#include "aclrtlaunch_dsv41_cube_moe_route_scatter.h"
+#include "aclrtlaunch_dsv41_cube_moe_gather_a_zz.h"
+#include "aclrtlaunch_dsv41_cube_moe_swiglu_quant_a2_zz.h"
+#include "aclrtlaunch_dsv41_cube_moe_dequant_reduce.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_allgather.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_reducescatter_bf16.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_allreduce_bf16.h"
 
 extern "C" {
 
@@ -526,6 +537,274 @@ void zstep_launch_router_topk_bf16(
         E,
         top_k,
         route_scale);
+}
+
+void zstep_launch_cube_w8a8_gmm(
+    void* a_zz,
+    void* b_nz,
+    void* slot_eid,
+    void* num_active,
+    void* c_i32,
+    int32_t N,
+    int32_t K,
+    void* stream)
+{
+    if (N <= 0 || K <= 0) {
+        return;
+    }
+    // 20 AICore Cube cores on Ascend 910C (g_max_aiv_cores / 2).
+    uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores >= 2 ? (g_max_aiv_cores / 2) : 20);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_w8a8_gmm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        a_zz,
+        b_nz,
+        slot_eid,
+        num_active,
+        c_i32,
+        N,
+        K);
+}
+
+void zstep_launch_cube_moe_quant_pack_meta(
+    void* x_bf16,
+    void* topk_ids,
+    void* topk_w,
+    void* x_packed_i8,
+    int32_t M,
+    int32_t H,
+    int32_t top_k,
+    void* stream)
+{
+    if (M <= 0 || H <= 0 || top_k <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(M);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_quant_pack_meta)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x_bf16,
+        topk_ids,
+        topk_w,
+        x_packed_i8,
+        M,
+        H,
+        top_k);
+}
+
+void zstep_launch_cube_moe_route_plan(
+    void* x_ag_packed_i8,
+    void* slot_eid,
+    void* slot_count,
+    void* slot_tok_idx,
+    void* slot_x_sc,
+    void* tok_slot_map,
+    void* num_active,
+    void* route_ws,
+    int32_t T_all,
+    int32_t H,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    void* stream)
+{
+    if (T_all <= 0 || H <= 0 || E_loc <= 0 || top_k <= 0 || max_slots <= 0) {
+        return;
+    }
+    aclrtStream s = reinterpret_cast<aclrtStream>(stream);
+    uint32_t bd = zstep_clamp_block_dim(E_loc);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_scan)(
+        bd,
+        s,
+        x_ag_packed_i8,
+        tok_slot_map,
+        route_ws,
+        T_all,
+        H,
+        e_lo,
+        E_loc,
+        top_k);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_assign)(
+        1,
+        s,
+        route_ws,
+        slot_eid,
+        slot_count,
+        num_active,
+        E_loc,
+        max_slots);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_scatter)(
+        bd,
+        s,
+        route_ws,
+        slot_tok_idx,
+        slot_x_sc,
+        tok_slot_map,
+        E_loc);
+}
+
+void zstep_launch_cube_moe_gather_a_zz(
+    void* x_ag_i8,
+    void* slot_count,
+    void* slot_tok_idx,
+    void* num_active,
+    void* a_zz,
+    int32_t H,
+    void* stream)
+{
+    if (H <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_gather_a_zz)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x_ag_i8,
+        slot_count,
+        slot_tok_idx,
+        num_active,
+        a_zz,
+        H);
+}
+
+void zstep_launch_cube_moe_swiglu_quant_a2_zz(
+    void* c13_i32,
+    void* w13_sc,
+    void* slot_eid,
+    void* slot_count,
+    void* slot_x_sc,
+    void* num_active,
+    void* a2_zz,
+    void* a2_sc,
+    int32_t I,
+    float swiglu_limit,
+    void* stream)
+{
+    if (I <= 0) {
+        return;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_swiglu_quant_a2_zz)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        c13_i32,
+        w13_sc,
+        slot_eid,
+        slot_count,
+        slot_x_sc,
+        num_active,
+        a2_zz,
+        a2_sc,
+        I,
+        swiglu_limit);
+}
+
+void zstep_launch_cube_moe_dequant_reduce(
+    void* c2_i32,
+    void* w2_sc,
+    void* a2_sc,
+    void* slot_eid,
+    void* tok_slot_map,
+    void* meta_ag,
+    void* y_all,
+    int32_t T_all,
+    int32_t H,
+    int32_t top_k,
+    void* stream)
+{
+    if (T_all <= 0 || H <= 0 || top_k <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(T_all);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_dequant_reduce)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        c2_i32,
+        w2_sc,
+        a2_sc,
+        slot_eid,
+        tok_slot_map,
+        meta_ag,
+        y_all,
+        T_all,
+        H,
+        top_k);
+}
+
+void zstep_launch_hccs_p2p_allgather(
+    void* local_in,
+    void* out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t chunk_bytes,
+    void* stream)
+{
+    if (world_size <= 1 || chunk_bytes <= 0) {
+        return;
+    }
+    ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather)(
+        static_cast<uint32_t>(world_size),
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        out,
+        peer_ptrs,
+        epoch,
+        rank,
+        world_size,
+        chunk_bytes);
+}
+
+void zstep_launch_hccs_p2p_reducescatter_bf16(
+    void* local_in,
+    void* out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t slice_elems,
+    void* stream)
+{
+    if (world_size <= 1 || slice_elems <= 0) {
+        return;
+    }
+    ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_reducescatter_bf16)(
+        static_cast<uint32_t>(world_size),
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        out,
+        peer_ptrs,
+        epoch,
+        rank,
+        world_size,
+        slice_elems);
+}
+
+void zstep_launch_hccs_p2p_allreduce_bf16(
+    void* local_in,
+    void* out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t num_elems,
+    void* stream)
+{
+    if (world_size <= 1 || num_elems <= 0) {
+        return;
+    }
+    ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allreduce_bf16)(
+        static_cast<uint32_t>(world_size),
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        out,
+        peer_ptrs,
+        epoch,
+        rank,
+        world_size,
+        num_elems);
 }
 
 } // extern "C"

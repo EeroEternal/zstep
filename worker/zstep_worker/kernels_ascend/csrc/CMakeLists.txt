@@ -34,6 +34,7 @@ include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
 ascendc_library(zstep_dsv41_kernels STATIC
     dsv41_ascend_kernels.cpp
+    dsv41_cube_kernels.cpp
 )
 
 add_library(zstep_ascend_ops SHARED
