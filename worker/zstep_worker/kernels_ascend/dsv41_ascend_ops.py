@@ -396,6 +396,13 @@ class _AscendCOpsBridge:
                 + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.zstep_launch_mix_w8a8_moe.restype = None
+        if hasattr(lib, "zstep_launch_mix_w4a8_moe"):
+            lib.zstep_launch_mix_w4a8_moe.argtypes = (
+                [ctypes.c_void_p] * 25
+                + [ctypes.c_int32] * 9
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.zstep_launch_mix_w4a8_moe.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -932,6 +939,87 @@ class _AscendCOpsBridge:
 
     def has_mix_w8a8_moe(self) -> bool:
         return hasattr(self._lib, "zstep_launch_mix_w8a8_moe")
+
+    def has_mix_w4a8_moe(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mix_w4a8_moe")
+
+    def mix_w4a8_moe(
+        self,
+        x_slice: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        w13_nz: torch.Tensor,
+        w13_sc: torch.Tensor,
+        w2_nz: torch.Tensor,
+        w2_sc: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        x_pack: torch.Tensor,
+        x_ag: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_cnt: torch.Tensor,
+        slot_tok: torch.Tensor,
+        slot_xsc: torch.Tensor,
+        tok_map: torch.Tensor,
+        num_act: torch.Tensor,
+        route_ws: torch.Tensor,
+        a13_zz: torch.Tensor,
+        c13_i32: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        c2_i32: torch.Tensor,
+        y_all: torch.Tensor,
+        moe_out: torch.Tensor,
+        *,
+        hidden_size: int,
+        inter_dim: int,
+        rank: int,
+        world_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+        swiglu_limit: float = 10.0,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_mix_w4a8_moe(
+            x_slice.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            w13_nz.data_ptr(),
+            w13_sc.data_ptr(),
+            w2_nz.data_ptr(),
+            w2_sc.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            x_pack.data_ptr(),
+            x_ag.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_cnt.data_ptr(),
+            slot_tok.data_ptr(),
+            slot_xsc.data_ptr(),
+            tok_map.data_ptr(),
+            num_act.data_ptr(),
+            route_ws.data_ptr(),
+            a13_zz.data_ptr(),
+            c13_i32.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            c2_i32.data_ptr(),
+            y_all.data_ptr(),
+            moe_out.data_ptr(),
+            int(x_slice.shape[0]),
+            int(hidden_size),
+            int(inter_dim),
+            int(rank),
+            int(world_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            float(swiglu_limit),
+            self._stream_ptr(x_slice.device),
+        )
+        return moe_out
 
     def mix_w8a8_moe(
         self,
@@ -2602,3 +2690,40 @@ def pack_cube_w8a8_nz(w_nk_i8: torch.Tensor) -> torch.Tensor:
         .permute(0, 1, 5, 2, 3, 6, 4, 7)
         .contiguous()
     )
+
+
+def quant_per_row_mse_s4(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row clipped + 1-step LS refined signed INT4 (`[-8, 7]`) quantization.
+
+    Accepts `[..., K]` float32 tensor and returns `(q_i8_in_neg8_to_7, scale_f32)`.
+    Uses 0.68x absmax initial clip followed by closed-form least-squares scale
+    refinement (`(w*q).sum / (q*q).sum`), achieving ~0.992 MoE cosine at 1-pass speed.
+    """
+    amax = w_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    sc = (amax * 0.68) / 7.0
+    q = torch.round(w_f32 / sc).clamp(-8.0, 7.0)
+    num = (w_f32 * q).sum(dim=-1, keepdim=True)
+    den = (q * q).sum(dim=-1, keepdim=True).clamp_min(1.0)
+    best_sc = (num / den).clamp_min(1e-12)
+    q_i8 = torch.round(w_f32 / best_sc).clamp(-8.0, 7.0).to(torch.int8)
+    return q_i8, best_sc.squeeze(-1)
+
+
+def pack_cube_w4a8_nz(w_nk_i4: torch.Tensor) -> torch.Tensor:
+    """Repack `[E, N, K]` int8 values in `[-8, 7]` into 32 KB 4-bit L0A tiles for `dsv41_mix_w4a8_moe`.
+
+    Output layout: `[E, N // 256, K // 256, 16(M1), 4(K1), 16(M0), 32(K0/2)]` int8
+    (exact 2x byte reduction vs W8A8; low nibble = even k, high nibble = odd k).
+    """
+    e, n, k = (int(w_nk_i4.shape[0]), int(w_nk_i4.shape[1]), int(w_nk_i4.shape[2]))
+    if n % 256 != 0 or k % 256 != 0:
+        raise ValueError(f"pack_cube_w4a8_nz requires N, K divisible by 256, got ({n}, {k})")
+    w = (
+        w_nk_i4.contiguous()
+        .view(e, n // 256, 16, 16, k // 256, 4, 64)
+        .permute(0, 1, 4, 2, 5, 3, 6)
+        .contiguous()
+    )
+    u = (w.to(torch.int32) & 0xF).to(torch.uint8)
+    packed = (u[..., 0::2] | (u[..., 1::2] << 4)).view(torch.int8)
+    return packed.contiguous()

@@ -67,6 +67,7 @@ class AscendRuntimeConfig:
     dp_size: int = 0
     enable_mega_moe: bool = True
     enable_cube_moe: bool = False
+    enable_cube_w4a8_moe: bool = False
     ep_size: int = 1
     allow_synthetic_weights: bool = False
     observe_path: str = ""
@@ -112,6 +113,7 @@ class AscendRuntimeConfig:
             )
         enable_mega_moe = _parse_flag("ZSTEP_ASCEND_MEGA_MOE", True, environ=env)
         enable_cube_moe = _parse_flag("ZSTEP_ASCEND_CUBE_MOE", False, environ=env)
+        enable_cube_w4a8_moe = _parse_flag("ZSTEP_ASCEND_W4A8_MOE", False, environ=env)
         ep_size = _parse_int("ZSTEP_ASCEND_EP_SIZE", 1, environ=env)
         if ep_size not in (1, 2, 4, 8, 16):
             raise ValueError(
@@ -138,6 +140,7 @@ class AscendRuntimeConfig:
             dp_size=dp_size,
             enable_mega_moe=enable_mega_moe,
             enable_cube_moe=enable_cube_moe,
+            enable_cube_w4a8_moe=enable_cube_w4a8_moe,
             ep_size=ep_size,
             allow_synthetic_weights=allow_synthetic_weights,
             observe_path=observe_path,
@@ -156,6 +159,7 @@ class AscendRuntimeConfig:
             f"ascend_dp={self.dp_size} "
             f"ascend_mega_moe={int(self.enable_mega_moe)} "
             f"ascend_cube_moe={int(self.enable_cube_moe)} "
+            f"ascend_w4a8_moe={int(self.enable_cube_w4a8_moe)} "
             f"ascend_ep={self.ep_size} "
             f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)}"
         )

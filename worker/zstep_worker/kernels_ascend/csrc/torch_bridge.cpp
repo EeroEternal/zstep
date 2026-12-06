@@ -37,6 +37,7 @@
 #include "aclrtlaunch_dsv41_hccs_p2p_reducescatter_bf16.h"
 #include "aclrtlaunch_dsv41_hccs_p2p_allreduce_bf16.h"
 #include "aclrtlaunch_dsv41_mix_w8a8_moe.h"
+#include "aclrtlaunch_dsv41_mix_w4a8_moe.h"
 
 extern "C" {
 
@@ -854,6 +855,91 @@ void zstep_launch_mix_w8a8_moe(
         cube_blocks = 20;
     }
     ACLRT_LAUNCH_KERNEL(dsv41_mix_w8a8_moe)(
+        cube_blocks,
+        reinterpret_cast<aclrtStream>(stream),
+        x_slice,
+        topk_ids,
+        topk_w,
+        w13_nz,
+        w13_sc,
+        w2_nz,
+        w2_sc,
+        peer_ptrs,
+        epoch,
+        x_pack,
+        x_ag,
+        slot_eid,
+        slot_cnt,
+        slot_tok,
+        slot_xsc,
+        tok_map,
+        num_act,
+        route_ws,
+        a13_zz,
+        c13_i32,
+        a2_zz,
+        a2_sc,
+        c2_i32,
+        y_all,
+        moe_out,
+        M,
+        H,
+        I,
+        rank,
+        world_size,
+        e_lo,
+        E_loc,
+        top_k,
+        max_slots,
+        swiglu_limit);
+}
+
+void zstep_launch_mix_w4a8_moe(
+    void* x_slice,
+    void* topk_ids,
+    void* topk_w,
+    void* w13_nz,
+    void* w13_sc,
+    void* w2_nz,
+    void* w2_sc,
+    void* peer_ptrs,
+    void* epoch,
+    void* x_pack,
+    void* x_ag,
+    void* slot_eid,
+    void* slot_cnt,
+    void* slot_tok,
+    void* slot_xsc,
+    void* tok_map,
+    void* num_act,
+    void* route_ws,
+    void* a13_zz,
+    void* c13_i32,
+    void* a2_zz,
+    void* a2_sc,
+    void* c2_i32,
+    void* y_all,
+    void* moe_out,
+    int32_t M,
+    int32_t H,
+    int32_t I,
+    int32_t rank,
+    int32_t world_size,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    float swiglu_limit,
+    void* stream)
+{
+    if (M <= 0 || H <= 0 || I <= 0 || world_size <= 1) {
+        return;
+    }
+    uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
+    if (cube_blocks == 0) {
+        cube_blocks = 20;
+    }
+    ACLRT_LAUNCH_KERNEL(dsv41_mix_w4a8_moe)(
         cube_blocks,
         reinterpret_cast<aclrtStream>(stream),
         x_slice,
