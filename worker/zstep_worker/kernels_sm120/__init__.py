@@ -43,6 +43,7 @@ _SUBMODULES: frozenset[str] = frozenset(
         "mla_prefill_patch",
         "moe_router",
         "norm_quant",
+        "primitives",
         "nvfp4_attn_preprocess",
         "qwen35_ops",
         "qwen4_ops",
@@ -60,6 +61,7 @@ __all__ = [
     "mla_prefill_patch",
     "moe_router",
     "norm_quant",
+    "primitives",
     "nvfp4_attn_preprocess",
     "qwen35_ops",
     "qwen4_ops",
@@ -157,6 +159,17 @@ def watched_sm120_triton_kernels(
                     ),
                 ]
             )
+    try:
+        from zstep_worker.kernels_sm120.primitives import watched_primitive_triton_kernels
+
+        seen_objs = {id(obj) for _, obj in watched}
+        for name, obj in watched_primitive_triton_kernels():
+            if id(obj) not in seen_objs:
+                watched.append((name, obj))
+                seen_objs.add(id(obj))
+    except ModuleNotFoundError:
+        if require_core:
+            raise
     return watched
 
 
