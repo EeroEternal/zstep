@@ -145,6 +145,8 @@ class _AscendLayerWeights:
     mega_moe_w2_list: list[torch.Tensor] | None = None
     mega_moe_w13_sc_i64_list: list[torch.Tensor] | None = None
     mega_moe_w2_sc_i64_list: list[torch.Tensor] | None = None
+    mega_moe_b13_list: list[torch.Tensor] | None = None
+    mega_moe_b2_list: list[torch.Tensor] | None = None
     cube_moe_w13_nz: torch.Tensor | None = None
     cube_moe_w2_nz: torch.Tensor | None = None
     cube_moe_w13_sc_f32: torch.Tensor | None = None
@@ -200,7 +202,7 @@ class DeepSeekV41AscendStepRunner:
         num_kv_pages: int,
         runtime_config: WorkerRuntimeConfig | None = None,
     ) -> None:
-        import torch_npu  # noqa: F401
+        import torch_npu
 
         del allreduce_name, allreduce_blocks, allreduce_threads
         t0 = time.monotonic()
@@ -448,6 +450,7 @@ class DeepSeekV41AscendStepRunner:
         self._mega_moe_op: Any | None = None
         self._mega_moe_sym_buf: Any | None = None
         self._mega_moe_enabled: bool = False
+        self._mega_w4a8_enabled: bool = False
         self._mega_moe_max_tok_per_die: int = 0
         self._cube_moe_enabled: bool = False
         self._cube_w4a8_enabled: bool = False
@@ -596,6 +599,10 @@ class DeepSeekV41AscendStepRunner:
                     )
                     self._mega_moe_op = mega_moe_fn
                     self._mega_moe_enabled = True
+                    self._mega_w4a8_enabled = bool(
+                        self.ascend_cfg.enable_mega_w4a8
+                        and hasattr(torch_npu, "npu_convert_weight_to_int4pack")
+                    )
                     self._mega_moe_max_tok_per_die = max_tok_per_die
                     pad_cap = max_tok_per_die * self.tp_size
                     self._mm_x_pad_buf = torch.zeros(
@@ -749,6 +756,7 @@ class DeepSeekV41AscendStepRunner:
                 f"dp_attn={int(self.use_dp_attn)}, dspark={int(self.dspark_enabled)}, "
                 f"layers={self.num_layers}, ascendc={ascend_ops.is_ascendc_available()}, "
                 f"megamoe={int(self._mega_moe_enabled)}, "
+                f"megaw4a8={int(self._mega_w4a8_enabled)}, "
                 f"cubemoe={int(self._cube_moe_enabled)}, "
                 f"npugraph={n_dec + n_ver} [dec={n_dec}, ver={n_ver}], "
                 f"tiers={','.join(str(t) for t in self.decode_graph_tiers) or 'none'}, "
@@ -1258,6 +1266,8 @@ class DeepSeekV41AscendStepRunner:
                 mm_w2_list: list[torch.Tensor] | None = None
                 mm_w13_sc_i64: list[torch.Tensor] | None = None
                 mm_w2_sc_i64: list[torch.Tensor] | None = None
+                mm_b13_list: list[torch.Tensor] | None = None
+                mm_b2_list: list[torch.Tensor] | None = None
                 cube_w13_nz: torch.Tensor | None = None
                 cube_w2_nz: torch.Tensor | None = None
                 cube_w13_sc_f32: torch.Tensor | None = None
@@ -1298,6 +1308,13 @@ class DeepSeekV41AscendStepRunner:
                         cube_w2_sc_f32 = torch.empty(
                             (n_loc, self.hidden_size), dtype=torch.float32, device=self.device
                         )
+                    elif self._mega_w4a8_enabled:
+                        mm_w13_list = []
+                        mm_w2_list = []
+                        mm_w13_sc_i64 = []
+                        mm_w2_sc_i64 = []
+                        mm_b13_list = []
+                        mm_b2_list = []
                     else:
                         w13_i8 = torch.empty(
                             (n_loc, self.hidden_size, 2 * exp_ipr),
@@ -1387,6 +1404,31 @@ class DeepSeekV41AscendStepRunner:
                                 cube_w13_sc_f32[e0:e1].copy_(sc13_2d)
                                 cube_w2_nz[e0:e1].copy_(ascend_ops.pack_cube_w8a8_nz(q2))
                                 cube_w2_sc_f32[e0:e1].copy_(sc2_2d)
+                        elif self._mega_w4a8_enabled:
+                            assert (
+                                mm_w13_list is not None
+                                and mm_w2_list is not None
+                                and mm_w13_sc_i64 is not None
+                                and mm_w2_sc_i64 is not None
+                                and mm_b13_list is not None
+                                and mm_b2_list is not None
+                            )
+                            q13_s4, sc13_s4 = ascend_ops.quant_per_row_mse_s4(d13_f)
+                            q2_s4, sc2_s4 = ascend_ops.quant_per_row_mse_s4(d2_f)
+                            for c_i in range(cnt):
+                                w13_pk, sc13_i64, b13_f = ascend_ops.pack_mega_moe_w4a8_expert(
+                                    q13_s4[c_i], sc13_s4[c_i]
+                                )
+                                mm_w13_list.append(w13_pk)
+                                mm_w13_sc_i64.append(sc13_i64)
+                                mm_b13_list.append(b13_f)
+
+                                w2_pk, sc2_i64, b2_f = ascend_ops.pack_mega_moe_w4a8_expert(
+                                    q2_s4[c_i], sc2_s4[c_i]
+                                )
+                                mm_w2_list.append(w2_pk)
+                                mm_w2_sc_i64.append(sc2_i64)
+                                mm_b2_list.append(b2_f)
                         else:
                             assert (
                                 w13_i8 is not None
@@ -1402,7 +1444,7 @@ class DeepSeekV41AscendStepRunner:
                             w2_i8_sc[e0:e1].copy_(sc2_2d.to(torch.bfloat16))
                             if w2_i8_sc_f32 is not None:
                                 w2_i8_sc_f32[e0:e1].copy_(sc2_2d)
-                    if self._cube_moe_enabled:
+                    if self._cube_moe_enabled or self._mega_w4a8_enabled:
                         pass
                     elif self._mega_moe_enabled and w2_i8_sc_f32 is not None:
                         mm_w13_list = [
@@ -1690,6 +1732,8 @@ class DeepSeekV41AscendStepRunner:
                         mega_moe_w2_list=mm_w2_list,
                         mega_moe_w13_sc_i64_list=mm_w13_sc_i64,
                         mega_moe_w2_sc_i64_list=mm_w2_sc_i64,
+                        mega_moe_b13_list=mm_b13_list,
+                        mega_moe_b2_list=mm_b2_list,
                         cube_moe_w13_nz=cube_w13_nz,
                         cube_moe_w2_nz=cube_w2_nz,
                         cube_moe_w13_sc_f32=cube_w13_sc_f32,
@@ -2118,7 +2162,7 @@ class DeepSeekV41AscendStepRunner:
                     .to(torch.bfloat16)
                     .to(self.device)
                 )
-                self.dspark_markov_head_bf16_t = (
+                self.dspark_markov_head_bf16_t = ascend_ops.cast_weight_nz(
                     _get_tensor(
                         f"{last_m}.markov_head.head.weight",
                         row_slice=(r * self.vocab_per_rank, (r + 1) * self.vocab_per_rank),
@@ -2126,7 +2170,8 @@ class DeepSeekV41AscendStepRunner:
                     .to(torch.bfloat16)
                     .t()
                     .contiguous()
-                    .to(self.device)
+                    .to(self.device),
+                    enable=nz,
                 )
         finally:
             shards.clear()
@@ -4427,6 +4472,7 @@ class DeepSeekV41AscendStepRunner:
                         and lw.mega_moe_w13_sc_i64_list is not None
                         and lw.mega_moe_w2_sc_i64_list is not None
                     )
+                    wt_mm = None if lw.mega_moe_b13_list is not None else 258
                     moe_slice, _ = self._mega_moe_op(
                         x_slice,
                         topk_ids_s,
@@ -4436,8 +4482,10 @@ class DeepSeekV41AscendStepRunner:
                         self._mega_moe_sym_buf,
                         l1_weights_sf=lw.mega_moe_w13_sc_i64_list,
                         l2_weights_sf=lw.mega_moe_w2_sc_i64_list,
-                        weight1_type=258,
-                        weight2_type=258,
+                        l1_bias=lw.mega_moe_b13_list,
+                        l2_bias=lw.mega_moe_b2_list,
+                        weight1_type=wt_mm,
+                        weight2_type=wt_mm,
                         activation="swiglu",
                         activation_clamp=self.swiglu_limit,
                     )
