@@ -1,0 +1,281 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 960" width="1480" height="960" role="img" aria-labelledby="chart-title chart-desc">
+  <title id="chart-title">zstep vs Standard vLLM — vllm bench serve &amp; Single-User Category Comparison (Hy4-flash-FP8 267B, 8x RTX 6000D TP=8)</title>
+  <desc id="chart-desc">Four-panel comparison of zstep (Non-Spec), zstep + DFly2 K=5, zstep Phase-1 baseline, Standard vLLM 0.31.0 (unsupported), and Upstream vLLM 0.34 SM120 (#68387/#70147) on 8x NVIDIA RTX 6000D (PP1xTP8).</desc>
+  <defs>
+    <style>
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+      .hdr-title { font-size: 20.5px; font-weight: 800; fill: #0f172a; }
+      .hdr-sub { font-size: 12px; font-weight: 500; fill: #475569; }
+      .pnl-title { font-size: 14.5px; font-weight: 800; fill: #0f172a; }
+      .pnl-sub { font-size: 11px; font-weight: 500; fill: #64748b; }
+      .ax-lbl { font-size: 11px; font-weight: 600; fill: #475569; }
+      .tick { font-size: 10.5px; font-weight: 600; fill: #64748b; }
+      .val-b { font-size: 10.5px; font-weight: 700; fill: #1d4ed8; }
+      .val-g { font-size: 10.5px; font-weight: 700; fill: #047857; }
+      .val-s { font-size: 10px; font-weight: 600; fill: #64748b; }
+      .val-a { font-size: 10px; font-weight: 700; fill: #b45309; }
+      .badge { font-size: 10.5px; font-weight: 800; }
+      .leg { font-size: 11.2px; font-weight: 700; fill: #1e293b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1480" height="960" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="32" y="38" class="sans hdr-title">zstep vs Standard vLLM — Official vllm bench serve &amp; Category Suite (Hy4-flash-FP8 267B, 8 × RTX 6000D TP=8)</text>
+  <text x="32" y="58" class="sans hdr-sub">SM120 Non-P2P PCIe (PP1×TP8, 393K BF16 KV tokens, --no-enable-prefix-caching, 0 Triton Recompilations) · vLLM 0.31.0 Fails Startup · Upstream vLLM 0.34 SM120 (#68387/#70147)</text>
+  <rect x="32" y="66" width="1416" height="28" rx="7" fill="#ffffff" stroke="#e2e8f0"/>
+  <line x1="48" y1="80" x2="74" y2="80" stroke="#2563eb" stroke-width="3"/>
+  <circle cx="61" cy="80" r="4.5" fill="#2563eb"/>
+  <text x="82" y="84" class="sans leg">zstep (main @ e1a6a20, Non-Spec)</text>
+  <line x1="316" y1="80" x2="342" y2="80" stroke="#059669" stroke-width="3" stroke-dasharray="6,3"/>
+  <rect x="325" y="76" width="8" height="8" rx="1.5" fill="#059669"/>
+  <text x="350" y="84" class="sans leg">zstep + DFly2 (K=5 Zero-KV Spec)</text>
+  <line x1="600" y1="80" x2="626" y2="80" stroke="#64748b" stroke-width="2.5"/>
+  <circle cx="613" cy="80" r="4" fill="#ffffff" stroke="#64748b" stroke-width="2.2"/>
+  <text x="634" y="84" class="sans leg">Upstream vLLM 0.34 SM120 (#68387/#70147)</text>
+  <line x1="936" y1="80" x2="962" y2="80" stroke="#d97706" stroke-width="2.2" stroke-dasharray="3,3"/>
+  <circle cx="949" cy="80" r="3.5" fill="#d97706"/>
+  <text x="970" y="84" class="sans leg">zstep Phase-1 (Pre-#173)</text>
+  <line x1="1152" y1="80" x2="1178" y2="80" stroke="#dc2626" stroke-width="2" stroke-dasharray="5,4"/>
+  <text x="1186" y="84" class="sans leg" fill="#b91c1c">Interactive SLO (P99 TPOT ≤ 50 ms)</text>
+  <rect x="32" y="108" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52" y="134" class="sans pnl-title">A. Single-User Task Categories — Decode Speed (c=1, tok/s)</text>
+  <text x="52" y="152" class="sans pnl-sub">Real prompts (max_tokens=192, temp=0) vs Upstream vLLM 0.34 SM120 (#68387)</text>
+  <rect x="406" y="159" width="308" height="20" rx="5" fill="#fef2f2" stroke="#fecaca"/>
+  <text x="560" y="173" text-anchor="middle" class="sans badge" fill="#b91c1c">vLLM 0.31.0: Fails Startup (SM120 FlashMLA Unsupported)</text>
+  <line x1="96.0" y1="462.0" x2="700.0" y2="462.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="466.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="96.0" y1="416.7" x2="700.0" y2="416.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="420.7" text-anchor="end" class="mono tick">50</text>
+  <line x1="96.0" y1="371.3" x2="700.0" y2="371.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="375.3" text-anchor="end" class="mono tick">100</text>
+  <line x1="96.0" y1="326.0" x2="700.0" y2="326.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="330.0" text-anchor="end" class="mono tick">150</text>
+  <line x1="96.0" y1="280.7" x2="700.0" y2="280.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="284.7" text-anchor="end" class="mono tick">200</text>
+  <line x1="96.0" y1="235.3" x2="700.0" y2="235.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="239.3" text-anchor="end" class="mono tick">250</text>
+  <line x1="96.0" y1="190.0" x2="700.0" y2="190.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="194.0" text-anchor="end" class="mono tick">300</text>
+  <text x="50" y="326.0" text-anchor="middle" transform="rotate(-90 50 326.0)" class="sans ax-lbl">Decode Throughput (tok/s)</text>
+  <rect x="118.0" y="448.4" width="24.0" height="13.6" rx="3" fill="#cbd5e1"/>
+  <text x="130.0" y="443.4" text-anchor="middle" class="mono val-s">15</text>
+  <rect x="146.0" y="427.3" width="24.0" height="34.7" rx="3" fill="#64748b"/>
+  <text x="158.0" y="422.3" text-anchor="middle" class="mono val-s">38.3</text>
+  <rect x="174.0" y="381.4" width="24.0" height="80.6" rx="3" fill="#2563eb"/>
+  <text x="186.0" y="376.4" text-anchor="middle" class="mono val-b">88.9</text>
+  <rect x="202.0" y="221.5" width="24.0" height="240.5" rx="3" fill="#059669"/>
+  <text x="214.0" y="216.5" text-anchor="middle" class="mono val-g">265.3</text>
+  <rect x="187.0" y="185.5" width="54.0" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="214.0" y="198.0" text-anchor="middle" class="mono badge" fill="#047857">6.93x</text>
+  <text x="172.0" y="482" text-anchor="middle" class="sans ax-lbl">JSON Schema</text>
+  <text x="172.0" y="497" text-anchor="middle" class="mono val-g">DFly2: 3.77ms</text>
+  <rect x="268.0" y="448.4" width="24.0" height="13.6" rx="3" fill="#cbd5e1"/>
+  <text x="280.0" y="443.4" text-anchor="middle" class="mono val-s">15</text>
+  <rect x="296.0" y="418.1" width="24.0" height="43.9" rx="3" fill="#64748b"/>
+  <text x="308.0" y="413.1" text-anchor="middle" class="mono val-s">48.4</text>
+  <rect x="324.0" y="380.5" width="24.0" height="81.5" rx="3" fill="#2563eb"/>
+  <text x="336.0" y="375.5" text-anchor="middle" class="mono val-b">89.9</text>
+  <rect x="352.0" y="289.2" width="24.0" height="172.8" rx="3" fill="#059669"/>
+  <text x="364.0" y="284.2" text-anchor="middle" class="mono val-g">190.6</text>
+  <rect x="325.0" y="253.2" width="78.0" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="364.0" y="265.7" text-anchor="middle" class="mono badge" fill="#047857">3.94–5.22x</text>
+  <text x="322.0" y="482" text-anchor="middle" class="sans ax-lbl">Code Gen</text>
+  <text x="322.0" y="497" text-anchor="middle" class="mono val-g">DFly2: 5.25ms</text>
+  <rect x="418.0" y="448.4" width="24.0" height="13.6" rx="3" fill="#cbd5e1"/>
+  <text x="430.0" y="443.4" text-anchor="middle" class="mono val-s">15</text>
+  <rect x="446.0" y="439.3" width="24.0" height="22.7" rx="3" fill="#64748b"/>
+  <text x="458.0" y="434.3" text-anchor="middle" class="mono val-s">25.0</text>
+  <rect x="474.0" y="380.3" width="24.0" height="81.7" rx="3" fill="#2563eb"/>
+  <text x="486.0" y="375.3" text-anchor="middle" class="mono val-b">90.1</text>
+  <rect x="502.0" y="299.1" width="24.0" height="162.9" rx="3" fill="#059669"/>
+  <text x="514.0" y="294.1" text-anchor="middle" class="mono val-g">179.6</text>
+  <rect x="487.0" y="263.1" width="54.0" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="514.0" y="275.6" text-anchor="middle" class="mono badge" fill="#047857">7.19x</text>
+  <text x="472.0" y="482" text-anchor="middle" class="sans ax-lbl">Explain</text>
+  <text x="472.0" y="497" text-anchor="middle" class="mono val-g">DFly2: 5.57ms</text>
+  <rect x="568.0" y="448.4" width="24.0" height="13.6" rx="3" fill="#cbd5e1"/>
+  <text x="580.0" y="443.4" text-anchor="middle" class="mono val-s">15</text>
+  <rect x="596.0" y="446.3" width="24.0" height="15.7" rx="3" fill="#64748b"/>
+  <text x="608.0" y="441.3" text-anchor="middle" class="mono val-s">17.3</text>
+  <rect x="624.0" y="380.2" width="24.0" height="81.8" rx="3" fill="#2563eb"/>
+  <text x="636.0" y="375.2" text-anchor="middle" class="mono val-b">90.2</text>
+  <rect x="652.0" y="368.1" width="24.0" height="93.9" rx="3" fill="#059669"/>
+  <text x="664.0" y="363.1" text-anchor="middle" class="mono val-g">103.6</text>
+  <rect x="637.0" y="332.1" width="54.0" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="664.0" y="344.6" text-anchor="middle" class="mono badge" fill="#047857">5.99x</text>
+  <text x="622.0" y="482" text-anchor="middle" class="sans ax-lbl">Story</text>
+  <text x="622.0" y="497" text-anchor="middle" class="mono val-g">DFly2: 9.65ms</text>
+  <rect x="104" y="163" width="9" height="9" rx="2" fill="#cbd5e1"/>
+  <text x="117" y="171" class="sans pnl-sub">vLLM none (~15)</text>
+  <rect x="214" y="163" width="9" height="9" rx="2" fill="#64748b"/>
+  <text x="227" y="171" class="sans pnl-sub">vLLM DFly</text>
+  <rect x="296" y="163" width="9" height="9" rx="2" fill="#2563eb"/>
+  <text x="309" y="171" class="sans pnl-sub">zstep</text>
+  <rect x="352" y="163" width="9" height="9" rx="2" fill="#059669"/>
+  <text x="365" y="171" class="sans pnl-sub">+DFly2</text>
+  <rect x="752" y="108" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="772" y="134" class="sans pnl-title">B. Concurrency Throughput &amp; DFly2 Crossover (Output tok/s)</text>
+  <text x="772" y="152" class="sans pnl-sub">vllm bench serve Random 512→128 (c=1..64) + Natural 58→96 AB/BA (c=1..32)</text>
+  <rect x="816.0" y="178" width="136.0" height="284" fill="#ecfdf5" opacity="0.65"/>
+  <text x="884.0" y="194" text-anchor="middle" class="sans badge" fill="#047857">DFly2 Sweet Spot (c ≤ 4)</text>
+  <line x1="816.0" y1="462.0" x2="1420.0" y2="462.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="466.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="816.0" y1="391.0" x2="1420.0" y2="391.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="395.0" text-anchor="end" class="mono tick">400</text>
+  <line x1="816.0" y1="320.0" x2="1420.0" y2="320.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="324.0" text-anchor="end" class="mono tick">800</text>
+  <line x1="816.0" y1="249.0" x2="1420.0" y2="249.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="253.0" text-anchor="end" class="mono tick">1200</text>
+  <line x1="816.0" y1="178.0" x2="1420.0" y2="178.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="182.0" text-anchor="end" class="mono tick">1600</text>
+  <line x1="836.0" y1="178" x2="836.0" y2="462" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="836.0" y="480" text-anchor="middle" class="mono tick">c=1</text>
+  <line x1="1024.0" y1="178" x2="1024.0" y2="462" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="1024.0" y="480" text-anchor="middle" class="mono tick">c=8</text>
+  <line x1="1212.0" y1="178" x2="1212.0" y2="462" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="1212.0" y="480" text-anchor="middle" class="mono tick">c=32</text>
+  <line x1="1400.0" y1="178" x2="1400.0" y2="462" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="1400.0" y="480" text-anchor="middle" class="mono tick">c=64</text>
+  <text x="1118.0" y="498" text-anchor="middle" class="sans ax-lbl">Max Concurrency (c)</text>
+  <text x="768" y="320.0" text-anchor="middle" transform="rotate(-90 768 320.0)" class="sans ax-lbl">Output Throughput (tok/s)</text>
+  <polygon points="836.0,448.4 1024.0,397.9 1212.0,296.8 1400.0,243.2 1400.0,462.0 836.0,462.0" fill="#dbeafe" opacity="0.35"/>
+  <polyline fill="none" stroke="#d97706" stroke-width="2.2" stroke-dasharray="3,3" points="836.0,452.9 1024.0,410.1 1212.0,342.8"/>
+  <circle cx="836.0" cy="452.9" r="3.5" fill="#d97706"/>
+  <circle cx="1024.0" cy="410.1" r="3.5" fill="#d97706"/>
+  <circle cx="1212.0" cy="342.8" r="3.5" fill="#d97706"/>
+  <text x="1220.0" y="346.8" class="mono val-a">P1: 671</text>
+  <polyline fill="none" stroke="#0284c7" stroke-width="2.2" stroke-dasharray="8,3" points="836.0,446.6 1024.0,376.3 1212.0,203.9"/>
+  <circle cx="836.0" cy="446.6" r="3.8" fill="#0284c7"/>
+  <circle cx="1024.0" cy="376.3" r="3.8" fill="#0284c7"/>
+  <circle cx="1212.0" cy="203.9" r="3.8" fill="#0284c7"/>
+  <text x="1204.0" y="195.9" text-anchor="end" class="mono val-b">58→96 AB/BA: 1,454 (2.17x P1)</text>
+  <polyline fill="none" stroke="#059669" stroke-width="2.8" stroke-dasharray="6,3" points="836.0,442.2 1024.0,400.6 1212.0,311.5 1400.0,262.4"/>
+  <rect x="832.0" y="438.2" width="8" height="8" rx="1.5" fill="#059669"/>
+  <rect x="1020.0" y="396.6" width="8" height="8" rx="1.5" fill="#059669"/>
+  <rect x="1208.0" y="307.5" width="8" height="8" rx="1.5" fill="#059669"/>
+  <rect x="1396.0" y="258.4" width="8" height="8" rx="1.5" fill="#059669"/>
+  <line x1="836.0" y1="437.2" x2="844.0" y2="380.2" stroke="#6ee7b7" stroke-width="1.2"/>
+  <text x="847.0" y="380.2" class="mono val-g">DFly2: 111.8 (+46%)</text>
+  <line x1="1395.0" y1="261.4" x2="1318.0" y2="253.0" stroke="#6ee7b7" stroke-width="1.2"/>
+  <text x="1314.0" y="251.0" text-anchor="end" class="mono val-g">DFly2 c=64: 1,124</text>
+  <polyline fill="none" stroke="#2563eb" stroke-width="3.2" points="836.0,448.4 1024.0,397.9 1212.0,296.8 1400.0,243.2"/>
+  <circle cx="836.0" cy="448.4" r="4.5" fill="#2563eb"/>
+  <circle cx="1024.0" cy="397.9" r="4.5" fill="#2563eb"/>
+  <circle cx="1212.0" cy="296.8" r="4.5" fill="#2563eb"/>
+  <circle cx="1400.0" cy="243.2" r="4.5" fill="#2563eb"/>
+  <text x="846.0" y="459.4" class="mono val-b">Non-Spec: 76.4</text>
+  <line x1="1024.0" y1="402.9" x2="1024.0" y2="424.0" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="1024.0" y="436.0" text-anchor="middle" class="mono val-b">c=8: 361.3</text>
+  <text x="1204.0" y="288.8" text-anchor="end" class="mono val-b">930.5</text>
+  <text x="1408.0" y="231.2" text-anchor="end" class="mono val-b">1,232.5 (Tot 6,394)</text>
+  <circle cx="1400.0" cy="286.9" r="4.5" fill="#ffffff" stroke="#64748b" stroke-width="2.4"/>
+  <text x="1412.0" y="306.9" text-anchor="end" class="mono val-s">vLLM#70147 (4K→2K): 986.5</text>
+  <rect x="32" y="530" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52" y="556" class="sans pnl-title">C. Latency–Throughput Pareto Frontier (P99 TPOT vs Output tok/s)</text>
+  <text x="52" y="574" class="sans pnl-sub">Lower-right is better; green zone = P99 TPOT ≤ 50 ms interactive SLO</text>
+  <rect x="96.0" y="693.3" width="604.0" height="194.7" fill="#f0fdf4" opacity="0.65"/>
+  <line x1="96.0" y1="888.0" x2="700.0" y2="888.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="892.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="96.0" y1="829.6" x2="700.0" y2="829.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="833.6" text-anchor="end" class="mono tick">15</text>
+  <line x1="96.0" y1="771.2" x2="700.0" y2="771.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="775.2" text-anchor="end" class="mono tick">30</text>
+  <line x1="96.0" y1="712.8" x2="700.0" y2="712.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="716.8" text-anchor="end" class="mono tick">45</text>
+  <line x1="96.0" y1="654.4" x2="700.0" y2="654.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="658.4" text-anchor="end" class="mono tick">60</text>
+  <line x1="96.0" y1="596.0" x2="700.0" y2="596.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="600.0" text-anchor="end" class="mono tick">75</text>
+  <line x1="96.0" y1="596.0" x2="96.0" y2="888.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="96.0" y="906" text-anchor="middle" class="mono tick">0</text>
+  <line x1="207.9" y1="596.0" x2="207.9" y2="888.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="207.9" y="906" text-anchor="middle" class="mono tick">250</text>
+  <line x1="319.7" y1="596.0" x2="319.7" y2="888.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="319.7" y="906" text-anchor="middle" class="mono tick">500</text>
+  <line x1="431.6" y1="596.0" x2="431.6" y2="888.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="431.6" y="906" text-anchor="middle" class="mono tick">750</text>
+  <line x1="543.4" y1="596.0" x2="543.4" y2="888.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="543.4" y="906" text-anchor="middle" class="mono tick">1000</text>
+  <line x1="655.3" y1="596.0" x2="655.3" y2="888.0" stroke="#f1f5f9" stroke-width="1"/>
+  <text x="655.3" y="906" text-anchor="middle" class="mono tick">1250</text>
+  <line x1="96.0" y1="693.3" x2="700.0" y2="693.3" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4"/>
+  <text x="275" y="686.3" text-anchor="middle" class="sans badge" fill="#dc2626">P99 TPOT = 50 ms Interactive SLO Ceiling</text>
+  <text x="398.0" y="922" text-anchor="middle" class="sans ax-lbl">Output Throughput (tok/s) — Higher is Better →</text>
+  <text x="50" y="742.0" text-anchor="middle" transform="rotate(-90 50 742.0)" class="sans ax-lbl">P99 TPOT (ms) — Lower is Better</text>
+  <polyline fill="none" stroke="#059669" stroke-width="2.8" stroke-dasharray="6,3" points="146.0,846.1 250.8,793.9 475.3,745.2 599.1,681.4"/>
+  <rect x="142.0" y="842.1" width="8" height="8" rx="1.5" fill="#059669"/>
+  <rect x="246.8" y="789.9" width="8" height="8" rx="1.5" fill="#059669"/>
+  <rect x="471.3" y="741.2" width="8" height="8" rx="1.5" fill="#059669"/>
+  <rect x="595.1" y="677.4" width="8" height="8" rx="1.5" fill="#059669"/>
+  <polyline fill="none" stroke="#2563eb" stroke-width="3.2" points="130.2,838.9 257.6,797.2 512.3,762.1 647.4,700.1"/>
+  <circle cx="130.2" cy="838.9" r="4.5" fill="#2563eb"/>
+  <circle cx="257.6" cy="797.2" r="4.5" fill="#2563eb"/>
+  <circle cx="512.3" cy="762.1" r="4.5" fill="#2563eb"/>
+  <circle cx="647.4" cy="700.1" r="4.5" fill="#2563eb"/>
+  <text x="130.2" y="828.9" text-anchor="middle" class="mono val-b">c=1: 12.6ms</text>
+  <text x="155.0" y="854.1" class="mono val-g">DFly2 c=1: 10.8ms</text>
+  <text x="265.6" y="810.2" class="mono val-b">c=8: 23.3ms</text>
+  <text x="520.3" y="775.1" class="mono val-b">c=32: 32.3ms</text>
+  <text x="591.1" y="673.4" text-anchor="end" class="mono val-g">DFly2 c=64: 53.1ms</text>
+  <line x1="647.4" y1="705.1" x2="647.4" y2="744.1" stroke="#93c5fd" stroke-width="1.2"/>
+  <text x="704.0" y="756.1" text-anchor="end" class="mono val-b">c=64: 48.3ms (≤50ms!)</text>
+  <rect x="210.2" y="868.8" width="9" height="9" rx="2" fill="#047857"/>
+  <text x="223.7" y="877.3" class="mono val-g">JSON DFly2: 3.77ms (265 tok/s)</text>
+  <circle cx="102.7" cy="628.4" r="4.5" fill="#ffffff" stroke="#dc2626" stroke-width="2.3"/>
+  <text x="111.7" y="632.4" class="mono" font-size="10.2" font-weight="700" fill="#b91c1c">vLLM 0.34 c=1: 66.7ms (&gt;50ms)</text>
+  <rect x="338" y="604" width="362" height="40" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="350" y="620" class="sans" font-size="10.5" font-weight="700" fill="#334155">4K Context High-Concurrency Decode Cadence (c=64):</text>
+  <text x="350" y="636" class="mono" font-size="10" font-weight="700" fill="#1d4ed8">zstep Med ITL 34.8ms vs vLLM#70147 150.1ms (4.31x lower)</text>
+  <rect x="752" y="530" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="772" y="556" class="sans pnl-title">D. Multi-Scenario Speedup vs Upstream vLLM 0.34 SM120 (1.0x)</text>
+  <text x="772" y="574" class="sans pnl-sub">Covers c=1 DFly2 categories, Non-Spec decode, 4K c=64 ITL, and 4K prefill</text>
+  <line x1="942.0" y1="596" x2="942.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="942.0" y="908" text-anchor="middle" class="mono tick">0x</text>
+  <line x1="984.0" y1="596" x2="984.0" y2="890" stroke="#94a3b8" stroke-width="1.6" stroke-dasharray="4,3"/>
+  <text x="984.0" y="908" text-anchor="middle" class="mono tick">1x</text>
+  <line x1="1026.0" y1="596" x2="1026.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1026.0" y="908" text-anchor="middle" class="mono tick">2x</text>
+  <line x1="1068.0" y1="596" x2="1068.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1068.0" y="908" text-anchor="middle" class="mono tick">3x</text>
+  <line x1="1110.0" y1="596" x2="1110.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1110.0" y="908" text-anchor="middle" class="mono tick">4x</text>
+  <line x1="1152.0" y1="596" x2="1152.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1152.0" y="908" text-anchor="middle" class="mono tick">5x</text>
+  <line x1="1194.0" y1="596" x2="1194.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1194.0" y="908" text-anchor="middle" class="mono tick">6x</text>
+  <line x1="1236.0" y1="596" x2="1236.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1236.0" y="908" text-anchor="middle" class="mono tick">7x</text>
+  <line x1="1278.0" y1="596" x2="1278.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1278.0" y="908" text-anchor="middle" class="mono tick">8x</text>
+  <text x="988.0" y="607" class="sans tick" fill="#64748b">vLLM=1x</text>
+  <text x="1130.0" y="922" text-anchor="middle" class="sans ax-lbl">Speedup Ratio over Upstream vLLM 0.34 SM120</text>
+  <rect x="942.0" y="614.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="614.0" width="302.0" height="24.0" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="932.0" y="630.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">Explain (c=1 DFly2)</text>
+  <text x="1251.0" y="630.5" class="mono" font-size="10.2" font-weight="800" fill="#059669">7.19x (179.6 vs 25.0 tok/s)</text>
+  <rect x="942.0" y="654.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="654.0" width="291.1" height="24.0" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="932.0" y="670.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">JSON Schema (c=1 DFly2)</text>
+  <text x="1240.1" y="670.5" class="mono" font-size="10.2" font-weight="800" fill="#059669">6.93x (265.3 vs 38.3 tok/s)</text>
+  <rect x="942.0" y="694.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="694.0" width="252.8" height="24.0" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="932.0" y="710.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">Non-Spec Decode (c=1)</text>
+  <text x="1201.8" y="710.5" class="mono" font-size="10.2" font-weight="800" fill="#2563eb">6.02x (90.3 vs ~15.0 tok/s)</text>
+  <rect x="942.0" y="734.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="734.0" width="251.6" height="24.0" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="932.0" y="750.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">Story (c=1 DFly2)</text>
+  <text x="1200.6" y="750.5" class="mono" font-size="10.2" font-weight="800" fill="#059669">5.99x (103.6 vs 17.3 tok/s)</text>
+  <rect x="942.0" y="774.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="774.0" width="219.2" height="24.0" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="932.0" y="790.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">Code Gen (c=1 DFly2)</text>
+  <text x="1168.2" y="790.5" class="mono" font-size="10.2" font-weight="800" fill="#059669">5.22x (190.6 vs 36.5 tok/s)</text>
+  <rect x="942.0" y="814.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="814.0" width="181.0" height="24.0" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="932.0" y="830.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">4K c=64 Med ITL</text>
+  <text x="1130.0" y="830.5" class="mono" font-size="10.2" font-weight="800" fill="#2563eb">4.31x (34.8 vs 150.1 ms)</text>
+  <rect x="942.0" y="854.0" width="42.0" height="24.0" rx="4" fill="#e2e8f0"/>
+  <rect x="942.0" y="854.0" width="68.5" height="24.0" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="932.0" y="870.5" text-anchor="end" class="sans" font-size="11.2" font-weight="700" fill="#1e293b">4K Long Prefill (c=1)</text>
+  <text x="1017.5" y="870.5" class="mono" font-size="10.2" font-weight="800" fill="#2563eb">1.63x (1,806 vs 1,110 tok/s)</text>
+</svg>
