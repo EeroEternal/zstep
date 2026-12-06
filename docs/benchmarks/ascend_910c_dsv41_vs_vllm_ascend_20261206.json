@@ -1,0 +1,307 @@
+{
+  "benchmark_standard": "3x256 No-APC Online Serving Suite (/v1/chat/completions, C=10, 128-in / 100-out) + 16-Die B=1..384 Multi-Regime Scaling",
+  "date": "2026-12-06",
+  "git_commit": "1430835",
+  "feature_commit": "0f0fe6d",
+  "pr_lineage": [
+    "#136",
+    "#137",
+    "#138",
+    "#139",
+    "#140",
+    "#145",
+    "#148",
+    "#153",
+    "#157",
+    "#160",
+    "#161",
+    "#162",
+    "#163",
+    "#164",
+    "#166",
+    "#167",
+    "#168",
+    "#170",
+    "#172",
+    "#175"
+  ],
+  "hardware": {
+    "platform": "16 × Huawei Ascend 910C Dies (8 × Dual-Die 910C Cards, Atlas A3, 20 AIC + 40 AIV/die, 61.27 GiB HBM/die)",
+    "interconnect": "HCCS Full-Mesh P2P + HCCL AIV",
+    "world_size": 16,
+    "default_topology": "DP=2 / TP=8 Attention + EP=16 MoE (optional DP=4 / TP=4 / EP=16)",
+    "cann_version": "CANN 9.3.0-beta.1"
+  },
+  "model": {
+    "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "checkpoint_size_gib": 476.0,
+    "precision_track": "Native Atlas A3 MegaMoE W4A8 (quant_per_row_mse_s4 + exact bit-split offset cancellation) + FRACTAL_NZ BF16/W8A8 + K=4 DSpark 3-layer MTP speculative decoding",
+    "prefix_caching_enabled_in_c10_head_to_head": false
+  },
+  "vllm_ascend_baseline": {
+    "engine": "vllm-ascend",
+    "version": "v0.30.0-a3",
+    "workload": "3x256 unique requests, --no-enable-prefix-caching, C=10, ISL=128, OSL=100",
+    "median_mean_tpot_ms": 33.07,
+    "median_output_throughput_tok_s": 279.56
+  },
+  "c10_no_apc_evolution_vs_vllm_ascend": [
+    {
+      "stage": "vllm-ascend v0.30.0-a3",
+      "pr": "baseline",
+      "median_mean_tpot_ms": 33.07,
+      "median_output_tok_s": 279.56,
+      "vs_vllm_ascend_tps_pct": 0.0,
+      "vs_vllm_ascend_tpot_pct": 0.0
+    },
+    {
+      "stage": "zstep Prefill NPUGraph",
+      "pr": "#160",
+      "median_mean_tpot_ms": 35.3,
+      "median_output_tok_s": 251.4,
+      "vs_vllm_ascend_tps_pct": -10.07,
+      "vs_vllm_ascend_tpot_pct": 6.74
+    },
+    {
+      "stage": "zstep Mixed Spec+Prefill Graph",
+      "pr": "#162",
+      "median_mean_tpot_ms": 32.94,
+      "p50_tpot_ms": 32.79,
+      "median_output_tok_s": 280.87,
+      "mean_ttft_ms": 248.3,
+      "eager_steps": 0,
+      "vs_vllm_ascend_tps_pct": 0.47,
+      "vs_vllm_ascend_tpot_pct": -0.39
+    },
+    {
+      "stage": "zstep + 5 Fused AscendC Kernels",
+      "pr": "#164",
+      "median_mean_tpot_ms": 30.59,
+      "best_round_tpot_ms": 29.79,
+      "median_output_tok_s": 296.47,
+      "best_round_output_tok_s": 304.52,
+      "mean_ttft_ms": 295.1,
+      "free_hbm_gib_per_die": 6.59,
+      "eager_steps": 0,
+      "vs_vllm_ascend_tps_pct": 6.05,
+      "vs_vllm_ascend_tpot_pct": -7.5
+    },
+    {
+      "stage": "zstep + Full-Path HCCS P2P & vb=5",
+      "pr": "#166",
+      "median_mean_tpot_ms": 29.63,
+      "best_round_tpot_ms": 28.87,
+      "median_output_tok_s": 305.32,
+      "best_round_output_tok_s": 315.06,
+      "mean_ttft_ms": 279.4,
+      "eager_steps": 0,
+      "vs_vllm_ascend_tps_pct": 9.21,
+      "vs_vllm_ascend_tpot_pct": -10.4
+    },
+    {
+      "stage": "zstep + P2P-Safe Aux Overlap & tier=256",
+      "pr": "#170",
+      "median_mean_tpot_ms": 28.81,
+      "best_round_tpot_ms": 27.99,
+      "median_output_tok_s": 316.19,
+      "best_round_output_tok_s": 323.56,
+      "free_hbm_gib_per_die": 6.66,
+      "eager_steps": 0,
+      "vs_vllm_ascend_tps_pct": 13.1,
+      "vs_vllm_ascend_tpot_pct": -12.88
+    },
+    {
+      "stage": "zstep + Native MegaMoE W4A8 & DSpark Fast Path",
+      "pr": "#172",
+      "median_mean_tpot_ms": 26.75,
+      "best_round_tpot_ms": 26.44,
+      "median_output_tok_s": 338.34,
+      "best_round_output_tok_s": 341.49,
+      "free_hbm_gib_per_die": 20.81,
+      "hbm_saved_gib_per_die_vs_w8a8": 14.15,
+      "hbm_saved_gib_cluster_16die": 226.4,
+      "spec_alpha": 0.4029,
+      "verify_t256_b5_ms": 56.86,
+      "eager_steps": 0,
+      "vs_vllm_ascend_tps_pct": 21.03,
+      "vs_vllm_ascend_peak_tps_pct": 22.15,
+      "vs_vllm_ascend_tpot_pct": -19.11,
+      "vs_vllm_ascend_peak_tpot_pct": -20.05
+    },
+    {
+      "stage": "zstep + DSpark W4A8, Fused SWA/MLA KV Gather, HostDramKvTier & FlashOffloading",
+      "pr": "#175",
+      "median_mean_tpot_ms": 26.3,
+      "best_round_tpot_ms": 26.05,
+      "median_output_tok_s": 341.07,
+      "best_round_output_tok_s": 345.99,
+      "free_hbm_gib_per_die": 21.92,
+      "hbm_saved_gib_per_die_vs_w8a8": 15.26,
+      "hbm_saved_gib_cluster_16die": 244.16,
+      "compressed_layers_skipping_hbm_gather": "27/35",
+      "kernel_launches_saved_per_step": 175,
+      "eager_steps": 0,
+      "vs_vllm_ascend_tps_pct": 22.0,
+      "vs_vllm_ascend_peak_tps_pct": 23.76,
+      "vs_vllm_ascend_tpot_pct": -20.47,
+      "vs_vllm_ascend_peak_tpot_pct": -21.23,
+      "vs_vllm_ascend_peak_decode_speed_pct": 26.95
+    }
+  ],
+  "kv_tiering_and_flash_offloading_pr175": {
+    "host_dram_kv_tier": {
+      "cold_prefill_ms": 460.1,
+      "dram_reload_prefill_ms": 267.2,
+      "prefill_speedup": 1.722,
+      "evicted_and_reloaded_pages": 26,
+      "output_parity": "100% bit-exact (single & DP=2 concurrent)",
+      "int8_codec_compression_ratio": 1.99
+    },
+    "flash_offloading_mla": {
+      "offloaded_page_bytes_kib": 320,
+      "full_kv_page_bytes_kib": 6144,
+      "footprint_reduction_ratio": 19.2,
+      "hot_mla_cache_pages": 12,
+      "hot_mla_cache_tokens": 1536,
+      "prompt_tokens_tested": 2985,
+      "dp2_concurrent_total_prompt_tokens": 5970,
+      "dp2_concurrent_e2e_seconds": 2.46,
+      "three_needle_exact_recall_pct": 100.0,
+      "dirty_evictions_d2h": 0
+    }
+  },
+  "single_stream_b1_progression": [
+    {
+      "pr": "#136",
+      "mode": "MXFP4 Eager (TP8xEP2)",
+      "tok_s": 4.22,
+      "tpot_ms": 237.1
+    },
+    {
+      "pr": "#138",
+      "mode": "W8A16 Cube GMM + NPUGraph",
+      "tok_s": 11.07,
+      "tpot_ms": 90.4
+    },
+    {
+      "pr": "#139",
+      "mode": "3-Layer DSpark K=3 + Ragged Graph",
+      "tok_s": 30.79,
+      "tpot_ms": 32.5,
+      "ttft_ms": 240.6
+    },
+    {
+      "pr": "#145",
+      "mode": "Zero-Sync Device-Side Async DSpark",
+      "tok_s": 38.24,
+      "tpot_ms": 26.2,
+      "ttft_ms": 186.1
+    },
+    {
+      "pr": "#157/#160",
+      "mode": "CANN 9.3 MegaMoE MC2 + Prefill NPUGraph",
+      "tok_s": 42.83,
+      "tpot_ms": 23.35,
+      "ttft_ms": 109.7,
+      "speedup_vs_pr136": 10.15
+    }
+  ],
+  "multi_regime_16die_scaling": {
+    "B1_interactive_dspark": {
+      "output_tok_s": 42.83,
+      "tpot_ms": 23.35,
+      "ttft_ms": 109.7,
+      "pr": "#157/#160"
+    },
+    "B4_dp4_tp4_ep16": {
+      "output_tok_s": 142.5,
+      "ttft_ms": 130.6,
+      "pr": "#160"
+    },
+    "B8_dp2_tp8_ep16": {
+      "output_tok_s": 230.9,
+      "pr": "#160"
+    },
+    "C10_no_apc_w4a8_median": {
+      "output_tok_s": 341.07,
+      "peak_output_tok_s": 345.99,
+      "mean_tpot_ms": 26.3,
+      "peak_tpot_ms": 26.05,
+      "pr": "#175"
+    },
+    "B16_dp2_tp8_ep16": {
+      "output_tok_s": 375.6,
+      "tpot_ms": 34.63,
+      "pr": "#160"
+    },
+    "B32_dp2_tp8_ep16": {
+      "output_tok_s": 584.3,
+      "tpot_ms": 42.58,
+      "pr": "#160"
+    },
+    "B64_dp4_tp4_ep16": {
+      "output_tok_s": 856.8,
+      "p50_tpot_ms": 53.9,
+      "ttft_ms": 1646.6,
+      "p99_itl_ms": 397.9,
+      "pr": "#160"
+    },
+    "B384_batch_dp2_tp8_ep16": {
+      "e2e_output_tok_s": 1059.1,
+      "steady_state_decode_tok_s": 1319.6,
+      "sequence_isolation_verified": "384/384",
+      "pr": "#139"
+    },
+    "longctx_4210_tok_b1": {
+      "tpot_ms": 28.68,
+      "eager_baseline_tpot_ms": 105.0,
+      "speedup_vs_eager": 3.66,
+      "pr": "#157/#160"
+    }
+  },
+  "custom_ascendc_and_graph_microbenchmarks": {
+    "comp_cr2_pool_norm_rope_scatter_20x": {
+      "before_ms": 4.75,
+      "after_ms": 0.25,
+      "speedup": 19.0,
+      "pr": "#164"
+    },
+    "qkv_norm_rope_scatter_40x": {
+      "before_ms": 2.76,
+      "after_ms": 0.581,
+      "speedup": 4.75,
+      "pr": "#164"
+    },
+    "prefill_npugraph_b1_w128": {
+      "before_ms": 341.9,
+      "after_ms": 107.9,
+      "speedup": 3.17,
+      "pr": "#160"
+    },
+    "router_topk_bf16_40x": {
+      "before_ms": 3.21,
+      "after_ms": 1.048,
+      "speedup": 3.06,
+      "pr": "#164"
+    },
+    "mhc_gemv_bf16_f32_80x_m4": {
+      "before_ms": 13.55,
+      "after_ms": 4.68,
+      "speedup": 2.9,
+      "pr": "#164"
+    },
+    "mix_w4a8_mad_s4_40l_cube": {
+      "latency_ms": 17.75,
+      "effective_bw_gb_s": 956.8,
+      "free_hbm_gib_per_die": 23.16,
+      "pr": "#168"
+    },
+    "hccs_p2p_16die_collectives": {
+      "allgather_us": 53.1,
+      "allreduce_us": 63.3,
+      "consecutive_stress_calls": 50000,
+      "deadlocks": 0,
+      "pr": "#166"
+    }
+  }
+}
