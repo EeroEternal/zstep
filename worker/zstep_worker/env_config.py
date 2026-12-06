@@ -234,6 +234,7 @@ class WorkerRuntimeConfig:
     ascend_dp_size: int = 0
     ascend_enable_mega_moe: bool = True
     ascend_enable_cube_moe: bool = False
+    ascend_enable_cube_w4a8_moe: bool = False
     ascend_ep_size: int = 1
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
@@ -490,6 +491,7 @@ class WorkerRuntimeConfig:
             ascend_dp_size=ascend.dp_size,
             ascend_enable_mega_moe=ascend.enable_mega_moe,
             ascend_enable_cube_moe=ascend.enable_cube_moe,
+            ascend_enable_cube_w4a8_moe=ascend.enable_cube_w4a8_moe,
             ascend_ep_size=ascend.ep_size,
             ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
             ascend_observe_path=ascend.observe_path,
@@ -574,6 +576,7 @@ class WorkerRuntimeConfig:
             dp_size=self.ascend_dp_size,
             enable_mega_moe=self.ascend_enable_mega_moe,
             enable_cube_moe=self.ascend_enable_cube_moe,
+            enable_cube_w4a8_moe=self.ascend_enable_cube_w4a8_moe,
             ep_size=self.ascend_ep_size,
             allow_synthetic_weights=self.ascend_allow_synthetic_weights,
             observe_path=self.ascend_observe_path,
