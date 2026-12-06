@@ -23,8 +23,9 @@ pub mod tools;
 
 pub use chat::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, EncodeSegment, MessageContent,
-    ReasoningPiece, ReasoningSplitter, ThinkingMode, normalize_qwen4_thinking,
-    render_qwen4_segments, split_reasoning_content, split_reasoning_content_for_format,
+    ReasoningPiece, ReasoningSplitter, ThinkingMode, normalize_hy4_thinking,
+    normalize_qwen4_thinking, render_qwen4_segments, split_reasoning_content,
+    split_reasoning_content_for_format,
 };
 pub use qwen4_tools::{Qwen4ToolChoiceConstraint, Qwen4ToolError, parse_qwen4_tool_calls};
 pub use stream::{FinishReason, StreamDecoder, StreamDelta};
@@ -75,6 +76,25 @@ pub const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
 pub const LATEST_REMINDER_TOKEN: &str = "<｜latest_reminder｜>";
 pub const THINK_START_TOKEN: &str = "<think>";
 pub const THINK_END_TOKEN: &str = "</think>";
+
+/// Canonical Tencent HY-V4-Flash (`:opensource`) control tokens (`chat_template.jinja`).
+pub const HY_START_TOKEN: &str = "<｜hy_start:opensource｜>";
+pub const HY_MIDDLE_TOKEN: &str = "<｜hy_middle:opensource｜>";
+pub const HY_END_TOKEN: &str = "<｜hy_end:opensource｜>";
+pub const HY_EOT_TOKEN: &str = "<｜hy_EOT｜>";
+pub const HY_REASONING_MODE_TOKEN: &str = "<｜reasoning_mode:opensource｜>";
+pub const HY_THINK_BEGIN_TOKEN: &str = "<think:opensource>";
+pub const HY_THINK_END_TOKEN: &str = "</think:opensource>";
+pub const HY_TOOLCALLS_BEGIN_TOKEN: &str = "<tool_calls:opensource>";
+pub const HY_TOOLCALLS_END_TOKEN: &str = "</tool_calls:opensource>";
+pub const HY_TOOLCALL_BEGIN_TOKEN: &str = "<tool_call:opensource>";
+pub const HY_TOOLCALL_END_TOKEN: &str = "</tool_call:opensource>";
+pub const HY_ARGKEY_BEGIN_TOKEN: &str = "<arg_key:opensource>";
+pub const HY_ARGKEY_END_TOKEN: &str = "</arg_key:opensource>";
+pub const HY_ARGVALUE_BEGIN_TOKEN: &str = "<arg_value:opensource>";
+pub const HY_ARGVALUE_END_TOKEN: &str = "</arg_value:opensource>";
+pub const HY_TOOLRESPONSE_BEGIN_TOKEN: &str = "<tool_response:opensource>";
+pub const HY_TOOLRESPONSE_END_TOKEN: &str = "</tool_response:opensource>";
 
 /// Rendered prompt string plus the encoded token IDs for one message list.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +158,10 @@ pub fn is_qwen4_model_type(kind: &str) -> bool {
         kind,
         "qwen4" | "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text"
     )
+}
+
+pub fn is_hy4_flash_model_type(kind: &str) -> bool {
+    matches!(kind, "hy_v4_flash" | "hy_v4_flash_text" | "hy4_flash")
 }
 
 fn push_unique_id(dst: &mut Vec<u32>, id: u32) {
@@ -261,7 +285,14 @@ impl Tokenizer {
             }
         }
 
-        for candidate in [EOS_TOKEN, "<|im_end|>", "<|endoftext|>", "</s>"] {
+        for candidate in [
+            EOS_TOKEN,
+            HY_END_TOKEN,
+            HY_EOT_TOKEN,
+            "<|im_end|>",
+            "<|endoftext|>",
+            "</s>",
+        ] {
             if let Some(id) = inner.token_to_id(candidate) {
                 push_unique_id(&mut eos_ids, id);
             }
@@ -334,6 +365,13 @@ impl Tokenizer {
     pub fn default_template_format(&self) -> ChatTemplateFormat {
         if self.is_qwen4 {
             return ChatTemplateFormat::Qwen4;
+        }
+        if self
+            .model_type
+            .as_deref()
+            .is_some_and(is_hy4_flash_model_type)
+        {
+            return ChatTemplateFormat::HyV4Flash;
         }
         if self.model_type.as_deref() == Some("deepseek_v41") {
             return ChatTemplateFormat::DeepSeekV41;

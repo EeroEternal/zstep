@@ -19,8 +19,13 @@ use crate::tools::{
     render_deepseek_tool_calls, render_deepseek_tools_prompt, validate_tools_and_choice,
 };
 use crate::{
-    ASSISTANT_TOKEN, BOS_TOKEN, EOS_TOKEN, LATEST_REMINDER_TOKEN, Result, SYSTEM_TOKEN,
-    THINK_END_TOKEN, THINK_START_TOKEN, TokenizerError, USER_TOKEN,
+    ASSISTANT_TOKEN, BOS_TOKEN, EOS_TOKEN, HY_ARGKEY_BEGIN_TOKEN, HY_ARGKEY_END_TOKEN,
+    HY_ARGVALUE_BEGIN_TOKEN, HY_ARGVALUE_END_TOKEN, HY_END_TOKEN, HY_MIDDLE_TOKEN,
+    HY_REASONING_MODE_TOKEN, HY_START_TOKEN, HY_THINK_BEGIN_TOKEN, HY_THINK_END_TOKEN,
+    HY_TOOLCALL_BEGIN_TOKEN, HY_TOOLCALL_END_TOKEN, HY_TOOLCALLS_BEGIN_TOKEN,
+    HY_TOOLCALLS_END_TOKEN, HY_TOOLRESPONSE_BEGIN_TOKEN, HY_TOOLRESPONSE_END_TOKEN,
+    LATEST_REMINDER_TOKEN, Result, SYSTEM_TOKEN, THINK_END_TOKEN, THINK_START_TOKEN,
+    TokenizerError, USER_TOKEN,
 };
 
 /// Prompt template dialect.
@@ -31,6 +36,7 @@ pub enum ChatTemplateFormat {
     DeepSeekV41,
     ChatMl,
     Qwen4,
+    HyV4Flash,
 }
 
 /// Segment inside a token-space prompt (`allow_special=true` for protocol control scaffolding,
@@ -287,7 +293,10 @@ impl ChatTemplateOptions {
     }
 
     pub fn for_format(format: ChatTemplateFormat) -> Self {
-        let thinking_mode = if format == ChatTemplateFormat::Qwen4 {
+        let thinking_mode = if matches!(
+            format,
+            ChatTemplateFormat::Qwen4 | ChatTemplateFormat::HyV4Flash
+        ) {
             ThinkingMode::Thinking
         } else {
             ThinkingMode::Chat
@@ -801,22 +810,419 @@ pub fn render_qwen4_segments(
     Ok(segs)
 }
 
-/// Split a thinking-mode completion according to `format` (`Qwen4` preserves exact whitespace).
+/// Normalize HY-V4-Flash `enable_thinking` + `reasoning_effort` into `"high" | "no_think"`,
+/// matching `chat_template.jinja` while accepting standard OpenAI aliases (`"off"`, `"none"`, `"low"`, `"medium"`).
+pub fn normalize_hy4_thinking(
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&str>,
+    fallback_mode: ThinkingMode,
+) -> Result<&'static str> {
+    let parsed_effort = match reasoning_effort {
+        None => None,
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            let mapped = match lower.as_str() {
+                "no_think" | "off" | "none" => "no_think",
+                "high" | "medium" | "low" | "minimal" | "xhigh" | "max" => "high",
+                _ => {
+                    return Err(TokenizerError::Invalid(format!(
+                        "invalid HY-V4-Flash reasoning_effort `{raw}`: expected no_think/high (or off/none/low/medium/max)"
+                    )));
+                }
+            };
+            Some(mapped)
+        }
+    };
+
+    match (enable_thinking, parsed_effort) {
+        (Some(false), Some("high")) => Err(TokenizerError::Invalid(
+            "conflicting thinking settings for HY-V4-Flash: enable_thinking=false with reasoning_effort='high'"
+                .to_owned(),
+        )),
+        (Some(true), Some("no_think")) => Err(TokenizerError::Invalid(
+            "conflicting thinking settings for HY-V4-Flash: enable_thinking=true with reasoning_effort='no_think'"
+                .to_owned(),
+        )),
+        (Some(false), _) => Ok("no_think"),
+        (Some(true), _) => Ok("high"),
+        (None, Some(eff)) => Ok(eff),
+        (None, None) => {
+            if fallback_mode == ThinkingMode::Chat {
+                Ok("no_think")
+            } else {
+                Ok("high")
+            }
+        }
+    }
+}
+
+fn render_hy4_tool_json(tool: &ToolDefinition) -> String {
+    let mut parts = Vec::new();
+    parts.push(format!(
+        "\"name\": {}",
+        serde_json::to_string(&tool.function.name).unwrap_or_else(|_| "\"\"".to_owned())
+    ));
+    if let Some(desc) = &tool.function.description {
+        parts.push(format!(
+            "\"description\": {}",
+            serde_json::to_string(desc).unwrap_or_else(|_| "\"\"".to_owned())
+        ));
+    }
+    if let Some(params) = &tool.function.parameters {
+        parts.push(format!(
+            "\"parameters\": {}",
+            serde_json::to_string(params).unwrap_or_else(|_| "{}".to_owned())
+        ));
+    }
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn render_hy4_tools_prompt(tools: &[ToolDefinition], choice: &ResolvedToolChoice) -> String {
+    let active: Vec<&ToolDefinition> = match choice {
+        ResolvedToolChoice::None => return String::new(),
+        ResolvedToolChoice::Function(target) => tools
+            .iter()
+            .filter(|t| t.function.name == *target)
+            .collect(),
+        ResolvedToolChoice::Auto | ResolvedToolChoice::Required => tools.iter().collect(),
+    };
+    if active.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for (idx, tool) in active.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&render_hy4_tool_json(tool));
+    }
+    out.push_str("\n</tools>\n\nFor function call returns, you should first print ");
+    out.push_str(HY_TOOLCALLS_BEGIN_TOKEN);
+    out.push_str("\nFor each function call, you should return object like:\n");
+    out.push_str(HY_TOOLCALL_BEGIN_TOKEN);
+    out.push_str("{function-name}");
+    out.push_str(HY_ARGKEY_BEGIN_TOKEN);
+    out.push_str("{arg-key-1}");
+    out.push_str(HY_ARGKEY_END_TOKEN);
+    out.push_str(HY_ARGVALUE_BEGIN_TOKEN);
+    out.push_str("{arg-value-1}");
+    out.push_str(HY_ARGVALUE_END_TOKEN);
+    out.push_str(HY_ARGKEY_BEGIN_TOKEN);
+    out.push_str("{arg-key-2}");
+    out.push_str(HY_ARGKEY_END_TOKEN);
+    out.push_str(HY_ARGVALUE_BEGIN_TOKEN);
+    out.push_str("{arg-value-2}");
+    out.push_str(HY_ARGVALUE_END_TOKEN);
+    out.push_str("...");
+    out.push_str(HY_TOOLCALL_END_TOKEN);
+    out.push_str("\nAt the end of function call returns, you should print ");
+    out.push_str(HY_TOOLCALLS_END_TOKEN);
+    out
+}
+
+fn render_hy4_assistant_tool_calls(raw_calls: &serde_json::Value) -> Result<(String, Vec<String>)> {
+    let Some(arr) = raw_calls.as_array() else {
+        return Err(TokenizerError::Invalid(
+            "assistant `tool_calls` must be a JSON array".to_owned(),
+        ));
+    };
+    if arr.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let mut ids = Vec::with_capacity(arr.len());
+    let mut ids_complete = true;
+    let mut out = String::from(HY_TOOLCALLS_BEGIN_TOKEN);
+    for item in arr {
+        let id_opt = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("tool_call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(id_val) = id_opt {
+            ids.push(id_val.to_owned());
+        } else {
+            ids_complete = false;
+        }
+        let func = item.get("function").unwrap_or(item);
+        let name = func
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TokenizerError::Invalid("tool_call missing non-empty function `name`".to_owned())
+            })?;
+        let args_val = func.get("arguments").ok_or_else(|| {
+            TokenizerError::Invalid("tool_call missing function `arguments`".to_owned())
+        })?;
+        let args_obj = match args_val {
+            serde_json::Value::Object(map) => map.clone(),
+            serde_json::Value::String(raw_str) => {
+                if raw_str.trim().is_empty() {
+                    serde_json::Map::new()
+                } else {
+                    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw_str)
+                        .map_err(|err| {
+                            TokenizerError::Invalid(format!(
+                                "tool_call `arguments` must be valid JSON object: {err}"
+                            ))
+                        })?
+                }
+            }
+            _ => {
+                return Err(TokenizerError::Invalid(
+                    "tool_call `arguments` must be a JSON object or JSON string".to_owned(),
+                ));
+            }
+        };
+        out.push_str(HY_TOOLCALL_BEGIN_TOKEN);
+        out.push_str(name);
+        for (k, v) in &args_obj {
+            out.push_str(HY_ARGKEY_BEGIN_TOKEN);
+            out.push_str(k);
+            out.push_str(HY_ARGKEY_END_TOKEN);
+            out.push_str(HY_ARGVALUE_BEGIN_TOKEN);
+            if let Some(s) = v.as_str() {
+                out.push_str(s);
+            } else {
+                out.push_str(&serde_json::to_string(v).unwrap_or_default());
+            }
+            out.push_str(HY_ARGVALUE_END_TOKEN);
+        }
+        out.push_str(HY_TOOLCALL_END_TOKEN);
+    }
+    out.push_str(HY_TOOLCALLS_END_TOKEN);
+    Ok((out, if ids_complete { ids } else { Vec::new() }))
+}
+
+fn render_hy4_flash(
+    messages: &[ChatMessage],
+    options: &ChatTemplateOptions,
+    resolved_choice: &ResolvedToolChoice,
+) -> Result<String> {
+    let tools_slice = options.tools.as_deref().unwrap_or(&[]);
+    let effort = normalize_hy4_thinking(
+        options.enable_thinking,
+        options.reasoning_effort.as_deref(),
+        options.thinking_mode,
+    )?;
+    let mut tools_prompt = render_hy4_tools_prompt(tools_slice, resolved_choice);
+    note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
+    let preserved_thinking = options
+        .preserve_thinking
+        .unwrap_or(!tools_prompt.is_empty());
+
+    enum NormedTurn<'a> {
+        Single(&'a ChatMessage),
+        ToolCluster(Vec<&'a ChatMessage>),
+    }
+
+    let mut normed: Vec<NormedTurn<'_>> = Vec::with_capacity(messages.len());
+    let mut idx = 0usize;
+    while idx < messages.len() {
+        if messages[idx].role == "tool" {
+            let mut cluster = Vec::new();
+            while idx < messages.len() && messages[idx].role == "tool" {
+                cluster.push(&messages[idx]);
+                idx += 1;
+            }
+            normed.push(NormedTurn::ToolCluster(cluster));
+        } else {
+            normed.push(NormedTurn::Single(&messages[idx]));
+            idx += 1;
+        }
+    }
+
+    let has_leading_system = matches!(
+        normed.first(),
+        Some(NormedTurn::Single(msg)) if msg.role == "system"
+    );
+    let last_user_index: Option<usize> = normed
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, turn)| matches!(turn, NormedTurn::Single(msg) if msg.role == "user"))
+        .map(|(i, _)| i);
+
+    let mut out = String::new();
+    if !has_leading_system {
+        out.push_str(HY_START_TOKEN);
+        out.push_str("system");
+        out.push_str(HY_MIDDLE_TOKEN);
+        if !tools_prompt.is_empty() {
+            out.push_str(&tools_prompt);
+        }
+        out.push_str(HY_REASONING_MODE_TOKEN);
+        out.push_str("reasoning_effort:");
+        out.push_str(effort);
+        out.push_str(HY_END_TOKEN);
+    }
+
+    let mut last_is_assistant = false;
+    let mut prev_tool_call_ids: Vec<String> = Vec::new();
+    let total_turns = normed.len();
+
+    for (turn_idx, turn) in normed.into_iter().enumerate() {
+        let is_last = turn_idx + 1 == total_turns;
+        match turn {
+            NormedTurn::Single(msg) => {
+                let content = msg.resolved_content()?;
+                match msg.role.as_str() {
+                    "system" => {
+                        out.push_str(HY_START_TOKEN);
+                        out.push_str("system");
+                        out.push_str(HY_MIDDLE_TOKEN);
+                        if turn_idx == 0 {
+                            if !tools_prompt.is_empty() {
+                                out.push_str(&tools_prompt);
+                                if !content.is_empty() {
+                                    out.push_str("\n\n");
+                                }
+                            }
+                            out.push_str(&content);
+                            out.push_str(HY_REASONING_MODE_TOKEN);
+                            out.push_str("reasoning_effort:");
+                            out.push_str(effort);
+                        } else {
+                            out.push_str(&content);
+                        }
+                        out.push_str(HY_END_TOKEN);
+                        prev_tool_call_ids.clear();
+                    }
+                    "user" => {
+                        out.push_str(HY_START_TOKEN);
+                        out.push_str("user");
+                        out.push_str(HY_MIDDLE_TOKEN);
+                        out.push_str(&content);
+                        out.push_str(HY_END_TOKEN);
+                        prev_tool_call_ids.clear();
+                    }
+                    "assistant" => {
+                        let reasoning_text = if let Some(r) = &msg.reasoning {
+                            let resolved = r.resolve_text()?;
+                            if !resolved.is_empty() {
+                                resolved
+                            } else {
+                                msg.reasoning_content.clone().unwrap_or_default()
+                            }
+                        } else {
+                            msg.reasoning_content.clone().unwrap_or_default()
+                        };
+                        let after_last_user = last_user_index.is_none_or(|lu| turn_idx > lu);
+                        let keep_reasoning = effort != "no_think"
+                            && (preserved_thinking || after_last_user)
+                            && !reasoning_text.is_empty();
+
+                        out.push_str(HY_START_TOKEN);
+                        out.push_str("assistant");
+                        out.push_str(HY_MIDDLE_TOKEN);
+                        out.push_str(HY_THINK_BEGIN_TOKEN);
+                        if keep_reasoning {
+                            out.push_str(&reasoning_text);
+                        }
+                        out.push_str(HY_THINK_END_TOKEN);
+                        out.push_str(&content);
+
+                        if let Some(raw_calls) = &msg.tool_calls {
+                            let (rendered_calls, call_ids) =
+                                render_hy4_assistant_tool_calls(raw_calls)?;
+                            if !rendered_calls.is_empty() {
+                                out.push_str(&rendered_calls);
+                                prev_tool_call_ids = call_ids;
+                            } else {
+                                prev_tool_call_ids.clear();
+                            }
+                        } else {
+                            prev_tool_call_ids.clear();
+                        }
+
+                        if !(is_last && msg.wo_eos) {
+                            out.push_str(HY_END_TOKEN);
+                        }
+                        if is_last {
+                            last_is_assistant = true;
+                        }
+                    }
+                    other => {
+                        return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
+                    }
+                }
+            }
+            NormedTurn::ToolCluster(cluster) => {
+                out.push_str(HY_START_TOKEN);
+                out.push_str("tool");
+                out.push_str(HY_MIDDLE_TOKEN);
+                let mut ordered: Vec<&ChatMessage> = Vec::with_capacity(cluster.len());
+                let mut matched =
+                    !prev_tool_call_ids.is_empty() && prev_tool_call_ids.len() == cluster.len();
+                if matched {
+                    for target_id in &prev_tool_call_ids {
+                        let hits: Vec<&ChatMessage> = cluster
+                            .iter()
+                            .copied()
+                            .filter(|m| m.tool_call_id.as_deref() == Some(target_id.as_str()))
+                            .collect();
+                        if hits.len() == 1 {
+                            ordered.push(hits[0]);
+                        } else {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                let effective_cluster = if matched { ordered } else { cluster };
+                for tool_msg in effective_cluster {
+                    out.push_str(HY_TOOLRESPONSE_BEGIN_TOKEN);
+                    out.push_str(&tool_msg.resolved_content()?);
+                    out.push_str(HY_TOOLRESPONSE_END_TOKEN);
+                }
+                out.push_str(HY_END_TOKEN);
+                prev_tool_call_ids.clear();
+            }
+        }
+    }
+
+    if !last_is_assistant {
+        out.push_str(HY_START_TOKEN);
+        out.push_str("assistant");
+        out.push_str(HY_MIDDLE_TOKEN);
+        out.push_str(HY_THINK_BEGIN_TOKEN);
+        if effort == "no_think" {
+            out.push_str(HY_THINK_END_TOKEN);
+        }
+    }
+    Ok(out)
+}
+
+/// Split a thinking-mode completion according to `format` (`Qwen4` & `HyV4Flash` preserve exact whitespace).
 pub fn split_reasoning_content_for_format(
     format: ChatTemplateFormat,
     text: &str,
     thinking: bool,
 ) -> (Option<String>, String) {
-    if format != ChatTemplateFormat::Qwen4 {
+    if !matches!(
+        format,
+        ChatTemplateFormat::Qwen4 | ChatTemplateFormat::HyV4Flash
+    ) {
         return split_reasoning_content(text, thinking);
     }
     if !thinking {
         return (None, text.to_owned());
     }
-    let body = text.strip_prefix(THINK_START_TOKEN).unwrap_or(text);
-    if let Some(end) = body.find(THINK_END_TOKEN) {
+    let (open_tag, close_tag) = if format == ChatTemplateFormat::HyV4Flash {
+        (HY_THINK_BEGIN_TOKEN, HY_THINK_END_TOKEN)
+    } else {
+        (THINK_START_TOKEN, THINK_END_TOKEN)
+    };
+    let body = text.strip_prefix(open_tag).unwrap_or(text);
+    if let Some(end) = body.find(close_tag) {
         let reasoning = body[..end].to_owned();
-        let content = body[end + THINK_END_TOKEN.len()..].to_owned();
+        let content = body[end + close_tag.len()..].to_owned();
         (Some(reasoning), content)
     } else {
         (Some(body.to_owned()), String::new())
@@ -915,8 +1321,11 @@ impl ReasoningSplitter {
         if !self.enabled {
             return vec![ReasoningPiece::Content(chunk.to_owned())];
         }
-        if self.format == ChatTemplateFormat::Qwen4 {
-            return self.push_qwen4(chunk);
+        if matches!(
+            self.format,
+            ChatTemplateFormat::Qwen4 | ChatTemplateFormat::HyV4Flash
+        ) {
+            return self.push_exact_tags(chunk);
         }
         if self.closed {
             let mut text = chunk.to_owned();
@@ -988,29 +1397,34 @@ impl ReasoningSplitter {
         vec![ReasoningPiece::Reasoning(emit)]
     }
 
-    fn push_qwen4(&mut self, chunk: &str) -> Vec<ReasoningPiece> {
+    fn push_exact_tags(&mut self, chunk: &str) -> Vec<ReasoningPiece> {
         if self.closed {
             return vec![ReasoningPiece::Content(chunk.to_owned())];
         }
+        let (open_tag, close_tag) = if self.format == ChatTemplateFormat::HyV4Flash {
+            (HY_THINK_BEGIN_TOKEN, HY_THINK_END_TOKEN)
+        } else {
+            (THINK_START_TOKEN, THINK_END_TOKEN)
+        };
         self.pending.push_str(chunk);
 
         if self.at_output_start {
-            if let Some(rest) = self.pending.strip_prefix(THINK_START_TOKEN) {
+            if let Some(rest) = self.pending.strip_prefix(open_tag) {
                 self.pending = rest.to_owned();
                 self.at_output_start = false;
                 if self.pending.is_empty() {
                     return Vec::new();
                 }
-            } else if THINK_START_TOKEN.starts_with(&self.pending) {
+            } else if open_tag.starts_with(&self.pending) {
                 return Vec::new();
             } else {
                 self.at_output_start = false;
             }
         }
 
-        if let Some(end) = self.pending.find(THINK_END_TOKEN) {
+        if let Some(end) = self.pending.find(close_tag) {
             let reasoning = self.pending[..end].to_owned();
-            let content = self.pending[end + THINK_END_TOKEN.len()..].to_owned();
+            let content = self.pending[end + close_tag.len()..].to_owned();
             self.pending.clear();
             self.closed = true;
             let mut out = Vec::new();
@@ -1024,7 +1438,7 @@ impl ReasoningSplitter {
             return out;
         }
 
-        let keep = pending_tag_suffix_len(&self.pending, THINK_END_TOKEN);
+        let keep = pending_tag_suffix_len(&self.pending, close_tag);
         let emit_end = self.pending.len() - keep;
         if emit_end == 0 {
             return Vec::new();
@@ -1047,9 +1461,17 @@ impl ReasoningSplitter {
         let mut rest = std::mem::take(&mut self.pending);
         if self.enabled && !self.closed {
             self.closed = true;
-            if self.format == ChatTemplateFormat::Qwen4 {
+            if matches!(
+                self.format,
+                ChatTemplateFormat::Qwen4 | ChatTemplateFormat::HyV4Flash
+            ) {
+                let open_tag = if self.format == ChatTemplateFormat::HyV4Flash {
+                    HY_THINK_BEGIN_TOKEN
+                } else {
+                    THINK_START_TOKEN
+                };
                 if self.at_output_start
-                    && let Some(stripped) = rest.strip_prefix(THINK_START_TOKEN)
+                    && let Some(stripped) = rest.strip_prefix(open_tag)
                 {
                     rest = stripped.to_owned();
                 }
@@ -1090,6 +1512,10 @@ pub fn render_chat(messages: &[ChatMessage], options: &ChatTemplateOptions) -> R
             out.push_str(&seg.text);
         }
         return Ok(out);
+    }
+
+    if options.format == ChatTemplateFormat::HyV4Flash {
+        return render_hy4_flash(messages, options, &resolved_choice);
     }
 
     if options.format == ChatTemplateFormat::ChatMl {
@@ -1468,5 +1894,41 @@ mod tests {
         }
         assert_eq!(s_rc, "I mentioned <tool_call> and <think> here.\n");
         assert_eq!(s_c, "\n\nThe answer is 4.");
+    }
+
+    #[test]
+    fn hy4_flash_prompt_tools_and_reasoning_parity() {
+        let mut h1 = ChatMessage::assistant("42");
+        h1.reasoning_content = Some("compute 6*7".to_owned());
+        let messages = vec![
+            ChatMessage::system("Helpful math bot."),
+            ChatMessage::user("6*7?"),
+            h1,
+            ChatMessage::user("Next?"),
+        ];
+        let opts = ChatTemplateOptions::for_format(ChatTemplateFormat::HyV4Flash);
+        let prompt = render_chat(&messages, &opts).expect("hy4 default");
+        assert_eq!(
+            prompt,
+            "<｜hy_start:opensource｜>system<｜hy_middle:opensource｜>Helpful math bot.<｜reasoning_mode:opensource｜>reasoning_effort:high<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>6*7?<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>42<｜hy_end:opensource｜><｜hy_start:opensource｜>user<｜hy_middle:opensource｜>Next?<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
+        );
+
+        let mut no_think = opts.clone();
+        no_think.reasoning_effort = Some("no_think".to_owned());
+        let prompt_nt = render_chat(&messages, &no_think).expect("hy4 no_think");
+        assert!(prompt_nt.contains(
+            "<｜reasoning_mode:opensource｜>reasoning_effort:no_think<｜hy_end:opensource｜>"
+        ));
+        assert!(prompt_nt.ends_with("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource></think:opensource>"));
+
+        let raw_gen = "step A\n</think:opensource>Final: 99<tool_calls:opensource><tool_call:opensource>calc<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>99</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        let (rc, rest) =
+            split_reasoning_content_for_format(ChatTemplateFormat::HyV4Flash, raw_gen, true);
+        assert_eq!(rc.as_deref(), Some("step A\n"));
+        let parsed = crate::parse_tool_calls(ChatTemplateFormat::HyV4Flash, &rest);
+        assert_eq!(parsed.content, "Final: 99");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].function.name, "calc");
+        assert_eq!(parsed.tool_calls[0].function.arguments, "{\"x\":99}");
     }
 }

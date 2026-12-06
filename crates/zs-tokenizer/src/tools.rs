@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::qwen4_tools::{Qwen4ToolError, Qwen4ToolStreamScanner, parse_qwen4_tool_calls};
-use crate::{ChatTemplateFormat, Result, TokenizerError};
+use crate::{
+    ChatTemplateFormat, HY_ARGKEY_BEGIN_TOKEN, HY_ARGKEY_END_TOKEN, HY_ARGVALUE_BEGIN_TOKEN,
+    HY_ARGVALUE_END_TOKEN, HY_TOOLCALL_BEGIN_TOKEN, HY_TOOLCALL_END_TOKEN,
+    HY_TOOLCALLS_BEGIN_TOKEN, HY_TOOLCALLS_END_TOKEN, Result, TokenizerError,
+};
 
 /// DeepSeek-V4.1 DSML tags (`encoding.py`: leading space in the tag name).
 pub const DSML_FUNCTION_CALLS_START: &str = "<｜DSML｜ calls>";
@@ -513,6 +517,80 @@ fn find_next_dsml_open(text: &str) -> Option<(usize, &'static str, &'static str)
     }
 }
 
+fn parse_hy4_arg_value(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || trimmed == "true"
+        || trimmed == "false"
+        || trimmed == "null"
+        || trimmed.parse::<i64>().is_ok()
+        || trimmed.parse::<f64>().is_ok()
+    {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return val;
+        }
+    }
+    serde_json::Value::String(raw.to_owned())
+}
+
+fn parse_hy4_tool_calls_block(body: &str, base_idx: usize) -> Vec<ToolCall> {
+    let mut calls = Vec::new();
+    let mut cursor = body;
+    while let Some(call_start) = cursor.find(HY_TOOLCALL_BEGIN_TOKEN) {
+        let after_call = &cursor[call_start + HY_TOOLCALL_BEGIN_TOKEN.len()..];
+        let Some(call_end) = after_call.find(HY_TOOLCALL_END_TOKEN) else {
+            return Vec::new();
+        };
+        let call_inner = &after_call[..call_end];
+        cursor = &after_call[call_end + HY_TOOLCALL_END_TOKEN.len()..];
+
+        let (name_part, mut arg_cursor) = match call_inner.find(HY_ARGKEY_BEGIN_TOKEN) {
+            Some(pos) => (&call_inner[..pos], &call_inner[pos..]),
+            None => (call_inner, ""),
+        };
+        let func_name = name_part.trim();
+        if func_name.is_empty() {
+            return Vec::new();
+        }
+        let mut args_map = serde_json::Map::new();
+        while !arg_cursor.trim().is_empty() {
+            let Some(after_k_open) = arg_cursor.strip_prefix(HY_ARGKEY_BEGIN_TOKEN) else {
+                return Vec::new();
+            };
+            let Some(k_end) = after_k_open.find(HY_ARGKEY_END_TOKEN) else {
+                return Vec::new();
+            };
+            let key = after_k_open[..k_end].trim();
+            if key.is_empty() {
+                return Vec::new();
+            }
+            let after_k_close = &after_k_open[k_end + HY_ARGKEY_END_TOKEN.len()..];
+            let Some(after_v_open) = after_k_close.strip_prefix(HY_ARGVALUE_BEGIN_TOKEN) else {
+                return Vec::new();
+            };
+            let Some(v_end) = after_v_open.find(HY_ARGVALUE_END_TOKEN) else {
+                return Vec::new();
+            };
+            let val_raw = &after_v_open[..v_end];
+            args_map.insert(key.to_owned(), parse_hy4_arg_value(val_raw));
+            arg_cursor = &after_v_open[v_end + HY_ARGVALUE_END_TOKEN.len()..];
+        }
+        let arguments =
+            serde_json::to_string(&serde_json::Value::Object(args_map)).unwrap_or_default();
+        let idx = base_idx + calls.len();
+        calls.push(ToolCall {
+            id: format!("call_{idx}"),
+            kind: "function".to_owned(),
+            function: ToolCallFunction {
+                name: func_name.to_owned(),
+                arguments,
+            },
+        });
+    }
+    calls
+}
+
 /// Parse all tool calls from a complete assistant generation (with optional tool schemas).
 pub fn parse_tool_calls_with_tools(
     format: ChatTemplateFormat,
@@ -578,6 +656,29 @@ pub fn parse_tool_calls(format: ChatTemplateFormat, text: &str) -> ParsedToolOut
                         + CHATML_TOOL_CALL_END.len();
                     content.push_str(&cursor[..full_end]);
                     cursor = &cursor[full_end..];
+                }
+            }
+            content.push_str(cursor);
+        }
+        ChatTemplateFormat::HyV4Flash => {
+            while let Some(start_idx) = cursor.find(HY_TOOLCALLS_BEGIN_TOKEN) {
+                let after_open = &cursor[start_idx + HY_TOOLCALLS_BEGIN_TOKEN.len()..];
+                let Some(end_rel) = after_open.find(HY_TOOLCALLS_END_TOKEN) else {
+                    break;
+                };
+                let block_body = &after_open[..end_rel];
+                let parsed = parse_hy4_tool_calls_block(block_body, tool_calls.len());
+                if parsed.is_empty() {
+                    let full_end = start_idx
+                        + HY_TOOLCALLS_BEGIN_TOKEN.len()
+                        + end_rel
+                        + HY_TOOLCALLS_END_TOKEN.len();
+                    content.push_str(&cursor[..full_end]);
+                    cursor = &cursor[full_end..];
+                } else {
+                    content.push_str(&cursor[..start_idx]);
+                    tool_calls.extend(parsed);
+                    cursor = &after_open[end_rel + HY_TOOLCALLS_END_TOKEN.len()..];
                 }
             }
             content.push_str(cursor);
@@ -672,6 +773,7 @@ impl ToolCallStreamParser {
     fn open_tags(&self) -> &'static [&'static str] {
         match self.format {
             ChatTemplateFormat::DeepSeekV41 => &[DSML_FUNCTION_CALLS_START, DSML_TOOL_CALLS_START],
+            ChatTemplateFormat::HyV4Flash => &[HY_TOOLCALLS_BEGIN_TOKEN],
             ChatTemplateFormat::ChatMl | ChatTemplateFormat::Qwen4 => &[CHATML_TOOL_CALL_START],
         }
     }
@@ -679,6 +781,9 @@ impl ToolCallStreamParser {
     fn find_open(&self, text: &str) -> Option<(usize, &'static str, &'static str)> {
         match self.format {
             ChatTemplateFormat::DeepSeekV41 => find_next_dsml_open(text),
+            ChatTemplateFormat::HyV4Flash => text
+                .find(HY_TOOLCALLS_BEGIN_TOKEN)
+                .map(|idx| (idx, HY_TOOLCALLS_BEGIN_TOKEN, HY_TOOLCALLS_END_TOKEN)),
             ChatTemplateFormat::ChatMl | ChatTemplateFormat::Qwen4 => text
                 .find(CHATML_TOOL_CALL_START)
                 .map(|idx| (idx, CHATML_TOOL_CALL_START, CHATML_TOOL_CALL_END)),
@@ -707,6 +812,9 @@ impl ToolCallStreamParser {
 
                 let parsed_calls = match self.format {
                     ChatTemplateFormat::DeepSeekV41 => parse_dsml_block(&body),
+                    ChatTemplateFormat::HyV4Flash => {
+                        parse_hy4_tool_calls_block(&body, self.next_index)
+                    }
                     ChatTemplateFormat::ChatMl | ChatTemplateFormat::Qwen4 => {
                         parse_chatml_tool_call_body(&body).into_iter().collect()
                     }
