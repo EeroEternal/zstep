@@ -34,7 +34,7 @@ class DeepSeekV41AscendDSparkDrafter:
         k = self.num_draft_tokens
 
         max_draft_rows = min(256, runner.max_step_tokens)
-        draft_candidates = sorted({*DECODE_GRAPH_BUCKETS, 6})
+        draft_candidates = sorted({*DECODE_GRAPH_BUCKETS, 5, 6})
         self.draft_buckets: list[int] = [
             b
             for b in draft_candidates
@@ -267,7 +267,7 @@ class DeepSeekV41AscendDSparkDrafter:
         tok_beg = runner.tp_rank * m_chunk
         tok_end = tok_beg + m_chunk
         use_sp8 = (
-            runner._mega_moe_enabled
+            (runner._mega_moe_enabled or runner._cube_moe_enabled)
             and runner._mega_moe_op is not None
             and runner._dspark_mega_moe_sym_buf is not None
             and runner._mm_x_pad_buf is not None
@@ -298,6 +298,8 @@ class DeepSeekV41AscendDSparkDrafter:
             runner._aux_stream is not None
             and runner._aux_ev_start is not None
             and runner._aux_ev_done is not None
+            and not runner.tp_comm._p2p_enabled
+            and not runner.comm._p2p_enabled
         )
         use_seq_shared = (
             k > 1

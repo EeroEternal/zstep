@@ -259,6 +259,135 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_router_topk_bf16.restype = None
+
+        if hasattr(lib, "zstep_launch_cube_w8a8_gmm"):
+            lib.zstep_launch_cube_w8a8_gmm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_w8a8_gmm.restype = None
+
+        if hasattr(lib, "zstep_launch_cube_moe_quant_pack_meta"):
+            lib.zstep_launch_cube_moe_quant_pack_meta.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_moe_quant_pack_meta.restype = None
+
+        if hasattr(lib, "zstep_launch_cube_moe_route_plan"):
+            lib.zstep_launch_cube_moe_route_plan.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_moe_route_plan.restype = None
+
+        if hasattr(lib, "zstep_launch_cube_moe_gather_a_zz"):
+            lib.zstep_launch_cube_moe_gather_a_zz.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_moe_gather_a_zz.restype = None
+
+        if hasattr(lib, "zstep_launch_cube_moe_swiglu_quant_a2_zz"):
+            lib.zstep_launch_cube_moe_swiglu_quant_a2_zz.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_moe_swiglu_quant_a2_zz.restype = None
+
+        if hasattr(lib, "zstep_launch_cube_moe_dequant_reduce"):
+            lib.zstep_launch_cube_moe_dequant_reduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_moe_dequant_reduce.restype = None
+
+        if hasattr(lib, "zstep_launch_hccs_p2p_allgather"):
+            lib.zstep_launch_hccs_p2p_allgather.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_hccs_p2p_allgather.restype = None
+
+        if hasattr(lib, "zstep_launch_hccs_p2p_reducescatter_bf16"):
+            lib.zstep_launch_hccs_p2p_reducescatter_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_hccs_p2p_reducescatter_bf16.restype = None
+
+        if hasattr(lib, "zstep_launch_hccs_p2p_allreduce_bf16"):
+            lib.zstep_launch_hccs_p2p_allreduce_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_hccs_p2p_allreduce_bf16.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -712,6 +841,237 @@ class _AscendCOpsBridge:
             self._stream_ptr(logits_bf16.device),
         )
         return topk_w_f32, topk_ids_i32
+
+    def has_cube_w8a8_moe(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_cube_w8a8_gmm")
+
+    def has_hccs_p2p(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_hccs_p2p_allgather") and hasattr(
+            self._lib, "zstep_launch_hccs_p2p_reducescatter_bf16"
+        )
+
+    def hccs_p2p_allgather(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        chunk_bytes: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_hccs_p2p_allgather(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(chunk_bytes),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def hccs_p2p_reducescatter_bf16(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        slice_elems: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_hccs_p2p_reducescatter_bf16(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(slice_elems),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def has_hccs_p2p_allreduce_bf16(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_hccs_p2p_allreduce_bf16")
+
+    def hccs_p2p_allreduce_bf16(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        num_elems: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_hccs_p2p_allreduce_bf16(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(num_elems),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def cube_w8a8_gmm(
+        self,
+        a_zz: torch.Tensor,
+        b_nz: torch.Tensor,
+        slot_eid: torch.Tensor,
+        num_active: torch.Tensor,
+        c_i32: torch.Tensor,
+        *,
+        N: int,
+        K: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_cube_w8a8_gmm(
+            a_zz.data_ptr(),
+            b_nz.data_ptr(),
+            slot_eid.data_ptr(),
+            num_active.data_ptr(),
+            c_i32.data_ptr(),
+            int(N),
+            int(K),
+            self._stream_ptr(a_zz.device),
+        )
+        return c_i32
+
+    def cube_moe_quant_pack_meta(
+        self,
+        x_bf16: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        x_packed_i8: torch.Tensor,
+    ) -> None:
+        self._lib.zstep_launch_cube_moe_quant_pack_meta(
+            x_bf16.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            x_packed_i8.data_ptr(),
+            int(x_bf16.shape[0]),
+            int(x_bf16.shape[1]),
+            int(topk_ids.shape[1]),
+            self._stream_ptr(x_bf16.device),
+        )
+
+    def cube_moe_route_plan(
+        self,
+        x_ag_packed_i8: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_count: torch.Tensor,
+        slot_tok_idx: torch.Tensor,
+        slot_x_sc: torch.Tensor,
+        tok_slot_map: torch.Tensor,
+        num_active: torch.Tensor,
+        route_ws: torch.Tensor,
+        *,
+        hidden_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+    ) -> None:
+        self._lib.zstep_launch_cube_moe_route_plan(
+            x_ag_packed_i8.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_count.data_ptr(),
+            slot_tok_idx.data_ptr(),
+            slot_x_sc.data_ptr(),
+            tok_slot_map.data_ptr(),
+            num_active.data_ptr(),
+            route_ws.data_ptr(),
+            int(x_ag_packed_i8.shape[0]),
+            int(hidden_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            self._stream_ptr(x_ag_packed_i8.device),
+        )
+
+    def cube_moe_gather_a_zz(
+        self,
+        x_ag_packed_i8: torch.Tensor,
+        slot_count: torch.Tensor,
+        slot_tok_idx: torch.Tensor,
+        num_active: torch.Tensor,
+        a_zz: torch.Tensor,
+        *,
+        hidden_size: int,
+    ) -> None:
+        self._lib.zstep_launch_cube_moe_gather_a_zz(
+            x_ag_packed_i8.data_ptr(),
+            slot_count.data_ptr(),
+            slot_tok_idx.data_ptr(),
+            num_active.data_ptr(),
+            a_zz.data_ptr(),
+            int(hidden_size),
+            self._stream_ptr(x_ag_packed_i8.device),
+        )
+
+    def cube_moe_swiglu_quant_a2_zz(
+        self,
+        c13_i32: torch.Tensor,
+        w13_sc: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_count: torch.Tensor,
+        slot_x_sc: torch.Tensor,
+        num_active: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        *,
+        inter_dim: int,
+        swiglu_limit: float = 10.0,
+    ) -> None:
+        self._lib.zstep_launch_cube_moe_swiglu_quant_a2_zz(
+            c13_i32.data_ptr(),
+            w13_sc.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_count.data_ptr(),
+            slot_x_sc.data_ptr(),
+            num_active.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            int(inter_dim),
+            float(swiglu_limit),
+            self._stream_ptr(c13_i32.device),
+        )
+
+    def cube_moe_dequant_reduce(
+        self,
+        c2_i32: torch.Tensor,
+        w2_sc: torch.Tensor,
+        a2_sc: torch.Tensor,
+        slot_eid: torch.Tensor,
+        tok_slot_map: torch.Tensor,
+        meta_ag: torch.Tensor,
+        y_all: torch.Tensor,
+        *,
+        top_k: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_cube_moe_dequant_reduce(
+            c2_i32.data_ptr(),
+            w2_sc.data_ptr(),
+            a2_sc.data_ptr(),
+            slot_eid.data_ptr(),
+            tok_slot_map.data_ptr(),
+            meta_ag.data_ptr(),
+            y_all.data_ptr(),
+            int(y_all.shape[0]),
+            int(y_all.shape[1]),
+            int(top_k),
+            self._stream_ptr(y_all.device),
+        )
+        return y_all
 
 
 # Exact IEEE-754 FP4 E2M1 magnitude table (nibble 0..15 -> signed float32)
@@ -2136,3 +2496,20 @@ def dsv41_moe_forward(
     acc = acc + y_3d.sum(dim=1)
     out.copy_(acc.to(x_norm.dtype))
     return out
+
+
+def pack_cube_w8a8_nz(w_nk_i8: torch.Tensor) -> torch.Tensor:
+    """Repack `[E, N, K]` int8 weights into 64 KB (4x16 KB) L0A zZ tiles for `dsv41_cube_w8a8_gmm`.
+
+    Output layout: `[E, N // 256, K // 256, 4(sub), 4(M1), 8(K1), 16(M0), 32(K0)]` int8
+    (exact same byte size, streamed directly GM -> L0A at 1,157+ GB/s).
+    """
+    e, n, k = (int(w_nk_i8.shape[0]), int(w_nk_i8.shape[1]), int(w_nk_i8.shape[2]))
+    if n % 256 != 0 or k % 256 != 0:
+        raise ValueError(f"pack_cube_w8a8_nz requires N, K divisible by 256, got ({n}, {k})")
+    return (
+        w_nk_i8.contiguous()
+        .view(e, n // 256, 4, 4, 16, k // 256, 8, 32)
+        .permute(0, 1, 5, 2, 3, 6, 4, 7)
+        .contiguous()
+    )

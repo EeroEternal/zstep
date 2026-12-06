@@ -12,11 +12,16 @@ Follows the verified Ascend 910C playbook:
 
 from __future__ import annotations
 
+from contextlib import suppress
+import ctypes
 import os
 from typing import Any
 
 import torch
 import torch.distributed as dist
+
+_P2P_SYM_SLOT_BYTES = 8 * 1024 * 1024
+_P2P_SYM_TOTAL_BYTES = 8192 + 4 * _P2P_SYM_SLOT_BYTES
 
 
 class AscendHcclCollectives:
@@ -59,6 +64,136 @@ class AscendHcclCollectives:
         self._ag_ids_list: list[torch.Tensor] = [
             self._ag_ids_buf[r] for r in range(self.world_size)
         ]
+        # 32B-aligned static staging buffers for small HCCS P2P all_gather ops
+        # (top1_argmax, top2_argmax, and small unaligned all_gather_i32).
+        max_top2_pad = (self._max_top2_rows + 3) & ~3
+        self._top2_local_pad = torch.zeros(
+            (max_top2_pad, 4), dtype=torch.int32, device=self.device
+        )
+        self._top2_all_pad = torch.empty(
+            (self.world_size * max_top2_pad * 4,), dtype=torch.int32, device=self.device
+        )
+        self._top1_local_pad = torch.zeros(
+            (max_top2_pad, 2), dtype=torch.int32, device=self.device
+        )
+        self._top1_all_pad = torch.empty(
+            (self.world_size * max_top2_pad * 2,), dtype=torch.int32, device=self.device
+        )
+        self._small_i32_max = 1024
+        self._small_i32_local = torch.zeros(
+            (self._small_i32_max,), dtype=torch.int32, device=self.device
+        )
+        self._small_i32_all = torch.empty(
+            (self.world_size * self._small_i32_max,), dtype=torch.int32, device=self.device
+        )
+
+        # Optional direct HCCS P2P symmetric memory (3.5x faster than HCCL on Atlas A3!)
+        self._p2p_ext: Any | None = None
+        self._p2p_peer_ptrs: torch.Tensor | None = None
+        self._p2p_epoch: torch.Tensor | None = None
+        self._p2p_local_ptr: int = 0
+        self._p2p_export_key: bytes | None = None
+        self._p2p_acl: Any | None = None
+        self._p2p_enabled: bool = False
+        if self.world_size > 1 and self.hccl_group is not None and self.device.type == "npu":
+            self._init_hccs_p2p()
+
+    def _init_hccs_p2p(self) -> None:
+        from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+        ext = ascend_ops.get_ascend_ops_extension()
+        if ext is None or not ext.has_hccs_p2p():
+            return
+        try:
+            acl = ctypes.CDLL("libascendcl.so")
+            acl.aclrtDeviceCanAccessPeer.argtypes = [
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_int32,
+                ctypes.c_int32,
+            ]
+            acl.aclrtDeviceCanAccessPeer.restype = ctypes.c_int32
+            acl.aclrtDeviceEnablePeerAccess.argtypes = [ctypes.c_int32, ctypes.c_uint32]
+            acl.aclrtDeviceEnablePeerAccess.restype = ctypes.c_int32
+            acl.aclrtMalloc.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_size_t,
+                ctypes.c_int32,
+            ]
+            acl.aclrtMalloc.restype = ctypes.c_int32
+            acl.aclrtMemset.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int32,
+                ctypes.c_size_t,
+            ]
+            acl.aclrtMemset.restype = ctypes.c_int32
+            acl.aclrtFree.argtypes = [ctypes.c_void_p]
+            acl.aclrtFree.restype = ctypes.c_int32
+            acl.aclrtIpcMemGetExportKey.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_uint64,
+            ]
+            acl.aclrtIpcMemGetExportKey.restype = ctypes.c_int32
+            acl.aclrtIpcMemImportByKey.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_char_p,
+                ctypes.c_uint64,
+            ]
+            acl.aclrtIpcMemImportByKey.restype = ctypes.c_int32
+            acl.aclrtIpcMemClose.argtypes = [ctypes.c_char_p]
+            acl.aclrtIpcMemClose.restype = ctypes.c_int32
+
+            my_dev = int(self.device.index if self.device.index is not None else 0)
+            local_ptr = ctypes.c_void_p(0)
+            if acl.aclrtMalloc(ctypes.byref(local_ptr), _P2P_SYM_TOTAL_BYTES, 0) != 0:
+                return
+            acl.aclrtMemset(local_ptr, _P2P_SYM_TOTAL_BYTES, 0, _P2P_SYM_TOTAL_BYTES)
+            key_buf = ctypes.create_string_buffer(128)
+            # Flag 1 = ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION
+            if (
+                acl.aclrtIpcMemGetExportKey(
+                    local_ptr, _P2P_SYM_TOTAL_BYTES, key_buf, 128, 1
+                )
+                != 0
+            ):
+                acl.aclrtFree(local_ptr)
+                return
+            my_key = key_buf.value
+            gathered: list[Any] = [None] * self.world_size
+            dist.all_gather_object(gathered, (my_key, my_dev), group=self.hccl_group)
+
+            peer_ptrs: list[int] = []
+            for p in range(self.world_size):
+                p_key, p_dev = gathered[p]
+                if p == self.rank:
+                    peer_ptrs.append(int(local_ptr.value or 0))
+                    continue
+                can = ctypes.c_int32(0)
+                if (
+                    acl.aclrtDeviceCanAccessPeer(ctypes.byref(can), my_dev, int(p_dev)) != 0
+                    or can.value == 0
+                ):
+                    return
+                # Ignore already-enabled return code; import validates peer access
+                acl.aclrtDeviceEnablePeerAccess(int(p_dev), 0)
+                pptr = ctypes.c_void_p(0)
+                # Flag 1 = ACL_RT_IPC_MEM_IMPORT_FLAG_ENABLE_PEER_ACCESS
+                if acl.aclrtIpcMemImportByKey(ctypes.byref(pptr), p_key, 1) != 0:
+                    return
+                peer_ptrs.append(int(pptr.value or 0))
+
+            self._p2p_ext = ext
+            self._p2p_acl = acl
+            self._p2p_local_ptr = int(local_ptr.value or 0)
+            self._p2p_export_key = my_key
+            self._p2p_peer_ptrs = torch.tensor(peer_ptrs, dtype=torch.int64, device=self.device)
+            self._p2p_epoch = torch.zeros((self.world_size, 16), dtype=torch.int64, device=self.device)
+            self._p2p_enabled = True
+        except Exception:
+            self._p2p_enabled = False
 
     def all_reduce_bf16(
         self,
@@ -67,10 +202,36 @@ class AscendHcclCollectives:
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dst = tensor if output is None else output
+        if self.world_size == 1 or self.hccl_group is None:
+            if dst.data_ptr() != tensor.data_ptr():
+                dst.copy_(tensor)
+            return dst
+        num_elems = int(tensor.numel())
+        if (
+            self._p2p_enabled
+            and self._p2p_ext is not None
+            and self._p2p_ext.has_hccs_p2p_allreduce_bf16()
+            and self._p2p_peer_ptrs is not None
+            and self._p2p_epoch is not None
+            and num_elems > 0
+            and (num_elems & 63) == 0
+            and self.world_size * num_elems * 2 <= _P2P_SYM_SLOT_BYTES
+            and tensor.is_contiguous()
+            and dst.is_contiguous()
+        ):
+            self._p2p_ext.hccs_p2p_allreduce_bf16(
+                tensor,
+                dst,
+                self._p2p_peer_ptrs,
+                self._p2p_epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                num_elems=num_elems,
+            )
+            return dst
         if dst.data_ptr() != tensor.data_ptr():
             dst.copy_(tensor)
-        if self.world_size > 1 and self.hccl_group is not None:
-            dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
+        dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
         return dst
 
     def all_reduce_f32(
@@ -86,7 +247,7 @@ class AscendHcclCollectives:
             dist.all_reduce(dst, op=dist.ReduceOp.SUM, group=self.hccl_group)
         return dst
 
-    def all_gather_bf16(
+    def all_gather_bytes(
         self,
         local_tensor: torch.Tensor,
         *,
@@ -95,8 +256,38 @@ class AscendHcclCollectives:
         if self.world_size == 1 or self.hccl_group is None:
             output.copy_(local_tensor)
             return output
+        chunk_bytes = int(local_tensor.numel() * local_tensor.element_size())
+        if (
+            self._p2p_enabled
+            and self._p2p_ext is not None
+            and self._p2p_peer_ptrs is not None
+            and self._p2p_epoch is not None
+            and chunk_bytes > 0
+            and (chunk_bytes & 31) == 0
+            and self.world_size * chunk_bytes <= _P2P_SYM_SLOT_BYTES
+            and local_tensor.is_contiguous()
+            and output.is_contiguous()
+        ):
+            self._p2p_ext.hccs_p2p_allgather(
+                local_tensor,
+                output,
+                self._p2p_peer_ptrs,
+                self._p2p_epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                chunk_bytes=chunk_bytes,
+            )
+            return output
         dist.all_gather_into_tensor(output, local_tensor, group=self.hccl_group)
         return output
+
+    def all_gather_bf16(
+        self,
+        local_tensor: torch.Tensor,
+        *,
+        output: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.all_gather_bytes(local_tensor, output=output)
 
     def all_gather_i32(
         self,
@@ -107,8 +298,19 @@ class AscendHcclCollectives:
         if self.world_size == 1 or self.hccl_group is None:
             output.copy_(local_tensor)
             return output
-        dist.all_gather_into_tensor(output, local_tensor, group=self.hccl_group)
-        return output
+        n = int(local_tensor.numel())
+        if (n & 7) != 0 and self._p2p_enabled:
+            n_pad = (n + 7) & ~7
+            if n_pad <= self._small_i32_max:
+                src_pad = self._small_i32_local[:n_pad]
+                src_pad[:n].copy_(local_tensor.reshape(-1))
+                dst_pad = self._small_i32_all[: self.world_size * n_pad].view(
+                    self.world_size, n_pad
+                )
+                self.all_gather_bytes(src_pad, output=dst_pad)
+                output.reshape(self.world_size, n).copy_(dst_pad[:, :n])
+                return output
+        return self.all_gather_bytes(local_tensor, output=output)
 
     def reduce_scatter_bf16(
         self,
@@ -118,6 +320,28 @@ class AscendHcclCollectives:
     ) -> torch.Tensor:
         if self.world_size == 1 or self.hccl_group is None:
             output.copy_(input_tensor[: output.shape[0]])
+            return output
+        slice_elems = int(output.numel())
+        if (
+            self._p2p_enabled
+            and self._p2p_ext is not None
+            and self._p2p_peer_ptrs is not None
+            and self._p2p_epoch is not None
+            and slice_elems > 0
+            and (slice_elems & 63) == 0
+            and self.world_size * slice_elems * 2 <= _P2P_SYM_SLOT_BYTES
+            and input_tensor.is_contiguous()
+            and output.is_contiguous()
+        ):
+            self._p2p_ext.hccs_p2p_reducescatter_bf16(
+                input_tensor,
+                output,
+                self._p2p_peer_ptrs,
+                self._p2p_epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                slice_elems=slice_elems,
+            )
             return output
         dist.reduce_scatter_tensor(
             output, input_tensor, op=dist.ReduceOp.SUM, group=self.hccl_group
@@ -146,18 +370,23 @@ class AscendHcclCollectives:
             out_logprobs[:rows].copy_(top_vals.view(torch.int32))
             return
 
-        if rows <= self._max_top2_rows:
-            pack_all = torch.empty(
-                (self.world_size, rows, 4), dtype=torch.int32, device=self.device
+        local_pack = torch.cat(
+            (top_vals.view(torch.int32), top_global_idx.to(torch.int32)), dim=-1
+        ).contiguous()
+        rows_pad = (rows + 1) & ~1
+        if self._p2p_enabled and rows_pad <= self._top2_local_pad.shape[0]:
+            src_pad = self._top2_local_pad[:rows_pad]
+            src_pad[:rows].copy_(local_pack)
+            pack_all_pad = self._top2_all_pad[: self.world_size * rows_pad * 4].view(
+                self.world_size, rows_pad, 4
             )
+            self.all_gather_bytes(src_pad, output=pack_all_pad)
+            pack_all = pack_all_pad[:, :rows, :]
         else:
             pack_all = torch.empty(
                 (self.world_size, rows, 4), dtype=torch.int32, device=self.device
             )
-        local_pack = torch.cat(
-            (top_vals.view(torch.int32), top_global_idx.to(torch.int32)), dim=-1
-        ).contiguous()
-        dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
+            dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
 
         # Unpack [world_size, rows, 4] -> [rows, world_size * 2] and select global Top-2.
         cand_vals = (
@@ -187,10 +416,20 @@ class AscendHcclCollectives:
         local_pack = torch.stack(
             (local_max.float().view(torch.int32), local_gid), dim=-1
         ).contiguous()
-        pack_all = torch.empty(
-            (self.world_size, rows, 2), dtype=torch.int32, device=self.device
-        )
-        dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
+        rows_pad = (rows + 3) & ~3
+        if self._p2p_enabled and rows_pad <= self._top1_local_pad.shape[0]:
+            src_pad = self._top1_local_pad[:rows_pad]
+            src_pad[:rows].copy_(local_pack)
+            pack_all_pad = self._top1_all_pad[: self.world_size * rows_pad * 2].view(
+                self.world_size, rows_pad, 2
+            )
+            self.all_gather_bytes(src_pad, output=pack_all_pad)
+            pack_all = pack_all_pad[:, :rows, :]
+        else:
+            pack_all = torch.empty(
+                (self.world_size, rows, 2), dtype=torch.int32, device=self.device
+            )
+            dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
         cand_vals = pack_all[:, :, 0].contiguous().view(torch.float32).transpose(0, 1)
         cand_ids = pack_all[:, :, 1].transpose(0, 1)
         best_pos = cand_vals.argmax(dim=-1, keepdim=True)
@@ -198,6 +437,16 @@ class AscendHcclCollectives:
 
     def close(self, *, abort: bool = False) -> None:
         del abort
+        if self._p2p_acl is not None:
+            if self._p2p_export_key is not None:
+                with suppress(Exception):
+                    self._p2p_acl.aclrtIpcMemClose(self._p2p_export_key)
+                self._p2p_export_key = None
+            if self._p2p_local_ptr:
+                with suppress(Exception):
+                    self._p2p_acl.aclrtFree(ctypes.c_void_p(self._p2p_local_ptr))
+                self._p2p_local_ptr = 0
+        self._p2p_enabled = False
         self.hccl_group = None
 
 
