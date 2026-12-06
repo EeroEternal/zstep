@@ -249,7 +249,7 @@ def grouped_rmsnorm_gemma_unit_offset(
             eps,
             GROUP_DIM=group_dim,
             BLOCK_G=block_g,
-            num_warps=8,
+            num_warps=4 if block_g <= 2048 else 8,
         )
     return out_t
 
