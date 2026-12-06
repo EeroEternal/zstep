@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zstep-worker"
-version = "1.3.0"
+version = "1.4.0"
 description = "Explicit step GPU worker for zstep (NVIDIA SM120 & T-Head PPU-ZW810E SAIL)"
 requires-python = ">=3.11"
 license = { text = "MIT" }
