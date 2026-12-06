@@ -30,9 +30,15 @@ import torch.nn.functional as F
 
 from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+from zstep_worker.kernels_ascend.flash_offload import AscendFlashOffloadEngine
 from zstep_worker.kernels_ascend.hccl_collectives import (
     AscendHcclCollectives,
     init_hccl_group,
+)
+from zstep_worker.kv_dram_tier import (
+    KV_TRANSFER_DIR_D2H,
+    KV_TRANSFER_DIR_H2D,
+    HostDramKvTier,
 )
 from zstep_worker.models._deepseek_v41_common import (
     can_use_ragged_verify_graph,
@@ -50,6 +56,7 @@ from zstep_worker.models._fp8_scale_utils import (
 from zstep_worker.models.deepseek_v41_ascend_dspark import (
     DeepSeekV41AscendDSparkDrafter,
 )
+from zstep_worker.numa_pin import pin_process_to_device_numa
 from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
@@ -758,6 +765,8 @@ class DeepSeekV41AscendStepRunner:
                 f"megamoe={int(self._mega_moe_enabled)}, "
                 f"megaw4a8={int(self._mega_w4a8_enabled)}, "
                 f"cubemoe={int(self._cube_moe_enabled)}, "
+                f"dram_kv={self.runtime_config.dram_kv_blocks}, "
+                f"flash_hot={self.flash_offload.hot_hbm_pages if self.flash_offload is not None else 0}, "
                 f"npugraph={n_dec + n_ver} [dec={n_dec}, ver={n_ver}], "
                 f"tiers={','.join(str(t) for t in self.decode_graph_tiers) or 'none'}, "
                 f"buckets={','.join(str(b) for b in getattr(self, '_captured_buckets', ())) or 'none'}, "
@@ -1833,59 +1842,108 @@ class DeepSeekV41AscendStepRunner:
                         ext.mxfp4_gather_dequant(dw2_p_u8, dw2_s_u8, eids_all, tmp2)
                         d13 = tmp13.float()
                         d2 = tmp2.float()
+                        del tmp13, tmp2
                     else:
                         d13 = ascend_ops.dequant_mxfp4_to_bf16(dw13_p_u8, dw13_s_u8).float()
                         d2 = ascend_ops.dequant_mxfp4_to_bf16(dw2_p_u8, dw2_s_u8).float()
-                    sc13 = d13.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8) / 127.0
-                    dw13_i8.copy_(
-                        torch.round(d13 / sc13).clamp(-127.0, 127.0).to(torch.int8).transpose(1, 2).contiguous()
-                    )
-                    dw13_sc.copy_(sc13.squeeze(-1).to(torch.bfloat16))
-                    dw13_sc_f32.copy_(sc13.squeeze(-1))
-                    sc2 = d2.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8) / 127.0
-                    dw13_i8_sc_f32: torch.Tensor | None = dw13_sc_f32
-                    dw2_sc_f32: torch.Tensor | None = (
-                        torch.empty(
-                            (d_n_loc, self.hidden_size), dtype=torch.float32, device=self.device
-                        )
-                        if self._dspark_mega_moe_sym_buf is not None
-                        else None
-                    )
-                    dw2_i8.copy_(
-                        torch.round(d2 / sc2).clamp(-127.0, 127.0).to(torch.int8).transpose(1, 2).contiguous()
-                    )
-                    dw2_sc.copy_(sc2.squeeze(-1).to(torch.bfloat16))
-                    if dw2_sc_f32 is not None:
-                        dw2_sc_f32.copy_(sc2.squeeze(-1))
                     d_mm_w13_list: list[torch.Tensor] | None = None
                     d_mm_w2_list: list[torch.Tensor] | None = None
                     d_mm_w13_sc_i64: list[torch.Tensor] | None = None
                     d_mm_w2_sc_i64: list[torch.Tensor] | None = None
-                    if self._dspark_mega_moe_sym_buf is not None and dw2_sc_f32 is not None:
-                        d_mm_w13_list = [
-                            ascend_ops.cast_weight_nz(dw13_i8[e].clone(), enable=True)
-                            for e in range(d_n_loc)
-                        ]
-                        d_mm_w2_list = [
-                            ascend_ops.cast_weight_nz(dw2_i8[e].clone(), enable=True)
-                            for e in range(d_n_loc)
-                        ]
-                        d_mm_w13_sc_i64 = [
-                            dw13_sc_f32[e].clone().view(torch.int32).to(torch.int64)
-                            for e in range(d_n_loc)
-                        ]
-                        d_mm_w2_sc_i64 = [
-                            dw2_sc_f32[e].clone().view(torch.int32).to(torch.int64)
-                            for e in range(d_n_loc)
-                        ]
-                        del dw13_i8, dw2_i8, dw13_sc, dw2_sc, dw13_sc_f32, dw2_sc_f32, dw13_of, dw2_of
+                    d_mm_b13_list: list[torch.Tensor] | None = None
+                    d_mm_b2_list: list[torch.Tensor] | None = None
+                    dw13_i8_sc_f32: torch.Tensor | None = dw13_sc_f32
+                    if self._dspark_mega_moe_sym_buf is not None and self._mega_w4a8_enabled:
+                        del dw13_i8, dw2_i8, dw13_sc, dw2_sc, dw13_sc_f32, dw13_of, dw2_of
                         dw13_i8 = dw2_i8 = dw13_sc = dw2_sc = dw13_i8_sc_f32 = None
                         dw13_of = dw2_of = None
+                        dq13_s4, dsc13_s4 = ascend_ops.quant_per_row_mse_s4(d13)
+                        dq2_s4, dsc2_s4 = ascend_ops.quant_per_row_mse_s4(d2)
+                        d_mm_w13_list = []
+                        d_mm_w2_list = []
+                        d_mm_w13_sc_i64 = []
+                        d_mm_w2_sc_i64 = []
+                        d_mm_b13_list = []
+                        d_mm_b2_list = []
+                        for e in range(d_n_loc):
+                            w13_pk, sc13_i64, b13_f = ascend_ops.pack_mega_moe_w4a8_expert(
+                                dq13_s4[e], dsc13_s4[e]
+                            )
+                            d_mm_w13_list.append(w13_pk)
+                            d_mm_w13_sc_i64.append(sc13_i64)
+                            d_mm_b13_list.append(b13_f)
+                            w2_pk, sc2_i64, b2_f = ascend_ops.pack_mega_moe_w4a8_expert(
+                                dq2_s4[e], dsc2_s4[e]
+                            )
+                            d_mm_w2_list.append(w2_pk)
+                            d_mm_w2_sc_i64.append(sc2_i64)
+                            d_mm_b2_list.append(b2_f)
+                        del dq13_s4, dsc13_s4, dq2_s4, dsc2_s4
                     else:
-                        dw13_i8 = ascend_ops.cast_weight_nz(dw13_i8, enable=nz)
-                        dw2_i8 = ascend_ops.cast_weight_nz(dw2_i8, enable=nz)
-                        if not nz or self._cube_moe_enabled:
-                            dw13_i8_sc_f32 = None
+                        sc13 = d13.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8) / 127.0
+                        dw13_i8.copy_(
+                            torch.round(d13 / sc13)
+                            .clamp(-127.0, 127.0)
+                            .to(torch.int8)
+                            .transpose(1, 2)
+                            .contiguous()
+                        )
+                        dw13_sc.copy_(sc13.squeeze(-1).to(torch.bfloat16))
+                        dw13_sc_f32.copy_(sc13.squeeze(-1))
+                        sc2 = d2.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8) / 127.0
+                        dw2_sc_f32: torch.Tensor | None = (
+                            torch.empty(
+                                (d_n_loc, self.hidden_size),
+                                dtype=torch.float32,
+                                device=self.device,
+                            )
+                            if self._dspark_mega_moe_sym_buf is not None
+                            else None
+                        )
+                        dw2_i8.copy_(
+                            torch.round(d2 / sc2)
+                            .clamp(-127.0, 127.0)
+                            .to(torch.int8)
+                            .transpose(1, 2)
+                            .contiguous()
+                        )
+                        dw2_sc.copy_(sc2.squeeze(-1).to(torch.bfloat16))
+                        if dw2_sc_f32 is not None:
+                            dw2_sc_f32.copy_(sc2.squeeze(-1))
+                        if self._dspark_mega_moe_sym_buf is not None and dw2_sc_f32 is not None:
+                            d_mm_w13_list = [
+                                ascend_ops.cast_weight_nz(dw13_i8[e].clone(), enable=True)
+                                for e in range(d_n_loc)
+                            ]
+                            d_mm_w2_list = [
+                                ascend_ops.cast_weight_nz(dw2_i8[e].clone(), enable=True)
+                                for e in range(d_n_loc)
+                            ]
+                            d_mm_w13_sc_i64 = [
+                                dw13_sc_f32[e].clone().view(torch.int32).to(torch.int64)
+                                for e in range(d_n_loc)
+                            ]
+                            d_mm_w2_sc_i64 = [
+                                dw2_sc_f32[e].clone().view(torch.int32).to(torch.int64)
+                                for e in range(d_n_loc)
+                            ]
+                            del (
+                                dw13_i8,
+                                dw2_i8,
+                                dw13_sc,
+                                dw2_sc,
+                                dw13_sc_f32,
+                                dw2_sc_f32,
+                                dw13_of,
+                                dw2_of,
+                            )
+                            dw13_i8 = dw2_i8 = dw13_sc = dw2_sc = dw13_i8_sc_f32 = None
+                            dw13_of = dw2_of = None
+                        else:
+                            dw13_i8 = ascend_ops.cast_weight_nz(dw13_i8, enable=nz)
+                            dw2_i8 = ascend_ops.cast_weight_nz(dw2_i8, enable=nz)
+                            if not nz or self._cube_moe_enabled:
+                                dw13_i8_sc_f32 = None
                     del dw13_p, dw13_s, dw2_p, dw2_s, dw13_p_u8, dw13_s_u8, dw2_p_u8, dw2_s_u8, d13, d2
 
                     m_sh_w13_i8: torch.Tensor | None = None
@@ -2145,6 +2203,8 @@ class DeepSeekV41AscendStepRunner:
                             mega_moe_w2_list=d_mm_w2_list,
                             mega_moe_w13_sc_i64_list=d_mm_w13_sc_i64,
                             mega_moe_w2_sc_i64_list=d_mm_w2_sc_i64,
+                            mega_moe_b13_list=d_mm_b13_list,
+                            mega_moe_b2_list=d_mm_b2_list,
                         )
                     )
                 self.dspark_main_proj_bf16 = _load_linear_bf16(
@@ -2179,13 +2239,22 @@ class DeepSeekV41AscendStepRunner:
     def _allocate_kv_and_workspaces(self) -> None:
         max_r = max(self.max_step_tokens, self.max_graph_bucket, 128)
         eff_local_seqs = max(1, (self.max_seqs + self.dp_size - 1) // self.dp_size)
-        self.num_swa_pages = max(
-            self.runtime_config.swa_kv_pages or (eff_local_seqs * 2 + 32), 64
-        )
-        self.swa_pool = _SwaPagePool(
-            num_swa_pages=self.num_swa_pages,
-            mla_dummy_vb=self.num_kv_pages + 1,
-        )
+        self.total_128_blocks: int = self.num_kv_pages + 2
+        if self.runtime_config.dram_kv_blocks > 0:
+            if self.runtime_config.swa_kv_pages > 0:
+                raise ValueError(
+                    "ZSTEP_SWA_KV_PAGES cannot be combined with dram_kv_blocks > 0"
+                )
+            self.num_swa_pages = self.num_kv_pages
+            self.swa_pool: _SwaPagePool | None = None
+        else:
+            self.num_swa_pages = max(
+                self.runtime_config.swa_kv_pages or (eff_local_seqs * 2 + 32), 64
+            )
+            self.swa_pool = _SwaPagePool(
+                num_swa_pages=self.num_swa_pages,
+                mla_dummy_vb=self.num_kv_pages + 1,
+            )
         self.has_mla_compressor = any(lw.compressor is not None for lw in self.layers)
         self.has_engram = any(lw.engram is not None for lw in self.layers)
         slots_per_swa_layer = (self.num_swa_pages + 2) * 128
@@ -2222,6 +2291,20 @@ class DeepSeekV41AscendStepRunner:
         self.mla_arena_base: list[int] = []
         self.indexer_k_cache: list[torch.Tensor] = []
         self.comp_even_state: torch.Tensor | None = None
+        req_flash_hot = int(self.ascend_cfg.flash_offload_hot_pages)
+        if req_flash_hot > 0 and self.runtime_config.dram_kv_blocks > 0:
+            raise ValueError(
+                "ZSTEP_ASCEND_FLASH_HOT_PAGES cannot be combined with --dram-kv-blocks > 0"
+            )
+        use_flash_offload = (
+            req_flash_hot > 0
+            and self.has_mla_compressor
+            and self.device.type == "npu"
+        )
+        eff_mla_hbm_pages = (
+            min(req_flash_hot, self.num_kv_pages) if use_flash_offload else self.num_kv_pages
+        )
+        self._eff_mla_hbm_pages: int = eff_mla_hbm_pages
         if self.has_mla_compressor:
             num_cr2 = 0
             for lid in self.kv_source_layers:
@@ -2229,7 +2312,7 @@ class DeepSeekV41AscendStepRunner:
                 lat_pp = 128 // cr
                 self.mla_lat_per_page.append(lat_pp)
                 self.mla_arena_base.append(total_slots)
-                total_slots += (self.num_kv_pages + 2) * lat_pp
+                total_slots += (eff_mla_hbm_pages + 2) * lat_pp
                 self.indexer_k_cache.append(
                     torch.zeros(
                         (self.num_kv_pages + 2, lat_pp, self.index_head_dim),
@@ -2249,6 +2332,82 @@ class DeepSeekV41AscendStepRunner:
         self.kv_arena = torch.zeros(
             (total_slots, 1, self.head_dim), dtype=torch.bfloat16, device=self.device
         )
+
+        self.flash_offload: AscendFlashOffloadEngine | None = None
+        self._flash_page_hits_npu: torch.Tensor | None = None
+        self._flash_page_hits_cpu: torch.Tensor | None = None
+        self._flash_has_prev_hits: bool = False
+        if use_flash_offload:
+            try:
+                _ = pin_process_to_device_numa(int(self.device.index)).numa_node
+            except Exception:
+                _ = -1
+            mla_views = [
+                self.kv_arena[
+                    self.mla_arena_base[m_i] : self.mla_arena_base[m_i]
+                    + (eff_mla_hbm_pages + 2) * lat_pp
+                ].view(eff_mla_hbm_pages + 2, lat_pp, self.head_dim)
+                for m_i, lat_pp in enumerate(self.mla_lat_per_page)
+            ]
+            self.flash_offload = AscendFlashOffloadEngine(
+                mla_views,
+                num_logical_pages=self.num_kv_pages,
+                hot_hbm_pages=eff_mla_hbm_pages,
+                device=self.device,
+            )
+            self._flash_page_hits_npu = torch.zeros(
+                (self.total_128_blocks,), dtype=torch.float32, device=self.device
+            )
+            self._flash_page_hits_cpu = torch.zeros(
+                (self.total_128_blocks,), dtype=torch.float32, pin_memory=True
+            )
+
+        self._paged_kv_raw_buffers: list[torch.Tensor] = []
+        self.dram_kv_tier: HostDramKvTier | None = None
+        self._dp_page_valid_mask: np.ndarray | None = None
+        self._dp_kv_flat_views: list[torch.Tensor] = []
+        self._dp_kv_sync_i32: torch.Tensor | None = None
+        if self.swa_pool is None:
+            for lid in range(n_swa_layers):
+                s0 = self.swa_arena_base[lid]
+                s1 = s0 + self.total_128_blocks * 128
+                self._paged_kv_raw_buffers.append(
+                    self.kv_arena[s0:s1].view(self.total_128_blocks, 128, self.head_dim)
+                )
+            for m_idx, lat_pp in enumerate(self.mla_lat_per_page):
+                m0 = self.mla_arena_base[m_idx]
+                m1 = m0 + self.total_128_blocks * lat_pp
+                self._paged_kv_raw_buffers.append(
+                    self.kv_arena[m0:m1].view(self.total_128_blocks, lat_pp, self.head_dim)
+                )
+            for idx_buf in self.indexer_k_cache:
+                self._paged_kv_raw_buffers.append(idx_buf)
+        if self.runtime_config.dram_kv_blocks > 0:
+            # Pin CPU affinity BEFORE `HostDramKvTier` allocates `aclrtMallocHost` SVM pages
+            # so Linux first-touch places host pages on the NPU's local NUMA node without `mbind`.
+            try:
+                numa_node = pin_process_to_device_numa(int(self.device.index)).numa_node
+            except Exception:
+                numa_node = -1
+            self.dram_kv_tier = HostDramKvTier(
+                self._paged_kv_raw_buffers,
+                total_hbm_blocks=self.total_128_blocks,
+                num_dram_blocks=self.runtime_config.dram_kv_blocks,
+                device=self.device,
+                numa_node=numa_node,
+                enable_driver_batch_memcpy=self.runtime_config.enable_driver_batch_memcpy,
+                codec=self.runtime_config.kv_dram_codec,
+            )
+            if self.use_dp_attn and self.dp_group is not None:
+                self._dp_page_valid_mask = np.zeros(self.total_128_blocks, dtype=np.uint8)
+                self._dp_kv_flat_views = [
+                    b.view(torch.uint8).view(self.total_128_blocks, -1)
+                    for b in self._paged_kv_raw_buffers
+                ]
+                sync_i32_len = (self.dram_kv_tier.bytes_per_block + 3) // 4
+                self._dp_kv_sync_i32 = torch.zeros(
+                    (sync_i32_len,), dtype=torch.int32, device=self.device
+                )
 
         # Static step staging buffers (NPUGraph-safe)
         self.token_ids_npu = torch.zeros(max_r, dtype=torch.int32, device=self.device)
@@ -2695,12 +2854,14 @@ class DeepSeekV41AscendStepRunner:
             torch.Tensor,
             torch.Tensor,
             torch.Tensor,
+            torch.Tensor,
             torch.Tensor | None,
             torch.Tensor | None,
             torch.Tensor | None,
             torch.Tensor | None,
         ]
         | None = None,
+        allow_flash_on_demand: bool = False,
     ) -> torch.Tensor | None:
         """Run optional Compressor (`cr=2`/`cr=1`) + DSA Sparse Indexer (`index_topk=512`),
         updating `self.shared_full_topk_buf[:rows, 128:640]` with zero AiCPU fallbacks."""
@@ -2709,12 +2870,14 @@ class DeepSeekV41AscendStepRunner:
         lat_pp = self.mla_lat_per_page[kv_src]
         pos_i32 = self.positions_npu[:rows]
         mla_pages = self.mla_write_pages_npu[:rows]
+        hot_mla_pages = self._remap_mla_pages_npu(mla_pages)
         valid_write = mla_pages > 0
 
         comp = lw.compressor
         latent: torch.Tensor | None = None
         group_pos_i32: torch.Tensor | None = None
         mla_in_page_slots: torch.Tensor | None = None
+        idx_in_page_slots: torch.Tensor | None = None
 
         if comp is not None:
             if cr == 1:
@@ -2725,10 +2888,19 @@ class DeepSeekV41AscendStepRunner:
                 )
                 latent = lat_buf
                 group_pos_i32 = pos_i32
-                mla_in_page_slots = torch.where(
+                idx_in_page_slots = torch.where(
                     valid_write,
                     mla_pages * 128 + (pos_i32 % 128).to(torch.int64),
                     torch.zeros_like(mla_pages),
+                )
+                mla_in_page_slots = (
+                    idx_in_page_slots
+                    if self.flash_offload is None
+                    else torch.where(
+                        hot_mla_pages > 0,
+                        hot_mla_pages * 128 + (pos_i32 % 128).to(torch.int64),
+                        torch.zeros_like(hot_mla_pages),
+                    )
                 )
             else:
                 assert comp.wgate_weight is not None and self.comp_even_state is not None
@@ -2750,6 +2922,7 @@ class DeepSeekV41AscendStepRunner:
                         _is_odd,
                         group_pos_i32,
                         mla_in_page_slots,
+                        idx_in_page_slots,
                         even_cs_pre,
                         _odd_cs_pre,
                         _prev_rows_pre,
@@ -2786,6 +2959,7 @@ class DeepSeekV41AscendStepRunner:
                         c_kv = torch.matmul(x_f32, comp.wkv_weight.t())
                         c_sc = torch.matmul(x_f32, comp.wgate_weight.t())
                     c_slots = self.row_comp_slots_npu[:rows]
+                    sc_dim = int(c_sc.shape[-1])
                     state = self.comp_even_state[comp.comp_idx]
                     if comp_cr2_ctx is not None:
                         (
@@ -2794,6 +2968,7 @@ class DeepSeekV41AscendStepRunner:
                             is_odd,
                             group_pos_i32,
                             mla_in_page_slots,
+                            idx_in_page_slots,
                             even_cs_pre,
                             odd_cs_pre,
                             prev_rows_pre,
@@ -2806,7 +2981,7 @@ class DeepSeekV41AscendStepRunner:
                                 is_seq_start_pre, state[c_slots, ring_idx, 0], prev_kv
                             )
                             prev_sc = torch.where(
-                                is_seq_start_pre, state[c_slots, ring_idx, 1], prev_sc
+                                is_seq_start_pre, state[c_slots, ring_idx, 1, :sc_dim], prev_sc
                             )
                             assert even_cs_pre is not None
                             state[even_cs_pre, ring_idx, 0] = c_kv
@@ -2816,7 +2991,7 @@ class DeepSeekV41AscendStepRunner:
                             state[even_cs_pre, ring_idx, 0] = c_kv
                             state[even_cs_pre, ring_idx, 1] = c_sc
                             prev_kv = state[odd_cs_pre, ring_idx, 0]
-                            prev_sc = state[odd_cs_pre, ring_idx, 1]
+                            prev_sc = state[odd_cs_pre, ring_idx, 1, :sc_dim]
                     else:
                         ring_idx = ((pos_i32 // 2) & 7).to(torch.int64)
                         is_even = ((pos_i32 & 1) == 0) & valid_write
@@ -2831,7 +3006,9 @@ class DeepSeekV41AscendStepRunner:
                             prev_sc = c_sc.index_select(0, prev_rows)
                             is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
                             prev_kv = torch.where(is_seq_start, state[c_slots, ring_idx, 0], prev_kv)
-                            prev_sc = torch.where(is_seq_start, state[c_slots, ring_idx, 1], prev_sc)
+                            prev_sc = torch.where(
+                                is_seq_start, state[c_slots, ring_idx, 1, :sc_dim], prev_sc
+                            )
                             seq_max_pos_p = (
                                 pos_i32[v_rows_m:]
                                 .view(p_b_m, p_w_m)
@@ -2852,7 +3029,7 @@ class DeepSeekV41AscendStepRunner:
                             state[even_cs, ring_idx, 1] = c_sc
                             odd_cs = torch.where(is_odd, c_slots, torch.zeros_like(c_slots))
                             prev_kv = state[odd_cs, ring_idx, 0]
-                            prev_sc = state[odd_cs, ring_idx, 1]
+                            prev_sc = state[odd_cs, ring_idx, 1, :sc_dim]
                         elif uniform_width > 16:
                             prev_rows = (
                                 torch.arange(rows, dtype=torch.int64, device=self.device) - 1
@@ -2862,7 +3039,7 @@ class DeepSeekV41AscendStepRunner:
                             # Replace sequence-start row (rel_pos == 0) with carried-over even state
                             is_seq_start = (self.row_rel_pos_npu[:rows] == 0).unsqueeze(-1)
                             start_kv = state[c_slots, ring_idx, 0]
-                            start_sc = state[c_slots, ring_idx, 1]
+                            start_sc = state[c_slots, ring_idx, 1, :sc_dim]
                             prev_kv = torch.where(is_seq_start, start_kv, prev_kv)
                             prev_sc = torch.where(is_seq_start, start_sc, prev_sc)
                             # Persist only the final even token per sequence (at most 1 per seq ->
@@ -2890,8 +3067,10 @@ class DeepSeekV41AscendStepRunner:
                                 if s_end <= s_beg:
                                     continue
                                 prev_kv[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 0]
-                                prev_sc[s_beg] = state[c_slots[s_beg], ring_idx[s_beg], 1]
-                                tail_lo = max(s_beg, s_end - 16)
+                                prev_sc[s_beg] = state[
+                                    c_slots[s_beg], ring_idx[s_beg], 1, :sc_dim
+                                ]
+                                tail_lo = max(s_beg, s_end - 2)
                                 for tr in range(tail_lo, s_end):
                                     p_tr = pos_i32[tr]
                                     ev_tr = ((p_tr & 1) == 0) & valid_write[tr]
@@ -2901,10 +3080,20 @@ class DeepSeekV41AscendStepRunner:
                                     state[d_cs, ring_idx[tr], 0] = c_kv[tr]
                                     state[d_cs, ring_idx[tr], 1] = c_sc[tr]
                         group_pos_i32 = (pos_i32 - 1).clamp(min=0)
-                        mla_in_page_slots = torch.where(
+                        idx_in_page_slots = torch.where(
                             is_odd,
                             mla_pages * lat_pp + ((group_pos_i32 % 128) // 2).to(torch.int64),
                             torch.zeros_like(mla_pages),
+                        )
+                        mla_in_page_slots = (
+                            idx_in_page_slots
+                            if self.flash_offload is None
+                            else torch.where(
+                                ((pos_i32 & 1) == 1) & (hot_mla_pages > 0),
+                                hot_mla_pages * lat_pp
+                                + ((group_pos_i32 % 128) // 2).to(torch.int64),
+                                torch.zeros_like(hot_mla_pages),
+                            )
                         )
 
                     w1 = torch.sigmoid(c_sc - prev_sc)
@@ -2922,7 +3111,7 @@ class DeepSeekV41AscendStepRunner:
                 idx.wk_bf16 is not None
                 and idx.k_norm_weight is not None
                 and group_pos_i32 is not None
-                and mla_in_page_slots is not None
+                and idx_in_page_slots is not None
             )
             k_lat = (
                 torch.mm(latent, idx.wk_bf16)
@@ -2940,7 +3129,7 @@ class DeepSeekV41AscendStepRunner:
                     idx.k_norm_weight,
                     self.comp_cos_sin_npu,
                     group_pos_i32,
-                    mla_in_page_slots,
+                    idx_in_page_slots,
                     self.indexer_k_cache[kv_src],
                     arena_base=0,
                     eps=self.norm_eps,
@@ -2957,7 +3146,7 @@ class DeepSeekV41AscendStepRunner:
                     inverse=False,
                 )
                 self.indexer_k_cache[kv_src].view(-1, self.index_head_dim).index_copy_(
-                    0, mla_in_page_slots, k_lat
+                    0, idx_in_page_slots, k_lat
                 )
 
         # Rotate `latent` and store into unified `kv_arena`
@@ -2997,7 +3186,9 @@ class DeepSeekV41AscendStepRunner:
             valid_pick = c_offs[None, :] < comp_lens[:, None]
             c_offs_i64 = c_offs.to(torch.int64)
             seq_ids_2d = self.row_seq_ids_npu[:rows, None]
-            phys_mla_p = self.mla_bt_npu[seq_ids_2d, (c_offs_i64 // lat_pp)[None, :]]
+            phys_mla_p = self._remap_mla_pages_npu(
+                self.mla_bt_npu[seq_ids_2d, (c_offs_i64 // lat_pp)[None, :]]
+            )
             mla_slots = (
                 self.mla_arena_base[kv_src]
                 + phys_mla_p * lat_pp
@@ -3108,7 +3299,39 @@ class DeepSeekV41AscendStepRunner:
         )
 
         seq_ids_2d = self.row_seq_ids_npu[:rows, None]
-        phys_mla_p = self.mla_bt_npu[seq_ids_2d, top_c_sorted // lat_pp]
+        logical_mla_p = self.mla_bt_npu[seq_ids_2d, top_c_sorted // lat_pp]
+        if (
+            self.flash_offload is not None
+            and self._flash_page_hits_npu is not None
+        ):
+            is_first_mla_idx = (
+                bool(self.kv_source_layers) and lw.layer_id == self.kv_source_layers[0]
+            )
+            if is_first_mla_idx or idx.is_candidate_source:
+                valid_lp_i64 = (
+                    torch.where(valid_pick, logical_mla_p, torch.zeros_like(logical_mla_p))
+                    .reshape(-1)
+                    .to(torch.int64)
+                    .clamp(min=0, max=self.num_kv_pages + 1)
+                )
+                active_row_f32 = (mla_pages > 0).to(torch.float32)[:, None]
+                tok_prob = torch.softmax(top_vals_sorted.clamp(min=-1.0e10), dim=-1)
+                tok_w_f32 = torch.where(
+                    valid_pick,
+                    active_row_f32 * (0.05 + 32.0 * tok_prob),
+                    torch.zeros_like(tok_prob),
+                ).reshape(-1)
+                self._flash_page_hits_npu.scatter_add_(0, valid_lp_i64, tok_w_f32)
+                if allow_flash_on_demand:
+                    self.flash_offload.ensure_eager_topk_resident(self._flash_page_hits_npu)
+                if idx.is_candidate_source or (
+                    self.candidate_source_layer < 0 and is_first_mla_idx
+                ):
+                    assert self._flash_page_hits_cpu is not None
+                    self._flash_page_hits_cpu.copy_(
+                        self._flash_page_hits_npu, non_blocking=True
+                    )
+        phys_mla_p = self._remap_mla_pages_npu(logical_mla_p)
         mla_slots = (
             self.mla_arena_base[kv_src]
             + phys_mla_p * lat_pp
@@ -3120,6 +3343,22 @@ class DeepSeekV41AscendStepRunner:
             self.shared_full_topk_buf[:rows, 128 + k_pick : 128 + self.index_topk] = -1
         return candidates_mask
 
+    def _remap_mla_pages_npu(self, logical_pages: torch.Tensor) -> torch.Tensor:
+        """Translate `1`-based logical MLA page IDs to HBM Hot-Cache slots in O(1)."""
+        if self.flash_offload is None:
+            return logical_pages
+        flat_idx = (
+            logical_pages.clamp(min=0, max=self.num_kv_pages + 1)
+            .reshape(-1)
+            .to(torch.int64)
+        )
+        hot_flat = self.flash_offload.logical_to_hot_npu.index_select(0, flat_idx).clamp(
+            min=0
+        )
+        if logical_pages.dtype != torch.int32:
+            hot_flat = hot_flat.to(logical_pages.dtype)
+        return hot_flat.view_as(logical_pages)
+
     def _forward_backbone(
         self,
         *,
@@ -3130,6 +3369,7 @@ class DeepSeekV41AscendStepRunner:
         qsl_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
         mixed_spec: tuple[int, int, int, int] | None = None,
+        allow_flash_on_demand: bool = False,
     ) -> torch.Tensor:
         """Run all 40 DeepSeek-V4.1-Flash layers on Ascend 910C and return `final_hidden`."""
         eff_num_seqs = rows if num_seqs <= 0 else num_seqs
@@ -3381,7 +3621,18 @@ class DeepSeekV41AscendStepRunner:
         mixed_mla_safe_cache: dict[tuple[int, int, int], torch.Tensor] = {}
         prefill_cr_cache: dict[int, tuple[bool, list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
         zero_i32_scalar = torch.zeros((), dtype=torch.int32, device=self.device)
+        minus_one_i32_scalar = torch.full((), -1, dtype=torch.int32, device=self.device)
         zero_i64_scalar = torch.zeros((), dtype=torch.int64, device=self.device)
+        seq_swa_rel_i32 = (
+            torch.where(seq_valid_swa, seq_base_swa_slots, minus_one_i32_scalar)
+            if use_seq_shared and seq_valid_swa is not None and seq_base_swa_slots is not None
+            else None
+        )
+        mixed_swa_rel_list = [
+            torch.where(r_v_swa, r_b_swa, minus_one_i32_scalar)
+            for (_, _, _, _, r_v_swa, r_b_swa, _) in mixed_regions
+        ]
+        live_mla_buf_key: tuple[int, int] | None = None
         has_aux_stream = (
             self._aux_stream is not None
             and self._aux_ev_start is not None
@@ -3410,16 +3661,27 @@ class DeepSeekV41AscendStepRunner:
             mixed_spec is not None or uniform_width >= 1
         ):
             mla_pages_step = self.mla_write_pages_npu[:rows]
+            hot_mla_pages_step = self._remap_mla_pages_npu(mla_pages_step)
             valid_wr_step = mla_pages_step > 0
             c_slots_step = self.row_comp_slots_npu[:rows]
             ring_idx_step = ((pos_i32 // 2) & 7).to(torch.int64)
             is_even_step = ((pos_i32 & 1) == 0) & valid_wr_step
             is_odd_step = ((pos_i32 & 1) == 1) & valid_wr_step
             group_pos_step = (pos_i32 - 1).clamp(min=0)
-            mla_in_page_cr2 = torch.where(
+            idx_in_page_cr2 = torch.where(
                 is_odd_step,
                 mla_pages_step * 64 + ((group_pos_step % 128) // 2).to(torch.int64),
                 zero_i64_scalar,
+            )
+            mla_in_page_cr2 = (
+                idx_in_page_cr2
+                if self.flash_offload is None
+                else torch.where(
+                    ((pos_i32 & 1) == 1) & (hot_mla_pages_step > 0),
+                    hot_mla_pages_step * 64
+                    + ((group_pos_step % 128) // 2).to(torch.int64),
+                    zero_i64_scalar,
+                )
             )
             if mixed_spec is not None:
                 v_b_m, v_w_m, p_b_m, p_w_m = mixed_spec
@@ -3446,6 +3708,7 @@ class DeepSeekV41AscendStepRunner:
                     is_odd_step,
                     group_pos_step,
                     mla_in_page_cr2,
+                    idx_in_page_cr2,
                     even_cs_step,
                     None,
                     prev_rows_step,
@@ -3460,6 +3723,7 @@ class DeepSeekV41AscendStepRunner:
                     is_odd_step,
                     group_pos_step,
                     mla_in_page_cr2,
+                    idx_in_page_cr2,
                     even_cs_step,
                     odd_cs_step,
                     None,
@@ -3484,12 +3748,20 @@ class DeepSeekV41AscendStepRunner:
                     is_odd_step,
                     group_pos_step,
                     mla_in_page_cr2,
+                    idx_in_page_cr2,
                     even_cs_step,
                     None,
                     prev_rows_step,
                     is_seq_start_step,
                 )
+        if self._flash_page_hits_npu is not None:
+            self._flash_page_hits_npu.zero_()
+        waited_flash_h2d = False
         for lid, lw in enumerate(self.layers):
+            if not waited_flash_h2d and lw.compress_ratio > 0:
+                if self.flash_offload is not None:
+                    self.flash_offload.wait_h2d_on_compute_stream()
+                waited_flash_h2d = True
             h_cur = self.h_stream_buf[0][:mhc_rows]
             h_mid = self.h_stream_buf[1][:mhc_rows]
             pm_cur = self.pre_mix_buf[0][:mhc_rows]
@@ -3650,6 +3922,7 @@ class DeepSeekV41AscendStepRunner:
                     mixed_spec=mixed_spec,
                     skip_topk_fill=(use_seq_shared or use_mixed_shared),
                     comp_cr2_ctx=comp_cr2_ctx if lw.compress_ratio == 2 else None,
+                    allow_flash_on_demand=allow_flash_on_demand,
                 )
 
             if not fused_qkv_done:
@@ -3732,9 +4005,11 @@ class DeepSeekV41AscendStepRunner:
                                 if eff_max_c_l > 0:
                                     c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                     c_i64_l = c_offs_l.to(torch.int64)
-                                    reg_phys_mla = self.mla_bt_npu[
-                                        reg_seq_ids[:, None], (c_i64_l // lat_pp_l)[None, :]
-                                    ]
+                                    reg_phys_mla = self._remap_mla_pages_npu(
+                                        self.mla_bt_npu[
+                                            reg_seq_ids[:, None], (c_i64_l // lat_pp_l)[None, :]
+                                        ]
+                                    )
                                     reg_mla_rel = (
                                         reg_phys_mla * lat_pp_l
                                         + (c_i64_l % lat_pp_l).to(torch.int32)[None, :]
@@ -3785,11 +4060,7 @@ class DeepSeekV41AscendStepRunner:
                     if not can_m:
                         all_mixed_ok = False
                         break
-                    reg_swa_safe = torch.where(
-                        reg_valid_swa,
-                        reg_base_swa + layer_swa_base,
-                        zero_i32_scalar,
-                    )
+                    reg_mla_safe: torch.Tensor | None = None
                     if (
                         eff_max_c_m > 0
                         and reg_phys_mla_m is not None
@@ -3804,9 +4075,32 @@ class DeepSeekV41AscendStepRunner:
                                 zero_i32_scalar,
                             )
                             mixed_mla_safe_cache[mmk] = reg_mla_safe
-                        reg_all_slots = torch.cat((reg_swa_safe, reg_mla_safe), dim=-1)
+                    if (
+                        ext_attn is not None
+                        and ext_attn.has_swa_mla_kv_gather()
+                        and self._mla_gather_kv_buf is not None
+                    ):
+                        kv_seq_m = ext_attn.swa_mla_kv_gather(
+                            self.kv_arena,
+                            mixed_swa_rel_list[reg_idx],
+                            reg_mla_safe,
+                            self._mla_gather_kv_buf,
+                            layer_swa_base=layer_swa_base,
+                            copy_mla=1 if reg_mla_safe is not None else 0,
+                        )
+                        reg_all_slots = None
                     else:
-                        reg_all_slots = reg_swa_safe
+                        kv_seq_m = None
+                        reg_swa_safe = torch.where(
+                            reg_valid_swa,
+                            reg_base_swa + layer_swa_base,
+                            zero_i32_scalar,
+                        )
+                        reg_all_slots = (
+                            torch.cat((reg_swa_safe, reg_mla_safe), dim=-1)
+                            if reg_mla_safe is not None
+                            else reg_swa_safe
+                        )
                     _, done_m = ascend_ops.sparse_mla_seq_shared_npu(
                         q[r_beg:r_end],
                         self.kv_arena,
@@ -3820,6 +4114,7 @@ class DeepSeekV41AscendStepRunner:
                         positions_i32=pos_i32[r_beg:r_end] if use_ascendc else None,
                         attn_mask_pre=attn_mask_m,
                         has_any_pre=has_any_m,
+                        kv_seq_pre=kv_seq_m,
                     )
                     all_mixed_inv = all_mixed_inv and done_m
                 if all_mixed_ok:
@@ -3858,9 +4153,11 @@ class DeepSeekV41AscendStepRunner:
                             if eff_max_c_l > 0:
                                 c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                 c_i64_l = c_offs_l.to(torch.int64)
-                                seq_phys_mla = self.mla_bt_npu[
-                                    seq_ids_1d[:, None], (c_i64_l // lat_pp_l)[None, :]
-                                ]
+                                seq_phys_mla = self._remap_mla_pages_npu(
+                                    self.mla_bt_npu[
+                                        seq_ids_1d[:, None], (c_i64_l // lat_pp_l)[None, :]
+                                    ]
+                                )
                                 seq_mla_rel = (
                                     seq_phys_mla * lat_pp_l
                                     + (c_i64_l % lat_pp_l).to(torch.int32)[None, :]
@@ -3909,11 +4206,8 @@ class DeepSeekV41AscendStepRunner:
                     has_any_c,
                 ) = cached_ss
                 if can_ss:
-                    seq_swa_safe = torch.where(
-                        seq_valid_swa,
-                        seq_base_swa_slots + layer_swa_base,
-                        zero_i32_scalar,
-                    )
+                    seq_mla_safe: torch.Tensor | None = None
+                    mla_key: tuple[int, int] | None = None
                     if (
                         eff_max_c_l > 0
                         and seq_phys_mla_c is not None
@@ -3928,9 +4222,40 @@ class DeepSeekV41AscendStepRunner:
                                 zero_i32_scalar,
                             )
                             seq_mla_safe_cache[mla_key] = seq_mla_safe
-                        seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                    if (
+                        ext_attn is not None
+                        and ext_attn.has_swa_mla_kv_gather()
+                        and seq_swa_rel_i32 is not None
+                        and self._mla_gather_kv_buf is not None
+                    ):
+                        need_mla_copy = (
+                            1
+                            if (seq_mla_safe is not None and live_mla_buf_key != mla_key)
+                            else 0
+                        )
+                        kv_seq_ss = ext_attn.swa_mla_kv_gather(
+                            self.kv_arena,
+                            seq_swa_rel_i32,
+                            seq_mla_safe,
+                            self._mla_gather_kv_buf,
+                            layer_swa_base=layer_swa_base,
+                            copy_mla=need_mla_copy,
+                        )
+                        live_mla_buf_key = mla_key
+                        seq_all_slots = None
                     else:
-                        seq_all_slots = seq_swa_safe
+                        kv_seq_ss = None
+                        live_mla_buf_key = None
+                        seq_swa_safe = torch.where(
+                            seq_valid_swa,
+                            seq_base_swa_slots + layer_swa_base,
+                            zero_i32_scalar,
+                        )
+                        seq_all_slots = (
+                            torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                            if seq_mla_safe is not None
+                            else seq_swa_safe
+                        )
                     _, inv_rope_done = ascend_ops.sparse_mla_seq_shared_npu(
                         q,
                         self.kv_arena,
@@ -3944,6 +4269,7 @@ class DeepSeekV41AscendStepRunner:
                         positions_i32=pos_i32 if use_ascendc else None,
                         attn_mask_pre=attn_mask_c,
                         has_any_pre=has_any_c,
+                        kv_seq_pre=kv_seq_ss,
                     )
                     ran_seq_shared = True
 
@@ -3987,7 +4313,9 @@ class DeepSeekV41AscendStepRunner:
                             if eff_max_c_l > 0:
                                 c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                 c_i64_l = c_offs_l.to(torch.int64)
-                                seq_phys_mla = self.mla_bt_npu[s_i, c_i64_l // lat_pp_l]
+                                seq_phys_mla = self._remap_mla_pages_npu(
+                                    self.mla_bt_npu[s_i, c_i64_l // lat_pp_l]
+                                )
                                 seq_mla_rel = (
                                     seq_phys_mla * lat_pp_l
                                     + (c_i64_l % lat_pp_l).to(torch.int32)
@@ -5164,7 +5492,11 @@ class DeepSeekV41AscendStepRunner:
         q_lens = np.diff(q_start_np)
         p_min = pos_np[q_start_np[:num_seqs]].astype(np.int64)
         p_max = pos_np[q_start_np[1:] - 1].astype(np.int64)
-        swa_pt = self.swa_pool.map_active_windows(active_mla_pt, p_min, p_max)
+        swa_pt = (
+            self.swa_pool.map_active_windows(active_mla_pt, p_min, p_max)
+            if self.swa_pool is not None
+            else active_mla_pt
+        )
 
         row_seq_ids = np.repeat(np.arange(num_seqs, dtype=np.int64), q_lens)
         row_rel_pos = np.arange(total_tokens, dtype=np.int64) - np.repeat(
@@ -5180,6 +5512,17 @@ class DeepSeekV41AscendStepRunner:
         max_seq_len_bound = int(p_max.max()) + 1 if num_seqs > 0 else 128
 
         self.start_events[parity].record()
+        flash_completed = (
+            self._stage_flash_offload_step(
+                active_mla_pt=active_mla_pt,
+                mla_write_pages=mla_write_pages,
+                pos_np=pos_np,
+                q_start_np=q_start_np,
+                num_seqs=num_seqs,
+            )
+            if self.flash_offload is not None and num_seqs > 0
+            else []
+        )
 
         h2d_slots = self._h2d_slots_cpu[parity][:num_seqs]
         h2d_slots.copy_(torch.from_numpy(seq_slots_np.astype(np.int64, copy=False)))
@@ -5398,6 +5741,8 @@ class DeepSeekV41AscendStepRunner:
                 self.row_comp_slots_npu[total_tokens:bucket].zero_()
                 self.swa_write_slots_npu[total_tokens:bucket].zero_()
                 self.mla_write_pages_npu[total_tokens:bucket].zero_()
+            if self.flash_offload is not None:
+                self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
             if ragged_pad_idx_t is not None:
                 if self.dspark_main_x_buf is not None:
@@ -5435,6 +5780,7 @@ class DeepSeekV41AscendStepRunner:
                 uniform_width=uniform_w,
                 qsl_np=None if uniform_w >= 1 else q_start_np,
                 pos_np=None if uniform_w >= 1 else pos_np,
+                allow_flash_on_demand=(self.flash_offload is not None),
             )
             if self.dspark_main_x_buf is not None:
                 main_x_out = self.dspark_main_x_buf[:total_tokens]
@@ -5485,6 +5831,10 @@ class DeepSeekV41AscendStepRunner:
                         out_logprobs=self.out_logprobs_npu[parity],
                     )
 
+        if self.flash_offload is not None:
+            self._flash_has_prev_hits = max_seq_len_bound > self.index_topk
+            if flash_completed:
+                self.flash_offload.rolling_writeback_completed_pages(flash_completed)
         # Commit sampled tokens & lookback into device-resident slot state for next decode step
         if num_sample > 0 and not is_spec_step:
             h2d_ss = self._h2d_samp_slots_cpu[parity][:num_sample]
@@ -5567,6 +5917,9 @@ class DeepSeekV41AscendStepRunner:
         p_max_all = pos_np[q_start_np[1:] - 1].astype(np.int64)
         max_seq_len_bound = int(p_max_all.max()) + 1 if num_seqs > 0 else 128
 
+        if self._dp_page_valid_mask is not None and num_seqs > 0:
+            self._track_dp2_kv_pages(seq_slots_np, q_start_np, pos_np, pt_np, num_seqs)
+
         # Partition sequences by slot_id % dp_size == dp_rank (deterministic across all 16 ranks)
         dp_seqs_by_rank = [
             [i for i in range(num_seqs) if (int(seq_slots_np[i]) % self.dp_size) == d]
@@ -5590,7 +5943,11 @@ class DeepSeekV41AscendStepRunner:
             loc_p_max = np.array(
                 [int(pos_np[q_start_np[i + 1] - 1]) for i in local_seq_idxs], dtype=np.int64
             )
-            loc_swa_pt = self.swa_pool.map_active_windows(loc_mla_pt, loc_p_min, loc_p_max)
+            loc_swa_pt = (
+                self.swa_pool.map_active_windows(loc_mla_pt, loc_p_min, loc_p_max)
+                if self.swa_pool is not None
+                else loc_mla_pt
+            )
 
             tok_parts: list[np.ndarray] = []
             pos_parts: list[np.ndarray] = []
@@ -5650,6 +6007,17 @@ class DeepSeekV41AscendStepRunner:
         dp_sample_rows = max(dp_sample_rows, 1)
 
         self.start_events[parity].record()
+        flash_completed_dp = (
+            self._stage_flash_offload_step(
+                active_mla_pt=loc_mla_pt,
+                mla_write_pages=loc_mla_write,
+                pos_np=loc_pos,
+                q_start_np=loc_q_start,
+                num_seqs=local_num_seqs,
+            )
+            if self.flash_offload is not None and local_num_seqs > 0
+            else []
+        )
 
         if local_num_seqs > 0:
             h2d_slots = self._h2d_slots_cpu[parity][:local_num_seqs]
@@ -6014,6 +6382,8 @@ class DeepSeekV41AscendStepRunner:
             self.lookback_npu[local_num_seqs:pad_seqs].fill_(-1)
 
         if graph is not None:
+            if self.flash_offload is not None:
+                self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
             graph_out_stride = mixed_out_stride if is_mixed_graph else bucket
             if parity != 0:
@@ -6061,6 +6431,7 @@ class DeepSeekV41AscendStepRunner:
                 uniform_width=uniform_w,
                 qsl_np=qsl_local,
                 pos_np=pos_local,
+                allow_flash_on_demand=(self.flash_offload is not None),
             )
             s_rows_pad = np.zeros(dp_sample_rows, dtype=np.int64)
             if local_num_sample > 0:
@@ -6088,6 +6459,12 @@ class DeepSeekV41AscendStepRunner:
             )
             dp_stride = dp_sample_rows
 
+        if self.flash_offload is not None:
+            self._flash_has_prev_hits = (
+                local_num_seqs > 0 and max_seq_len_bound > self.index_topk
+            )
+            if flash_completed_dp:
+                self.flash_offload.rolling_writeback_completed_pages(flash_completed_dp)
         # Commit local sampled tokens & lookback into device-resident slot state
         if local_num_sample > 0 and not is_spec_step:
             h2d_ss = self._h2d_samp_slots_cpu[parity][:local_num_sample]
@@ -6248,6 +6625,18 @@ class DeepSeekV41AscendStepRunner:
                 else 0.0
             ),
         }
+        if self.flash_offload is not None:
+            payload["flash_offload"] = {
+                "hot_hbm_pages": self.flash_offload.hot_hbm_pages,
+                "num_logical_pages": self.flash_offload.num_logical_pages,
+                "bytes_per_page": self.flash_offload.bytes_per_page,
+                "hot_hits": self.flash_offload.hot_hits,
+                "cold_reloads_h2d": self.flash_offload.cold_reloads_h2d,
+                "eager_on_demand_reloads_h2d": self.flash_offload.eager_on_demand_reloads_h2d,
+                "rolling_backs_d2h": self.flash_offload.rolling_backs_d2h,
+                "clean_evictions": self.flash_offload.clean_evictions,
+                "dirty_evictions_d2h": self.flash_offload.dirty_evictions_d2h,
+            }
         tmp = self._obs_path.with_suffix(self._obs_path.suffix + ".tmp")
         self._obs_path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -6331,10 +6720,238 @@ class DeepSeekV41AscendStepRunner:
                 )
         return results, exec_us
 
+    def _sync_kv_pages_across_dp(self, phys_pages: list[int]) -> None:
+        """Replicate `phys_pages` across `dp_group` via bit-exact `int32` HCCL `SUM`."""
+        if (
+            not phys_pages
+            or self._dp_page_valid_mask is None
+            or self._dp_kv_sync_i32 is None
+            or self.dp_group is None
+        ):
+            return
+        sync_u8 = self._dp_kv_sync_i32.view(torch.uint8)
+        all_dp_mask = (1 << self.dp_size) - 1
+        for phys_p in phys_pages:
+            mask = int(self._dp_page_valid_mask[phys_p])
+            if mask == 0 or mask == all_dp_mask:
+                continue
+            owner_dp = 0
+            for d in range(self.dp_size):
+                if (mask >> d) & 1:
+                    owner_dp = d
+                    break
+            if self.dp_rank == owner_dp:
+                off = 0
+                for fv in self._dp_kv_flat_views:
+                    bpb = int(fv.shape[1])
+                    sync_u8[off : off + bpb].copy_(fv[phys_p])
+                    off += bpb
+                if off < int(sync_u8.shape[0]):
+                    sync_u8[off:].zero_()
+            else:
+                self._dp_kv_sync_i32.zero_()
+            dist.all_reduce(self._dp_kv_sync_i32, op=dist.ReduceOp.SUM, group=self.dp_group)
+            if self.dp_rank != owner_dp:
+                off = 0
+                for fv in self._dp_kv_flat_views:
+                    bpb = int(fv.shape[1])
+                    fv[phys_p].copy_(sync_u8[off : off + bpb])
+                    off += bpb
+            self._dp_page_valid_mask[phys_p] = all_dp_mask
+
+    def _track_dp2_kv_pages(
+        self,
+        seq_slots_np: np.ndarray,
+        q_start_np: np.ndarray,
+        pos_np: np.ndarray,
+        pt_np: np.ndarray,
+        num_seqs: int,
+    ) -> None:
+        """Sync any cross-DP prefix-cache hit pages before launch & update writer ownership."""
+        mask_arr = self._dp_page_valid_mask
+        if mask_arr is None:
+            return
+        need_sync: list[int] = []
+        seen_sync: set[int] = set()
+        for gi in range(num_seqs):
+            sb = int(q_start_np[gi])
+            se = int(q_start_np[gi + 1])
+            if se <= sb:
+                continue
+            slot = int(seq_slots_np[gi])
+            reader_bit = 1 << (slot % self.dp_size)
+            seq_p_min = int(pos_np[sb])
+            prior_blocks = min(self.bt_width, (seq_p_min + 127) // 128)
+            for b in range(prior_blocks):
+                phys_p = int(pt_np[slot, b]) + 1
+                if 0 < phys_p < self.total_128_blocks:
+                    m = int(mask_arr[phys_p])
+                    if m != 0 and (m & reader_bit) == 0 and phys_p not in seen_sync:
+                        seen_sync.add(phys_p)
+                        need_sync.append(phys_p)
+        if need_sync:
+            self._sync_kv_pages_across_dp(need_sync)
+        for gi in range(num_seqs):
+            sb = int(q_start_np[gi])
+            se = int(q_start_np[gi + 1])
+            if se <= sb:
+                continue
+            slot = int(seq_slots_np[gi])
+            writer_bit = 1 << (slot % self.dp_size)
+            b_lo = max(0, int(pos_np[sb]) // 128)
+            b_hi = min(self.bt_width - 1, int(pos_np[se - 1]) // 128)
+            for b in range(b_lo, b_hi + 1):
+                phys_p = int(pt_np[slot, b]) + 1
+                if 0 < phys_p < self.total_128_blocks:
+                    mask_arr[phys_p] = writer_bit
+
+    @torch.inference_mode()
+    def execute_kv_transfer(self, plan: StepPlanView, header: StepHeader) -> int:
+        if self.dram_kv_tier is None:
+            raise RuntimeError(
+                "Received StepOpcode::KvTransfer but HostDramKvTier is disabled "
+                "(set --dram-kv-blocks > 0)"
+            )
+        count = int(header.num_seqs)
+        if count <= 0:
+            return 1
+        raw_hbm_ids = plan.token_ids(count)
+        for i in range(count):
+            rid = int(raw_hbm_ids[i])
+            if not (0 <= rid < self.num_kv_pages):
+                raise ValueError(
+                    f"KvTransfer raw hbm_page_id={rid} out of bounds [0, {self.num_kv_pages})"
+                )
+        phys_hbm_ids = raw_hbm_ids.astype(np.int32) + 1
+        dram_ids = plan.positions(count)
+        directions = plan.req_slot_ids(count)
+
+        self.start_events[0].record()
+        if self._dp_page_valid_mask is not None:
+            all_dp_mask = (1 << self.dp_size) - 1
+            d2h_sync: list[int] = []
+            seen: set[int] = set()
+            for i in range(count):
+                if int(directions[i]) == KV_TRANSFER_DIR_D2H:
+                    p = int(phys_hbm_ids[i])
+                    m = int(self._dp_page_valid_mask[p])
+                    if m not in (0, all_dp_mask) and p not in seen:
+                        seen.add(p)
+                        d2h_sync.append(p)
+            if d2h_sync:
+                self._sync_kv_pages_across_dp(d2h_sync)
+
+        self.dram_kv_tier.execute_transfers(phys_hbm_ids, dram_ids, directions, count)
+
+        if self._dp_page_valid_mask is not None:
+            all_dp_mask = (1 << self.dp_size) - 1
+            for i in range(count):
+                if int(directions[i]) == KV_TRANSFER_DIR_H2D:
+                    self._dp_page_valid_mask[int(phys_hbm_ids[i])] = all_dp_mask
+
+        self.end_events[0].record()
+        self.end_events[0].synchronize()
+        exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
+        self._record_obs("kv_transfer", exec_us)
+        return exec_us
+
+    def _stage_flash_offload_step(
+        self,
+        *,
+        active_mla_pt: np.ndarray,
+        mla_write_pages: np.ndarray,
+        pos_np: np.ndarray,
+        q_start_np: np.ndarray,
+        num_seqs: int,
+    ) -> list[int]:
+        """Admit write pages & prefetch prioritized MLA read pages onto `_h2d_stream`."""
+        if self.flash_offload is None or num_seqs <= 0 or mla_write_pages.size == 0:
+            return []
+
+        write_pages: list[int] = []
+        seen_w: set[int] = set()
+        completed_pages: list[int] = []
+        seen_c: set[int] = set()
+        for idx_r in range(mla_write_pages.size):
+            lp = int(mla_write_pages[idx_r])
+            if 1 <= lp <= self.num_kv_pages:
+                if lp not in seen_w:
+                    seen_w.add(lp)
+                    write_pages.append(lp)
+                if (int(pos_np[idx_r]) & 127) == 127 and lp not in seen_c:
+                    seen_c.add(lp)
+                    completed_pages.append(lp)
+
+        reachable_set: set[int] = set()
+        seq_max_b: list[int] = []
+        for s_i in range(num_seqs):
+            sb = int(q_start_np[s_i])
+            se = int(q_start_np[s_i + 1])
+            if se <= sb:
+                seq_max_b.append(-1)
+                continue
+            max_b = min(self.bt_width - 1, max(0, int(pos_np[se - 1]) // 128))
+            seq_max_b.append(max_b)
+            for b in range(max_b + 1):
+                lp = int(active_mla_pt[s_i, b])
+                if 1 <= lp <= self.num_kv_pages:
+                    reachable_set.add(lp)
+
+        read_pages: list[int] = []
+        seen_r: set[int] = set(seen_w)
+
+        def _push_read(cand: int) -> None:
+            if 1 <= cand <= self.num_kv_pages and cand not in seen_r:
+                seen_r.add(cand)
+                read_pages.append(cand)
+
+        # Priority 1: Immediate local tail context (`max_b, max_b - 1`) + Attention Sink (`0`)
+        for s_i in range(num_seqs):
+            max_b = seq_max_b[s_i]
+            if max_b < 0:
+                continue
+            for b in (max_b, max_b - 1, 0):
+                if 0 <= b <= max_b:
+                    _push_read(int(active_mla_pt[s_i, b]))
+
+        # Priority 2: Previous step's Sparse Indexer pages ranked by descending attention score
+        if self._flash_has_prev_hits and self._flash_page_hits_cpu is not None:
+            hits_np = self._flash_page_hits_cpu.numpy()
+            scores_1_to_n = hits_np[1 : self.num_kv_pages + 1]
+            nz_idx = np.flatnonzero(scores_1_to_n > 0.0)
+            if nz_idx.size > 0:
+                ranked_lps = (
+                    nz_idx[np.argsort(-scores_1_to_n[nz_idx], kind="stable")] + 1
+                )
+                for raw_lp in ranked_lps:
+                    lp = int(raw_lp)
+                    if lp in reachable_set:
+                        _push_read(lp)
+
+        # Priority 3: Remaining recent-to-old historical blocks up to Hot Cache capacity
+        budget = self.flash_offload.hot_hbm_pages
+        if len(seen_r) < budget:
+            for s_i in range(num_seqs):
+                max_b = seq_max_b[s_i]
+                for b in range(max_b - 2, 0, -1):
+                    if len(seen_r) >= budget:
+                        break
+                    _push_read(int(active_mla_pt[s_i, b]))
+
+        self.flash_offload.stage_step_residency(
+            active_write_pages=write_pages,
+            required_read_pages=read_pages,
+        )
+        return completed_pages
+
     def close(self, *, abort: bool = False) -> None:
         if self._closed:
             return
         self._closed = True
         self._flush_obs()
+        if self.flash_offload is not None:
+            self.flash_offload.close()
+        if self.dram_kv_tier is not None:
+            self.dram_kv_tier.close()
         self.comm.close(abort=abort)
         self.decode_graphs.clear()

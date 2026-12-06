@@ -3822,3 +3822,103 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allreduce_bf16(
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID3);
 }
+
+// ============================================================================
+// 19. Fused SWA + Conditional Shared-MLA KV Gather (`[B, W_ext + C_mla, 512]` BF16)
+//     Replaces 5 per-layer kernels (`add + where + cat + to(int64) + index_select`)
+//     and skips re-gathering `C_mla` when `copy_mla == 0` (27/35 layers reuse L2!).
+// ============================================================================
+extern "C" __global__ __aicore__ void dsv41_swa_mla_kv_gather(
+    GM_ADDR kv_arena_gm,
+    GM_ADDR swa_rel_i32_gm,
+    GM_ADDR mla_slots_i32_gm,
+    GM_ADDR out_gm,
+    int32_t B,
+    int32_t W_ext,
+    int32_t C_mla,
+    int32_t copy_mla,
+    int64_t layer_swa_base)
+{
+    constexpr int32_t D = 512;
+    constexpr int32_t TILE = 8;
+    int32_t bid = AscendC::GetBlockIdx();
+    int32_t nblocks = AscendC::GetBlockNum();
+    int32_t K_tot = W_ext + C_mla;
+
+    AscendC::TPipe pipe;
+    AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
+    pipe.InitBuffer(ub, 16 * 1024);
+
+    uint32_t off = 0;
+    auto kvTileBf16 = UbAlloc<bfloat16_t>(ub, TILE * D, off);
+    auto idxTile = UbAlloc<int32_t>(ub, TILE, off);
+
+    AscendC::GlobalTensor<bfloat16_t> kvG, outG;
+    AscendC::GlobalTensor<int32_t> swaG, mlaG;
+    kvG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(kv_arena_gm));
+    outG.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(out_gm));
+    swaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(swa_rel_i32_gm));
+
+    // Pass 1: Gather SWA slots `[B, W_ext]` into `out[:, 0:W_ext, :]`
+    int32_t n_swa = B * W_ext;
+    for (int32_t base = bid * TILE; base < n_swa; base += nblocks * TILE) {
+        int32_t cnt = n_swa - base;
+        if (cnt > TILE) {
+            cnt = TILE;
+        }
+        AscendC::DataCopy(idxTile, swaG[base], TILE);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+
+        for (int32_t t = 0; t < cnt; ++t) {
+            int32_t rel = idxTile.GetValue(t);
+            int64_t phys = (rel >= 0) ? (layer_swa_base + static_cast<int64_t>(rel)) : 0;
+            AscendC::DataCopy(kvTileBf16[t * D], kvG[phys * D], D);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+
+        for (int32_t t = 0; t < cnt; ++t) {
+            int32_t idx = base + t;
+            int32_t s = idx / W_ext;
+            int32_t c = idx % W_ext;
+            int64_t dst_row = static_cast<int64_t>(s) * K_tot + c;
+            AscendC::DataCopy(outG[dst_row * D], kvTileBf16[t * D], D);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+
+    // Pass 2: Gather MLA slots `[B, C_mla]` into `out[:, W_ext:K_tot, :]` only on source change
+    if (copy_mla != 0 && C_mla > 0 && mla_slots_i32_gm != nullptr) {
+        mlaG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(mla_slots_i32_gm));
+        int32_t n_mla = B * C_mla;
+        for (int32_t base = bid * TILE; base < n_mla; base += nblocks * TILE) {
+            int32_t cnt = n_mla - base;
+            if (cnt > TILE) {
+                cnt = TILE;
+            }
+            AscendC::DataCopy(idxTile, mlaG[base], TILE);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
+
+            for (int32_t t = 0; t < cnt; ++t) {
+                int32_t mslot = idxTile.GetValue(t);
+                int64_t phys = (mslot > 0) ? static_cast<int64_t>(mslot) : 0;
+                AscendC::DataCopy(kvTileBf16[t * D], kvG[phys * D], D);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID1);
+
+            for (int32_t t = 0; t < cnt; ++t) {
+                int32_t idx = base + t;
+                int32_t s = idx / C_mla;
+                int32_t c = idx % C_mla;
+                int64_t dst_row = static_cast<int64_t>(s) * K_tot + W_ext + c;
+                AscendC::DataCopy(outG[dst_row * D], kvTileBf16[t * D], D);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+    }
+}
