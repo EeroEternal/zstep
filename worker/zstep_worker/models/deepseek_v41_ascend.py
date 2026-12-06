@@ -3312,13 +3312,17 @@ class DeepSeekV41AscendStepRunner:
         prefill_cr_cache: dict[int, tuple[bool, list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
         zero_i32_scalar = torch.zeros((), dtype=torch.int32, device=self.device)
         zero_i64_scalar = torch.zeros((), dtype=torch.int64, device=self.device)
-        can_aux_overlap = (
+        has_aux_stream = (
             self._aux_stream is not None
             and self._aux_ev_start is not None
             and self._aux_ev_done is not None
-            and not self.tp_comm._p2p_enabled
-            and not self.comm._p2p_enabled
         )
+        # Attention mHC Sinkhorn runs on _aux_stream strictly between tp_comm.all_gather_bf16
+        # and tp_comm.reduce_scatter_bf16/all_reduce_bf16, so it never overlaps 40-AIV HCCS P2P.
+        can_aux_overlap_attn = has_aux_stream
+        # FFN mHC Sinkhorn + Shared Experts run on _aux_stream during MegaMoE (mc2, non-P2P)
+        # and sync before the next P2P collective; disabled only for Cube/Mix P2P MoE.
+        can_aux_overlap_ffn = has_aux_stream and not self._cube_moe_enabled
         # Hoist SP8 trailing pad-zeroing and partial-rank router weight mask once per step
         if use_sp8 and rows < pad_rows:
             assert self._mm_x_pad_buf is not None
@@ -3459,7 +3463,14 @@ class DeepSeekV41AscendStepRunner:
                     rstd_out=mhc_rstd,
                 )
             next_attn_precomputed = False
-            if can_aux_overlap:
+            if use_sp8:
+                assert self._mm_out_ag_buf is not None
+                x_norm_ag = self._mm_out_ag_buf[:pad_rows]
+                self.tp_comm.all_gather_bf16(x_norm_mhc, output=x_norm_ag)
+                x_norm = x_norm_ag[:rows]
+            else:
+                x_norm = x_norm_mhc
+            if can_aux_overlap_attn:
                 assert (
                     self._aux_stream is not None
                     and self._aux_ev_start is not None
@@ -3499,13 +3510,6 @@ class DeepSeekV41AscendStepRunner:
                     rstd_in=mhc_rstd,
                     proj_out=mhc_proj,
                 )
-            if use_sp8:
-                assert self._mm_out_ag_buf is not None
-                x_norm_ag = self._mm_out_ag_buf[:pad_rows]
-                self.tp_comm.all_gather_bf16(x_norm_mhc, output=x_norm_ag)
-                x_norm = x_norm_ag[:rows]
-            else:
-                x_norm = x_norm_mhc
 
             cos_sin = self.comp_cos_sin_npu if lw.compress_ratio > 0 else self.swa_cos_sin_npu
             cos_int = (
@@ -4087,6 +4091,9 @@ class DeepSeekV41AscendStepRunner:
             else:
                 torch.matmul(o_lora, lw.wo_b_bf16.t(), out=attn_local)
 
+            if can_aux_overlap_attn:
+                assert self._aux_ev_done is not None
+                torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
             if use_sp8:
                 assert self._mm_x_pad_buf is not None
                 attn_rs_in = attn_local if rows == pad_rows else self._mm_x_pad_buf[:pad_rows]
@@ -4097,9 +4104,6 @@ class DeepSeekV41AscendStepRunner:
                 self.tp_comm.all_reduce_bf16(attn_local, output=attn_red)
 
             # --- Fused Attention mHC Post-Add -> FFN Pre-Mix + RMSNorm + L2 rstd ---
-            if can_aux_overlap:
-                assert self._aux_ev_done is not None
-                torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
             ffn_post = self.tmp_post_buf[:mhc_rows]
             ffn_comb = self.tmp_comb_buf[:mhc_rows]
             ascend_ops.mhc_post_pre_rmsnorm(
@@ -4115,7 +4119,7 @@ class DeepSeekV41AscendStepRunner:
                 use_ascendc=use_ascendc,
                 rstd_out=mhc_rstd,
             )
-            if not (use_sp8 and can_aux_overlap):
+            if not (use_sp8 and can_aux_overlap_ffn):
                 ascend_ops.mhc_mixes_sinkhorn(
                     h_mid,
                     lw.hc_ffn_fn_f32,
@@ -4141,7 +4145,7 @@ class DeepSeekV41AscendStepRunner:
 
                 x_slice = x_norm_mhc
                 sh_sp = self.shared_out_buf[:m_chunk]
-                if can_aux_overlap:
+                if can_aux_overlap_ffn:
                     assert (
                         self._aux_stream is not None
                         and self._aux_ev_start is not None
@@ -4398,7 +4402,8 @@ class DeepSeekV41AscendStepRunner:
                         activation="swiglu",
                         activation_clamp=self.swiglu_limit,
                     )
-                if self._aux_stream is not None and self._aux_ev_done is not None:
+                if can_aux_overlap_ffn:
+                    assert self._aux_ev_done is not None
                     torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
                 moe_slice.add_(sh_sp)
                 moe_red = moe_slice
@@ -4864,13 +4869,20 @@ class DeepSeekV41AscendStepRunner:
             # Capture short/medium prefill NPUGraph buckets (`tier=512`, w=128/256) sharing
             # the same graph_pool to eliminate ~240ms eager Python dispatch overhead on
             # prefill steps interleaved with decode.
-            if 512 in self.decode_graph_tiers:
+            short_tiers = tuple(t for t in self.decode_graph_tiers if t in (256, 512))
+            if short_tiers:
                 prefill_specs: list[tuple[int, int, int]] = []
-                for pb, pw in ((1, 128), (2, 128), (1, 256), (4, 128), (2, 256), (8, 128)):
-                    if pb <= max_b and pb * pw <= self.max_step_tokens:
-                        prefill_specs.append((512, pb, pw))
+                for ptier in short_tiers:
+                    p_candidates = (
+                        ((1, 128), (2, 128), (4, 128), (8, 128))
+                        if ptier == 256
+                        else ((1, 128), (2, 128), (1, 256), (4, 128), (2, 256), (8, 128))
+                    )
+                    for pb, pw in p_candidates:
+                        if pb <= max_b and pb * pw <= self.max_step_tokens:
+                            prefill_specs.append((ptier, pb, pw))
                 self._captured_prefill_specs = tuple(
-                    sorted(prefill_specs, key=lambda s: (s[1] * s[2], s[1]))
+                    sorted(prefill_specs, key=lambda s: (s[0], s[1] * s[2], s[1]))
                 )
                 for ptier, pb, pw in self._captured_prefill_specs:
                     p_rows = pb * pw
@@ -4907,24 +4919,43 @@ class DeepSeekV41AscendStepRunner:
                 if self.dspark_drafter is not None:
                     v_w = self.num_spec_tokens + 1
                     mixed_specs: list[tuple[int, int, int, int]] = []
-                    for vb, pb, pw in (
-                        (2, 1, 128),
-                        (4, 1, 128),
-                        (5, 1, 128),
-                        (6, 1, 128),
-                        (8, 1, 128),
-                        (16, 1, 128),
-                        (4, 2, 128),
-                        (5, 2, 128),
-                        (6, 2, 128),
-                        (8, 2, 128),
-                        (4, 1, 256),
-                        (6, 1, 256),
-                    ):
-                        if vb + pb <= max_b and vb * v_w + pb * pw <= self.max_step_tokens:
-                            mixed_specs.append((512, vb, pb, pw))
+                    for mtier in short_tiers:
+                        m_candidates = (
+                            (
+                                (2, 1, 128),
+                                (4, 1, 128),
+                                (5, 1, 128),
+                                (6, 1, 128),
+                                (8, 1, 128),
+                                (4, 2, 128),
+                                (5, 2, 128),
+                                (6, 2, 128),
+                                (8, 2, 128),
+                            )
+                            if mtier == 256
+                            else (
+                                (2, 1, 128),
+                                (4, 1, 128),
+                                (5, 1, 128),
+                                (6, 1, 128),
+                                (8, 1, 128),
+                                (16, 1, 128),
+                                (4, 2, 128),
+                                (5, 2, 128),
+                                (6, 2, 128),
+                                (8, 2, 128),
+                                (4, 1, 256),
+                                (6, 1, 256),
+                            )
+                        )
+                        for vb, pb, pw in m_candidates:
+                            if vb + pb <= max_b and vb * v_w + pb * pw <= self.max_step_tokens:
+                                mixed_specs.append((mtier, vb, pb, pw))
                     self._captured_mixed_specs = tuple(
-                        sorted(mixed_specs, key=lambda s: (s[1] * v_w + s[2] * s[3], s[1], s[2]))
+                        sorted(
+                            mixed_specs,
+                            key=lambda s: (s[0], s[1] * v_w + s[2] * s[3], s[1], s[2]),
+                        )
                     )
                     for mtier, vb, pb, pw in self._captured_mixed_specs:
                         v_rows = vb * v_w

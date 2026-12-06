@@ -294,13 +294,18 @@ class DeepSeekV41AscendDSparkDrafter:
         moe_backend = runner.ascend_cfg.moe_backend
         kv_2d = runner.kv_arena.view(-1, runner.head_dim)
         zero_i32 = torch.zeros((), dtype=torch.int32, device=runner.device)
-        can_aux_overlap = (
+        has_aux_stream = (
             runner._aux_stream is not None
             and runner._aux_ev_start is not None
             and runner._aux_ev_done is not None
+        )
+        can_aux_overlap = (
+            has_aux_stream
             and not runner.tp_comm._p2p_enabled
             and not runner.comm._p2p_enabled
         )
+        # FFN Sinkhorn + Shared Experts overlap strictly with MegaMoE (non-P2P) and sync before P2P.
+        can_aux_overlap_ffn = has_aux_stream
         use_seq_shared = (
             k > 1
             and runner.device.type == "npu"
@@ -634,7 +639,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     rstd_out=mhc_rstd_sp,
                 )
                 sh_sp = runner.shared_out_buf[:m_chunk]
-                if can_aux_overlap:
+                if can_aux_overlap_ffn:
                     assert (
                         runner._aux_stream is not None
                         and runner._aux_ev_start is not None
@@ -742,7 +747,8 @@ class DeepSeekV41AscendDSparkDrafter:
                     activation="swiglu",
                     activation_clamp=runner.swiglu_limit,
                 )
-                if runner._aux_stream is not None and runner._aux_ev_done is not None:
+                if can_aux_overlap_ffn:
+                    assert runner._aux_ev_done is not None
                     torch.npu.current_stream(runner.device).wait_event(runner._aux_ev_done)
                 moe_slice.add_(sh_sp)
 

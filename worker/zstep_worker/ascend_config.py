@@ -70,7 +70,7 @@ class AscendRuntimeConfig:
     ep_size: int = 1
     allow_synthetic_weights: bool = False
     observe_path: str = ""
-    graph_tiers: tuple[int, ...] = (512, 2048, 4096, 8192, 16384, 32768, 65536)
+    graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
 
     @classmethod
     def from_env(
@@ -123,7 +123,7 @@ class AscendRuntimeConfig:
         observe_path = env.get("ZSTEP_ASCEND_OBSERVE_PATH", "").strip()
         graph_tiers = _parse_int_tuple(
             "ZSTEP_ASCEND_GRAPH_TIERS",
-            (512, 2048, 4096, 8192, 16384, 32768, 65536),
+            (256, 512, 2048, 4096, 8192, 16384, 32768, 65536),
             environ=env,
         )
 
