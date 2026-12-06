@@ -44,7 +44,7 @@ from zstep_worker.sm120_config import (
     parse_qwen_gdn_decode_mode as parse_qwen_gdn_decode_mode,
 )
 
-VALID_SPEC_METHODS: frozenset[str] = frozenset({"none", "ngram", "dspark", "mtp"})
+VALID_SPEC_METHODS: frozenset[str] = frozenset({"none", "ngram", "dspark", "mtp", "dfly2", "dfly"})
 VALID_P2P_MODES: frozenset[str] = frozenset(
     {"auto", "0", "off", "false", "disable", "disabled", "force"}
 )
@@ -252,6 +252,8 @@ class WorkerRuntimeConfig:
         env = os.environ if environ is None else environ
 
         spec_method = env.get("ZSTEP_SPEC_METHOD", "none").strip() or "none"
+        if spec_method == "dfly":
+            spec_method = "dfly2"
         if spec_method not in VALID_SPEC_METHODS:
             raise ValueError(
                 f"Unsupported ZSTEP_SPEC_METHOD={spec_method!r}; "

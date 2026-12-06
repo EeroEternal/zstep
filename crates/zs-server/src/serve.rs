@@ -2158,6 +2158,7 @@ fn launch_engine(
 ) {
     let config = args.engine_config(Some(Arc::clone(&state.shutdown_requested)));
     let is_dsv41 = is_deepseek_v41_dir(&args.model_dir);
+    let is_hy4 = cli::is_hy4_flash_dir(&args.model_dir);
     let mixed = match args.max_mixed_step_tokens {
         Some(0) => None,
         Some(explicit) => Some(explicit),
@@ -2240,7 +2241,7 @@ fn launch_engine(
                 engine.set_max_prefill_coalesce_wait_ms(wait_ms);
             }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
-            engine.set_prefill_chunk_align(if is_dsv41 { 4 } else { 1 });
+            engine.set_prefill_chunk_align(if is_dsv41 || is_hy4 { 4 } else { 1 });
             engine.set_device_token_overlap(
                 std::env::var("ZSTEP_DECODE_DEVICE_TOKENS").map_or(true, |v| v != "0"),
             );

@@ -46,7 +46,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
   --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
-  --speculative-method METHOD    none | ngram | mtp | dspark (default: none)\n\
+  --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
   --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
@@ -478,13 +478,14 @@ impl ServeArgs {
             "ngram" => SpeculativeMethod::Ngram,
             "mtp" => SpeculativeMethod::Mtp,
             "dspark" => SpeculativeMethod::Dspark,
+            "dfly2" | "dfly" => SpeculativeMethod::Dfly2,
             other => return Err(format!("unsupported --speculative-method `{other}`")),
         };
         if speculative_method == SpeculativeMethod::None
             && values.contains_key("--num-speculative-tokens")
         {
             return Err(
-                "--num-speculative-tokens requires --speculative-method dspark, mtp, or ngram"
+                "--num-speculative-tokens requires --speculative-method dspark, dfly2, mtp, or ngram"
                     .to_owned(),
             );
         }
@@ -499,7 +500,7 @@ impl ServeArgs {
         }
         let default_k = match speculative_method {
             SpeculativeMethod::None => 0,
-            SpeculativeMethod::Dspark => 5,
+            SpeculativeMethod::Dspark | SpeculativeMethod::Dfly2 => 5,
             SpeculativeMethod::Ngram => 3,
             SpeculativeMethod::Mtp => {
                 if is_qwen4_exp_dir(&model_dir) {
@@ -522,6 +523,9 @@ impl ServeArgs {
         speculative.validate()?;
         if speculative_method == SpeculativeMethod::Dspark && !is_dsv41 {
             return Err("--speculative-method dspark requires a deepseek_v41 model".to_owned());
+        }
+        if speculative_method == SpeculativeMethod::Dfly2 && !is_hy4 {
+            return Err("--speculative-method dfly2 requires a hy_v4_flash model".to_owned());
         }
         if speculative_method == SpeculativeMethod::Mtp && (is_dsv41 || is_hy4) {
             return Err("--speculative-method mtp requires a Qwen3.5 or Qwen4 runner".to_owned());

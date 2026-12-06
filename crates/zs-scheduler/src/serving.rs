@@ -510,7 +510,7 @@ impl ActiveSequence {
         }
         match config.method {
             SpeculativeMethod::None => {}
-            SpeculativeMethod::Mtp | SpeculativeMethod::Dspark => {
+            SpeculativeMethod::Mtp | SpeculativeMethod::Dspark | SpeculativeMethod::Dfly2 => {
                 // `-1` marks unused padding slots; `-2` is the device-resident draft
                 // sentinel (worker resolves the actual draft token IDs directly on
                 // device in the next verify step, overlapping draft execution with
