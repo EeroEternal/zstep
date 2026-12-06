@@ -38,6 +38,7 @@
 #include "aclrtlaunch_dsv41_hccs_p2p_allreduce_bf16.h"
 #include "aclrtlaunch_dsv41_mix_w8a8_moe.h"
 #include "aclrtlaunch_dsv41_mix_w4a8_moe.h"
+#include "aclrtlaunch_dsv41_swa_mla_kv_gather.h"
 
 extern "C" {
 
@@ -977,6 +978,38 @@ void zstep_launch_mix_w4a8_moe(
         top_k,
         max_slots,
         swiglu_limit);
+}
+
+void zstep_launch_swa_mla_kv_gather(
+    void* kv_arena,
+    void* swa_rel_i32,
+    void* mla_slots_i32,
+    void* out,
+    int32_t B,
+    int32_t W_ext,
+    int32_t C_mla,
+    int32_t copy_mla,
+    int64_t layer_swa_base,
+    void* stream)
+{
+    if (B <= 0 || W_ext <= 0) {
+        return;
+    }
+    int64_t max_work = static_cast<int64_t>(B) * ((copy_mla != 0 && C_mla > W_ext) ? C_mla : W_ext);
+    int64_t tiles = (max_work + 7) / 8;
+    uint32_t block_dim = zstep_clamp_block_dim(tiles > 0 ? tiles : 1);
+    ACLRT_LAUNCH_KERNEL(dsv41_swa_mla_kv_gather)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        kv_arena,
+        swa_rel_i32,
+        mla_slots_i32,
+        out,
+        B,
+        W_ext,
+        C_mla,
+        copy_mla,
+        layer_swa_base);
 }
 
 } // extern "C"

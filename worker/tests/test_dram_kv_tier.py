@@ -199,3 +199,56 @@ def test_host_dram_kv_tier_lossless_multi_plane_codec_0ulp_and_crc32_guard() -> 
     corrupted[-1] ^= 0x01
     with pytest.raises(ValueError, match="CRC32|Error"):
         decode_lossless_kv_packet(bytes(corrupted), rows=128, row_stride=584)
+
+
+def test_host_dram_kv_tier_int8_symm_codec_roundtrip() -> None:
+    cfg = WorkerRuntimeConfig.from_env({"ZSTEP_KV_DRAM_CODEC": "int8"})
+    assert cfg.kv_dram_codec == "int8"
+
+    torch.manual_seed(20261206)
+    total_hbm_blocks = 4
+    swa = (torch.randn((total_hbm_blocks, 128, 512), dtype=torch.bfloat16) * 0.5).contiguous()
+    idx = (torch.randn((total_hbm_blocks, 64, 128), dtype=torch.bfloat16) * 0.5).contiguous()
+    exp_swa = swa[1].clone()
+    exp_idx = idx[1].clone()
+
+    tier = HostDramKvTier(
+        [swa, idx],
+        total_hbm_blocks=total_hbm_blocks,
+        num_dram_blocks=2,
+        device=torch.device("cpu"),
+        codec="int8",
+    )
+    assert tier.compression_ratio == 1.0  # before any offload
+    assert tier.arena_row_bytes < int(tier.bytes_per_block * 0.52)
+
+    tier.execute_transfers(
+        np.array([1], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+        1,
+    )
+    assert tier.offload_ops == 1
+    assert tier.last_batch_mode == "int8_symm"
+    assert tier.compression_ratio > 1.95
+
+    swa[1].zero_()
+    idx[1].zero_()
+    swa[3].zero_()
+    idx[3].zero_()
+    tier.execute_transfers(
+        np.array([3], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+        1,
+    )
+    assert tier.reload_ops == 1
+    cos_swa = torch.nn.functional.cosine_similarity(
+        swa[3].float().flatten(), exp_swa.float().flatten(), dim=0
+    ).item()
+    cos_idx = torch.nn.functional.cosine_similarity(
+        idx[3].float().flatten(), exp_idx.float().flatten(), dim=0
+    ).item()
+    assert cos_swa > 0.9999
+    assert cos_idx > 0.9999
+    tier.close()

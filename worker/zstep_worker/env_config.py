@@ -48,7 +48,7 @@ VALID_SPEC_METHODS: frozenset[str] = frozenset({"none", "ngram", "dspark", "mtp"
 VALID_P2P_MODES: frozenset[str] = frozenset(
     {"auto", "0", "off", "false", "disable", "disabled", "force"}
 )
-VALID_KV_DRAM_CODECS: frozenset[str] = frozenset({"none", "rans_gpu", "lossless"})
+VALID_KV_DRAM_CODECS: frozenset[str] = frozenset({"none", "rans_gpu", "lossless", "int8"})
 DEFAULT_MIN_PXB_BI_GBPS: float = 25.0
 
 
@@ -235,9 +235,11 @@ class WorkerRuntimeConfig:
     ascend_enable_dp_attn: bool = True
     ascend_dp_size: int = 0
     ascend_enable_mega_moe: bool = True
+    ascend_enable_mega_w4a8: bool = True
     ascend_enable_cube_moe: bool = False
     ascend_enable_cube_w4a8_moe: bool = False
     ascend_ep_size: int = 1
+    ascend_flash_offload_hot_pages: int = 0
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
     ascend_graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
@@ -500,9 +502,11 @@ class WorkerRuntimeConfig:
             ascend_enable_dp_attn=ascend.enable_dp_attn,
             ascend_dp_size=ascend.dp_size,
             ascend_enable_mega_moe=ascend.enable_mega_moe,
+            ascend_enable_mega_w4a8=ascend.enable_mega_w4a8,
             ascend_enable_cube_moe=ascend.enable_cube_moe,
             ascend_enable_cube_w4a8_moe=ascend.enable_cube_w4a8_moe,
             ascend_ep_size=ascend.ep_size,
+            ascend_flash_offload_hot_pages=ascend.flash_offload_hot_pages,
             ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
             ascend_observe_path=ascend.observe_path,
             ascend_graph_tiers=ascend.graph_tiers,
@@ -585,9 +589,11 @@ class WorkerRuntimeConfig:
             enable_dp_attn=self.ascend_enable_dp_attn,
             dp_size=self.ascend_dp_size,
             enable_mega_moe=self.ascend_enable_mega_moe,
+            enable_mega_w4a8=self.ascend_enable_mega_w4a8,
             enable_cube_moe=self.ascend_enable_cube_moe,
             enable_cube_w4a8_moe=self.ascend_enable_cube_w4a8_moe,
             ep_size=self.ascend_ep_size,
+            flash_offload_hot_pages=self.ascend_flash_offload_hot_pages,
             allow_synthetic_weights=self.ascend_allow_synthetic_weights,
             observe_path=self.ascend_observe_path,
             graph_tiers=self.ascend_graph_tiers,

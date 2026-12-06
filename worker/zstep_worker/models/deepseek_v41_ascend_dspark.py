@@ -221,7 +221,9 @@ class DeepSeekV41AscendDSparkDrafter:
         pos_sel = positions_np[ctx_rows_np].astype(np.int64, copy=False)
         c_hi = np.clip(pos_sel // 128, 0, runner.bt_width - 1)
         mla_vb = (page_table_np[ctx_slots_np, c_hi] + 1).astype(np.int32)
-        phys_vb = runner.swa_pool.lookup(mla_vb).astype(np.int64)
+        phys_vb = (
+            runner.swa_pool.lookup(mla_vb) if runner.swa_pool is not None else mla_vb
+        ).astype(np.int64)
         base_slots = np.where(phys_vb > 0, phys_vb * 128 + (pos_sel % 128), 0).astype(np.int64)
 
         np.copyto(self.ctx_positions_cpu[:n_ctx].numpy(), pos_sel.astype(np.int32))
@@ -416,6 +418,15 @@ class DeepSeekV41AscendDSparkDrafter:
         cur_idx = 0
         n_mtp = len(runner.mtp_layers)
         ext_attn = ascend_ops.get_ascend_ops_extension() if use_ascendc else None
+        ctx_rel_i32 = (
+            torch.where(
+                valid_ctx,
+                base_ctx_slots,
+                torch.full((), -1, dtype=torch.int32, device=runner.device),
+            )
+            if use_seq_shared
+            else None
+        )
         scratch_rel = (
             self._b_arange_i64[:b, None] * 8 + self._k_offs[None, :].to(torch.int64)
         ).reshape(-1)
@@ -526,12 +537,29 @@ class DeepSeekV41AscendDSparkDrafter:
                 + self._k_offs[None, :]
             )
             if use_seq_shared and seq_all_valid_3d is not None:
-                ctx_slots_safe = torch.where(
-                    valid_ctx,
-                    runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
-                    zero_i32,
-                )
-                seq_all_slots = torch.cat((ctx_slots_safe, draft_s2d), dim=-1)
+                if (
+                    ext_attn is not None
+                    and ext_attn.has_swa_mla_kv_gather()
+                    and ctx_rel_i32 is not None
+                    and runner._mla_gather_kv_buf is not None
+                ):
+                    kv_seq_d = ext_attn.swa_mla_kv_gather(
+                        runner.kv_arena,
+                        ctx_rel_i32,
+                        draft_s2d,
+                        runner._mla_gather_kv_buf,
+                        layer_swa_base=runner.swa_arena_base[stage.arena_swa_layer_idx],
+                        copy_mla=1,
+                    )
+                    seq_all_slots = None
+                else:
+                    kv_seq_d = None
+                    ctx_slots_safe = torch.where(
+                        valid_ctx,
+                        runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
+                        zero_i32,
+                    )
+                    seq_all_slots = torch.cat((ctx_slots_safe, draft_s2d), dim=-1)
                 _, inv_done = ascend_ops.sparse_mla_seq_shared_npu(
                     q,
                     runner.kv_arena,
@@ -545,6 +573,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     positions_i32=pos_i32 if use_ascendc else None,
                     attn_mask_pre=attn_mask_c,
                     has_any_pre=has_any_c,
+                    kv_seq_pre=kv_seq_d,
                 )
             else:
                 topk_view = self.draft_topk_buf[:rows]
@@ -751,6 +780,7 @@ class DeepSeekV41AscendDSparkDrafter:
                 elif tok_end > rows:
                     topk_w_s = topk_w_s.clone()
                     topk_w_s[rows - tok_beg :].zero_()
+                wt_mm = None if stage.mega_moe_b13_list is not None else 258
                 moe_slice, _ = runner._mega_moe_op(
                     x_norm_sp,
                     topk_ids_s,
@@ -760,8 +790,10 @@ class DeepSeekV41AscendDSparkDrafter:
                     runner._dspark_mega_moe_sym_buf,
                     l1_weights_sf=stage.mega_moe_w13_sc_i64_list,
                     l2_weights_sf=stage.mega_moe_w2_sc_i64_list,
-                    weight1_type=258,
-                    weight2_type=258,
+                    l1_bias=stage.mega_moe_b13_list,
+                    l2_bias=stage.mega_moe_b2_list,
+                    weight1_type=wt_mm,
+                    weight2_type=wt_mm,
                     activation="swiglu",
                     activation_clamp=runner.swiglu_limit,
                 )
@@ -1121,7 +1153,11 @@ class DeepSeekV41AscendDSparkDrafter:
             anchors = np.array(loc_anchors, dtype=np.int32)
             active_mla_pt = (page_table_np[slots, : runner.bt_width] + 1).astype(np.int32)
             p_min = np.maximum(0, last_ctx_pos_arr - 127)
-            swa_pt = runner.swa_pool.map_active_windows(active_mla_pt, p_min, last_ctx_pos_arr)
+            swa_pt = (
+                runner.swa_pool.map_active_windows(active_mla_pt, p_min, last_ctx_pos_arr)
+                if runner.swa_pool is not None
+                else active_mla_pt
+            )
             swa_bt_np[:n] = swa_pt
             lcp_np[:n] = last_ctx_pos_arr.astype(np.int32)
             tok_np[0:actual_rows:k] = anchors

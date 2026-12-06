@@ -70,6 +70,7 @@ class AscendRuntimeConfig:
     enable_cube_moe: bool = False
     enable_cube_w4a8_moe: bool = False
     ep_size: int = 1
+    flash_offload_hot_pages: int = 0
     allow_synthetic_weights: bool = False
     observe_path: str = ""
     graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
@@ -129,6 +130,13 @@ class AscendRuntimeConfig:
             raise ValueError(
                 f"ZSTEP_ASCEND_EP_SIZE must be one of (1, 2, 4, 8, 16) (got {ep_size})"
             )
+        flash_offload_hot_pages = _parse_int(
+            "ZSTEP_ASCEND_FLASH_HOT_PAGES", 0, environ=env
+        )
+        if flash_offload_hot_pages < 0:
+            raise ValueError(
+                f"ZSTEP_ASCEND_FLASH_HOT_PAGES must be >= 0 (got {flash_offload_hot_pages})"
+            )
         allow_synthetic_weights = _parse_flag(
             "ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS", False, environ=env
         )
@@ -153,6 +161,7 @@ class AscendRuntimeConfig:
             enable_cube_moe=enable_cube_moe,
             enable_cube_w4a8_moe=enable_cube_w4a8_moe,
             ep_size=ep_size,
+            flash_offload_hot_pages=flash_offload_hot_pages,
             allow_synthetic_weights=allow_synthetic_weights,
             observe_path=observe_path,
             graph_tiers=graph_tiers,
@@ -173,6 +182,7 @@ class AscendRuntimeConfig:
             f"ascend_cube_moe={int(self.enable_cube_moe)} "
             f"ascend_w4a8_moe={int(self.enable_cube_w4a8_moe)} "
             f"ascend_ep={self.ep_size} "
+            f"ascend_flash_hot={self.flash_offload_hot_pages} "
             f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)}"
         )
 

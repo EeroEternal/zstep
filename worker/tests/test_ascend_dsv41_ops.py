@@ -63,6 +63,17 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
     w4_on = AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W4A8_MOE": "1"})
     assert w4_on.enable_mega_w4a8 is True
     assert w4_on.enable_cube_w4a8_moe is True
+    assert cfg.flash_offload_hot_pages == 0
+    assert (
+        WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_FLASH_HOT_PAGES": "16"})
+        .ascend.flash_offload_hot_pages
+        == 16
+    )
+    assert (
+        WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_MEGA_W4A8": "0"})
+        .ascend.enable_mega_w4a8
+        is False
+    )
 
 
 def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
@@ -510,6 +521,35 @@ def test_ascend_seq_shared_mla_parity_on_npu() -> None:
         max_diff = (out_shared.float() - out_ref.float()).abs().max().item()
         assert max_diff == 0.0, f"seq_shared parity mismatch B={num_seqs}: max_diff={max_diff}"
 
+        ext = ops.get_ascend_ops_extension()
+        if ext is not None and ext.has_swa_mla_kv_gather():
+            swa_rel = (seq_slots[:, :67] % 1000).contiguous()
+            swa_rel[:, -5:] = -1
+            mla_s = seq_slots[:, 67:].clone()
+            mla_s[:, -3:] = 0
+            g_buf = torch.full_like(gather_buf, float("nan"))
+            kv_s1 = ext.swa_mla_kv_gather(
+                kv_arena, swa_rel, mla_s, g_buf, layer_swa_base=100, copy_mla=1
+            )
+            kv_2d = kv_arena.view(-1, 512)
+            swa_ref_idx = torch.where(swa_rel >= 0, swa_rel + 100, torch.zeros_like(swa_rel))
+            mla_ref_idx = torch.where(mla_s > 0, mla_s, torch.zeros_like(mla_s))
+            ref_kv = kv_2d.index_select(
+                0, torch.cat((swa_ref_idx, mla_ref_idx), dim=-1).reshape(-1).to(torch.int64)
+            ).view(num_seqs, k_seq, 1, 512)
+            torch.npu.synchronize()
+            assert torch.equal(kv_s1, ref_kv)
+            # Test copy_mla=0 L2 reuse when layer_swa_base changes but MLA source stays identical
+            kv_s2 = ext.swa_mla_kv_gather(
+                kv_arena, swa_rel, mla_s, g_buf, layer_swa_base=200, copy_mla=0
+            )
+            swa_ref_idx2 = torch.where(swa_rel >= 0, swa_rel + 200, torch.zeros_like(swa_rel))
+            ref_kv2 = kv_2d.index_select(
+                0, torch.cat((swa_ref_idx2, mla_ref_idx), dim=-1).reshape(-1).to(torch.int64)
+            ).view(num_seqs, k_seq, 1, 512)
+            torch.npu.synchronize()
+            assert torch.equal(kv_s2, ref_kv2)
+
 
 def test_ascend_mhc_post_pre_rmsnorm_parity_and_stress_on_npu() -> None:
     """Verify fused dsv41_mhc_post_pre_rmsnorm is bit-exact and race-free across 100 iters."""
@@ -768,3 +808,212 @@ def test_ascend_mega_moe_w4a8_bitsplit_bias_and_pack() -> None:
                 d_f32.flatten(), w_rec.flatten(), dim=0
             ).item()
             assert cos > 0.985, f"Uniform MXFP4 -> MSE s4 cosine={cos:.6f}"
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_host_dram_kv_tier_pinned_stream_and_codecs_on_npu() -> None:
+    """Verify HostDramKvTier aclrtMallocHost pinned arena & async NPU stream across codecs."""
+    import numpy as np
+    import torch
+
+    from zstep_worker.kv_dram_tier import (
+        KV_TRANSFER_DIR_D2H,
+        KV_TRANSFER_DIR_H2D,
+        HostDramKvTier,
+    )
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(20261206)
+
+    for codec in ("none", "lossless", "int8"):
+        swa = (torch.randn((6, 128, 512), dtype=torch.bfloat16, device=dev) * 0.25).contiguous()
+        mla = (torch.randn((6, 64, 512), dtype=torch.bfloat16, device=dev) * 0.25).contiguous()
+        idx = (torch.randn((6, 64, 128), dtype=torch.bfloat16, device=dev) * 0.25).contiguous()
+        exp_swa = swa[2].clone()
+        exp_mla = mla[2].clone()
+        exp_idx = idx[2].clone()
+
+        tier = HostDramKvTier(
+            [swa, mla, idx],
+            total_hbm_blocks=6,
+            num_dram_blocks=3,
+            device=dev,
+            numa_node=0,
+            codec=codec,
+        )
+        assert tier.pinned is True
+        assert tier.numa_bound is False  # Never mbind() Ascend devmm SVM VMAs (avoids 507899)
+        assert tier.dram_arena.is_pinned() is True
+        assert tier._npu_copy_stream is not None
+        # Regression ratchet: subsequent aclrtMallocPhysical on NPU must succeed post-init
+        post_alloc = torch.zeros((256, 512), dtype=torch.bfloat16, device=dev)
+        assert int(post_alloc.shape[0]) == 256
+
+        tier.execute_transfers(
+            np.array([2], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_D2H], dtype=np.int32),
+            1,
+        )
+        swa[2].zero_()
+        mla[2].zero_()
+        idx[2].zero_()
+        swa[4].zero_()
+        mla[4].zero_()
+        idx[4].zero_()
+
+        tier.execute_transfers(
+            np.array([4], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([KV_TRANSFER_DIR_H2D], dtype=np.int32),
+            1,
+        )
+        torch.npu.synchronize(dev)
+
+        assert tier.offload_ops == 1 and tier.reload_ops == 1
+        if codec == "none":
+            assert tier.last_batch_mode == "npu_pinned_async"
+            assert torch.equal(swa[4], exp_swa)
+            assert torch.equal(mla[4], exp_mla)
+            assert torch.equal(idx[4], exp_idx)
+        elif codec == "lossless":
+            assert tier.last_batch_mode == "lossless_zkv1"
+            assert tier.crc32_verified_blocks == 1
+            assert tier.compression_ratio > 1.15
+            assert torch.equal(swa[4], exp_swa)
+            assert torch.equal(mla[4], exp_mla)
+            assert torch.equal(idx[4], exp_idx)
+        else:
+            assert tier.last_batch_mode == "int8_symm"
+            assert tier.compression_ratio > 1.95
+            for got, ref in ((swa[4], exp_swa), (mla[4], exp_mla), (idx[4], exp_idx)):
+                cos = torch.nn.functional.cosine_similarity(
+                    got.float().flatten(), ref.float().flatten(), dim=0
+                ).item()
+                assert cos > 0.9999
+        tier.close()
+
+
+def _run_flash_offload_contract(dev_str: str) -> None:
+    import numpy as np
+    import torch
+
+    from zstep_worker.kernels_ascend.flash_offload import AscendFlashOffloadEngine
+
+    dev = torch.device(dev_str)
+    if dev.type == "npu":
+        torch.npu.set_device(dev)
+    torch.manual_seed(20261207)
+
+    num_logical = 12
+    hot_pages = 4
+    hot_slots = hot_pages + 2
+    mla_cr2 = torch.zeros((hot_slots, 64, 512), dtype=torch.bfloat16, device=dev)
+    mla_cr1 = torch.zeros((hot_slots, 128, 512), dtype=torch.bfloat16, device=dev)
+
+    eng = AscendFlashOffloadEngine(
+        [mla_cr2, mla_cr1],
+        num_logical_pages=num_logical,
+        hot_hbm_pages=hot_pages,
+        device=dev,
+    )
+    if dev.type == "npu":
+        assert eng.pinned is True
+        post_alloc = torch.zeros((128, 512), dtype=torch.bfloat16, device=dev)
+        assert int(post_alloc.shape[0]) == 128
+
+    gold_cr2: dict[int, torch.Tensor] = {}
+    gold_cr1: dict[int, torch.Tensor] = {}
+
+    # 3 prefill chunks of 3 pages each (9 pages > 4 hot HBM slots!)
+    for chunk_pages in ([1, 2, 3], [4, 5, 6], [7, 8, 9]):
+        eng.stage_step_residency(
+            active_write_pages=chunk_pages,
+            required_read_pages=[1],
+        )
+        eng.wait_h2d_on_compute_stream()
+        for lp in chunk_pages:
+            hs = int(eng.logical_to_hot_cpu[lp])
+            assert 1 <= hs <= hot_pages
+            v2 = (torch.randn((64, 512), dtype=torch.float32, device=dev) * 0.25 + lp).to(
+                torch.bfloat16
+            )
+            v1 = (torch.randn((128, 512), dtype=torch.float32, device=dev) * 0.25 - lp).to(
+                torch.bfloat16
+            )
+            mla_cr2[hs].copy_(v2)
+            mla_cr1[hs].copy_(v1)
+            gold_cr2[lp] = v2.clone()
+            gold_cr1[lp] = v1.clone()
+        backed = eng.rolling_writeback_completed_pages(chunk_pages)
+        assert backed == 3
+
+    assert eng.rolling_backs_d2h == 9
+    assert eng.clean_evictions >= 5
+
+    # Write dirty page 10 without rolling writeback, then force its dirty eviction via [2, 5, 8, 11]
+    eng.stage_step_residency(active_write_pages=[10], required_read_pages=[7, 8, 9])
+    eng.wait_h2d_on_compute_stream()
+    hs10 = int(eng.logical_to_hot_cpu[10])
+    v2_10 = torch.full((64, 512), 10.5, dtype=torch.bfloat16, device=dev)
+    v1_10 = torch.full((128, 512), -10.5, dtype=torch.bfloat16, device=dev)
+    mla_cr2[hs10].copy_(v2_10)
+    mla_cr1[hs10].copy_(v1_10)
+    gold_cr2[10] = v2_10.clone()
+    gold_cr1[10] = v1_10.clone()
+
+    eng.stage_step_residency(active_write_pages=[11], required_read_pages=[2, 5, 8])
+    eng.wait_h2d_on_compute_stream()
+    hs11 = int(eng.logical_to_hot_cpu[11])
+    mla_cr2[hs11].fill_(11.0)
+    mla_cr1[hs11].fill_(-11.0)
+    gold_cr2[11] = mla_cr2[hs11].clone()
+    gold_cr1[11] = mla_cr1[hs11].clone()
+    assert eng.dirty_evictions_d2h >= 1
+    assert eng.cold_reloads_h2d >= 2
+
+    for lp in (2, 5, 8):
+        hs = int(eng.logical_to_hot_cpu[lp])
+        assert 1 <= hs <= hot_pages
+        assert torch.equal(mla_cr2[hs], gold_cr2[lp])
+        assert torch.equal(mla_cr1[hs], gold_cr1[lp])
+
+    # Eager on-demand Top-K reload of cold pages [3, 6, 10] while keeping write page [11] pinned
+    hits = torch.zeros((num_logical + 2,), dtype=torch.float32, device=dev)
+    hits[3] = 1.0
+    hits[6] = 1.0
+    hits[10] = 1.0
+    reloaded = eng.ensure_eager_topk_resident(hits)
+    assert reloaded == 3
+    if dev.type == "npu":
+        torch.npu.synchronize(dev)
+
+    remap_t = eng.logical_to_hot_npu.index_select(
+        0, torch.tensor([0, 3, 6, 10, 11, num_logical + 1], dtype=torch.int64, device=dev)
+    )
+    remap_list = remap_t.to("cpu").tolist()
+    assert remap_list[0] == 0
+    assert remap_list[-1] == hot_pages + 1
+    for idx_i, lp in enumerate((3, 6, 10, 11), start=1):
+        hs = int(remap_list[idx_i])
+        assert 1 <= hs <= hot_pages
+        assert torch.equal(mla_cr2[hs], gold_cr2[lp])
+        assert torch.equal(mla_cr1[hs], gold_cr1[lp])
+
+    cpu_pt = eng.remap_page_table_cpu(np.array([[0, 3, 2, 10]], dtype=np.int32))
+    assert int(cpu_pt[0, 0]) == 0
+    assert int(cpu_pt[0, 1]) == int(eng.logical_to_hot_cpu[3])
+    assert int(cpu_pt[0, 2]) == 0  # page 2 was evicted -> mapped to 0
+    assert int(cpu_pt[0, 3]) == int(eng.logical_to_hot_cpu[10])
+    eng.close()
+
+
+def test_ascend_flash_offload_engine_residency_and_remap_cpu() -> None:
+    pytest.importorskip("torch")
+    _run_flash_offload_contract("cpu")
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_flash_offload_engine_overlapped_streams_on_npu() -> None:
+    _run_flash_offload_contract("npu:0")

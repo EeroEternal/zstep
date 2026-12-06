@@ -403,6 +403,20 @@ class _AscendCOpsBridge:
                 + [ctypes.c_float, ctypes.c_void_p]
             )
             lib.zstep_launch_mix_w4a8_moe.restype = None
+        if hasattr(lib, "zstep_launch_swa_mla_kv_gather"):
+            lib.zstep_launch_swa_mla_kv_gather.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_swa_mla_kv_gather.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -416,6 +430,38 @@ class _AscendCOpsBridge:
     @staticmethod
     def _stream_ptr(device: torch.device) -> int:
         return int(torch.npu.current_stream(device).npu_stream)
+
+    def has_swa_mla_kv_gather(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_swa_mla_kv_gather")
+
+    def swa_mla_kv_gather(
+        self,
+        kv_arena: torch.Tensor,
+        swa_rel_i32: torch.Tensor,
+        mla_slots_i32: torch.Tensor | None,
+        out_buf: torch.Tensor,
+        *,
+        layer_swa_base: int,
+        copy_mla: int = 1,
+    ) -> torch.Tensor:
+        b = int(swa_rel_i32.shape[0])
+        w_ext = int(swa_rel_i32.shape[1])
+        c_mla = int(mla_slots_i32.shape[1]) if mla_slots_i32 is not None else 0
+        mla_ptr = int(mla_slots_i32.data_ptr()) if mla_slots_i32 is not None else 0
+        self._lib.zstep_launch_swa_mla_kv_gather(
+            kv_arena.data_ptr(),
+            swa_rel_i32.data_ptr(),
+            mla_ptr,
+            out_buf.data_ptr(),
+            b,
+            w_ext,
+            c_mla,
+            int(copy_mla),
+            int(layer_swa_base),
+            self._stream_ptr(kv_arena.device),
+        )
+        k_tot = w_ext + c_mla
+        return out_buf[: b * k_tot].view(b, k_tot, 1, int(kv_arena.shape[-1]))
 
     def sparse_mla_fwd(
         self,
@@ -1918,7 +1964,7 @@ def sparse_mla_seq_shared_npu(
     q: torch.Tensor,
     kv_arena: torch.Tensor,
     attn_sink: torch.Tensor,
-    seq_slots_i32: torch.Tensor,
+    seq_slots_i32: torch.Tensor | None,
     valid_3d: torch.Tensor,
     *,
     out: torch.Tensor,
@@ -1928,6 +1974,7 @@ def sparse_mla_seq_shared_npu(
     positions_i32: torch.Tensor | None = None,
     attn_mask_pre: torch.Tensor | None = None,
     has_any_pre: torch.Tensor | None = None,
+    kv_seq_pre: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
@@ -1939,18 +1986,23 @@ def sparse_mla_seq_shared_npu(
     """
     import torch_npu
 
-    num_seqs, k_seq = seq_slots_i32.shape
-    width = valid_3d.shape[1]
+    num_seqs = int(valid_3d.shape[0])
+    width = int(valid_3d.shape[1])
+    k_seq = int(valid_3d.shape[2])
     rows, hq, dim = q.shape
-    kv_2d = kv_arena.view(-1, dim)
-    flat_idx = seq_slots_i32.reshape(-1).to(torch.int64)
-    total_k = num_seqs * k_seq
-    if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
-        kv_flat = kv_gather_buf[:total_k]
-        torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
+    if kv_seq_pre is not None:
+        kv_seq = kv_seq_pre
     else:
-        kv_flat = kv_2d.index_select(0, flat_idx)
-    kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
+        assert seq_slots_i32 is not None
+        kv_2d = kv_arena.view(-1, dim)
+        flat_idx = seq_slots_i32.reshape(-1).to(torch.int64)
+        total_k = num_seqs * k_seq
+        if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
+            kv_flat = kv_gather_buf[:total_k]
+            torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
+        else:
+            kv_flat = kv_2d.index_select(0, flat_idx)
+        kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
 
     if attn_mask_pre is not None and has_any_pre is not None:
         has_any = has_any_pre
