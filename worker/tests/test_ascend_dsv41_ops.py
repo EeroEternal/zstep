@@ -50,7 +50,7 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
 
     # Regression: ZSTEP_ASCEND_GRAPH_TIERS must propagate through WorkerRuntimeConfig.ascend
     w_def = WorkerRuntimeConfig.from_env({})
-    assert w_def.ascend.graph_tiers == (512, 2048, 4096, 8192, 16384, 32768, 65536)
+    assert w_def.ascend.graph_tiers == (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     w_custom = WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_GRAPH_TIERS": "512,2048,4096"})
     assert w_custom.ascend.graph_tiers == (512, 2048, 4096)
 

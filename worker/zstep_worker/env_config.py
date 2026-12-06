@@ -240,7 +240,7 @@ class WorkerRuntimeConfig:
     ascend_ep_size: int = 1
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
-    ascend_graph_tiers: tuple[int, ...] = (512, 2048, 4096, 8192, 16384, 32768, 65536)
+    ascend_graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
 
     @classmethod
     def from_env(
