@@ -126,6 +126,7 @@ pub enum LoopEvent {
         request_id: u64,
         token: u32,
         logprob: Option<StepLogprob>,
+        cached_tokens: usize,
     },
     Finished {
         request_id: u64,
@@ -1375,6 +1376,7 @@ fn online_step(
             continue;
         }
         let seq = &mut online.active[idx];
+        let cached_tokens = seq.cached_prefix_tokens;
         let staged = seq.staged_verify.take();
         let accept_cap = output.accepted_len.min(
             seq.target_output_len
@@ -1469,6 +1471,7 @@ fn online_step(
                         request_id,
                         token: token as u32,
                         logprob,
+                        cached_tokens,
                     },
                 );
             }
@@ -1818,6 +1821,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                             request_id: active[idx].id,
                             token,
                             logprob,
+                            cached_tokens: script.cached_tokens,
                         });
                     }
                     if active[idx].cursor >= script.tokens.len() {
@@ -2169,6 +2173,149 @@ mod tests {
                 reason: LoopFinishReason::StopToken,
                 cached_tokens: 0,
             }]
+        ));
+    }
+
+    #[test]
+    fn retire_and_reclaim_propagate_nonzero_cached_prefix_tokens() {
+        let slot_pool = SlotPool::new(4);
+        let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+        let mut shadow_pt = vec![16i32; 4 * 4];
+        let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+        let events: Arc<Mutex<Vec<LoopEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let metrics = OnlineMetrics::default();
+        let pending = Arc::new(AtomicU64::new(2));
+
+        let mut online = OnlineState {
+            waiting: VecDeque::new(),
+            active: Vec::new(),
+            slot_to_active: vec![usize::MAX; 4],
+            meta: HashMap::new(),
+            cancelled: HashSet::new(),
+            completed_stops: HashSet::new(),
+            draining_finished: HashMap::new(),
+            eos_tokens: vec![151645],
+            next_request_id: 3,
+            max_waiting: 8,
+            pre_staged: None,
+            published_ahead: None,
+            pp_1f1b_split: None,
+            consecutive_prefills: 0,
+            steps: 1,
+            pending: Arc::clone(&pending),
+            harvest_scratch: Vec::new(),
+        };
+
+        for req_id in [1u64, 2u64] {
+            let sink_ref = Arc::clone(&events);
+            online.meta.insert(
+                req_id,
+                OnlineSequenceMeta {
+                    sink: Arc::new(move |ev| sink_ref.lock().expect("lock").push(ev)),
+                    first_token_observed: true,
+                    last_token_time: Some(Instant::now()),
+                },
+            );
+        }
+
+        // Seq 1: completes normally via EOS with 128 cached prefix tokens
+        let slot1 = slot_pool.allocate().expect("slot1");
+        let lease1 = kv_pool.allocate(1).expect("kv1");
+        let page1 = lease1.ids()[0];
+        online.slot_to_active[slot1.id() as usize] = 0;
+        online.active.push(ActiveSequence {
+            request_id: 1,
+            slot_lease: slot1,
+            prefix_lease: None,
+            kv_leases: vec![lease1],
+            page_ids: vec![page1],
+            prompt_tokens: vec![10; 144],
+            prefilled_tokens: 144,
+            computed_prompt_tokens: 144,
+            cached_prefix_tokens: 128,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: 145,
+            last_token: 151645,
+            generated_tokens: vec![151645],
+            generated_top2: Vec::new(),
+            pending_draft_tokens: Vec::new(),
+            staged_verify: None,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 64,
+            reserved_pages: 5,
+            permit_time: Instant::now(),
+            submit_time: Instant::now(),
+            first_token_time: Some(Instant::now()),
+            last_token_time: Some(Instant::now()),
+        });
+
+        // Seq 2: stopped early via completed_stops with 96 cached prefix tokens
+        let slot2 = slot_pool.allocate().expect("slot2");
+        let lease2 = kv_pool.allocate(1).expect("kv2");
+        let page2 = lease2.ids()[0];
+        online.slot_to_active[slot2.id() as usize] = 1;
+        online.active.push(ActiveSequence {
+            request_id: 2,
+            slot_lease: slot2,
+            prefix_lease: None,
+            kv_leases: vec![lease2],
+            page_ids: vec![page2],
+            prompt_tokens: vec![20; 112],
+            prefilled_tokens: 112,
+            computed_prompt_tokens: 112,
+            cached_prefix_tokens: 96,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: 113,
+            last_token: 42,
+            generated_tokens: vec![42],
+            generated_top2: Vec::new(),
+            pending_draft_tokens: Vec::new(),
+            staged_verify: None,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            target_output_len: 64,
+            reserved_pages: 5,
+            permit_time: Instant::now(),
+            submit_time: Instant::now(),
+            first_token_time: Some(Instant::now()),
+            last_token_time: Some(Instant::now()),
+        });
+
+        let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
+        assert!(retire_completed_sequences(
+            &mut page_table,
+            None,
+            &mut online,
+            &metrics
+        ));
+        online.completed_stops.insert(2);
+        assert!(reclaim_stopped_and_cancelled(
+            &mut page_table,
+            None,
+            &mut online,
+            &metrics
+        ));
+
+        let recorded = events.lock().expect("lock");
+        assert!(matches!(
+            recorded.as_slice(),
+            [
+                LoopEvent::Finished {
+                    request_id: 1,
+                    reason: LoopFinishReason::StopToken,
+                    cached_tokens: 128,
+                },
+                LoopEvent::Finished {
+                    request_id: 2,
+                    reason: LoopFinishReason::StopToken,
+                    cached_tokens: 96,
+                }
+            ]
         ));
     }
 
