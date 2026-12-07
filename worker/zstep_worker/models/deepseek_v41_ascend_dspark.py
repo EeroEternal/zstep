@@ -448,8 +448,8 @@ class DeepSeekV41AscendDSparkDrafter:
                         rstd_in=mhc_rstd_sp,
                         proj_out=mhc_proj_sp,
                         hc_fn_kn_nd=stage0.hc_attn_fn_kn_nd,
-                        aiv_max_rows=10,
-                        allow_split=True,
+                        aiv_max_rows=runner._aux_mhc_aiv_max_rows,
+                        allow_split=runner._aux_mhc_allow_split,
                     )
                     runner._aux_ev_done.record(runner._aux_stream)
             else:
@@ -786,8 +786,8 @@ class DeepSeekV41AscendDSparkDrafter:
                             rstd_in=mhc_rstd_sp,
                             proj_out=mhc_proj_sp,
                             hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
-                            aiv_max_rows=10,
-                            allow_split=True,
+                            aiv_max_rows=runner._aux_mhc_aiv_max_rows,
+                            allow_split=runner._aux_mhc_allow_split,
                         )
                         runner._aux_ev_done.record(runner._aux_stream)
                 else:
@@ -978,8 +978,8 @@ class DeepSeekV41AscendDSparkDrafter:
                                 rstd_in=mhc_rstd_sp,
                                 proj_out=mhc_proj_sp,
                                 hc_fn_kn_nd=nxt_stage.hc_attn_fn_kn_nd,
-                                aiv_max_rows=10,
-                                allow_split=True,
+                                aiv_max_rows=runner._aux_mhc_aiv_max_rows,
+                                allow_split=runner._aux_mhc_allow_split,
                             )
                             runner._aux_ev_done.record(runner._aux_stream)
                     else:
