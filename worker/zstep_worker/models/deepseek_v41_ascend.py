@@ -167,6 +167,8 @@ class _AscendLayerWeights:
     indexer: _AscendIndexerWeights | None = None
     engram: _AscendEngramWeights | None = None
     wq_kv_t_bf16: torch.Tensor | None = None
+    wq_kv_i8: torch.Tensor | None = None
+    wq_kv_i8_scale: torch.Tensor | None = None
     wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
     hc_attn_fn_kn_nd: torch.Tensor | None = None
     hc_ffn_fn_kn_nd: torch.Tensor | None = None
@@ -441,6 +443,7 @@ class DeepSeekV41AscendStepRunner:
                 hccl_group=self.tp_group,
                 hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
                 max_top2_rows=max(self.max_step_tokens, 512),
+                enable_mc_p2p=True,
             )
             self.dp_comm = AscendHcclCollectives(
                 rank=self.dp_rank,
@@ -1640,13 +1643,48 @@ class DeepSeekV41AscendStepRunner:
                         use_nz=False,
                     ).t()
 
-                wq_a_raw = _load_linear_bf16(f"{p}.attn.wq_a")
-                wkv_raw = _load_linear_bf16(f"{p}.attn.wkv")
-                wq_kv_t = ascend_ops.cast_weight_nz(
-                    torch.cat((wq_a_raw, wkv_raw), dim=0).t().contiguous(),
-                    enable=nz,
+                can_w8a8_wq_kv = (
+                    lid >= 1
+                    and comp_w is None
+                    and idx_w is None
+                    and eng_w is None
+                    and (self._mega_moe_enabled or self._cube_moe_enabled)
+                    and self.tp_size > 1
+                    and self._mm_x_pad_buf is not None
+                    and self._mm_out_ag_buf is not None
+                    and self.ascend_cfg.enable_ascendc_ops
+                    and self.tp_comm.has_p2p_qx_sx
+                    and self.hidden_size <= 5120
+                    and (self.hidden_size % 64) == 0
                 )
+                wq_a_raw = _load_linear_bf16(f"{p}.attn.wq_a", use_nz=False)
+                wkv_raw = _load_linear_bf16(f"{p}.attn.wkv", use_nz=False)
+                wq_kv_cat = torch.cat((wq_a_raw, wkv_raw), dim=0)
                 del wq_a_raw, wkv_raw
+                wq_kv_t: torch.Tensor | None = None
+                wq_kv_i8: torch.Tensor | None = None
+                wq_kv_i8_sc: torch.Tensor | None = None
+                if can_w8a8_wq_kv:
+                    wq_kv_f = wq_kv_cat.float()
+                    sc_qkv = (
+                        wq_kv_f.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8) / 127.0
+                    )
+                    q_qkv = (
+                        torch.round(wq_kv_f / sc_qkv)
+                        .clamp(-127.0, 127.0)
+                        .to(torch.int8)
+                        .contiguous()
+                    )
+                    wq_kv_i8 = q_qkv.t()
+                    wq_kv_i8_sc = sc_qkv.squeeze(-1).to(torch.bfloat16).contiguous()
+                    del wq_kv_f, sc_qkv, q_qkv
+                else:
+                    wq_kv_t = ascend_ops.cast_weight_nz(
+                        wq_kv_cat.t().contiguous(),
+                        enable=nz,
+                    )
+                del wq_kv_cat
+                empty_bf16 = torch.empty((0,), dtype=torch.bfloat16, device=self.device)
 
                 self.layers.append(
                     _AscendLayerWeights(
@@ -1722,7 +1760,7 @@ class DeepSeekV41AscendStepRunner:
                         )
                         .to(torch.float32)
                         .to(self.device),
-                        wq_a_bf16=wq_kv_t[:0],
+                        wq_a_bf16=empty_bf16,
                         q_norm_weight=_get_tensor(f"{p}.attn.q_norm.weight")
                         .to(torch.bfloat16)
                         .to(self.device),
@@ -1733,8 +1771,10 @@ class DeepSeekV41AscendStepRunner:
                             full_cols=self.q_lora_rank,
                             pre_transpose=True,
                         ),
-                        wkv_bf16=wq_kv_t[:0],
+                        wkv_bf16=empty_bf16,
                         wq_kv_t_bf16=wq_kv_t,
+                        wq_kv_i8=wq_kv_i8,
+                        wq_kv_i8_scale=wq_kv_i8_sc,
                         kv_norm_weight=_get_tensor(f"{p}.attn.kv_norm.weight")
                         .to(torch.bfloat16)
                         .to(self.device),
@@ -2545,6 +2585,14 @@ class DeepSeekV41AscendStepRunner:
             (max_r, self.hidden_size), dtype=torch.int8, device=self.device
         )
         self._ffn_sx_buf = torch.zeros((max_r,), dtype=torch.float32, device=self.device)
+        ag_cap = max(
+            max_r,
+            int(self._mm_out_ag_buf.shape[0]) if self._mm_out_ag_buf is not None else max_r,
+        )
+        self._attn_qx_ag_buf = torch.zeros(
+            (ag_cap, self.hidden_size), dtype=torch.int8, device=self.device
+        )
+        self._attn_sx_ag_buf = torch.zeros((ag_cap,), dtype=torch.float32, device=self.device)
         self._sh_qa_buf = torch.zeros(
             (max_r, self.moe_inter_size), dtype=torch.int8, device=self.device
         )
@@ -3722,6 +3770,7 @@ class DeepSeekV41AscendStepRunner:
 
         dspark_slot_idx = 0
         next_attn_precomputed = False
+        next_attn_precomputed_q = False
         final_precomputed = False
         final_h = self.final_hidden_buf[:rows]
         n_layers = len(self.layers)
@@ -3934,23 +3983,38 @@ class DeepSeekV41AscendStepRunner:
             mhc_rstd = self.tmp_mhc_rstd_buf[:mhc_rows]
             mhc_proj = self.tmp_mhc_proj_buf[:mhc_rows]
             x_norm_mhc = self.normed_buf[:mhc_rows]
-            if not next_attn_precomputed:
-                ascend_ops.mhc_pre_rmsnorm(
-                    h_cur,
-                    pm_cur,
-                    lw.attn_norm_weight,
-                    normed_out=x_norm_mhc,
-                    norm_eps=self.norm_eps,
-                    rstd_out=mhc_rstd,
+            use_wq_kv_q = next_attn_precomputed_q
+            next_attn_precomputed_q = False
+            qx_ag: torch.Tensor | None = None
+            sx_ag: torch.Tensor | None = None
+            x_norm: torch.Tensor | None = None
+            if use_wq_kv_q:
+                qx_ag = self._attn_qx_ag_buf[:pad_rows]
+                sx_ag = self._attn_sx_ag_buf[:pad_rows]
+                self.tp_comm.all_gather_qx_sx(
+                    self._ffn_qx_buf[:mhc_rows],
+                    self._ffn_sx_buf[:mhc_rows],
+                    out_qx=qx_ag,
+                    out_sx=sx_ag,
                 )
-            next_attn_precomputed = False
-            if use_sp8:
-                assert self._mm_out_ag_buf is not None
-                x_norm_ag = self._mm_out_ag_buf[:pad_rows]
-                self.tp_comm.all_gather_bf16(x_norm_mhc, output=x_norm_ag)
-                x_norm = x_norm_ag[:rows]
             else:
-                x_norm = x_norm_mhc
+                if not next_attn_precomputed:
+                    ascend_ops.mhc_pre_rmsnorm(
+                        h_cur,
+                        pm_cur,
+                        lw.attn_norm_weight,
+                        normed_out=x_norm_mhc,
+                        norm_eps=self.norm_eps,
+                        rstd_out=mhc_rstd,
+                    )
+                if use_sp8:
+                    assert self._mm_out_ag_buf is not None
+                    x_norm_ag = self._mm_out_ag_buf[:pad_rows]
+                    self.tp_comm.all_gather_bf16(x_norm_mhc, output=x_norm_ag)
+                    x_norm = x_norm_ag[:rows]
+                else:
+                    x_norm = x_norm_mhc
+            next_attn_precomputed = False
             if can_aux_overlap_attn:
                 assert (
                     self._aux_stream is not None
@@ -3975,8 +4039,8 @@ class DeepSeekV41AscendStepRunner:
                         rstd_in=mhc_rstd,
                         proj_out=mhc_proj,
                         hc_fn_kn_nd=lw.hc_attn_fn_kn_nd,
-                        aiv_max_rows=48,
-                        allow_split=False,
+                        aiv_max_rows=10,
+                        allow_split=True,
                     )
                     self._aux_ev_done.record(self._aux_stream)
             else:
@@ -4016,9 +4080,28 @@ class DeepSeekV41AscendStepRunner:
             wkv_out = self.kv_buf[:rows]
             ext_attn = ascend_ops.get_ascend_ops_extension() if use_ascendc else None
             fused_qkv_done = False
-            if lw.wq_kv_t_bf16 is not None:
+            qkv_in: torch.Tensor | None = None
+            if (
+                use_wq_kv_q
+                and qx_ag is not None
+                and sx_ag is not None
+                and lw.wq_kv_i8 is not None
+                and lw.wq_kv_i8_scale is not None
+            ):
+                import torch_npu
+
+                qkv_in = torch_npu.npu_quant_matmul(
+                    qx_ag[:rows],
+                    lw.wq_kv_i8,
+                    lw.wq_kv_i8_scale,
+                    pertoken_scale=sx_ag[:rows],
+                    output_dtype=torch.bfloat16,
+                )
+            elif lw.wq_kv_t_bf16 is not None:
+                assert x_norm is not None
                 qkv_in = self.qkv_in_buf[:rows]
                 torch.mm(x_norm, lw.wq_kv_t_bf16, out=qkv_in)
+            if qkv_in is not None:
                 if ext_attn is not None:
                     ext_attn.qkv_norm_rope_scatter(
                         qkv_in,
@@ -4049,10 +4132,12 @@ class DeepSeekV41AscendStepRunner:
                         out=wkv_out,
                     )
             else:
+                assert x_norm is not None
                 torch.matmul(x_norm, lw.wq_a_bf16.t(), out=qr)
                 ascend_ops.rmsnorm_bf16(qr, lw.q_norm_weight, eps=self.norm_eps, out=qr)
 
             if lw.compressor is not None or lw.indexer is not None:
+                assert x_norm is not None
                 candidates_mask = self._run_compressor_and_indexer(
                     lw,
                     x_norm,
@@ -4070,7 +4155,8 @@ class DeepSeekV41AscendStepRunner:
                 )
 
             if not fused_qkv_done:
-                if lw.wq_kv_t_bf16 is None:
+                if lw.wq_kv_t_bf16 is None and lw.wq_kv_i8 is None:
+                    assert x_norm is not None
                     torch.matmul(x_norm, lw.wkv_bf16.t(), out=wkv_out)
                     ascend_ops.rmsnorm_bf16(
                         wkv_out, lw.kv_norm_weight, eps=self.norm_eps, out=wkv_out
@@ -4772,8 +4858,8 @@ class DeepSeekV41AscendStepRunner:
                         rstd_in=mhc_rstd,
                         proj_out=mhc_proj,
                         hc_fn_kn_nd=lw.hc_ffn_fn_kn_nd,
-                        aiv_max_rows=48,
-                        allow_split=False,
+                        aiv_max_rows=10,
+                        allow_split=True,
                     )
                     self._aux_ev_done.record(self._aux_stream)
             else:
@@ -5224,21 +5310,30 @@ class DeepSeekV41AscendStepRunner:
                 moe_red = self.sub_red_buf[:rows]
                 self.comm.all_reduce_bf16(moe_local, output=moe_red)
             if lid + 1 < n_layers and self.layers[lid + 1].engram is None:
+                nxt_lw = self.layers[lid + 1]
+                nxt_use_wq_kv_i8 = bool(
+                    use_sp8
+                    and nxt_lw.wq_kv_i8 is not None
+                    and nxt_lw.wq_kv_i8_scale is not None
+                )
                 ascend_ops.mhc_post_pre_rmsnorm(
                     moe_red,
                     h_mid,
                     ffn_post,
                     ffn_comb,
                     pm_nxt,
-                    self.layers[lid + 1].attn_norm_weight,
+                    nxt_lw.attn_norm_weight,
                     h_out=h_cur,
-                    normed_out=x_norm_mhc,
+                    normed_out=None if nxt_use_wq_kv_i8 else x_norm_mhc,
                     norm_eps=self.norm_eps,
                     use_ascendc=use_ascendc,
                     rstd_out=mhc_rstd,
+                    qx_out=self._ffn_qx_buf[:mhc_rows] if nxt_use_wq_kv_i8 else None,
+                    sx_out=self._ffn_sx_buf[:mhc_rows] if nxt_use_wq_kv_i8 else None,
                     sub2_out=moe_sub2,
                 )
                 next_attn_precomputed = True
+                next_attn_precomputed_q = nxt_use_wq_kv_i8
             elif lid + 1 == n_layers:
                 if use_sp8:
                     assert self._mm_out_ag_buf is not None
@@ -5501,6 +5596,38 @@ class DeepSeekV41AscendStepRunner:
                 out_logprobs=self.out_logprobs_npu[parity],
             )
 
+    def _run_prefill_bucket_forward(
+        self, pb: int, pw: int, parity: int, *, max_seq_len_bound: int = 512
+    ) -> None:
+        """Prefill NPUGraph forward computing LM head + Top-2 only on the `pb` sample rows."""
+        rows = pb * pw
+        final_h = self._forward_backbone(
+            rows=rows,
+            num_seqs=pb,
+            max_seq_len_bound=max_seq_len_bound,
+            uniform_width=pw,
+            qsl_np=None,
+        )
+        sample_h = final_h.index_select(0, self._mixed_p_sample_npu[:pb])
+        logits = self.logits_buf[:pb]
+        torch.matmul(sample_h, self.lm_head_weight.t(), out=logits)
+        if self.use_dp_attn:
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.dp_out_tokens_local[parity],
+                out_logprobs=self.dp_out_logprobs_local[parity],
+                out_packed=self.dp_out_packed_local[parity],
+            )
+            self._dp_allgather_top2(pb, parity)
+        else:
+            self.tp_comm.top2_argmax(
+                logits,
+                vocab_per_rank=self.vocab_per_rank,
+                out_tokens=self.out_tokens_npu[parity],
+                out_logprobs=self.out_logprobs_npu[parity],
+            )
+
     def _run_mixed_bucket_forward(
         self,
         v_bucket: int,
@@ -5694,14 +5821,25 @@ class DeepSeekV41AscendStepRunner:
                 prefill_specs: list[tuple[int, int, int]] = []
                 for ptier in short_tiers:
                     p_candidates = (
-                        ((1, 128), (2, 128), (4, 128), (8, 128))
+                        (
+                            (1, 128),
+                            (2, 128),
+                            (3, 128),
+                            (4, 128),
+                            (5, 128),
+                            (6, 128),
+                            (8, 128),
+                        )
                         if ptier == 256
                         else (
                             (1, 128),
                             (2, 128),
                             (1, 256),
+                            (3, 128),
                             (4, 128),
                             (2, 256),
+                            (5, 128),
+                            (6, 128),
                             (8, 128),
                             (4, 256),
                         )
@@ -5739,16 +5877,19 @@ class DeepSeekV41AscendStepRunner:
                         .expand(pb, pw)
                         .reshape(-1)
                     )
+                    self._mixed_p_sample_npu[:pb].copy_(
+                        torch.arange(pb, dtype=torch.int64, device=self.device) * pw + (pw - 1)
+                    )
                     with torch.npu.stream(capture_stream):
                         self._stage_mega_active_mask(pad_rows=p_rows, parity=0)
-                        self._run_verify_bucket_forward(
+                        self._run_prefill_bucket_forward(
                             pb, pw, 0, max_seq_len_bound=ptier
                         )
                     torch.npu.synchronize(self.device)
                     torch.npu.empty_cache()
                     pg = torch.npu.NPUGraph()
                     with torch.npu.graph(pg, pool=graph_pool, stream=capture_stream):
-                        self._run_verify_bucket_forward(
+                        self._run_prefill_bucket_forward(
                             pb, pw, 0, max_seq_len_bound=ptier
                         )
                     self.prefill_graphs_by_spec[(ptier, pb, pw)] = pg
@@ -5765,6 +5906,8 @@ class DeepSeekV41AscendStepRunner:
                                 (8, 1, 128),
                                 (12, 1, 128),
                                 (16, 1, 128),
+                                (24, 1, 128),
+                                (32, 1, 128),
                                 (4, 2, 128),
                                 (5, 2, 128),
                                 (6, 2, 128),
@@ -5779,6 +5922,8 @@ class DeepSeekV41AscendStepRunner:
                                 (8, 1, 128),
                                 (12, 1, 128),
                                 (16, 1, 128),
+                                (24, 1, 128),
+                                (32, 1, 128),
                                 (4, 2, 128),
                                 (5, 2, 128),
                                 (6, 2, 128),
@@ -6557,6 +6702,7 @@ class DeepSeekV41AscendStepRunner:
         )
         graph: torch.npu.NPUGraph | None = None
         is_verify_graph = False
+        is_prefill_graph = False
         is_mixed_graph = False
         mixed_v_bucket = 0
         mixed_p_bucket = 0
@@ -6668,20 +6814,31 @@ class DeepSeekV41AscendStepRunner:
             and num_seqs > 0
             and bool(self._captured_prefill_specs)
         ):
-            max_qlen = int(q_lens.max())
-            for ptier, pb, pw in self._captured_prefill_specs:
-                if max_seq_len_bound <= ptier and dp_seqs <= pb and max_qlen <= pw:
-                    graph_seqs = pb
-                    bucket = pb * pw
-                    verify_width = pw
-                    graph = self.prefill_graphs_by_spec[(ptier, pb, pw)]
-                    is_verify_graph = True
-                    is_ragged_verify_local = (
-                        local_num_seqs > 0
-                        and not bool(np.all(loc_q_lens == pw))
-                    )
-                    obs_key = f"graph:prefill:t{ptier}:b{pb}:w{pw}"
-                    break
+            # Sample-only prefill graphs emit 1 row per sequence (each sequence's last row).
+            # Fail closed to eager if any sequence requests non-last or multiple sample rows.
+            last_rows_set = {int(q_start_np[gi + 1]) - 1 for gi in range(num_seqs)}
+            can_prefill_sample_only = all(int(r) in last_rows_set for r in sample_rows_np)
+            if can_prefill_sample_only:
+                max_qlen = int(q_lens.max())
+                max_pf_samp = int(self._mixed_p_sample_npu.shape[0])
+                for ptier, pb, pw in self._captured_prefill_specs:
+                    if (
+                        max_seq_len_bound <= ptier
+                        and dp_seqs <= pb
+                        and pb <= max_pf_samp
+                        and max_qlen <= pw
+                    ):
+                        graph_seqs = pb
+                        bucket = pb * pw
+                        verify_width = pw
+                        graph = self.prefill_graphs_by_spec[(ptier, pb, pw)]
+                        is_prefill_graph = True
+                        is_ragged_verify_local = (
+                            local_num_seqs > 0
+                            and not bool(np.all(loc_q_lens == pw))
+                        )
+                        obs_key = f"graph:prefill:t{ptier}:b{pb}:w{pw}"
+                        break
         if not obs_key:
             if is_decode_only:
                 mode_tag = "decode"
@@ -6786,7 +6943,7 @@ class DeepSeekV41AscendStepRunner:
             self._mixed_p_sample_npu[:mixed_p_bucket].copy_(
                 self._mixed_p_sample_cpu[parity][:mixed_p_bucket], non_blocking=True
             )
-        elif is_verify_graph and is_ragged_verify_local:
+        elif (is_verify_graph or is_prefill_graph) and is_ragged_verify_local:
             pad_map_np = (loc_row_seq_ids * verify_width + loc_row_rel_pos).astype(np.int64)
             h2d_pm = self._h2d_sample_idx_cpu[parity][:local_rows]
             h2d_pm.copy_(torch.from_numpy(pad_map_np))
@@ -6826,6 +6983,21 @@ class DeepSeekV41AscendStepRunner:
             self.mla_bt_npu[local_num_seqs:pad_seqs].zero_()
             self.lookback_npu[local_num_seqs:pad_seqs].fill_(-1)
 
+        if is_prefill_graph:
+            p_samp_np = np.array(
+                [
+                    li * verify_width + (int(loc_q_lens[li]) - 1)
+                    if li < local_num_seqs
+                    else li * verify_width
+                    for li in range(graph_seqs)
+                ],
+                dtype=np.int64,
+            )
+            self._mixed_p_sample_cpu[parity][:graph_seqs].copy_(torch.from_numpy(p_samp_np))
+            self._mixed_p_sample_npu[:graph_seqs].copy_(
+                self._mixed_p_sample_cpu[parity][:graph_seqs], non_blocking=True
+            )
+
         if is_mixed_graph:
             self._stage_mega_active_mask(
                 pad_rows=pad_rows,
@@ -6833,7 +7005,7 @@ class DeepSeekV41AscendStepRunner:
                 active_rows=0 if local_rows == 0 else None,
                 active_indices=pad_map_np if local_rows > 0 else None,
             )
-        elif is_verify_graph and is_ragged_verify_local:
+        elif (is_verify_graph or is_prefill_graph) and is_ragged_verify_local:
             self._stage_mega_active_mask(
                 pad_rows=pad_rows, parity=parity, active_indices=pad_map_np
             )
@@ -6846,12 +7018,17 @@ class DeepSeekV41AscendStepRunner:
             if self.flash_offload is not None:
                 self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
-            graph_out_stride = mixed_out_stride if is_mixed_graph else bucket
+            graph_out_stride = (
+                mixed_out_stride
+                if is_mixed_graph
+                else (graph_seqs if is_prefill_graph else bucket)
+            )
             if parity != 0:
                 if (
                     local_num_sample > 0
                     and not is_spec_step
                     and not is_verify_graph
+                    and not is_prefill_graph
                     and not is_mixed_graph
                 ):
                     self.dp_out_tokens_local[parity][:local_num_sample].copy_(
@@ -6926,10 +7103,12 @@ class DeepSeekV41AscendStepRunner:
             h2d_ss.copy_(torch.from_numpy(np.asarray(loc_sample_slots_list, dtype=np.int64)))
             samp_slots_t = self._samp_slots_npu[:local_num_sample]
             samp_slots_t.copy_(h2d_ss, non_blocking=True)
-            if is_verify_graph:
+            if is_verify_graph or is_prefill_graph:
                 samp_pad_np = np.asarray(
                     [
-                        int(loc_row_seq_ids[lr]) * verify_width + int(loc_row_rel_pos[lr])
+                        int(loc_row_seq_ids[lr])
+                        if is_prefill_graph
+                        else int(loc_row_seq_ids[lr]) * verify_width + int(loc_row_rel_pos[lr])
                         for lr in loc_sample_rows_list
                     ],
                     dtype=np.int64,
@@ -6977,6 +7156,17 @@ class DeepSeekV41AscendStepRunner:
                     dp_out_indices.append(
                         (si, d * dp_stride + v_rows_m + p_pos_by_dp[d][gi])
                     )
+        elif is_prefill_graph:
+            pos_by_dp = [
+                {gi: li for li, gi in enumerate(seqs)} for seqs in dp_seqs_by_rank
+            ]
+            row_to_gi = np.repeat(np.arange(num_seqs, dtype=np.intp), q_lens)
+            for gr in sample_rows_np:
+                gr_i = int(gr)
+                gi = int(row_to_gi[gr_i])
+                si = int(slot_np[gr_i])
+                d = si % self.dp_size
+                dp_out_indices.append((si, d * dp_stride + pos_by_dp[d][gi]))
         elif is_verify_graph:
             pos_by_dp = [
                 {gi: li for li, gi in enumerate(seqs)} for seqs in dp_seqs_by_rank

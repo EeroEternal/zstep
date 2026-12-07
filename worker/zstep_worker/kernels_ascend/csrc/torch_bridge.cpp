@@ -36,6 +36,9 @@
 #include "aclrtlaunch_dsv41_hccs_p2p_allgather.h"
 #include "aclrtlaunch_dsv41_hccs_p2p_reducescatter_bf16.h"
 #include "aclrtlaunch_dsv41_hccs_p2p_allreduce_bf16.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_allgather_mc.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_reducescatter_bf16_mc.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_allgather_qx_sx.h"
 #include "aclrtlaunch_dsv41_mix_w8a8_moe.h"
 #include "aclrtlaunch_dsv41_mix_w4a8_moe.h"
 #include "aclrtlaunch_dsv41_swa_mla_kv_gather.h"
@@ -871,6 +874,109 @@ void zstep_launch_hccs_p2p_allreduce_bf16(
         rank,
         world_size,
         num_elems);
+}
+
+static inline int32_t zstep_p2p_mc_k_sub(int32_t world_size)
+{
+    int32_t max_blk = g_max_aiv_cores < 32 ? g_max_aiv_cores : 32;
+    if (world_size <= 1 || world_size > max_blk) {
+        return 1;
+    }
+    int32_t k = max_blk / world_size;
+    if (k < 1) {
+        k = 1;
+    }
+    return k;
+}
+
+void zstep_launch_hccs_p2p_allgather_mc(
+    void* local_in,
+    void* out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t chunk_bytes,
+    void* stream)
+{
+    if (world_size <= 1 || chunk_bytes <= 0) {
+        return;
+    }
+    int32_t k_sub = zstep_p2p_mc_k_sub(world_size);
+    ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_mc)(
+        static_cast<uint32_t>(world_size * k_sub),
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        out,
+        peer_ptrs,
+        epoch,
+        rank,
+        world_size,
+        k_sub,
+        chunk_bytes);
+}
+
+void zstep_launch_hccs_p2p_reducescatter_bf16_mc(
+    void* local_in,
+    void* out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t slice_elems,
+    void* stream)
+{
+    if (world_size <= 1 || slice_elems <= 0) {
+        return;
+    }
+    int32_t k_sub = zstep_p2p_mc_k_sub(world_size);
+    ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_reducescatter_bf16_mc)(
+        static_cast<uint32_t>(world_size * k_sub),
+        reinterpret_cast<aclrtStream>(stream),
+        local_in,
+        out,
+        peer_ptrs,
+        epoch,
+        rank,
+        world_size,
+        k_sub,
+        slice_elems);
+}
+
+void zstep_launch_hccs_p2p_allgather_qx_sx(
+    void* qx_in,
+    void* sx_in,
+    void* qx_out,
+    void* sx_out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t mhc_rows,
+    int32_t qx_chunk_bytes,
+    int32_t use_mc_layout,
+    void* stream)
+{
+    if (world_size <= 1 || mhc_rows <= 0 || mhc_rows > 512 || world_size * mhc_rows > 2048
+        || qx_chunk_bytes <= 0 || (qx_chunk_bytes & 31) != 0) {
+        return;
+    }
+    int32_t k_sub = (use_mc_layout != 0) ? zstep_p2p_mc_k_sub(world_size) : 1;
+    ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_qx_sx)(
+        static_cast<uint32_t>(world_size * k_sub),
+        reinterpret_cast<aclrtStream>(stream),
+        qx_in,
+        sx_in,
+        qx_out,
+        sx_out,
+        peer_ptrs,
+        epoch,
+        rank,
+        world_size,
+        k_sub,
+        mhc_rows,
+        qx_chunk_bytes,
+        use_mc_layout);
 }
 
 void zstep_launch_mix_w8a8_moe(

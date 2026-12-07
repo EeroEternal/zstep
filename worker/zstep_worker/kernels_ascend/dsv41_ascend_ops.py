@@ -389,6 +389,49 @@ class _AscendCOpsBridge:
             ]
             lib.zstep_launch_hccs_p2p_allreduce_bf16.restype = None
 
+        if hasattr(lib, "zstep_launch_hccs_p2p_allgather_mc"):
+            lib.zstep_launch_hccs_p2p_allgather_mc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_hccs_p2p_allgather_mc.restype = None
+
+        if hasattr(lib, "zstep_launch_hccs_p2p_reducescatter_bf16_mc"):
+            lib.zstep_launch_hccs_p2p_reducescatter_bf16_mc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_hccs_p2p_reducescatter_bf16_mc.restype = None
+
+        if hasattr(lib, "zstep_launch_hccs_p2p_allgather_qx_sx"):
+            lib.zstep_launch_hccs_p2p_allgather_qx_sx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_hccs_p2p_allgather_qx_sx.restype = None
+
         if hasattr(lib, "zstep_launch_mix_w8a8_moe"):
             lib.zstep_launch_mix_w8a8_moe.argtypes = (
                 [ctypes.c_void_p] * 25
@@ -883,14 +926,14 @@ class _AscendCOpsBridge:
         pre_mix: torch.Tensor,
         norm_weight: torch.Tensor,
         h_out: torch.Tensor,
-        norm_out: torch.Tensor,
+        norm_out: torch.Tensor | None,
         eps: float,
         rstd_out: torch.Tensor | None = None,
         ws: torch.Tensor | None = None,
         qx_out: torch.Tensor | None = None,
         sx_out: torch.Tensor | None = None,
         sub2_out: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         sub_c = sub_out.contiguous()
         hin_c = h_in.contiguous()
         post_c = post_mix.contiguous()
@@ -898,6 +941,7 @@ class _AscendCOpsBridge:
         pre_c = pre_mix.contiguous()
         w_c = norm_weight.contiguous()
         rstd_ptr = rstd_out.data_ptr() if rstd_out is not None else 0
+        norm_ptr = norm_out.data_ptr() if norm_out is not None else 0
         if hasattr(self._lib, "zstep_launch_mhc_post_pre_rmsnorm_v2"):
             sub2_c = sub2_out.contiguous() if sub2_out is not None else None
             sub2_ptr = sub2_c.data_ptr() if sub2_c is not None else 0
@@ -913,7 +957,7 @@ class _AscendCOpsBridge:
                 pre_c.data_ptr(),
                 w_c.data_ptr(),
                 h_out.data_ptr(),
-                norm_out.data_ptr(),
+                norm_ptr,
                 rstd_ptr,
                 ws_ptr,
                 qx_ptr,
@@ -924,6 +968,8 @@ class _AscendCOpsBridge:
                 self._stream_ptr(sub_c.device),
             )
             return h_out, norm_out
+        if norm_out is None:
+            raise RuntimeError("norm_out is required when mhc_post_pre_rmsnorm_v2 is unavailable")
         if sub2_out is not None:
             sub_c = (sub_c.float() + sub2_out.float()).to(sub_c.dtype).contiguous()
         self._lib.zstep_launch_mhc_post_pre_rmsnorm(
@@ -934,7 +980,7 @@ class _AscendCOpsBridge:
             pre_c.data_ptr(),
             w_c.data_ptr(),
             h_out.data_ptr(),
-            norm_out.data_ptr(),
+            norm_ptr,
             rstd_ptr,
             int(sub_c.shape[0]),
             int(sub_c.shape[1]),
@@ -1290,6 +1336,91 @@ class _AscendCOpsBridge:
 
     def has_hccs_p2p_allreduce_bf16(self) -> bool:
         return hasattr(self._lib, "zstep_launch_hccs_p2p_allreduce_bf16")
+
+    def has_hccs_p2p_mc(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_hccs_p2p_allgather_mc") and hasattr(
+            self._lib, "zstep_launch_hccs_p2p_reducescatter_bf16_mc"
+        )
+
+    def has_hccs_p2p_qx_sx(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_hccs_p2p_allgather_qx_sx")
+
+    def hccs_p2p_allgather_qx_sx(
+        self,
+        qx_in: torch.Tensor,
+        sx_in: torch.Tensor,
+        qx_out: torch.Tensor,
+        sx_out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        mhc_rows: int,
+        qx_chunk_bytes: int,
+        use_mc_layout: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._lib.zstep_launch_hccs_p2p_allgather_qx_sx(
+            qx_in.data_ptr(),
+            sx_in.data_ptr(),
+            qx_out.data_ptr(),
+            sx_out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(mhc_rows),
+            int(qx_chunk_bytes),
+            1 if use_mc_layout else 0,
+            self._stream_ptr(qx_in.device),
+        )
+        return qx_out, sx_out
+
+    def hccs_p2p_allgather_mc(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        chunk_bytes: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_hccs_p2p_allgather_mc(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(chunk_bytes),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def hccs_p2p_reducescatter_bf16_mc(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        slice_elems: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_hccs_p2p_reducescatter_bf16_mc(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(slice_elems),
+            self._stream_ptr(local_in.device),
+        )
+        return out
 
     def hccs_p2p_allreduce_bf16(
         self,
@@ -2241,14 +2372,14 @@ def mhc_post_pre_rmsnorm(
     norm_weight: torch.Tensor,
     *,
     h_out: torch.Tensor,
-    normed_out: torch.Tensor,
+    normed_out: torch.Tensor | None = None,
     norm_eps: float = 1.0e-20,
     use_ascendc: bool = True,
     rstd_out: torch.Tensor | None = None,
     qx_out: torch.Tensor | None = None,
     sx_out: torch.Tensor | None = None,
     sub2_out: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused mHC post-residual (+ optional sub2 add) + pre-mix + RMSNorm (+ rstd & INT8 quant)."""
     if (
         use_ascendc
@@ -2265,29 +2396,37 @@ def mhc_post_pre_rmsnorm(
                 and sx_out is not None
                 and ext.has_mhc_post_pre_rmsnorm_v2()
             )
-            ext.mhc_post_pre_rmsnorm(
-                sub_out,
-                h_in,
-                post_mix,
-                comb_mix,
-                pre_mix,
-                norm_weight,
-                h_out,
-                normed_out,
-                norm_eps,
-                rstd_out=rstd_out,
-                ws=_get_mhc_post_ws(sub_out.device),
-                qx_out=qx_out if use_q else None,
-                sx_out=sx_out if use_q else None,
-                sub2_out=sub2_out,
-            )
-            if qx_out is not None and sx_out is not None and not use_q:
-                import torch_npu
+            if normed_out is not None or use_q:
+                ext.mhc_post_pre_rmsnorm(
+                    sub_out,
+                    h_in,
+                    post_mix,
+                    comb_mix,
+                    pre_mix,
+                    norm_weight,
+                    h_out,
+                    normed_out,
+                    norm_eps,
+                    rstd_out=rstd_out,
+                    ws=_get_mhc_post_ws(sub_out.device),
+                    qx_out=qx_out if use_q else None,
+                    sx_out=sx_out if use_q else None,
+                    sub2_out=sub2_out,
+                )
+                if qx_out is not None and sx_out is not None and not use_q and normed_out is not None:
+                    import torch_npu
 
-                q_tmp, s_tmp = torch_npu.npu_dynamic_quant(normed_out)
-                qx_out.copy_(q_tmp)
-                sx_out.copy_(s_tmp)
-            return h_out, normed_out
+                    q_tmp, s_tmp = torch_npu.npu_dynamic_quant(normed_out)
+                    qx_out.copy_(q_tmp)
+                    sx_out.copy_(s_tmp)
+                return h_out, normed_out
+    eff_norm_out = (
+        normed_out
+        if normed_out is not None
+        else torch.empty(
+            (sub_out.shape[0], h_in.shape[2]), dtype=sub_out.dtype, device=sub_out.device
+        )
+    )
     eff_sub = (
         sub_out
         if sub2_out is None
@@ -2302,13 +2441,13 @@ def mhc_post_pre_rmsnorm(
         h_out,
         pre_mix,
         norm_weight,
-        normed_out=normed_out,
+        normed_out=eff_norm_out,
         norm_eps=norm_eps,
         use_ascendc=use_ascendc,
         rstd_out=rstd_out,
     )
     if qx_out is not None and sx_out is not None:
-        xf = normed_out.float()
+        xf = eff_norm_out.float()
         amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8)
         sc = amax / 127.0
         qx_out.copy_(torch.round(xf / sc).clamp(-127.0, 127.0).to(torch.int8))
@@ -2433,6 +2572,18 @@ def _sparse_mla_eager_npu(
     return out, False
 
 
+def _should_use_bmm_sink_softmax(
+    *, num_seqs: int, width: int, hq: int, k_seq: int
+) -> bool:
+    """Return True when BMM + AscendC `attn_sink_softmax_bf16` beats FIA on 910C."""
+    if hq > 16 or not (0 < k_seq <= 512):
+        return False
+    bwh = num_seqs * width * hq
+    if width < 32:
+        return bwh * k_seq <= 110_000
+    return num_seqs <= 4 and bwh <= 4096
+
+
 def sparse_mla_seq_shared_npu(
     q: torch.Tensor,
     kv_arena: torch.Tensor,
@@ -2486,10 +2637,10 @@ def sparse_mla_seq_shared_npu(
         ext is not None
         and ext.has_attn_sink_softmax_bf16()
         and dim == 512
-        and hq <= 16
-        and 0 < k_seq <= 512
         and valid_3d.dtype == torch.bool
-        and (width >= 4 or num_seqs <= 8)
+        and _should_use_bmm_sink_softmax(
+            num_seqs=num_seqs, width=width, hq=hq, k_seq=k_seq
+        )
     ):
         kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
         q_2 = q.view(num_seqs, width * hq, dim)
