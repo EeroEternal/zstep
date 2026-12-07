@@ -51,6 +51,10 @@ _SM120_POLICY_ENV_MAP: dict[str, str] = {
     "sm120_fp8_fmha_zero_c_qk": "ZSTEP_SM120_FP8_FMHA_ZERO_C_QK",
     "sm120_fp8_fmha_score_recycling": "ZSTEP_SM120_FP8_FMHA_SCORE_RECYCLING",
     "sm120_nvfp4_legacy_preprocess": "ZSTEP_SM120_NVFP4_LEGACY_PREPROCESS",
+    "enable_certified_lm_head": "ZSTEP_SM120_ENABLE_CERTIFIED_LM_HEAD",
+    "enable_tree_gdn_wy": "ZSTEP_SM120_ENABLE_TREE_GDN_WY",
+    "dspark_tree_width": "ZSTEP_SM120_DSPARK_TREE_WIDTH",
+    "enable_keyed_spec_sampling": "ZSTEP_SM120_ENABLE_KEYED_SPEC_SAMPLING",
 }
 
 
@@ -117,6 +121,10 @@ class Sm120RuntimeConfig:
     fp8_fmha_zero_c_qk: bool = True
     fp8_fmha_score_recycling: bool = False
     nvfp4_legacy_preprocess: bool = False
+    enable_certified_lm_head: bool = False
+    enable_tree_gdn_wy: bool = False
+    dspark_tree_width: int = 0
+    enable_keyed_spec_sampling: bool = False
     policy_load_result: PolicyLoadResult | None = None
 
     @classmethod
@@ -181,6 +189,11 @@ class Sm120RuntimeConfig:
             raise ValueError(
                 f"ZSTEP_MEGA_GATE_MIN_TOKENS must be >= 1 (got {mega_gate_min_tokens})"
             )
+        dspark_tree_width = _parse_int("ZSTEP_SM120_DSPARK_TREE_WIDTH", 0, environ=env)
+        if not 0 <= dspark_tree_width <= 63:
+            raise ValueError(
+                f"ZSTEP_SM120_DSPARK_TREE_WIDTH must be in 0..=63 (got {dspark_tree_width})"
+            )
 
         raw_cache_dir = env.get("ZSTEP_B12X_CACHE_DIR")
         b12x_cache_dir = (
@@ -242,6 +255,16 @@ class Sm120RuntimeConfig:
             ),
             nvfp4_legacy_preprocess=_flag(
                 "ZSTEP_SM120_NVFP4_LEGACY_PREPROCESS", default=False, environ=env
+            ),
+            enable_certified_lm_head=_flag(
+                "ZSTEP_SM120_ENABLE_CERTIFIED_LM_HEAD", default=False, environ=env
+            ),
+            enable_tree_gdn_wy=_flag(
+                "ZSTEP_SM120_ENABLE_TREE_GDN_WY", default=False, environ=env
+            ),
+            dspark_tree_width=dspark_tree_width,
+            enable_keyed_spec_sampling=_flag(
+                "ZSTEP_SM120_ENABLE_KEYED_SPEC_SAMPLING", default=False, environ=env
             ),
             policy_load_result=policy_load_result,
         )

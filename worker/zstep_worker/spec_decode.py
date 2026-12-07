@@ -110,3 +110,283 @@ def seq_results(
             )
         )
     return outputs
+
+
+# ---------------------------------------------------------------------------
+# DSpark Union Markov Lattice, Best-First Speculative Tree & Keyed T>0 Race
+# ---------------------------------------------------------------------------
+
+_U64_GAMMA = np.uint64(0x9E37_79B9_7F4A_7C15)
+_U64_C1 = np.uint64(0xBF58_476D_1CE4_E5B9)
+_U64_C2 = np.uint64(0x94D0_49BB_1331_11EB)
+_U64_KPOS = np.uint64(0xD6E8_FEB8_6659_FD93)
+_U64_KSALT = np.uint64(0xA076_1D64_78BD_642F)
+_INV_2POW53: float = 1.0 / float(1 << 53)
+
+
+@dataclass(frozen=True)
+class DraftTreePlan:
+    """Topological speculative draft tree (`node 0` = root anchor, `parents[i] < i`)."""
+
+    tokens: np.ndarray  # [N] int64
+    parents: np.ndarray  # [N] int64 (-1 for root)
+    depths: np.ndarray  # [N] int64 (0 for root)
+    first_child: np.ndarray  # [N] int32 (-1 if leaf)
+    next_sibling: np.ndarray  # [N] int32 (-1 if last sibling)
+    ancestor_mask: np.ndarray  # [N, N] bool (inclusive causal tree attention mask)
+
+
+@dataclass(frozen=True)
+class TreeAcceptResult:
+    """Exact verification outcome on a `DraftTreePlan`."""
+
+    accepted_tokens: list[int]
+    accepted_node_path: list[int]
+    accepted_depth: int
+    leaf_node: int
+    kv_slot_permutation: list[int]
+
+
+def _log_softmax_last_axis(logits: np.ndarray) -> np.ndarray:
+    arr = np.asarray(logits, dtype=np.float32)
+    row_max = np.max(arr, axis=-1, keepdims=True)
+    shifted = arr - row_max
+    lse = row_max + np.log(np.sum(np.exp(shifted), axis=-1, keepdims=True))
+    return (arr - lse).astype(np.float32)
+
+
+def build_dspark_markov_lattice_numpy(
+    unary_logits: np.ndarray,
+    cand_ids: np.ndarray,
+    anchor_token: int,
+    markov_w1: np.ndarray,
+    markov_w2: np.ndarray,
+    *,
+    temperature: float = 1.0,
+) -> np.ndarray:
+    """Build normalized `[S, K, K]` Markov bigram edge log-probabilities for DSpark tree drafting.
+
+    Matches SpecPilot's `SPECPILOT_D1_DS` union-lattice formulation:
+      `score[s, p, c] = unary[s, c] + <W1[pred[s, p]], W2[cand[s, c]]>`
+    where `pred[0, :] = anchor_token` and `pred[s, p] = cand_ids[s - 1, p]` for `s > 0`.
+    """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    unary = np.asarray(unary_logits, dtype=np.float32)
+    cands = np.asarray(cand_ids, dtype=np.int64)
+    if unary.ndim != 2 or cands.shape != unary.shape:
+        raise ValueError(f"Expected matching [S, K] shapes, got {unary.shape} and {cands.shape}")
+    num_slots, top_k = cands.shape
+    w1 = np.asarray(markov_w1, dtype=np.float32)
+    w2 = np.asarray(markov_w2, dtype=np.float32)
+
+    preds = np.empty((num_slots, top_k), dtype=np.int64)
+    preds[0, :] = int(anchor_token)
+    if num_slots > 1:
+        preds[1:, :] = cands[:-1, :]
+
+    pred_vecs = w1[preds]  # [S, K, R]
+    succ_vecs = w2[cands]  # [S, K, R]
+    bigram = np.einsum("spr,scr->spc", pred_vecs, succ_vecs, optimize=True)
+    raw_scores = (unary[:, None, :] + bigram) / np.float32(temperature)
+    return _log_softmax_last_axis(raw_scores)
+
+
+def build_best_first_tree_numpy(
+    edge_log_scores: np.ndarray,
+    cand_ids: np.ndarray,
+    anchor_token: int,
+    *,
+    n_nodes: int,
+) -> DraftTreePlan:
+    """Construct a best-first conditional speculative draft tree of `n_nodes` nodes (`<= 63`).
+
+    Node `0` is `anchor_token` at depth `0` (`parents[0] = -1`). Every subsequent node `n`
+    expands the highest cumulative log-probability frontier edge `(parent, cand_idx)` whose
+    token is distinct from existing siblings under `parent`, guaranteeing topological order.
+    """
+    n = int(n_nodes)
+    if n < 1 or n > 63:
+        raise ValueError(f"n_nodes must be in 1..63, got {n}")
+    scores = np.asarray(edge_log_scores, dtype=np.float32)
+    cands = np.asarray(cand_ids, dtype=np.int64)
+    if scores.ndim != 3 or cands.ndim != 2:
+        raise ValueError("Expected edge_log_scores [S, K, K] and cand_ids [S, K]")
+    num_slots, top_k = cands.shape
+    if scores.shape != (num_slots, top_k, top_k):
+        raise ValueError(f"Incompatible lattice shape {scores.shape} for cand_ids {cands.shape}")
+
+    tokens = np.zeros((n,), dtype=np.int64)
+    parents = np.full((n,), -1, dtype=np.int64)
+    depths = np.zeros((n,), dtype=np.int64)
+    anc_mask = np.zeros((n, n), dtype=np.bool_)
+    tokens[0] = int(anchor_token)
+    anc_mask[0, 0] = True
+
+    # Frontier pool indexed by (parent_node, cand_slot_idx) -> cumulative log-prob.
+    pool = np.full((n, top_k), -np.inf, dtype=np.float32)
+    if num_slots > 0:
+        pool[0, :] = scores[0, 0, :]
+
+    sibling_tokens: dict[int, set[int]] = {0: set()}
+
+    for node in range(1, n):
+        best_p = -1
+        best_c = -1
+        best_score = -np.inf
+        for p in range(node):
+            p_depth = int(depths[p])
+            if p_depth >= num_slots:
+                continue
+            used = sibling_tokens.setdefault(p, set())
+            for c in range(top_k):
+                sc = float(pool[p, c])
+                if sc <= best_score:
+                    continue
+                tok = int(cands[p_depth, c])
+                if tok in used:
+                    pool[p, c] = -np.inf
+                    continue
+                best_score = sc
+                best_p = p
+                best_c = c
+        if best_p < 0:
+            raise ValueError(
+                f"Cannot expand tree to n_nodes={n}; frontier exhausted at node {node}"
+            )
+        depth = int(depths[best_p]) + 1
+        tok = int(cands[depth - 1, best_c])
+        tokens[node] = tok
+        parents[node] = best_p
+        depths[node] = depth
+        anc_mask[node, :] = anc_mask[best_p, :]
+        anc_mask[node, node] = True
+        sibling_tokens[best_p].add(tok)
+        sibling_tokens[node] = set()
+        pool[best_p, best_c] = -np.inf
+        if depth < num_slots:
+            pool[node, :] = np.float32(best_score) + scores[depth, best_c, :]
+
+    first_child = np.full((n,), -1, dtype=np.int32)
+    next_sibling = np.full((n,), -1, dtype=np.int32)
+    for node in range(1, n):
+        p = int(parents[node])
+        if int(first_child[p]) < 0:
+            first_child[p] = node
+        else:
+            sib = int(first_child[p])
+            while int(next_sibling[sib]) >= 0:
+                sib = int(next_sibling[sib])
+            next_sibling[sib] = node
+
+    return DraftTreePlan(
+        tokens=tokens,
+        parents=parents,
+        depths=depths,
+        first_child=first_child,
+        next_sibling=next_sibling,
+        ancestor_mask=anc_mask,
+    )
+
+
+def verify_tree_accept_numpy(
+    tree: DraftTreePlan,
+    target_predictions: np.ndarray,
+    *,
+    kv_slots: np.ndarray | None = None,
+) -> TreeAcceptResult:
+    """Descend `tree` from root matching `tokens[child] == target_predictions[parent]`.
+
+    Returns accepted tokens (all matched child tokens plus the bonus token emitted at
+    the terminal leaf), the accepted root-to-leaf node path, and compacted KV slot order.
+    """
+    preds = np.asarray(target_predictions, dtype=np.int64)
+    n = int(tree.tokens.shape[0])
+    if preds.shape != (n,):
+        raise ValueError(f"Expected target_predictions shape ({n},), got {preds.shape}")
+
+    cur = 0
+    path = [0]
+    accepted: list[int] = []
+    while True:
+        pred_tok = int(preds[cur])
+        accepted.append(pred_tok)
+        child = int(tree.first_child[cur])
+        matched_child = -1
+        while child >= 0:
+            if int(tree.tokens[child]) == pred_tok:
+                matched_child = child
+                break
+            child = int(tree.next_sibling[child])
+        if matched_child < 0:
+            break
+        cur = matched_child
+        path.append(cur)
+
+    if kv_slots is not None:
+        raw_slots = np.asarray(kv_slots, dtype=np.int64)
+        if raw_slots.shape != (n,):
+            raise ValueError(f"Expected kv_slots shape ({n},), got {raw_slots.shape}")
+        path_set = set(path)
+        perm = [int(raw_slots[idx]) for idx in path] + [
+            int(raw_slots[idx]) for idx in range(n) if idx not in path_set
+        ]
+    else:
+        path_set = set(path)
+        perm = list(path) + [idx for idx in range(n) if idx not in path_set]
+
+    return TreeAcceptResult(
+        accepted_tokens=accepted,
+        accepted_node_path=path,
+        accepted_depth=len(path) - 1,
+        leaf_node=cur,
+        kv_slot_permutation=perm,
+    )
+
+
+def _splitmix64_mix_u64(x: np.ndarray) -> np.ndarray:
+    with np.errstate(over="ignore"):
+        z = (x ^ (x >> np.uint64(30))) * _U64_C1
+        z = (z ^ (z >> np.uint64(27))) * _U64_C2
+        return z ^ (z >> np.uint64(31))
+
+
+def splitmix64_position_row_keys_numpy(
+    seeds: np.ndarray,
+    positions: np.ndarray,
+    salt: int = 0,
+) -> np.ndarray:
+    """Compute position-keyed uint64 SplitMix64 row keys matching `sampler.position_row_keys`."""
+    seeds_u64 = np.asarray(seeds, dtype=np.int64).view(np.uint64)
+    pos_u64 = np.asarray(positions, dtype=np.int64).view(np.uint64)
+    salt_u64 = np.uint64(int(salt) & 0xFFFF_FFFF_FFFF_FFFF)
+    with np.errstate(over="ignore"):
+        s_mixed = _splitmix64_mix_u64(seeds_u64 + salt_u64 * _U64_KSALT)
+        return _splitmix64_mix_u64(s_mixed ^ (pos_u64 * _U64_KPOS))
+
+
+def keyed_exponential_race_sample_numpy(
+    probs: np.ndarray,
+    seeds: np.ndarray,
+    positions: np.ndarray,
+    *,
+    salt: int = 0,
+    vocab_offset: int = 0,
+) -> np.ndarray:
+    """Lossless position-keyed exponential-race sampler (`argmin_v E(seed, pos, v) / p_v`).
+
+    Guarantees token-for-token equivalence between autoregressive sampling and arbitrary
+    speculative draft tree verification whenever `positions` carries absolute token positions.
+    """
+    p = np.asarray(probs, dtype=np.float64)
+    if p.ndim < 1:
+        raise ValueError("probs must have at least 1 dimension (vocab)")
+    vocab = int(p.shape[-1])
+    keys = splitmix64_position_row_keys_numpy(seeds, positions, salt=salt)
+    v_ids = np.arange(vocab_offset + 1, vocab_offset + vocab + 1, dtype=np.uint64)
+    with np.errstate(over="ignore"):
+        hashed = _splitmix64_mix_u64(keys[..., None] + v_ids * _U64_GAMMA)
+    u53 = ((hashed >> np.uint64(11)).astype(np.float64) + 0.5) * _INV_2POW53
+    exp_noise = -np.log(u53)
+    race = np.where(p > 0.0, exp_noise / np.where(p > 0.0, p, 1.0), np.inf)
+    return np.argmin(race, axis=-1).astype(np.int64) + int(vocab_offset)

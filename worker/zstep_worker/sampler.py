@@ -37,11 +37,22 @@ import torch.distributed as dist
 _SM64_GAMMA: int = -7046029254386353131
 _SM64_MUL1: int = -4658895280553007687
 _SM64_MUL2: int = -7723592293110705685
+# Signed int64 views of 0xD6E8_FEB8_6659_FD93 and 0xA076_1D64_78BD_642F
+_SM64_KPOS: int = 0xD6E8_FEB8_6659_FD93 - (1 << 64)
+_SM64_KSALT: int = 0xA076_1D64_78BD_642F - (1 << 64)
 _MASK_RSHIFT_30: int = (1 << 34) - 1
 _MASK_RSHIFT_27: int = (1 << 37) - 1
 _MASK_RSHIFT_31: int = (1 << 33) - 1
+_MASK_RSHIFT_11: int = (1 << 53) - 1
 _MASK_RSHIFT_41: int = (1 << 23) - 1
 _INV_2POW23: float = 1.0 / 8388608.0
+_INV_2POW53: float = 1.0 / float(1 << 53)
+
+
+def _splitmix64_mix_i64(x: torch.Tensor) -> torch.Tensor:
+    z = (x ^ ((x >> 30) & _MASK_RSHIFT_30)) * _SM64_MUL1
+    z = (z ^ ((z >> 27) & _MASK_RSHIFT_27)) * _SM64_MUL2
+    return z ^ ((z >> 31) & _MASK_RSHIFT_31)
 
 
 def splitmix64_uniform_f32(seeds_i64: torch.Tensor) -> torch.Tensor:
@@ -51,12 +62,59 @@ def splitmix64_uniform_f32(seeds_i64: torch.Tensor) -> torch.Tensor:
     guaranteeing bit-for-bit identical draws across all TP ranks. Uses 23 bits
     so `(u23 + 0.5)` is exact in IEEE-754 float32 and strictly in `[2^-24, 1 - 2^-24]`.
     """
-    x = seeds_i64.to(torch.int64) + _SM64_GAMMA
-    x = (x ^ ((x >> 30) & _MASK_RSHIFT_30)) * _SM64_MUL1
-    x = (x ^ ((x >> 27) & _MASK_RSHIFT_27)) * _SM64_MUL2
-    z = x ^ ((x >> 31) & _MASK_RSHIFT_31)
+    z = _splitmix64_mix_i64(seeds_i64.to(torch.int64) + _SM64_GAMMA)
     u23 = ((z >> 41) & _MASK_RSHIFT_41).to(torch.float32)
     return (u23 + 0.5) * _INV_2POW23
+
+
+def _to_s64(val: int) -> int:
+    wrapped = int(val) & 0xFFFF_FFFF_FFFF_FFFF
+    return wrapped - (1 << 64) if wrapped >= (1 << 63) else wrapped
+
+
+def position_row_keys(
+    seeds_i64: torch.Tensor,
+    positions_i64: torch.Tensor,
+    *,
+    salt: int = 0,
+) -> torch.Tensor:
+    """Compute bit-exact position-keyed int64 row keys for lossless speculative $T>0$ sampling."""
+    salt_offset = _to_s64(int(salt) * _SM64_KSALT)
+    s_mixed = _splitmix64_mix_i64(seeds_i64.to(torch.int64) + salt_offset)
+    return _splitmix64_mix_i64(s_mixed ^ (positions_i64.to(torch.int64) * _SM64_KPOS))
+
+
+def keyed_exponential_race_sample(
+    probs: torch.Tensor,
+    *,
+    seeds_i64: torch.Tensor,
+    positions_i64: torch.Tensor,
+    salt: int = 0,
+    vocab_offset: int = 0,
+) -> torch.Tensor:
+    """Zero-sync position-keyed exponential-race sampler (`argmin_v E(seed, pos, v) / p_v`).
+
+    Bit-compatible with `spec_decode.keyed_exponential_race_sample_numpy`: every absolute
+    token position draws an identical Exp(1) race field across AR, draft, and tree verify.
+    """
+    vocab = int(probs.shape[-1])
+    keys = position_row_keys(seeds_i64, positions_i64, salt=salt)
+    v_ids = torch.arange(
+        vocab_offset + 1,
+        vocab_offset + vocab + 1,
+        dtype=torch.int64,
+        device=probs.device,
+    )
+    hashed = _splitmix64_mix_i64(keys.unsqueeze(-1) + v_ids * _SM64_GAMMA)
+    u53 = (((hashed >> 11) & _MASK_RSHIFT_11).to(torch.float64) + 0.5) * _INV_2POW53
+    exp_noise = -torch.log(u53)
+    p64 = probs.to(torch.float64)
+    race = torch.where(
+        p64 > 0.0,
+        exp_noise / torch.where(p64 > 0.0, p64, torch.ones_like(p64)),
+        torch.full_like(exp_noise, float("inf")),
+    )
+    return torch.argmin(race, dim=-1).to(torch.int64) + int(vocab_offset)
 
 
 class SlotPenaltyState:

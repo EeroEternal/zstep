@@ -82,6 +82,8 @@ STEP_EXECUTION_METHODS: frozenset[str] = frozenset(
         "apply_logit_bitmask",
         "sample_tp8_logits",
         "splitmix64_uniform_f32",
+        "position_row_keys",
+        "keyed_exponential_race_sample",
         "reset_and_apply_penalties",
         "record_sampled",
     }

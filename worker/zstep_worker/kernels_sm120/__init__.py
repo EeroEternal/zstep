@@ -39,6 +39,7 @@ _SUBMODULES: frozenset[str] = frozenset(
     {
         "b12x_dsv41",
         "candidate_mqa",
+        "certified_lm_head",
         "hy4_ops",
         "kv_rans_codec",
         "mla_prefill_patch",
@@ -51,6 +52,7 @@ _SUBMODULES: frozenset[str] = frozenset(
         "shm_allreduce",
         "sm_h2d",
         "topk_canon",
+        "tree_gdn",
     }
 )
 
@@ -58,6 +60,7 @@ __all__ = [
     "SM120_OPERATOR_FAMILIES",
     "b12x_dsv41",
     "candidate_mqa",
+    "certified_lm_head",
     "hy4_ops",
     "kv_rans_codec",
     "mla_prefill_patch",
@@ -70,6 +73,7 @@ __all__ = [
     "shm_allreduce",
     "sm_h2d",
     "topk_canon",
+    "tree_gdn",
     "watched_sm120_triton_kernels",
 ]
 
