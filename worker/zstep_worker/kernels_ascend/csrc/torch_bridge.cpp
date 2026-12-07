@@ -225,7 +225,7 @@ void zstep_launch_mhc_post_pre_rmsnorm_v2(
             int32_t d_part = hidden_size / sp;
             if ((hidden_size % sp) == 0 && (d_part % 64) == 0 && d_part <= 2560
                 && (d_part <= 1280 || (d_part % 1280) == 0)
-                && num_rows * sp <= g_max_aiv_cores) {
+                && num_rows * sp <= (g_max_aiv_cores > 8 ? g_max_aiv_cores - 8 : g_max_aiv_cores)) {
                 splits = sp;
                 break;
             }
@@ -1117,10 +1117,11 @@ void zstep_launch_mhc_gemv_sinkhorn(
         return;
     }
     int32_t splits = 1;
-    if (ws != nullptr && M <= g_max_aiv_cores) {
+    int32_t max_aux_blocks = g_max_aiv_cores >= 16 ? (g_max_aiv_cores / 2) : g_max_aiv_cores;
+    if (ws != nullptr && M <= max_aux_blocks) {
         const int32_t cands[5] = {12, 6, 4, 3, 2};
         for (int32_t i = 0; i < 5; ++i) {
-            if (M * cands[i] <= g_max_aiv_cores) {
+            if (M * cands[i] <= max_aux_blocks) {
                 splits = cands[i];
                 break;
             }

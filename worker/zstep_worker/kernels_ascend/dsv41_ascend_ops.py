@@ -1910,6 +1910,26 @@ def rmsnorm_bf16(
     return y
 
 
+def gather_bt_2d(
+    bt: torch.Tensor, row_idx: torch.Tensor | int, col_idx: torch.Tensor
+) -> torch.Tensor:
+    """AI-Core 2D block-table lookup avoiding CANN AICPU `aclnnIndex` (~150 us/call)."""
+    c_i64 = col_idx if col_idx.dtype == torch.int64 else col_idx.to(torch.int64)
+    if isinstance(row_idx, int):
+        return bt[row_idx].index_select(0, c_i64)
+    r_i64 = row_idx if row_idx.dtype == torch.int64 else row_idx.to(torch.int64)
+    if r_i64.dim() == 2 and r_i64.shape[1] == 1:
+        r1d = r_i64.squeeze(1)
+        r_sel = bt.index_select(0, r1d)
+        if c_i64.dim() == 2 and c_i64.shape[0] == 1:
+            return r_sel.index_select(1, c_i64.squeeze(0))
+        if c_i64.dim() == 2 and c_i64.shape[0] == r1d.shape[0]:
+            return r_sel.gather(1, c_i64)
+    rb, cb = torch.broadcast_tensors(r_i64, c_i64)
+    flat = (rb * bt.shape[1] + cb).reshape(-1)
+    return bt.reshape(-1).index_select(0, flat).view(rb.shape)
+
+
 def apply_rope_inplace(
     x: torch.Tensor,
     cos_sin: torch.Tensor,
@@ -1925,11 +1945,11 @@ def apply_rope_inplace(
 ) -> torch.Tensor:
     """Apply interleaved YaRN RoPE (`cos_sin: [max_len, rope_dim]` FP32) to `x[..., :rope_dim]`.
 
-    Uses CANN hardware `npu_rotary_mul` for larger batches (`rows >= 48`, 2-3x faster at
-    rows=64..128) and custom Ascend C `dsv41_rope_inplace` for low-latency small batches.
+    Uses single-kernel Ascend C `dsv41_rope_inplace` up to `rows < 1024` (avoids
+    `npu_rotary_mul` Slice+RoPE+ViewCopy overhead) and `npu_rotary_mul` for larger prefills.
     """
     if (
-        x.shape[0] >= 48
+        x.shape[0] >= 1024
         and rope_dim == 64
         and x.device.type == "npu"
         and x.dim() == 3
@@ -2005,6 +2025,8 @@ def mhc_mixes_sinkhorn(
     rstd_in: torch.Tensor | None = None,
     proj_out: torch.Tensor | None = None,
     hc_fn_kn_nd: torch.Tensor | None = None,
+    aiv_max_rows: int = 12,
+    allow_split: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute exact 4-stream mHC `(pre, post, comb)` mixes in FP32 on AI Core."""
     rows = x.shape[0]
@@ -2012,11 +2034,11 @@ def mhc_mixes_sinkhorn(
         flat_bf16 = x.reshape(rows, -1)
         dim = int(flat_bf16.shape[1])
         # Measured inside NPUGraph on 910C:
-        # - rows <= 6: pure-AIV fused mhc_gemv_sinkhorn (53 us) overlaps cleanly with Cube sh_w2 / Attn.
-        # - rows >  6: contiguous [K, 32] ND Cube mm (42 us flat!) + mhc_sinkhorn_bf16_rstd (12 us)
-        #   beats AIV (127-235 us) by 2.4x-4.3x and avoids NZ's 158 us non-split-K fallback.
+        # - rows <= aiv_max_rows: pure-AIV fused mhc_gemv_sinkhorn (zero Cube cores; overlaps
+        #   cleanly with Cube GEMMs on _aux_stream when allow_split=False).
+        # - rows > aiv_max_rows: contiguous [K, 32] ND Cube mm + mhc_sinkhorn_bf16_rstd.
         if (
-            rows > 6
+            rows > aiv_max_rows
             and rstd_in is not None
             and hc_fn_kn_nd is not None
             and int(hc_fn_kn_nd.shape[0]) == dim
@@ -2061,7 +2083,7 @@ def mhc_mixes_sinkhorn(
                     pre_out,
                     post_out,
                     comb_out,
-                    ws=_get_mhc_gemv_ws(x.device),
+                    ws=_get_mhc_gemv_ws(x.device) if allow_split else None,
                     sinkhorn_iters=sinkhorn_iters,
                     hc_eps=hc_eps,
                 )
