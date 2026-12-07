@@ -5,6 +5,13 @@
 - **硬件与并行配置**：`8 × T-Head PPU-ZW810E`（`96 GiB` HBM/卡，ICNLink P2P），`Qwen/Qwen4-35B-A3B` BF16，`TP=8, EP=8, MTP-3 (K=3)`，`--max-model-len 131072 --max-seqs 64 --max-step-tokens 16384 --max-prefill-chunk 16384 --num-kv-pages 20480`
 - **对标基线**：同硬件 `8 × PPU-ZW810E` 官方 `vLLM` MTP-3（`TP=8, EP=8, K=3`）
 - **结构化脱敏数据归档**：[`docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json`](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json)
+- **四宫格矢量对比图**：[`docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg`](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg)
+
+---
+
+## 0. 四宫格全景对比图
+
+![zstep vs PPU official vLLM / SGLang on 8x T-Head PPU-ZW810E](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg)
 
 ---
 
