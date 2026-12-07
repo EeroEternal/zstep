@@ -2622,3 +2622,78 @@ async fn streaming_usage_reports_prompt_tokens_details_cached_tokens() {
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_string_reports_prompt_tokens_details_cached_tokens_in_stream_and_non_stream() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2, 3], // decodes to "hello world !"
+        per_token_delay: Duration::from_millis(5),
+        cached_tokens: 96,
+        ..Default::default()
+    });
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let address = spawn_server(state).await;
+
+    // Streaming stop-string termination must still report cached_tokens.
+    let stream_req = chat_body(
+        "hi",
+        true,
+        r#","max_tokens":16,"stop":["world"],"stream_options":{"include_usage":true}"#,
+    );
+    let (status_s, _, sse) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&stream_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status_s, 200, "sse={sse}");
+    assert!(sse.contains("\"finish_reason\":\"stop\""), "sse={sse}");
+    assert!(!sse.contains("world"), "stop string must be clipped: {sse}");
+    let usage_event = sse
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|ev| ev.get("usage").is_some())
+        .expect("usage SSE chunk on stop-string termination");
+    assert_eq!(
+        usage_event["usage"]["prompt_tokens_details"]["cached_tokens"],
+        96
+    );
+
+    // Non-streaming stop-string termination must also report cached_tokens.
+    let non_stream_req = chat_body("hi", false, r#","max_tokens":16,"stop":["world"]"#);
+    let (status_ns, _, body_ns) = tokio::task::spawn_blocking(move || {
+        http(
+            address,
+            "POST",
+            "/v1/chat/completions",
+            Some(&non_stream_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status_ns, 200, "body={body_ns}");
+    let parsed: Value = serde_json::from_str(&body_ns).expect("valid json");
+    assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    assert!(
+        !parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("world"),
+        "stop string must be clipped: {body_ns}"
+    );
+    assert_eq!(
+        parsed["usage"]["prompt_tokens_details"]["cached_tokens"],
+        96
+    );
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}

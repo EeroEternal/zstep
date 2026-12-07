@@ -730,18 +730,16 @@ fn usage_json(
     prompt_tokens: usize,
     completion_tokens: usize,
     reasoning_tokens: Option<usize>,
-    cached_tokens: Option<usize>,
+    cached_tokens: usize,
 ) -> Value {
     let mut usage = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": cached_tokens,
+        },
     });
-    if let Some(ct) = cached_tokens {
-        usage["prompt_tokens_details"] = json!({
-            "cached_tokens": ct,
-        });
-    }
     if let Some(rt) = reasoning_tokens {
         usage["completion_tokens_details"] = json!({
             "reasoning_tokens": rt,
@@ -757,7 +755,7 @@ fn usage_chunk_json(
     prompt_tokens: usize,
     completion_tokens: usize,
     reasoning_tokens: Option<usize>,
-    cached_tokens: Option<usize>,
+    cached_tokens: usize,
 ) -> String {
     json!({
         "id": id,
@@ -1433,7 +1431,12 @@ async fn chat_completions(
             }
             let mut payloads: Vec<String> = Vec::new();
             match s.rx.recv().await {
-                Some(LoopEvent::Token { token, logprob, .. }) => {
+                Some(LoopEvent::Token {
+                    token,
+                    logprob,
+                    cached_tokens,
+                    ..
+                }) => {
                     if !s.sent_role {
                         payloads.push(format!(
                             "data: {}\n\n",
@@ -1498,7 +1501,7 @@ async fn chat_completions(
                                     s.prompt_tokens,
                                     s.decoder.token_count(),
                                     s.track_reasoning_tokens.then_some(s.reasoning_tokens),
-                                    None,
+                                    cached_tokens,
                                 )
                             ));
                         }
@@ -1587,7 +1590,7 @@ async fn chat_completions(
                                 s.prompt_tokens,
                                 s.decoder.token_count(),
                                 s.track_reasoning_tokens.then_some(s.reasoning_tokens),
-                                Some(cached_tokens),
+                                cached_tokens,
                             )
                         ));
                     }
@@ -1662,12 +1665,18 @@ async fn chat_completions(
     let mut reasoning_tokens = 0usize;
     let mut finish_reason_str = "length";
     let mut stopped_by_stop_string = false;
-    let mut cached_tokens: Option<usize> = None;
+    let mut cached_tokens = 0usize;
     let mut failure: Option<String> = None;
 
     while let Some(event) = rx.recv().await {
         match event {
-            LoopEvent::Token { token, logprob, .. } => {
+            LoopEvent::Token {
+                token,
+                logprob,
+                cached_tokens: token_cached_tokens,
+                ..
+            } => {
+                cached_tokens = token_cached_tokens;
                 if enable_logprobs {
                     logprobs_content.push(format_logprob_item(
                         &state.tokenizer,
@@ -1699,7 +1708,7 @@ async fn chat_completions(
                 ..
             } => {
                 guard.armed = false;
-                cached_tokens = Some(finished_cached_tokens);
+                cached_tokens = finished_cached_tokens;
                 let tail = decoder.finish(finish_reason_to_tokenizer(finished));
                 text.push_str(&tail.text);
                 if tail.finished == Some(TokenizerFinishReason::StopString) {
