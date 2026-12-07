@@ -90,6 +90,89 @@ def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
     assert select_dspark_draft_bucket(4, []) == 0
 
 
+def test_build_mega_moe_active_mask_slice() -> None:
+    """Verify per-TP-rank DT_INT8 x_active_mask skips idle DP, bucket, ragged, and SP8 pad."""
+    import numpy as np
+
+    from zstep_worker.ascend_config import build_mega_moe_active_mask_slice
+
+    # 1. Capture mode (active_rows=None): marks [0..pad_rows-1]=1, SP8 trailing pad=0
+    assert build_mega_moe_active_mask_slice(5, 8, 4).tolist() == [1]
+    assert build_mega_moe_active_mask_slice(5, 8, 5).tolist() == [0]
+
+    # 2. Idle DP rank (active_rows=0): every TP rank gets all zeros
+    for r in range(8):
+        assert build_mega_moe_active_mask_slice(40, 8, r, active_rows=0).tolist() == [0] * 5
+
+    # 3. Contiguous bucket padding: 22 real rows in pad_rows=40 (m_chunk=5)
+    assert build_mega_moe_active_mask_slice(40, 8, 3, active_rows=22).tolist() == [1, 1, 1, 1, 1]
+    assert build_mega_moe_active_mask_slice(40, 8, 4, active_rows=22).tolist() == [1, 1, 0, 0, 0]
+    assert build_mega_moe_active_mask_slice(40, 8, 5, active_rows=22).tolist() == [0, 0, 0, 0, 0]
+
+    # 4. Mixed v5:p1:w128 (pad_rows=153, tp=8 -> m_chunk=20): idle-prefill DP rank has only 0..24
+    v_only = np.arange(25, dtype=np.int64)
+    assert build_mega_moe_active_mask_slice(153, 8, 0, active_indices=v_only).sum() == 20
+    m1 = build_mega_moe_active_mask_slice(153, 8, 1, active_indices=v_only)
+    assert m1[:5].tolist() == [1, 1, 1, 1, 1] and m1[5:].tolist() == [0] * 15
+    for r in range(2, 8):
+        assert build_mega_moe_active_mask_slice(153, 8, r, active_indices=v_only).sum() == 0
+
+    # 5. Ragged verify: scattered active indices across TP ranks
+    ragged = np.array([0, 1, 2, 5, 6, 7, 8, 9], dtype=np.int64)
+    assert build_mega_moe_active_mask_slice(40, 8, 0, active_indices=ragged).tolist() == [
+        1,
+        1,
+        1,
+        0,
+        0,
+    ]
+    assert build_mega_moe_active_mask_slice(40, 8, 1, active_indices=ragged).tolist() == [
+        1,
+        1,
+        1,
+        1,
+        1,
+    ]
+    assert build_mega_moe_active_mask_slice(40, 8, 2, active_indices=ragged).tolist() == [0] * 5
+
+
+def test_mega_moe_shared_fusion_arch_guard() -> None:
+    """Verify Atlas A3 (arch22) fail-closed guard blocks CANN 9.3 silent shared-expert zeroing."""
+    from zstep_worker.ascend_config import (
+        mega_moe_supports_shared_fusion,
+        wrap_guarded_mega_moe,
+    )
+
+    assert mega_moe_supports_shared_fusion("Ascend910_9362") is False
+    assert mega_moe_supports_shared_fusion("Ascend910_9392") is False
+    assert mega_moe_supports_shared_fusion("Ascend910B4") is False
+    assert mega_moe_supports_shared_fusion("Ascend950") is True
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_mega_moe(*_args: object, **kwargs: object) -> str:
+        calls.append(dict(kwargs))
+        return "ok"
+
+    a3_fn = wrap_guarded_mega_moe(_fake_mega_moe, soc_version="Ascend910_9362")
+    assert a3_fn("x", x_active_mask="m") == "ok"
+    assert len(calls) == 1
+    for key in (
+        "shared_l1_weights",
+        "shared_l2_weights",
+        "shared_l1_weights_sf",
+        "shared_l2_weights_sf",
+        "shared_l1_bias",
+        "shared_l2_bias",
+    ):
+        with pytest.raises(RuntimeError, match="Ascend-MegaMoE-SharedGuard"):
+            a3_fn("x", **{key: ["w"]})
+
+    a5_fn = wrap_guarded_mega_moe(_fake_mega_moe, soc_version="Ascend950")
+    assert a5_fn("x", shared_l1_weights=["w"]) == "ok"
+    assert len(calls) == 2
+
+
 def test_ascend_backend_resolution_and_capability_matrix() -> None:
     cfg_ascend = WorkerRuntimeConfig.from_env({"ZSTEP_BACKEND": "ascend"})
     assert cfg_ascend.is_ascend_backend() is True

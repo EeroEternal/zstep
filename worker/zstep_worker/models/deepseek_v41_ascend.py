@@ -28,6 +28,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from zstep_worker.ascend_config import build_mega_moe_active_mask_slice
 from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
 from zstep_worker.kernels_ascend.flash_offload import AscendFlashOffloadEngine
@@ -487,6 +488,9 @@ class DeepSeekV41AscendStepRunner:
         self._mm_x_pad_buf: torch.Tensor | None = None
         self._mm_out_ag_buf: torch.Tensor | None = None
         self._mm_sh_red_buf: torch.Tensor | None = None
+        self._mega_active_mask_npu: torch.Tensor | None = None
+        self._h2d_mega_active_mask_cpu: list[torch.Tensor] | None = None
+        self._last_mega_mask_key: tuple[int, int | None] | None = None
         _cube_ext = ascend_ops.get_ascend_ops_extension() if self.ascend_cfg.enable_ascendc_ops else None
         if (
             self.ascend_cfg.enable_cube_moe
@@ -630,6 +634,13 @@ class DeepSeekV41AscendStepRunner:
                         dtype=torch.bfloat16,
                         device=self.device,
                     )
+                    self._mega_active_mask_npu = torch.ones(
+                        (max_tok_per_die,), dtype=torch.int8, device=self.device
+                    )
+                    self._h2d_mega_active_mask_cpu = [
+                        torch.ones((max_tok_per_die,), dtype=torch.int8, pin_memory=True)
+                        for _ in range(2)
+                    ]
                     if self.dspark_enabled:
                         dspark_max_tok = max(32, (256 + self.tp_size - 1) // self.tp_size)
                         self._dspark_mega_moe_sym_buf = get_sym_buf(
@@ -2158,6 +2169,18 @@ class DeepSeekV41AscendStepRunner:
                             hc_ffn_scale_f32=_get_tensor(f"{mp}.hc_ffn_scale")
                             .to(torch.float32)
                             .to(self.device),
+                            hc_attn_fn_kn_nd=F.pad(
+                                _get_tensor(f"{mp}.hc_attn_fn").to(torch.bfloat16).t(),
+                                (0, 8),
+                            )
+                            .contiguous()
+                            .to(self.device),
+                            hc_ffn_fn_kn_nd=F.pad(
+                                _get_tensor(f"{mp}.hc_ffn_fn").to(torch.bfloat16).t(),
+                                (0, 8),
+                            )
+                            .contiguous()
+                            .to(self.device),
                             attn_sink_f32=_get_tensor(
                                 f"{mp}.attn.attn_sink",
                                 row_slice=(r * self.local_heads, (r + 1) * self.local_heads),
@@ -2584,20 +2607,25 @@ class DeepSeekV41AscendStepRunner:
         self.sub_red_buf = torch.zeros(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )
-        # DP=2 Attention -> EP=16 MoE gather/reduce workspaces (dp_max_r = 2 * max_r)
+        # Skip eager allocation of legacy non-MegaMoE DP MoE scratch (~440-880 MiB/die)
+        # when native MegaMoE owns the hot path; allocate lazily only if fallback is entered.
+        self._dp_max_r: int = dp_max_r
+        alloc_legacy_dp_moe = self.use_dp_attn and not (
+            self._mega_moe_enabled and not self._cube_moe_enabled
+        )
         self.moe_x_all_buf = (
             torch.zeros((dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device)
-            if self.use_dp_attn
+            if alloc_legacy_dp_moe
             else None
         )
         self.moe_local_all_buf = (
             torch.zeros((dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device)
-            if self.use_dp_attn
+            if alloc_legacy_dp_moe
             else None
         )
         self.moe_red_all_buf = (
             torch.zeros((dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device)
-            if self.use_dp_attn
+            if alloc_legacy_dp_moe
             else None
         )
         self.engram_tok_all_buf = (
@@ -2645,10 +2673,14 @@ class DeepSeekV41AscendStepRunner:
         self.shared_out_buf = torch.empty(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )
-        self._moe_y_pad_buf = torch.zeros(
-            (dp_max_r * self.num_experts_per_tok + 1, self.hidden_size),
-            dtype=torch.bfloat16,
-            device=self.device,
+        self._moe_y_pad_buf = (
+            torch.zeros(
+                (dp_max_r * self.num_experts_per_tok + 1, self.hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+            if not (self._mega_moe_enabled and not self._cube_moe_enabled)
+            else None
         )
         max_w_ext = 128 + max(self.num_spec_tokens, 256)
         self._w_offs_ext = torch.arange(max_w_ext, dtype=torch.int32, device=self.device)
@@ -2713,6 +2745,7 @@ class DeepSeekV41AscendStepRunner:
         ]
         self._step_parity: int = 0
         self._captured_buckets: tuple[int, ...] = ()
+        self._captured_verify_buckets: tuple[int, ...] = ()
 
         # Stochastic sampling staging buffers
         self._temp_cpu = torch.zeros(max_r, dtype=torch.float32, pin_memory=True)
@@ -3724,18 +3757,25 @@ class DeepSeekV41AscendStepRunner:
             self._mm_x_pad_buf[rows:pad_rows].zero_()
         sp_tok_mask: torch.Tensor | None = None
         sp_active_mask_i8: torch.Tensor | None = None
-        if use_sp8 and rows < pad_rows:
-            if tok_beg >= rows:
-                sp_active_mask_i8 = torch.zeros(m_chunk, dtype=torch.int8, device=self.device)
-            elif tok_end > rows:
+        if use_sp8:
+            if rows < pad_rows and tok_beg < rows and tok_end > rows:
                 act_bool = (
                     torch.arange(m_chunk, dtype=torch.int32, device=self.device)
                     < (rows - tok_beg)
                 )
                 sp_tok_mask = act_bool.to(torch.float32).unsqueeze(-1)
-                sp_active_mask_i8 = act_bool.to(torch.int8)
-            else:
-                sp_active_mask_i8 = torch.ones(m_chunk, dtype=torch.int8, device=self.device)
+            if not self._cube_moe_enabled and self._mega_active_mask_npu is not None:
+                sp_active_mask_i8 = self._mega_active_mask_npu[:m_chunk]
+            elif rows < pad_rows:
+                if tok_beg >= rows:
+                    sp_active_mask_i8 = torch.zeros(m_chunk, dtype=torch.int8, device=self.device)
+                elif tok_end > rows:
+                    sp_active_mask_i8 = (
+                        torch.arange(m_chunk, dtype=torch.int32, device=self.device)
+                        < (rows - tok_beg)
+                    ).to(torch.int8)
+                else:
+                    sp_active_mask_i8 = torch.ones(m_chunk, dtype=torch.int8, device=self.device)
         # Hoist cr=2 compressor index/mask tensors once per step (shared across all cr=2 layers)
         comp_cr2_ctx = None
         if self.has_mla_compressor and self.comp_even_state is not None and (
@@ -5028,6 +5068,7 @@ class DeepSeekV41AscendStepRunner:
                 moe_red = moe_slice
                 moe_sub2 = sh_sp
             elif self.use_dp_attn:
+                self._ensure_dp_moe_fallback_buffers()
                 assert (
                     self.moe_x_all_buf is not None
                     and self.moe_local_all_buf is not None
@@ -5462,6 +5503,64 @@ class DeepSeekV41AscendStepRunner:
                 out_logprobs=self.out_logprobs_npu[parity],
             )
 
+    def _ensure_dp_moe_fallback_buffers(self) -> None:
+        """Lazily allocate non-MegaMoE DP MoE gather/reduce scratch if fallback is ever entered."""
+        dp_max_r = self._dp_max_r
+        if self.moe_x_all_buf is None:
+            self.moe_x_all_buf = torch.zeros(
+                (dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+            )
+        if self.moe_local_all_buf is None:
+            self.moe_local_all_buf = torch.zeros(
+                (dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+            )
+        if self.moe_red_all_buf is None:
+            self.moe_red_all_buf = torch.zeros(
+                (dp_max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
+            )
+        if self._moe_y_pad_buf is None:
+            self._moe_y_pad_buf = torch.zeros(
+                (dp_max_r * self.num_experts_per_tok + 1, self.hidden_size),
+                dtype=torch.bfloat16,
+                device=self.device,
+            )
+
+    def _stage_mega_active_mask(
+        self,
+        *,
+        pad_rows: int,
+        parity: int,
+        active_rows: int | None = None,
+        active_indices: np.ndarray | None = None,
+    ) -> None:
+        """Async H2D stage `[m_chunk]` `DT_INT8` active mask (`1..512 B`) for `aclnnMegaMoe`.
+
+        Caches `(pad_rows, active_rows)` across contiguous steps so steady-state `verify`
+        and `decode` loops incur zero CPU/H2D overhead when the mask is unchanged.
+        """
+        if self._mega_active_mask_npu is None or self._h2d_mega_active_mask_cpu is None:
+            return
+        m_chunk = (pad_rows + self.tp_size - 1) // self.tp_size
+        if m_chunk <= 0 or m_chunk > self._mega_moe_max_tok_per_die:
+            return
+        if active_indices is None:
+            key = (pad_rows, active_rows)
+            if self._last_mega_mask_key == key:
+                return
+            self._last_mega_mask_key = key
+        else:
+            self._last_mega_mask_key = None
+        mask_np = build_mega_moe_active_mask_slice(
+            pad_rows,
+            self.tp_size,
+            self.tp_rank,
+            active_rows=active_rows,
+            active_indices=active_indices,
+        )
+        h2d = self._h2d_mega_active_mask_cpu[parity][:m_chunk]
+        h2d.copy_(torch.from_numpy(mask_np))
+        self._mega_active_mask_npu[:m_chunk].copy_(h2d, non_blocking=True)
+
     def _capture_decode_graphs(self) -> None:
         """Capture full-40-layer `torch.npu.NPUGraph` across decode batch/context buckets."""
         capture_stream = torch.npu.Stream(device=self.device)
@@ -5493,6 +5592,7 @@ class DeepSeekV41AscendStepRunner:
             for tier in self.decode_graph_tiers:
                 for bucket in buckets:
                     with torch.npu.stream(capture_stream):
+                        self._stage_mega_active_mask(pad_rows=bucket, parity=0)
                         self._run_decode_bucket_forward(bucket, 0, max_seq_len_bound=tier)
                     torch.npu.synchronize(self.device)
                     torch.npu.empty_cache()
@@ -5504,7 +5604,7 @@ class DeepSeekV41AscendStepRunner:
             if self.dspark_drafter is not None:
                 width = self.num_spec_tokens + 1
                 v_buckets = [
-                    b for b in (1, 2, 4, 5, 6, 8, 16, 32)
+                    b for b in (1, 2, 4, 5, 6, 8, 12, 16, 24, 32)
                     if b <= max_b and b * width <= self.max_step_tokens
                 ]
                 self._captured_verify_buckets = tuple(v_buckets)
@@ -5532,6 +5632,7 @@ class DeepSeekV41AscendStepRunner:
                             .reshape(-1)
                         )
                         with torch.npu.stream(capture_stream):
+                            self._stage_mega_active_mask(pad_rows=v_rows, parity=0)
                             self._run_verify_bucket_forward(
                                 vb, width, 0, max_seq_len_bound=tier
                             )
@@ -5554,10 +5655,25 @@ class DeepSeekV41AscendStepRunner:
                     p_candidates = (
                         ((1, 128), (2, 128), (4, 128), (8, 128))
                         if ptier == 256
-                        else ((1, 128), (2, 128), (1, 256), (4, 128), (2, 256), (8, 128))
+                        else (
+                            (1, 128),
+                            (2, 128),
+                            (1, 256),
+                            (4, 128),
+                            (2, 256),
+                            (8, 128),
+                            (4, 256),
+                        )
                     )
                     for pb, pw in p_candidates:
-                        if pb <= max_b and pb * pw <= self.max_step_tokens:
+                        p_rows_cand = pb * pw
+                        m_chunk_cand = (p_rows_cand + self.tp_size - 1) // self.tp_size
+                        # Cap m_chunk <= 512 during graph capture to avoid CANN 9.3 507015 on DP=4.
+                        if (
+                            pb <= max_b
+                            and p_rows_cand <= self.max_step_tokens
+                            and m_chunk_cand <= 512
+                        ):
                             prefill_specs.append((ptier, pb, pw))
                 self._captured_prefill_specs = tuple(
                     sorted(prefill_specs, key=lambda s: (s[0], s[1] * s[2], s[1]))
@@ -5583,6 +5699,7 @@ class DeepSeekV41AscendStepRunner:
                         .reshape(-1)
                     )
                     with torch.npu.stream(capture_stream):
+                        self._stage_mega_active_mask(pad_rows=p_rows, parity=0)
                         self._run_verify_bucket_forward(
                             pb, pw, 0, max_seq_len_bound=ptier
                         )
@@ -5605,6 +5722,8 @@ class DeepSeekV41AscendStepRunner:
                                 (5, 1, 128),
                                 (6, 1, 128),
                                 (8, 1, 128),
+                                (12, 1, 128),
+                                (16, 1, 128),
                                 (4, 2, 128),
                                 (5, 2, 128),
                                 (6, 2, 128),
@@ -5617,6 +5736,7 @@ class DeepSeekV41AscendStepRunner:
                                 (5, 1, 128),
                                 (6, 1, 128),
                                 (8, 1, 128),
+                                (12, 1, 128),
                                 (16, 1, 128),
                                 (4, 2, 128),
                                 (5, 2, 128),
@@ -5624,10 +5744,17 @@ class DeepSeekV41AscendStepRunner:
                                 (8, 2, 128),
                                 (4, 1, 256),
                                 (6, 1, 256),
+                                (8, 1, 256),
                             )
                         )
                         for vb, pb, pw in m_candidates:
-                            if vb + pb <= max_b and vb * v_w + pb * pw <= self.max_step_tokens:
+                            m_rows_cand = vb * v_w + pb * pw
+                            m_chunk_cand = (m_rows_cand + self.tp_size - 1) // self.tp_size
+                            if (
+                                vb + pb <= max_b
+                                and m_rows_cand <= self.max_step_tokens
+                                and m_chunk_cand <= 512
+                            ):
                                 mixed_specs.append((mtier, vb, pb, pw))
                     self._captured_mixed_specs = tuple(
                         sorted(
@@ -5680,6 +5807,7 @@ class DeepSeekV41AscendStepRunner:
                             + (v_rows + pw - 1)
                         )
                         with torch.npu.stream(capture_stream):
+                            self._stage_mega_active_mask(pad_rows=m_rows, parity=0)
                             self._run_mixed_bucket_forward(
                                 vb, v_w, pb, pw, 0, max_seq_len_bound=mtier
                             )
@@ -5700,6 +5828,7 @@ class DeepSeekV41AscendStepRunner:
                 t.zero_()
             if self.comp_even_state is not None:
                 self.comp_even_state.zero_()
+            self._last_mega_mask_key = None
             return
 
         buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
@@ -5708,6 +5837,7 @@ class DeepSeekV41AscendStepRunner:
         for bucket in buckets:
             with torch.npu.stream(capture_stream):
                 # Warmup on capture stream (required before HCCL-inside-NPUGraph capture)
+                self._stage_mega_active_mask(pad_rows=bucket, parity=0)
                 self._run_decode_bucket_forward(bucket, 0)
             torch.npu.synchronize(self.device)
             graph = torch.npu.NPUGraph()
@@ -6004,6 +6134,14 @@ class DeepSeekV41AscendStepRunner:
                 self.row_comp_slots_npu[total_tokens:bucket].zero_()
                 self.swa_write_slots_npu[total_tokens:bucket].zero_()
                 self.mla_write_pages_npu[total_tokens:bucket].zero_()
+            if is_ragged_verify:
+                self._stage_mega_active_mask(
+                    pad_rows=bucket, parity=parity, active_indices=pad_map_np
+                )
+            else:
+                self._stage_mega_active_mask(
+                    pad_rows=bucket, parity=parity, active_rows=total_tokens
+                )
             if self.flash_offload is not None:
                 self.flash_offload.wait_h2d_on_compute_stream()
             graph.replay()
@@ -6035,6 +6173,9 @@ class DeepSeekV41AscendStepRunner:
                     and bool(np.all(q_lens == q_lens[0]))
                 )
                 else 0
+            )
+            self._stage_mega_active_mask(
+                pad_rows=total_tokens, parity=parity, active_rows=total_tokens
             )
             final_h = self._forward_backbone(
                 rows=total_tokens,
@@ -6643,6 +6784,22 @@ class DeepSeekV41AscendStepRunner:
             self.swa_bt_npu[local_num_seqs:pad_seqs].zero_()
             self.mla_bt_npu[local_num_seqs:pad_seqs].zero_()
             self.lookback_npu[local_num_seqs:pad_seqs].fill_(-1)
+
+        if is_mixed_graph:
+            self._stage_mega_active_mask(
+                pad_rows=pad_rows,
+                parity=parity,
+                active_rows=0 if local_rows == 0 else None,
+                active_indices=pad_map_np if local_rows > 0 else None,
+            )
+        elif is_verify_graph and is_ragged_verify_local:
+            self._stage_mega_active_mask(
+                pad_rows=pad_rows, parity=parity, active_indices=pad_map_np
+            )
+        else:
+            self._stage_mega_active_mask(
+                pad_rows=pad_rows, parity=parity, active_rows=local_rows
+            )
 
         if graph is not None:
             if self.flash_offload is not None:

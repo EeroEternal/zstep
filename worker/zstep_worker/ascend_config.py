@@ -10,9 +10,12 @@ range-validated, and logged once at startup without scattered ``os.environ`` rea
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 import os
+from typing import Any
+
+import numpy as np
 
 VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
 VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16"})
@@ -195,3 +198,80 @@ def select_dspark_draft_bucket(num_seqs: int, draft_buckets: Sequence[int]) -> i
         if num_seqs <= int(b):
             return int(b)
     return 0
+
+
+def build_mega_moe_active_mask_slice(
+    pad_rows: int,
+    tp_size: int,
+    tp_rank: int,
+    *,
+    active_rows: int | None = None,
+    active_indices: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build `[m_chunk]` `int8` `x_active_mask` for one TP rank of `aclnnMegaMoe`.
+
+    Marks `1` for real tokens owned by `(dp_rank, tp_rank)` and `0` for idle DP ranks
+    (`active_rows == 0`), contiguous bucket padding, unmapped ragged/mixed slots, and
+    trailing SP8 padding (`idx >= pad_rows`).
+    """
+    m_chunk = (pad_rows + tp_size - 1) // tp_size
+    if m_chunk <= 0:
+        return np.empty(0, dtype=np.int8)
+    tok_beg = tp_rank * m_chunk
+    tok_end = tok_beg + m_chunk
+    if active_indices is not None:
+        out = np.zeros(m_chunk, dtype=np.int8)
+        if active_indices.size > 0:
+            hi = min(tok_end, pad_rows)
+            in_slice = active_indices[(active_indices >= tok_beg) & (active_indices < hi)]
+            if in_slice.size > 0:
+                out[in_slice - tok_beg] = 1
+        return out
+    limit = pad_rows if active_rows is None else min(max(int(active_rows), 0), pad_rows)
+    if tok_beg >= limit:
+        return np.zeros(m_chunk, dtype=np.int8)
+    if tok_end <= limit:
+        return np.ones(m_chunk, dtype=np.int8)
+    out = np.zeros(m_chunk, dtype=np.int8)
+    out[: limit - tok_beg] = 1
+    return out
+
+
+MEGA_MOE_SHARED_KWARGS: tuple[str, ...] = (
+    "shared_l1_weights",
+    "shared_l2_weights",
+    "shared_l1_weights_sf",
+    "shared_l2_weights_sf",
+    "shared_l1_bias",
+    "shared_l2_bias",
+)
+
+
+def mega_moe_supports_shared_fusion(soc_version: str) -> bool:
+    """Return True only on Ascend 950 (`arch35`) where `aclnnMegaMoe` executes shared experts.
+
+    In CANN 9.3.0-beta.1 on Atlas A3 (`arch22`, e.g. `Ascend910_9362`/`Ascend910_9392`),
+    `arch22/mega_moe.cpp` accepts `shared_l1_weights`/`shared_l2_weights` without raising an
+    error but never forwards them to `op.Init(...)`, silently zeroing shared-expert outputs.
+    """
+    return str(soc_version).startswith("Ascend950")
+
+
+def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Callable[..., Any]:
+    """Fail-closed guard blocking `MegaMoE` shared-expert fusion on non-`arch35` SoCs."""
+    soc = str(soc_version)
+    if mega_moe_supports_shared_fusion(soc):
+        return raw_fn
+
+    def _guarded_mega_moe(*args: Any, **kwargs: Any) -> Any:
+        for key in MEGA_MOE_SHARED_KWARGS:
+            if kwargs.get(key) is not None:
+                raise RuntimeError(
+                    f"[Ascend-MegaMoE-SharedGuard] Passing {key!r} to aclnnMegaMoe is "
+                    f"forbidden on {soc!r} (arch22 silently zeroes shared-expert outputs in "
+                    "CANN 9.3.0-beta.1). Fix: execute shared_experts explicitly outside "
+                    "MegaMoE, or run on Ascend 950 (arch35)."
+                )
+        return raw_fn(*args, **kwargs)
+
+    return _guarded_mega_moe
