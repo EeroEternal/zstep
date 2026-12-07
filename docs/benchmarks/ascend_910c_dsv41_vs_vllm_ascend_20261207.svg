@@ -1,0 +1,219 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 960" width="1480" height="960" role="img" aria-labelledby="chart-title chart-desc">
+  <title id="chart-title">zstep PR #185 vs vllm-ascend v0.30.0-a3 — 16x Huawei Ascend 910C Output TPS Benchmark Suite (DeepSeek-V4.1-Flash 476 GiB)</title>
+  <desc id="chart-desc">Four-panel Output TPS comparison of zstep Wave 4 (PR #185) on 16x Huawei Ascend 910C against vllm-ascend v0.30.0-a3 and prior zstep waves across C=10, C=64, B=1..384 scaling, Mean TPOT &amp; HBM efficiency, and Wave 4 device step reductions.</desc>
+  <defs>
+    <style>
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+      .hdr-title { font-size: 20px; font-weight: 800; fill: #0f172a; }
+      .hdr-sub { font-size: 12px; font-weight: 500; fill: #475569; }
+      .pnl-title { font-size: 14.2px; font-weight: 800; fill: #0f172a; }
+      .pnl-sub { font-size: 11px; font-weight: 500; fill: #64748b; }
+      .ax-lbl { font-size: 11px; font-weight: 600; fill: #475569; }
+      .tick { font-size: 10.5px; font-weight: 600; fill: #64748b; }
+      .val-b { font-size: 10.5px; font-weight: 700; fill: #1d4ed8; paint-order: stroke; stroke: #ffffff; stroke-width: 3px; }
+      .val-g { font-size: 10.5px; font-weight: 700; fill: #047857; paint-order: stroke; stroke: #ffffff; stroke-width: 3px; }
+      .val-s { font-size: 10px; font-weight: 600; fill: #64748b; }
+      .badge { font-size: 10px; font-weight: 800; }
+      .leg { font-size: 11.2px; font-weight: 700; fill: #1e293b; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1480" height="960" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="32" y="38" class="sans hdr-title">zstep (PR #185 Wave 4) vs vllm-ascend — 16 × Huawei Ascend 910C Output TPS Suite (DeepSeek-V4.1-Flash 476 GiB)</text>
+  <text x="32" y="58" class="sans hdr-sub">Atlas A3 (Ascend910_9362 @ 800 MHz, CANN 9.3.0-beta.1, 61.27 GiB HBM/die, --no-enable-prefix-caching, ISL=128 / OSL=100, temp=0.0)</text>
+  <rect x="32" y="66" width="1416" height="28" rx="7" fill="#ffffff" stroke="#e2e8f0"/>
+  <rect x="48" y="75" width="12" height="10" rx="2" fill="#059669"/>
+  <text x="68" y="84" class="sans leg">zstep PR #185 Wave 4 (Lock-Free 2-Stage mHC + 8-Head MLA Burst + TP&lt;=4 Zero-dynQ W8A8 wq_b/wo_a)</text>
+  <rect x="692" y="75" width="12" height="10" rx="2" fill="#2563eb"/>
+  <text x="712" y="84" class="sans leg">Prior zstep Waves (#164–#182)</text>
+  <rect x="920" y="75" width="12" height="10" rx="2" fill="#64748b"/>
+  <text x="940" y="84" class="sans leg">vllm-ascend v0.30.0-a3 (279.56 tok/s / 33.07 ms)</text>
+  <line x1="1264" y1="80" x2="1292" y2="80" stroke="#dc2626" stroke-width="2" stroke-dasharray="5,4"/>
+  <text x="1300" y="84" class="sans leg" fill="#b91c1c">vllm-ascend Parity</text>
+  <rect x="32" y="108" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52" y="134" class="sans pnl-title">A. Matched C=10 Output TPS vs vllm-ascend (3×256 No-APC, tok/s)</text>
+  <text x="52" y="152" class="sans pnl-sub">DP=2/TP=8/EP=16, K=4 — PR #185 reaches 397.06 median (+42.0%) / 407.08 peak (+45.6%)</text>
+  <line x1="96.0" y1="456.0" x2="704.0" y2="456.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="460.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="96.0" y1="395.1" x2="704.0" y2="395.1" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="399.1" text-anchor="end" class="mono tick">100</text>
+  <line x1="96.0" y1="334.2" x2="704.0" y2="334.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="338.2" text-anchor="end" class="mono tick">200</text>
+  <line x1="96.0" y1="273.3" x2="704.0" y2="273.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="277.3" text-anchor="end" class="mono tick">300</text>
+  <line x1="96.0" y1="212.4" x2="704.0" y2="212.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="216.4" text-anchor="end" class="mono tick">400</text>
+  <line x1="96.0" y1="182.0" x2="704.0" y2="182.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="88.0" y="186.0" text-anchor="end" class="mono tick">450</text>
+  <line x1="96.0" y1="285.8" x2="704.0" y2="285.8" stroke="#dc2626" stroke-width="1.8" stroke-dasharray="5,4"/>
+  <rect x="112.0" y="285.8" width="44.0" height="170.2" rx="4" fill="#64748b"/>
+  <text x="134.0" y="279.8" text-anchor="middle" class="mono val-s">279.6</text>
+  <text x="134.0" y="474" text-anchor="middle" class="mono tick">vllm-ascend</text>
+  <text x="134.0" y="489" text-anchor="middle" class="sans pnl-sub">v0.30.0-a3</text>
+  <rect x="188.0" y="275.5" width="44.0" height="180.5" rx="4" fill="#3b82f6"/>
+  <text x="210.0" y="269.5" text-anchor="middle" class="mono val-b">296.5</text>
+  <text x="210.0" y="474" text-anchor="middle" class="mono tick">#164</text>
+  <text x="210.0" y="489" text-anchor="middle" class="sans pnl-sub">5×AscendC</text>
+  <rect x="264.0" y="263.5" width="44.0" height="192.5" rx="4" fill="#2563eb"/>
+  <text x="286.0" y="257.5" text-anchor="middle" class="mono val-b">316.2</text>
+  <text x="286.0" y="474" text-anchor="middle" class="mono tick">#170</text>
+  <text x="286.0" y="489" text-anchor="middle" class="sans pnl-sub">Aux+t256</text>
+  <rect x="340.0" y="248.3" width="44.0" height="207.7" rx="4" fill="#1d4ed8"/>
+  <text x="362.0" y="242.3" text-anchor="middle" class="mono val-b">341.1</text>
+  <rect x="335.0" y="212.3" width="54" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="362.0" y="224.8" text-anchor="middle" class="mono badge" fill="#047857">+22.0%</text>
+  <text x="362.0" y="474" text-anchor="middle" class="mono tick">#175</text>
+  <text x="362.0" y="489" text-anchor="middle" class="sans pnl-sub">W4A8+KVG</text>
+  <rect x="416.0" y="216.5" width="44.0" height="239.5" rx="4" fill="#0d9488"/>
+  <text x="438.0" y="210.5" text-anchor="middle" class="mono val-g">393.3</text>
+  <rect x="411.0" y="180.5" width="54" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="438.0" y="193.0" text-anchor="middle" class="mono badge" fill="#047857">+40.7%</text>
+  <text x="438.0" y="474" text-anchor="middle" class="mono tick">#179</text>
+  <text x="438.0" y="489" text-anchor="middle" class="sans pnl-sub">Wave 2</text>
+  <rect x="492.0" y="214.7" width="44.0" height="241.3" rx="4" fill="#0d9488"/>
+  <text x="514.0" y="208.7" text-anchor="middle" class="mono val-g">396.3</text>
+  <rect x="487.0" y="178.7" width="54" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="514.0" y="191.2" text-anchor="middle" class="mono badge" fill="#047857">+41.8%</text>
+  <text x="514.0" y="474" text-anchor="middle" class="mono tick">#182</text>
+  <text x="514.0" y="489" text-anchor="middle" class="sans pnl-sub">Wave 3</text>
+  <rect x="568.0" y="214.2" width="44.0" height="241.8" rx="4" fill="#059669"/>
+  <text x="590.0" y="208.2" text-anchor="middle" class="mono val-g">397.1</text>
+  <rect x="563.0" y="178.2" width="54" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="590.0" y="190.7" text-anchor="middle" class="mono badge" fill="#047857">+42.0%</text>
+  <text x="590.0" y="474" text-anchor="middle" class="mono tick">#185 (3R)</text>
+  <text x="590.0" y="489" text-anchor="middle" class="sans pnl-sub">Wave 4</text>
+  <rect x="644.0" y="208.1" width="44.0" height="247.9" rx="4" fill="#047857"/>
+  <text x="666.0" y="202.1" text-anchor="middle" class="mono val-g">407.1</text>
+  <rect x="639.0" y="172.1" width="54" height="18" rx="9" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="666.0" y="184.6" text-anchor="middle" class="mono badge" fill="#047857">+45.6%</text>
+  <text x="666.0" y="474" text-anchor="middle" class="mono tick">#185 Peak</text>
+  <text x="666.0" y="489" text-anchor="middle" class="sans pnl-sub">Best Rnd</text>
+  <text x="50" y="319.0" text-anchor="middle" transform="rotate(-90 50 319.0)" class="sans ax-lbl">Output Throughput (tok/s)</text>
+  <rect x="752" y="108" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="772" y="134" class="sans pnl-title">B. 16-Die Multi-Regime Output TPS Scaling (B=1 → C=64 → B=384)</text>
+  <text x="772" y="152" class="sans pnl-sub">PR #185 C=64 reaches 1,215.73 med / 1,224.52 peak (DP=4) &amp; 1,247.57 peak (DP=2) Output tok/s</text>
+  <line x1="816.0" y1="456.0" x2="1424.0" y2="456.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="460.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="816.0" y1="401.2" x2="1424.0" y2="401.2" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="405.2" text-anchor="end" class="mono tick">300</text>
+  <line x1="816.0" y1="346.4" x2="1424.0" y2="346.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="350.4" text-anchor="end" class="mono tick">600</text>
+  <line x1="816.0" y1="291.6" x2="1424.0" y2="291.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="295.6" text-anchor="end" class="mono tick">900</text>
+  <line x1="816.0" y1="236.8" x2="1424.0" y2="236.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="240.8" text-anchor="end" class="mono tick">1200</text>
+  <line x1="816.0" y1="182.0" x2="1424.0" y2="182.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="808.0" y="186.0" text-anchor="end" class="mono tick">1500</text>
+  <rect x="832.0" y="444.0" width="44.0" height="12.0" rx="4" fill="#059669"/>
+  <text x="854.0" y="438.0" text-anchor="middle" class="mono val-g">65.7</text>
+  <text x="854.0" y="474" text-anchor="middle" class="mono tick">B=1</text>
+  <text x="854.0" y="489" text-anchor="middle" class="sans pnl-sub">14.6ms TPOT</text>
+  <rect x="908.0" y="430.0" width="44.0" height="26.0" rx="4" fill="#64748b"/>
+  <text x="930.0" y="424.0" text-anchor="middle" class="mono val-s">142.5</text>
+  <text x="930.0" y="474" text-anchor="middle" class="mono tick">B=4</text>
+  <text x="930.0" y="489" text-anchor="middle" class="sans pnl-sub">PR #160</text>
+  <rect x="984.0" y="383.5" width="44.0" height="72.5" rx="4" fill="#059669"/>
+  <text x="1006.0" y="377.5" text-anchor="middle" class="mono val-g">397</text>
+  <text x="1006.0" y="474" text-anchor="middle" class="mono tick">C=10</text>
+  <text x="1006.0" y="489" text-anchor="middle" class="sans pnl-sub">DP2 #185</text>
+  <rect x="1060.0" y="313.1" width="44.0" height="142.9" rx="4" fill="#059669"/>
+  <text x="1082.0" y="307.1" text-anchor="middle" class="mono val-g">782</text>
+  <text x="1082.0" y="474" text-anchor="middle" class="mono tick">C=32</text>
+  <text x="1082.0" y="489" text-anchor="middle" class="sans pnl-sub">DP4 #185</text>
+  <rect x="1136.0" y="299.5" width="44.0" height="156.5" rx="4" fill="#64748b"/>
+  <text x="1158.0" y="293.5" text-anchor="middle" class="mono val-s">857</text>
+  <text x="1158.0" y="474" text-anchor="middle" class="mono tick">C=64 #160</text>
+  <text x="1158.0" y="489" text-anchor="middle" class="sans pnl-sub">Baseline</text>
+  <rect x="1212.0" y="239.1" width="44.0" height="216.9" rx="4" fill="#0d9488"/>
+  <text x="1234.0" y="233.1" text-anchor="middle" class="mono val-g">1187</text>
+  <text x="1234.0" y="474" text-anchor="middle" class="mono tick">C=64 DP2</text>
+  <text x="1234.0" y="489" text-anchor="middle" class="sans pnl-sub">Peak 1248</text>
+  <rect x="1288.0" y="233.9" width="44.0" height="222.1" rx="4" fill="#059669"/>
+  <text x="1310.0" y="227.9" text-anchor="middle" class="mono val-g">1216</text>
+  <text x="1310.0" y="474" text-anchor="middle" class="mono tick">C=64 DP4</text>
+  <text x="1310.0" y="489" text-anchor="middle" class="sans pnl-sub">47.4ms TPOT</text>
+  <rect x="1364.0" y="215.0" width="44.0" height="241.0" rx="4" fill="#1d4ed8"/>
+  <text x="1386.0" y="209.0" text-anchor="middle" class="mono val-b">1320</text>
+  <text x="1386.0" y="474" text-anchor="middle" class="mono tick">B=384 Dec</text>
+  <text x="1386.0" y="489" text-anchor="middle" class="sans pnl-sub">Steady #139</text>
+  <rect x="832" y="182" width="356" height="42" rx="6" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="844" y="199" class="sans" font-size="11" font-weight="700" fill="#065f46">B=1 Single-Stream: 15.56x Speedup (73.6ms TTFT)</text>
+  <text x="844" y="215" class="mono" font-size="9.8" font-weight="700" fill="#047857">#136 (4.22) → #160 (42.83) → #185 (65.68 tok/s)</text>
+  <text x="768" y="319.0" text-anchor="middle" transform="rotate(-90 768 319.0)" class="sans ax-lbl">Output Throughput (tok/s)</text>
+  <rect x="32" y="530" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52" y="556" class="sans pnl-title">C. Latency Reduction &amp; HBM Headroom (16 × 61.27 GiB Dies)</text>
+  <text x="52" y="574" class="sans pnl-sub">C=10 TPOT cut -31.8% vs vllm-ascend (22.57ms); TP=4 W8A8 frees +1.07 GiB/die (+17.1 GiB cluster)</text>
+  <rect x="52" y="592" width="318" height="316" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="68" y="616" class="sans" font-size="12.5" font-weight="800" fill="#0f172a">C=10 Mean TPOT (ms, Lower = Better)</text>
+  <text x="68" y="652" class="sans" font-size="11" font-weight="700" fill="#334155">vllm-ascend</text>
+  <rect x="164" y="638" width="158.7" height="20" rx="4" fill="#64748b"/>
+  <text x="164" y="671" class="mono" font-size="10" font-weight="700" fill="#64748b">33.07 ms (Baseline)</text>
+  <text x="68" y="702" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #175</text>
+  <rect x="164" y="688" width="126.2" height="20" rx="4" fill="#2563eb"/>
+  <text x="164" y="721" class="mono" font-size="10" font-weight="700" fill="#2563eb">26.30 ms (-20.5%)</text>
+  <text x="68" y="752" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #179</text>
+  <rect x="164" y="738" width="109.5" height="20" rx="4" fill="#0d9488"/>
+  <text x="164" y="771" class="mono" font-size="10" font-weight="700" fill="#0d9488">22.81 ms (-31.0%)</text>
+  <text x="68" y="802" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #182</text>
+  <rect x="164" y="788" width="108.9" height="20" rx="4" fill="#0d9488"/>
+  <text x="164" y="821" class="mono" font-size="10" font-weight="700" fill="#0d9488">22.68 ms (-31.4%)</text>
+  <text x="68" y="852" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #185</text>
+  <rect x="164" y="838" width="108.3" height="20" rx="4" fill="#059669"/>
+  <text x="164" y="871" class="mono" font-size="10" font-weight="700" fill="#059669">22.57 ms (-31.8%, best 22.2)</text>
+  <rect x="386" y="592" width="322" height="316" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="402" y="616" class="sans" font-size="12.5" font-weight="800" fill="#0f172a">Free HBM Headroom / Die (61.27 GiB)</text>
+  <text x="402" y="655" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #170 (W8A8+t256)</text>
+  <rect x="402" y="662" width="48.2" height="18" rx="4" fill="#64748b"/>
+  <text x="458.2" y="675" class="mono" font-size="10.5" font-weight="800" fill="#64748b">6.66 GiB</text>
+  <text x="402" y="693" class="mono tick">106.6 GiB cluster free</text>
+  <text x="402" y="717" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #182 (DP4/TP4)</text>
+  <rect x="402" y="724" width="141.1" height="18" rx="4" fill="#2563eb"/>
+  <text x="551.1" y="737" class="mono" font-size="10.5" font-weight="800" fill="#2563eb">19.52 GiB</text>
+  <text x="402" y="755" class="mono tick">312.3 GiB cluster free</text>
+  <text x="402" y="779" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #185 (DP4 + W8A8)</text>
+  <rect x="402" y="786" width="148.9" height="18" rx="4" fill="#059669"/>
+  <text x="558.9" y="799" class="mono" font-size="10.5" font-weight="800" fill="#059669">20.59 GiB</text>
+  <text x="402" y="817" class="mono tick">329.4 GiB (+1.07 GiB/die!)</text>
+  <text x="402" y="841" class="sans" font-size="11" font-weight="700" fill="#334155">zstep #185 (DP2/TP8)</text>
+  <rect x="402" y="848" width="157.3" height="18" rx="4" fill="#047857"/>
+  <text x="567.3" y="861" class="mono" font-size="10.5" font-weight="800" fill="#047857">21.76 GiB</text>
+  <text x="402" y="879" class="mono tick">348.2 GiB (+241.6 GiB vs #170)</text>
+  <rect x="752" y="530" width="696" height="402" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="772" y="556" class="sans pnl-title">D. Wave 4 (PR #185) C=64 Output TPS &amp; Device-Step Wins vs PR #179 / #182</text>
+  <text x="772" y="574" class="sans pnl-sub">Both DP=4/TP=4 (K=2) and DP=2/TP=8 (K=4) improve with unchanged spec_alpha &amp; zero deadlocks</text>
+  <line x1="968.0" y1="596" x2="968.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="968.0" y="908" text-anchor="middle" class="mono tick">0%</text>
+  <line x1="1016.0" y1="596" x2="1016.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1016.0" y="908" text-anchor="middle" class="mono tick">3%</text>
+  <line x1="1064.0" y1="596" x2="1064.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1064.0" y="908" text-anchor="middle" class="mono tick">6%</text>
+  <line x1="1112.0" y1="596" x2="1112.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1112.0" y="908" text-anchor="middle" class="mono tick">9%</text>
+  <line x1="1160.0" y1="596" x2="1160.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1160.0" y="908" text-anchor="middle" class="mono tick">12%</text>
+  <line x1="1208.0" y1="596" x2="1208.0" y2="890" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="1208.0" y="908" text-anchor="middle" class="mono tick">15%</text>
+  <rect x="968.0" y="612.0" width="146.6" height="24" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="958.0" y="628.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP4 C=64 Output TPS</text>
+  <text x="1122.6" y="628.5" class="mono" font-size="9.8" font-weight="800" fill="#059669">+9.2% vs #179 / +3.1% vs #182 (1215.7 tok/s)</text>
+  <rect x="968.0" y="652.0" width="121.1" height="24" rx="4" fill="#0d9488" opacity="0.92"/>
+  <text x="958.0" y="668.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP2 C=64 Output TPS</text>
+  <text x="1097.1" y="668.5" class="mono" font-size="9.8" font-weight="800" fill="#0d9488">+7.6% vs #179 / Peak 1247.6 tok/s</text>
+  <rect x="968.0" y="692.0" width="110.7" height="24" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="958.0" y="708.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP4 prefill:b4 (-13.5ms)</text>
+  <text x="1086.7" y="708.5" class="mono" font-size="9.8" font-weight="800" fill="#059669">195.73 → 182.19 ms (-6.9% vs #182)</text>
+  <rect x="968.0" y="732.0" width="85.3" height="24" rx="4" fill="#059669" opacity="0.92"/>
+  <text x="958.0" y="748.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP4 prefill:b3 (-9.0ms)</text>
+  <text x="1061.3" y="748.5" class="mono" font-size="9.8" font-weight="800" fill="#059669">168.10 → 159.14 ms (-5.3% vs #182)</text>
+  <rect x="968.0" y="772.0" width="52.0" height="24" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="958.0" y="788.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP4 C=64 TPOT (-1.59ms)</text>
+  <text x="1028.0" y="788.5" class="mono" font-size="9.8" font-weight="800" fill="#2563eb">48.96 → 47.37 ms (best 46.79 ms)</text>
+  <rect x="968.0" y="812.0" width="32.5" height="24" rx="4" fill="#2563eb" opacity="0.92"/>
+  <text x="958.0" y="828.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP4 verify:b16 (-1.40ms)</text>
+  <text x="1008.5" y="828.5" class="mono" font-size="9.8" font-weight="800" fill="#2563eb">68.97 → 67.57 ms (lock-free 2-stage mHC)</text>
+  <rect x="968.0" y="852.0" width="17.4" height="24" rx="4" fill="#1d4ed8" opacity="0.92"/>
+  <text x="958.0" y="868.5" text-anchor="end" class="sans" font-size="11" font-weight="700" fill="#1e293b">DP2 verify:b32 (-0.91ms)</text>
+  <text x="993.4" y="868.5" class="mono" font-size="9.8" font-weight="800" fill="#1d4ed8">83.36 → 82.45 ms (8-head MLA burst)</text>
+  <text x="1088.0" y="924" text-anchor="middle" class="sans ax-lbl">Relative Improvement (%)</text>
+</svg>

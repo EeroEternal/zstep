@@ -1,0 +1,420 @@
+{
+  "benchmark_standard": "3x256 / 3x512 No-APC Online Serving Suite (/v1/chat/completions, ISL=128, OSL=100, temp=0.0, Output TPS primary) + 16-Die B=1..384 Multi-Regime Scaling",
+  "date": "2026-12-07",
+  "git_commit": "1047124",
+  "pr_lineage": [
+    "#136",
+    "#137",
+    "#138",
+    "#139",
+    "#140",
+    "#145",
+    "#148",
+    "#153",
+    "#157",
+    "#160",
+    "#161",
+    "#162",
+    "#163",
+    "#164",
+    "#166",
+    "#167",
+    "#168",
+    "#170",
+    "#172",
+    "#175",
+    "#179",
+    "#182",
+    "#185"
+  ],
+  "hardware": {
+    "platform": "16 × Huawei Ascend 910C Dies (8 × Dual-Die 910C Cards, Atlas A3, Ascend910_9362 @ 800 MHz, 20 AIC + 40 AIV/die, 61.27 GiB HBM/die)",
+    "interconnect": "HCCS Full-Mesh P2P + HCCL AIV",
+    "world_size": 16,
+    "topologies": [
+      "DP=2 / TP=8 Attention + EP=16 MoE + DSpark K=4",
+      "DP=4 / TP=4 Attention + EP=16 MoE + DSpark K=2"
+    ],
+    "cann_version": "CANN 9.3.0-beta.1"
+  },
+  "model": {
+    "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "checkpoint_size_gib": 476.0,
+    "precision_track": "Native Atlas A3 MegaMoE W4A8 + FRACTAL_NZ W8A8 (wq_kv / shared_experts / TP<=4 wq_b & wo_a) + BF16 + DSpark 3-layer MTP",
+    "prefix_caching_enabled": false
+  },
+  "vllm_ascend_baseline": {
+    "engine": "vllm-ascend",
+    "version": "v0.30.0-a3",
+    "workload": "3x256 unique requests, --no-enable-prefix-caching, C=10, ISL=128, OSL=100",
+    "median_mean_tpot_ms": 33.07,
+    "median_output_throughput_tok_s": 279.56
+  },
+  "c10_no_apc_evolution_vs_vllm_ascend": [
+    {
+      "stage": "vllm-ascend v0.30.0-a3",
+      "pr": "baseline",
+      "median_mean_tpot_ms": 33.07,
+      "median_output_tok_s": 279.56,
+      "vs_vllm_ascend_tps_pct": 0.0,
+      "vs_vllm_ascend_tpot_pct": 0.0
+    },
+    {
+      "stage": "zstep Mixed Spec+Prefill Graph",
+      "pr": "#162",
+      "median_mean_tpot_ms": 32.94,
+      "median_output_tok_s": 280.87,
+      "vs_vllm_ascend_tps_pct": 0.47,
+      "vs_vllm_ascend_tpot_pct": -0.39
+    },
+    {
+      "stage": "zstep + 5 Fused AscendC Kernels",
+      "pr": "#164",
+      "median_mean_tpot_ms": 30.59,
+      "best_round_tpot_ms": 29.79,
+      "median_output_tok_s": 296.47,
+      "best_round_output_tok_s": 304.52,
+      "free_hbm_gib_per_die": 6.59,
+      "vs_vllm_ascend_tps_pct": 6.05,
+      "vs_vllm_ascend_tpot_pct": -7.5
+    },
+    {
+      "stage": "zstep + Full-Path HCCS P2P & vb=5",
+      "pr": "#166",
+      "median_mean_tpot_ms": 29.63,
+      "best_round_tpot_ms": 28.87,
+      "median_output_tok_s": 305.32,
+      "best_round_output_tok_s": 315.06,
+      "vs_vllm_ascend_tps_pct": 9.21,
+      "vs_vllm_ascend_tpot_pct": -10.4
+    },
+    {
+      "stage": "zstep + P2P-Safe Aux Overlap & tier=256",
+      "pr": "#170",
+      "median_mean_tpot_ms": 28.81,
+      "best_round_tpot_ms": 27.99,
+      "median_output_tok_s": 316.19,
+      "best_round_output_tok_s": 323.56,
+      "free_hbm_gib_per_die": 6.66,
+      "vs_vllm_ascend_tps_pct": 13.1,
+      "vs_vllm_ascend_tpot_pct": -12.88
+    },
+    {
+      "stage": "zstep + Native MegaMoE W4A8 & DSpark Fast Path",
+      "pr": "#172",
+      "median_mean_tpot_ms": 26.75,
+      "best_round_tpot_ms": 26.44,
+      "median_output_tok_s": 338.34,
+      "best_round_output_tok_s": 341.49,
+      "free_hbm_gib_per_die": 20.81,
+      "vs_vllm_ascend_tps_pct": 21.03,
+      "vs_vllm_ascend_tpot_pct": -19.11
+    },
+    {
+      "stage": "zstep + DSpark W4A8, Fused KV Gather, HostDramKvTier & FlashOffloading",
+      "pr": "#175",
+      "median_mean_tpot_ms": 26.3,
+      "best_round_tpot_ms": 26.05,
+      "median_output_tok_s": 341.07,
+      "best_round_output_tok_s": 345.99,
+      "free_hbm_gib_per_die": 21.92,
+      "vs_vllm_ascend_tps_pct": 22.0,
+      "vs_vllm_ascend_peak_tps_pct": 23.76,
+      "vs_vllm_ascend_tpot_pct": -20.47,
+      "vs_vllm_ascend_peak_tpot_pct": -21.23
+    },
+    {
+      "stage": "zstep Wave 2 (Fused SwiGLU-Quant-Router, Shared W8A8, BMM Sink Softmax)",
+      "pr": "#179",
+      "median_mean_tpot_ms": 22.81,
+      "best_round_tpot_ms": 22.44,
+      "median_output_tok_s": 393.32,
+      "best_round_output_tok_s": 402.75,
+      "free_hbm_gib_per_die": 21.42,
+      "spec_alpha": 0.3999,
+      "vs_vllm_ascend_tps_pct": 40.69,
+      "vs_vllm_ascend_peak_tps_pct": 44.07,
+      "vs_vllm_ascend_tpot_pct": -31.03,
+      "vs_vllm_ascend_peak_tpot_pct": -32.14
+    },
+    {
+      "stage": "zstep Wave 3 (32-Core P2P MC, Fused INT8 qx+sx AG + wq_kv W8A8, Sample-Only Prefill)",
+      "pr": "#182",
+      "median_mean_tpot_ms": 22.68,
+      "best_round_tpot_ms": 22.16,
+      "median_output_tok_s": 396.33,
+      "best_round_output_tok_s": 406.39,
+      "free_hbm_gib_per_die": 21.74,
+      "spec_alpha": 0.3989,
+      "vs_vllm_ascend_tps_pct": 41.77,
+      "vs_vllm_ascend_peak_tps_pct": 45.37,
+      "vs_vllm_ascend_tpot_pct": -31.42,
+      "vs_vllm_ascend_peak_tpot_pct": -32.99
+    },
+    {
+      "stage": "zstep Wave 4 (Lock-Free 2-Stage mHC, 8-Head MLA Burst, Zero-dynQ W8A8 wq_b/wo_a)",
+      "pr": "#185",
+      "median_mean_tpot_ms": 22.57,
+      "best_round_tpot_ms": 22.22,
+      "median_output_tok_s": 397.06,
+      "best_round_output_tok_s": 407.08,
+      "median_mean_ttft_ms": 243.1,
+      "free_hbm_gib_per_die": 21.76,
+      "spec_alpha": 0.4004,
+      "vs_vllm_ascend_tps_pct": 42.03,
+      "vs_vllm_ascend_peak_tps_pct": 45.61,
+      "vs_vllm_ascend_tpot_pct": -31.75,
+      "vs_vllm_ascend_peak_tpot_pct": -32.81
+    }
+  ],
+  "wave4_pr185_benchmarks": {
+    "dp4_tp4_ep16_k2": {
+      "free_hbm_gib_per_die": 20.59,
+      "hbm_freed_vs_pr182_gib_per_die": 1.07,
+      "hbm_freed_vs_pr182_cluster_gib": 17.12,
+      "eager_steps": 0,
+      "total_steps": 6776,
+      "spec_alpha": 0.5631,
+      "C10_3x256": {
+        "rounds_output_tok_s": [
+          334.75,
+          336.07,
+          340.08
+        ],
+        "rounds_mean_tpot_ms": [
+          27.27,
+          27.14,
+          27.0
+        ],
+        "median_output_tok_s": 336.07,
+        "peak_output_tok_s": 340.08,
+        "median_mean_tpot_ms": 27.14,
+        "best_mean_tpot_ms": 27.0,
+        "median_mean_ttft_ms": 246.0
+      },
+      "C32_3x256": {
+        "rounds_output_tok_s": [
+          760.22,
+          789.6,
+          782.21
+        ],
+        "rounds_mean_tpot_ms": [
+          37.51,
+          36.23,
+          36.61
+        ],
+        "median_output_tok_s": 782.21,
+        "peak_output_tok_s": 789.6,
+        "median_mean_tpot_ms": 36.61,
+        "best_mean_tpot_ms": 36.23,
+        "median_mean_ttft_ms": 366.1
+      },
+      "C64_3x512": {
+        "rounds_output_tok_s": [
+          1140.95,
+          1224.52,
+          1215.73
+        ],
+        "rounds_mean_tpot_ms": [
+          50.5,
+          46.79,
+          47.37
+        ],
+        "median_output_tok_s": 1215.73,
+        "peak_output_tok_s": 1224.52,
+        "median_mean_tpot_ms": 47.37,
+        "best_mean_tpot_ms": 46.79,
+        "median_mean_ttft_ms": 471.1,
+        "pr182_median_output_tok_s": 1178.95,
+        "pr179_median_output_tok_s": 1113.73,
+        "delta_vs_pr182_pct": 3.12,
+        "delta_vs_pr179_pct": 9.16
+      },
+      "device_step_ms": {
+        "verify_b1": 37.05,
+        "verify_b4": 47.76,
+        "verify_b8": 56.57,
+        "verify_b16": 67.57,
+        "mixed_v4_p1": 97.08,
+        "prefill_b1": 83.73,
+        "prefill_b2": 126.02,
+        "prefill_b3": 159.14,
+        "prefill_b4": 182.19
+      }
+    },
+    "dp2_tp8_ep16_k4": {
+      "free_hbm_gib_per_die": 21.76,
+      "eager_steps": 3,
+      "total_steps": 4883,
+      "spec_alpha": 0.4004,
+      "B1_8reqs": {
+        "output_tok_s": 65.68,
+        "mean_tpot_ms": 14.64,
+        "mean_ttft_ms": 73.6,
+        "speedup_vs_pr136": 15.56
+      },
+      "C10_3x256": {
+        "rounds_output_tok_s": [
+          392.27,
+          397.06,
+          407.08
+        ],
+        "rounds_mean_tpot_ms": [
+          22.79,
+          22.57,
+          22.22
+        ],
+        "median_output_tok_s": 397.06,
+        "peak_output_tok_s": 407.08,
+        "median_mean_tpot_ms": 22.57,
+        "best_mean_tpot_ms": 22.22,
+        "median_mean_ttft_ms": 243.1
+      },
+      "C64_3x512": {
+        "rounds_output_tok_s": [
+          1187.35,
+          1247.57,
+          1179.54
+        ],
+        "rounds_mean_tpot_ms": [
+          47.89,
+          45.51,
+          48.47
+        ],
+        "median_output_tok_s": 1187.35,
+        "peak_output_tok_s": 1247.57,
+        "median_mean_tpot_ms": 47.89,
+        "best_mean_tpot_ms": 45.51,
+        "median_mean_ttft_ms": 497.8,
+        "pr182_median_output_tok_s": 1182.79,
+        "pr179_median_output_tok_s": 1103.78,
+        "delta_vs_pr182_pct": 0.39,
+        "delta_vs_pr179_pct": 7.57
+      },
+      "device_step_ms": {
+        "verify_b1": 34.77,
+        "verify_b5": 49.2,
+        "verify_b12": 59.62,
+        "verify_b24": 73.16,
+        "verify_b32": 82.45,
+        "mixed_v4_p1": 83.37,
+        "mixed_v5_p1": 82.43,
+        "prefill_b1": 69.69,
+        "prefill_b4": 142.2,
+        "prefill_b5": 161.07
+      }
+    }
+  },
+  "single_stream_b1_progression": [
+    {
+      "pr": "#136",
+      "mode": "MXFP4 Eager (TP8xEP2)",
+      "output_tok_s": 4.22,
+      "tpot_ms": 237.1
+    },
+    {
+      "pr": "#138",
+      "mode": "W8A16 Cube GMM + NPUGraph",
+      "output_tok_s": 11.07,
+      "tpot_ms": 90.4
+    },
+    {
+      "pr": "#139",
+      "mode": "3-Layer DSpark K=3 + Ragged Graph",
+      "output_tok_s": 30.79,
+      "tpot_ms": 32.5,
+      "ttft_ms": 240.6
+    },
+    {
+      "pr": "#145",
+      "mode": "Zero-Sync Device-Side Async DSpark",
+      "output_tok_s": 38.24,
+      "tpot_ms": 26.2,
+      "ttft_ms": 186.1
+    },
+    {
+      "pr": "#157/#160",
+      "mode": "CANN 9.3 MegaMoE MC2 + Prefill Graph",
+      "output_tok_s": 42.83,
+      "tpot_ms": 23.35,
+      "ttft_ms": 109.7
+    },
+    {
+      "pr": "#179",
+      "mode": "Wave 2 Fused AscendC + W4A8 + Shared W8A8",
+      "output_tok_s": 64.07,
+      "tpot_ms": 14.99,
+      "ttft_ms": 76.5
+    },
+    {
+      "pr": "#182",
+      "mode": "Wave 3 32-Core P2P MC + Fused qx+sx",
+      "output_tok_s": 66.36,
+      "tpot_ms": 14.48,
+      "ttft_ms": 73.6
+    },
+    {
+      "pr": "#185",
+      "mode": "Wave 4 Lock-Free 2-Stage mHC + 8-Head MLA Burst",
+      "output_tok_s": 65.68,
+      "tpot_ms": 14.64,
+      "ttft_ms": 73.6,
+      "speedup_vs_pr136": 15.56
+    }
+  ],
+  "multi_regime_16die_scaling": {
+    "B1_interactive_dspark": {
+      "output_tok_s": 65.68,
+      "tpot_ms": 14.64,
+      "ttft_ms": 73.6,
+      "pr": "#185"
+    },
+    "B4_dp4_tp4_ep16": {
+      "output_tok_s": 142.5,
+      "ttft_ms": 130.6,
+      "pr": "#160"
+    },
+    "C10_no_apc_dp2_k4": {
+      "output_tok_s": 397.06,
+      "peak_output_tok_s": 407.08,
+      "mean_tpot_ms": 22.57,
+      "best_tpot_ms": 22.22,
+      "pr": "#185"
+    },
+    "C32_no_apc_dp4_k2": {
+      "output_tok_s": 782.21,
+      "peak_output_tok_s": 789.6,
+      "mean_tpot_ms": 36.61,
+      "best_tpot_ms": 36.23,
+      "pr": "#185"
+    },
+    "C64_no_apc_dp4_k2": {
+      "output_tok_s": 1215.73,
+      "peak_output_tok_s": 1224.52,
+      "mean_tpot_ms": 47.37,
+      "best_tpot_ms": 46.79,
+      "ttft_ms": 471.1,
+      "pr": "#185"
+    },
+    "C64_no_apc_dp2_k4": {
+      "output_tok_s": 1187.35,
+      "peak_output_tok_s": 1247.57,
+      "mean_tpot_ms": 47.89,
+      "best_tpot_ms": 45.51,
+      "ttft_ms": 497.8,
+      "pr": "#185"
+    },
+    "B384_batch_dp2_tp8_ep16": {
+      "e2e_output_tok_s": 1059.1,
+      "steady_state_decode_tok_s": 1319.6,
+      "sequence_isolation_verified": "384/384",
+      "pr": "#139"
+    },
+    "longctx_4210_tok_b1": {
+      "tpot_ms": 28.68,
+      "eager_baseline_tpot_ms": 105.0,
+      "speedup_vs_eager": 3.66,
+      "pr": "#157/#160"
+    }
+  }
+}

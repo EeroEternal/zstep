@@ -33,6 +33,9 @@
 - Keep per-step and per-draft hot paths free of `torch.cuda.synchronize()`,
   `dist.barrier()`, host `.item()` / `.cpu()` transfers, and dynamic Triton
   recompilations (`test_hotpath_ast_guards.py`).
+- Always report **Output TPS** (`completion_tokens / wall_s`) alongside TPOT and
+  TTFT as the primary throughput metric in benchmark reports and PR descriptions;
+  do not lead with Total TPS unless explicitly requested.
 - Do not modify existing services or publish changes without user authorization.
 
 ## Default Engineering Ratchet (Agent-Native / pstack)
