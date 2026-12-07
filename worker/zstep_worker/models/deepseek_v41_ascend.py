@@ -466,6 +466,10 @@ class DeepSeekV41AscendStepRunner:
         self._mega_moe_enabled: bool = False
         self._mega_w4a8_enabled: bool = False
         self._mega_moe_max_tok_per_die: int = 0
+        # Cap per-call MegaMoE tokens/die to 512: CANN 9.3 aclnnMegaMoe allocates >2 GiB
+        # workspace (>INT32_MAX) and exceeds 128 MiB HCCL_BUFFSIZE at m_chunk >= 937 (DP>=4 l4k),
+        # causing AIV MTE SMMU faults; larger eager prefills sub-batch cleanly in <=512 slices.
+        self._mega_moe_call_chunk: int = 512
         self._cube_moe_enabled: bool = False
         self._cube_w4a8_enabled: bool = False
         self._cube_moe_max_slots: int = 128
@@ -604,10 +608,11 @@ class DeepSeekV41AscendStepRunner:
                     128, (self.max_step_tokens + self.tp_size - 1) // self.tp_size
                 )
                 try:
+                    mega_sym_max_tok = min(max_tok_per_die, self._mega_moe_call_chunk)
                     self._mega_moe_sym_buf = get_sym_buf(
                         self.hccl_group,
                         num_experts=self.n_routed_experts,
-                        num_max_tokens_per_rank=max_tok_per_die,
+                        num_max_tokens_per_rank=mega_sym_max_tok,
                         num_topk=self.num_experts_per_tok,
                         hidden=self.hidden_size,
                         intermediate_hidden=self.moe_inter_size,
@@ -2726,6 +2731,12 @@ class DeepSeekV41AscendStepRunner:
         )
         self._aux_ev_start = torch.npu.Event() if self.device.type == "npu" else None
         self._aux_ev_done = torch.npu.Event() if self.device.type == "npu" else None
+        self._aiv_cores = ascend_ops.get_npu_vector_core_num() if self.device.type == "npu" else 0
+        # On 48-AIV Ascend910_9392 (24 AIC), shared_w13_i8 launches blk=24/mix=24 (all 48 AIV
+        # cores), so cross-block spin-wait splits on _aux_stream deadlock under NPUGraph;
+        # splits=1 (~52 us) is deadlock-free and pure-AIV beats Cube mHC up to rows=48.
+        self._aux_mhc_aiv_max_rows = 48 if self._aiv_cores >= 48 else 10
+        self._aux_mhc_allow_split = self._aiv_cores < 48
         self.shared_out_buf = torch.empty(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )
@@ -4039,8 +4050,8 @@ class DeepSeekV41AscendStepRunner:
                         rstd_in=mhc_rstd,
                         proj_out=mhc_proj,
                         hc_fn_kn_nd=lw.hc_attn_fn_kn_nd,
-                        aiv_max_rows=10,
-                        allow_split=True,
+                        aiv_max_rows=self._aux_mhc_aiv_max_rows,
+                        allow_split=self._aux_mhc_allow_split,
                     )
                     self._aux_ev_done.record(self._aux_stream)
             else:
@@ -4858,8 +4869,8 @@ class DeepSeekV41AscendStepRunner:
                         rstd_in=mhc_rstd,
                         proj_out=mhc_proj,
                         hc_fn_kn_nd=lw.hc_ffn_fn_kn_nd,
-                        aiv_max_rows=10,
-                        allow_split=True,
+                        aiv_max_rows=self._aux_mhc_aiv_max_rows,
+                        allow_split=self._aux_mhc_allow_split,
                     )
                     self._aux_ev_done.record(self._aux_stream)
             else:
@@ -5175,23 +5186,52 @@ class DeepSeekV41AscendStepRunner:
                         assert self._aux_ev_done is not None
                         torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
                     wt_mm = None if lw.mega_moe_b13_list is not None else 258
-                    moe_slice, _ = self._mega_moe_op(
-                        x_slice,
-                        topk_ids_s,
-                        topk_w_s,
-                        lw.mega_moe_w13_list,
-                        lw.mega_moe_w2_list,
-                        self._mega_moe_sym_buf,
-                        l1_weights_sf=lw.mega_moe_w13_sc_i64_list,
-                        l2_weights_sf=lw.mega_moe_w2_sc_i64_list,
-                        l1_bias=lw.mega_moe_b13_list,
-                        l2_bias=lw.mega_moe_b2_list,
-                        x_active_mask=sp_active_mask_i8,
-                        weight1_type=wt_mm,
-                        weight2_type=wt_mm,
-                        activation="swiglu",
-                        activation_clamp=self.swiglu_limit,
-                    )
+                    if m_chunk <= self._mega_moe_call_chunk:
+                        moe_slice, _ = self._mega_moe_op(
+                            x_slice,
+                            topk_ids_s,
+                            topk_w_s,
+                            lw.mega_moe_w13_list,
+                            lw.mega_moe_w2_list,
+                            self._mega_moe_sym_buf,
+                            l1_weights_sf=lw.mega_moe_w13_sc_i64_list,
+                            l2_weights_sf=lw.mega_moe_w2_sc_i64_list,
+                            l1_bias=lw.mega_moe_b13_list,
+                            l2_bias=lw.mega_moe_b2_list,
+                            x_active_mask=sp_active_mask_i8,
+                            weight1_type=wt_mm,
+                            weight2_type=wt_mm,
+                            activation="swiglu",
+                            activation_clamp=self.swiglu_limit,
+                        )
+                    else:
+                        mm_chunks: list[torch.Tensor] = []
+                        for m0 in range(0, m_chunk, self._mega_moe_call_chunk):
+                            m1 = min(m_chunk, m0 + self._mega_moe_call_chunk)
+                            sub_mask = (
+                                None
+                                if sp_active_mask_i8 is None
+                                else sp_active_mask_i8[m0:m1]
+                            )
+                            c_out, _ = self._mega_moe_op(
+                                x_slice[m0:m1],
+                                topk_ids_s[m0:m1],
+                                topk_w_s[m0:m1],
+                                lw.mega_moe_w13_list,
+                                lw.mega_moe_w2_list,
+                                self._mega_moe_sym_buf,
+                                l1_weights_sf=lw.mega_moe_w13_sc_i64_list,
+                                l2_weights_sf=lw.mega_moe_w2_sc_i64_list,
+                                l1_bias=lw.mega_moe_b13_list,
+                                l2_bias=lw.mega_moe_b2_list,
+                                x_active_mask=sub_mask,
+                                weight1_type=wt_mm,
+                                weight2_type=wt_mm,
+                                activation="swiglu",
+                                activation_clamp=self.swiglu_limit,
+                            )
+                            mm_chunks.append(c_out)
+                        moe_slice = torch.cat(mm_chunks, dim=0)
                 moe_red = moe_slice
                 moe_sub2 = sh_sp
             elif self.use_dp_attn:
@@ -5772,7 +5812,7 @@ class DeepSeekV41AscendStepRunner:
             if self.dspark_drafter is not None:
                 width = self.num_spec_tokens + 1
                 v_buckets = [
-                    b for b in (1, 2, 4, 5, 6, 8, 12, 16, 24, 32)
+                    b for b in (1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32)
                     if b <= max_b and b * width <= self.max_step_tokens
                 ]
                 self._captured_verify_buckets = tuple(v_buckets)
@@ -5842,6 +5882,7 @@ class DeepSeekV41AscendStepRunner:
                             (6, 128),
                             (8, 128),
                             (4, 256),
+                            (8, 256),
                         )
                     )
                     for pb, pw in p_candidates:
@@ -5899,6 +5940,7 @@ class DeepSeekV41AscendStepRunner:
                     for mtier in short_tiers:
                         m_candidates = (
                             (
+                                (1, 1, 128),
                                 (2, 1, 128),
                                 (4, 1, 128),
                                 (5, 1, 128),
@@ -5928,9 +5970,16 @@ class DeepSeekV41AscendStepRunner:
                                 (5, 2, 128),
                                 (6, 2, 128),
                                 (8, 2, 128),
+                                (2, 1, 256),
                                 (4, 1, 256),
+                                (4, 2, 256),
                                 (6, 1, 256),
                                 (8, 1, 256),
+                                (8, 2, 256),
+                                (8, 4, 256),
+                                (16, 1, 256),
+                                (16, 2, 256),
+                                (16, 4, 256),
                             )
                         )
                         for vb, pb, pw in m_candidates:

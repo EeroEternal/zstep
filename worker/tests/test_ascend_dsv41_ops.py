@@ -1819,3 +1819,85 @@ def test_ascend_aux_mhc_split_concurrent_mix24_stress() -> None:
             cur.wait_event(ev2)
         torch.npu.synchronize(dev)
         assert torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
+
+
+def test_ascend_sparse_mla_bmm_vs_fia_crossover_48aiv() -> None:
+    """Verify 24-AIC / 48-AIV Ascend910_9392 BMM+sink_softmax vs FIA crossover boundaries."""
+    pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import _should_use_bmm_sink_softmax
+
+    # Verify shapes (DP2 b1..b32 hq=8, DP4 b1..b16 hq=16) route to BMM up to k_seq=388
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=8, k_seq=388, aiv_cores=48) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=388, aiv_cores=48) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=8, width=5, hq=16, k_seq=388, aiv_cores=48) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=16, k_seq=388, aiv_cores=48) is True
+    # Prefill chunks up to b8 @ w256 (hq=8) / b4 @ w256 (hq=16) route to BMM on 48-AIV
+    assert _should_use_bmm_sink_softmax(num_seqs=4, width=256, hq=16, k_seq=256, aiv_cores=48) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=8, width=256, hq=8, k_seq=256, aiv_cores=48) is True
+    # Long context (k_seq > 512) and TP=2 (hq=32) still route to FIA
+    assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=8, k_seq=1024, aiv_cores=48) is False
+    assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=32, k_seq=132, aiv_cores=48) is False
+    # 40-AIV (9362) thresholds remain unchanged
+    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=16, k_seq=132, aiv_cores=40) is False
+    assert _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255, aiv_cores=40) is False
+
+
+def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
+    """Verify NPUGraph concurrent MIX-24 (N=4608) + aux_stream mhc(allow_split=False) has zero deadlock."""
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    import torch
+    import torch_npu
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+    dev = torch.device("npu:0")
+    aux_s = torch.npu.Stream(device=dev)
+    ev1, ev2 = torch.npu.Event(), torch.npu.Event()
+    w13_nt = torch.randint(-100, 100, (4608, 5120), dtype=torch.int8, device=dev).contiguous().t()
+    s13 = torch.ones((4608,), dtype=torch.bfloat16, device=dev) * 0.01
+    w_hc = torch.randn((24, 20480), dtype=torch.bfloat16, device=dev) * 0.01
+    scale = torch.ones((3,), dtype=torch.float32, device=dev) * 0.01
+    base = torch.zeros((24,), dtype=torch.float32, device=dev)
+    for m in (1, 4, 10, 20):
+        qx = torch.randint(-100, 100, (m, 5120), dtype=torch.int8, device=dev)
+        sx = torch.ones((m,), dtype=torch.float32, device=dev) * 0.01
+        xm = torch.randn((m, 20480), dtype=torch.bfloat16, device=dev)
+        rstd = torch.ones((m,), dtype=torch.float32, device=dev)
+        pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        post = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        comb = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
+
+        def step() -> None:
+            cur = torch.npu.current_stream(dev)
+            ev1.record(cur)
+            with torch.npu.stream(aux_s):
+                aux_s.wait_event(ev1)
+                ascend_ops.mhc_mixes_sinkhorn(
+                    xm,
+                    w_hc,
+                    scale,
+                    base,
+                    pre_out=pre,
+                    post_out=post,
+                    comb_out=comb,
+                    rstd_in=rstd,
+                    aiv_max_rows=48,
+                    allow_split=False,
+                )
+                ev2.record(aux_s)
+            _ = torch_npu.npu_quant_matmul(
+                qx, w13_nt, s13, pertoken_scale=sx, output_dtype=torch.bfloat16
+            )
+            cur.wait_event(ev2)
+
+        step()
+        torch.npu.synchronize(dev)
+        g = torch.npu.NPUGraph()
+        with torch.npu.graph(g):
+            for _ in range(10):
+                step()
+        torch.npu.synchronize(dev)
+        for _ in range(10):
+            g.replay()
+        torch.npu.synchronize(dev)
+        assert torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
