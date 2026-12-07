@@ -39,6 +39,11 @@
 #include "aclrtlaunch_dsv41_mix_w8a8_moe.h"
 #include "aclrtlaunch_dsv41_mix_w4a8_moe.h"
 #include "aclrtlaunch_dsv41_swa_mla_kv_gather.h"
+#include "aclrtlaunch_dsv41_bf16_top2_pack.h"
+#include "aclrtlaunch_dsv41_mhc_gemv_sinkhorn.h"
+#include "aclrtlaunch_dsv41_swiglu_quant_router_topk.h"
+#include "aclrtlaunch_dsv41_bf16_add_top1_pack.h"
+#include "aclrtlaunch_dsv41_attn_sink_softmax_bf16.h"
 
 extern "C" {
 
@@ -190,6 +195,67 @@ void zstep_launch_mhc_pre_rmsnorm(
         eps);
 }
 
+void zstep_launch_mhc_post_pre_rmsnorm_v2(
+    void* sub_out,
+    void* sub2_out,
+    void* h_in,
+    void* post_mix,
+    void* comb_mix,
+    void* pre_mix,
+    void* norm_weight,
+    void* h_out,
+    void* norm_out,
+    void* rstd_out,
+    void* ws,
+    void* qx_out,
+    void* sx_out,
+    int32_t num_rows,
+    int32_t hidden_size,
+    float eps,
+    void* stream)
+{
+    if (num_rows <= 0 || hidden_size <= 0) {
+        return;
+    }
+    int32_t splits = 1;
+    if (ws != nullptr && hidden_size >= 512) {
+        const int32_t cands[3] = {8, 4, 2};
+        for (int32_t i = 0; i < 3; ++i) {
+            int32_t sp = cands[i];
+            int32_t d_part = hidden_size / sp;
+            if ((hidden_size % sp) == 0 && (d_part % 64) == 0 && d_part <= 2560
+                && (d_part <= 1280 || (d_part % 1280) == 0)
+                && num_rows * sp <= g_max_aiv_cores) {
+                splits = sp;
+                break;
+            }
+        }
+    }
+    uint32_t block_dim = (splits > 1)
+        ? static_cast<uint32_t>(num_rows * splits)
+        : zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_pre_rmsnorm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        sub_out,
+        sub2_out,
+        h_in,
+        post_mix,
+        comb_mix,
+        pre_mix,
+        norm_weight,
+        h_out,
+        norm_out,
+        rstd_out,
+        ws,
+        qx_out,
+        sx_out,
+        num_rows,
+        hidden_size,
+        splits,
+        eps);
+}
+
 void zstep_launch_mhc_post_pre_rmsnorm(
     void* sub_out,
     void* h_in,
@@ -205,14 +271,9 @@ void zstep_launch_mhc_post_pre_rmsnorm(
     float eps,
     void* stream)
 {
-    if (num_rows <= 0 || hidden_size <= 0) {
-        return;
-    }
-    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_pre_rmsnorm)(
-        block_dim,
-        reinterpret_cast<aclrtStream>(stream),
+    zstep_launch_mhc_post_pre_rmsnorm_v2(
         sub_out,
+        nullptr,
         h_in,
         post_mix,
         comb_mix,
@@ -221,9 +282,13 @@ void zstep_launch_mhc_post_pre_rmsnorm(
         h_out,
         norm_out,
         rstd_out,
+        nullptr,
+        nullptr,
+        nullptr,
         num_rows,
         hidden_size,
-        eps);
+        eps,
+        stream);
 }
 
 void zstep_launch_rope_inplace(
@@ -239,8 +304,7 @@ void zstep_launch_rope_inplace(
     if (num_rows <= 0 || H <= 0 || D < 64) {
         return;
     }
-    int32_t total = num_rows * H;
-    uint32_t block_dim = zstep_clamp_block_dim(total);
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * H);
     ACLRT_LAUNCH_KERNEL(dsv41_rope_inplace)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -269,8 +333,7 @@ void zstep_launch_mla_sink_inv_rope(
     if (num_rows <= 0 || H <= 0 || W <= 0) {
         return;
     }
-    int32_t total = (num_rows >= 32 && H > 1) ? num_rows : (num_rows * H);
-    uint32_t block_dim = zstep_clamp_block_dim(total);
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * H);
     ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -1010,6 +1073,183 @@ void zstep_launch_swa_mla_kv_gather(
         C_mla,
         copy_mla,
         layer_swa_base);
+}
+
+void zstep_launch_bf16_top2_pack(
+    void* logits,
+    void* out_pack,
+    int32_t num_rows,
+    int32_t vocab_size,
+    int32_t vocab_offset,
+    void* stream)
+{
+    if (num_rows <= 0 || vocab_size < 16 || (vocab_size & 15) != 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_bf16_top2_pack)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        logits,
+        out_pack,
+        num_rows,
+        vocab_size,
+        vocab_offset);
+}
+
+void zstep_launch_mhc_gemv_sinkhorn(
+    void* x,
+    void* w,
+    void* rstd,
+    void* scale,
+    void* base,
+    void* pre_out,
+    void* post_out,
+    void* comb_out,
+    void* ws,
+    int32_t M,
+    int32_t K,
+    int32_t sinkhorn_iters,
+    float hc_eps,
+    void* stream)
+{
+    if (M <= 0 || K <= 0 || (K % 1024) != 0) {
+        return;
+    }
+    int32_t splits = 1;
+    if (ws != nullptr && M <= g_max_aiv_cores) {
+        const int32_t cands[5] = {12, 6, 4, 3, 2};
+        for (int32_t i = 0; i < 5; ++i) {
+            if (M * cands[i] <= g_max_aiv_cores) {
+                splits = cands[i];
+                break;
+            }
+        }
+    }
+    uint32_t block_dim = (splits > 1)
+        ? static_cast<uint32_t>(M * splits)
+        : zstep_clamp_block_dim(M);
+    ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        w,
+        rstd,
+        scale,
+        base,
+        pre_out,
+        post_out,
+        comb_out,
+        ws,
+        M,
+        K,
+        splits,
+        sinkhorn_iters,
+        hc_eps);
+}
+
+void zstep_launch_swiglu_quant_router_topk(
+    void* gu,
+    void* logits,
+    void* bias,
+    void* qa_out,
+    void* sa_out,
+    void* topk_w,
+    void* topk_ids,
+    int32_t M,
+    int32_t I,
+    int32_t gu_stride,
+    int32_t logits_stride,
+    int32_t logits_col_off,
+    int32_t E,
+    int32_t top_k,
+    int32_t valid_rows,
+    float swiglu_limit,
+    float route_scale,
+    void* stream)
+{
+    if (M <= 0 || I <= 0) {
+        return;
+    }
+    const bool has_router = (logits != nullptr && bias != nullptr && E > 0 && top_k > 0);
+    int32_t total = has_router ? (2 * M) : M;
+    uint32_t block_dim = zstep_clamp_block_dim(total);
+    ACLRT_LAUNCH_KERNEL(dsv41_swiglu_quant_router_topk)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        gu,
+        logits,
+        bias,
+        qa_out,
+        sa_out,
+        topk_w,
+        topk_ids,
+        M,
+        I,
+        gu_stride,
+        logits_stride,
+        logits_col_off,
+        E,
+        top_k,
+        valid_rows,
+        swiglu_limit,
+        route_scale);
+}
+
+void zstep_launch_bf16_add_top1_pack(
+    void* a,
+    void* b,
+    void* out_pack,
+    int32_t num_rows,
+    int32_t vocab_size,
+    int32_t b_row_stride,
+    int32_t b_col_off,
+    int32_t vocab_offset,
+    void* stream)
+{
+    if (num_rows <= 0 || vocab_size < 16 || (vocab_size & 15) != 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(num_rows);
+    ACLRT_LAUNCH_KERNEL(dsv41_bf16_add_top1_pack)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        a,
+        b,
+        out_pack,
+        num_rows,
+        vocab_size,
+        b_row_stride,
+        b_col_off,
+        vocab_offset);
+}
+
+void zstep_launch_attn_sink_softmax_bf16(
+    void* scores,
+    void* valid,
+    void* sink,
+    void* probs,
+    int32_t BW,
+    int32_t H,
+    int32_t K_seq,
+    float sm_scale,
+    void* stream)
+{
+    if (BW <= 0 || H <= 0 || H > 16 || K_seq <= 0 || K_seq > 512) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(BW) * H);
+    ACLRT_LAUNCH_KERNEL(dsv41_attn_sink_softmax_bf16)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        scores,
+        valid,
+        sink,
+        probs,
+        BW,
+        H,
+        K_seq,
+        sm_scale);
 }
 
 } // extern "C"

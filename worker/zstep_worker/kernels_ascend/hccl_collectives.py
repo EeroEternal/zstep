@@ -22,6 +22,10 @@ import torch.distributed as dist
 
 _P2P_SYM_SLOT_BYTES = 8 * 1024 * 1024
 _P2P_SYM_TOTAL_BYTES = 8192 + 4 * _P2P_SYM_SLOT_BYTES
+# 8-core HCCS P2P beats HCCL AIV up to ~128 KB/rank (decode/verify mc<=12: 10-19us vs 20-26us),
+# while 40-core HCCL AIV beats 8-core P2P on larger mixed/prefill chunks (mc>=20: 32-58us vs 37-90us).
+_P2P_MAX_AG_CHUNK_BYTES = 128 * 1024
+_P2P_MAX_RS_SLICE_ELEMS = 65536
 
 
 class AscendHcclCollectives:
@@ -263,6 +267,7 @@ class AscendHcclCollectives:
             and self._p2p_peer_ptrs is not None
             and self._p2p_epoch is not None
             and chunk_bytes > 0
+            and chunk_bytes <= _P2P_MAX_AG_CHUNK_BYTES
             and (chunk_bytes & 31) == 0
             and self.world_size * chunk_bytes <= _P2P_SYM_SLOT_BYTES
             and local_tensor.is_contiguous()
@@ -328,6 +333,7 @@ class AscendHcclCollectives:
             and self._p2p_peer_ptrs is not None
             and self._p2p_epoch is not None
             and slice_elems > 0
+            and slice_elems <= _P2P_MAX_RS_SLICE_ELEMS
             and (slice_elems & 63) == 0
             and self.world_size * slice_elems * 2 <= _P2P_SYM_SLOT_BYTES
             and input_tensor.is_contiguous()
@@ -355,38 +361,94 @@ class AscendHcclCollectives:
         vocab_per_rank: int,
         out_tokens: torch.Tensor,
         out_logprobs: torch.Tensor,
+        out_packed: torch.Tensor | None = None,
     ) -> None:
         """Compute deterministic global Top-2 `(token_id, logit_bits)` across TP ranks.
 
-        Runs 100% on AI Core (`float32` topk + HCCL all_gather_into_tensor), zero CPU sync.
+        Uses single-pass Ascend C `dsv41_bf16_top2_pack` when available (zero full FP32
+        cast, zero `torch.topk` over VPR) or exact 2-pass BF16 `max` fallback, zero CPU sync.
         """
-        rows = local_logits.shape[0]
-        logits_f32 = local_logits.float()
-        top_vals, top_local_idx = torch.topk(logits_f32, k=2, dim=-1, largest=True, sorted=True)
-        top_global_idx = top_local_idx + (self.rank * vocab_per_rank)
-
-        if self.world_size == 1 or self.hccl_group is None:
-            out_tokens[:rows].copy_(top_global_idx.to(torch.int32))
-            out_logprobs[:rows].copy_(top_vals.view(torch.int32))
-            return
-
-        local_pack = torch.cat(
-            (top_vals.view(torch.int32), top_global_idx.to(torch.int32)), dim=-1
-        ).contiguous()
+        rows = int(local_logits.shape[0])
+        v_cols = int(local_logits.shape[1])
+        vocab_offset = self.rank * vocab_per_rank
         rows_pad = (rows + 1) & ~1
-        if self._p2p_enabled and rows_pad <= self._top2_local_pad.shape[0]:
+
+        use_ascendc_pack = False
+        if (
+            local_logits.device.type == "npu"
+            and local_logits.dtype == torch.bfloat16
+            and local_logits.is_contiguous()
+            and v_cols >= 16
+            and (v_cols & 15) == 0
+            and rows_pad <= self._top2_local_pad.shape[0]
+        ):
+            from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+            ext = ascend_ops.get_ascend_ops_extension()
+            if ext is not None and ext.has_bf16_top2_pack():
+                src_pad = self._top2_local_pad[:rows_pad]
+                ext.bf16_top2_pack(local_logits, src_pad, vocab_offset=vocab_offset)
+                use_ascendc_pack = True
+
+        if use_ascendc_pack:
             src_pad = self._top2_local_pad[:rows_pad]
-            src_pad[:rows].copy_(local_pack)
-            pack_all_pad = self._top2_all_pad[: self.world_size * rows_pad * 4].view(
-                self.world_size, rows_pad, 4
-            )
-            self.all_gather_bytes(src_pad, output=pack_all_pad)
-            pack_all = pack_all_pad[:, :rows, :]
+            if self.world_size == 1 or self.hccl_group is None:
+                out_logprobs[:rows].copy_(src_pad[:rows, :2])
+                out_tokens[:rows].copy_(src_pad[:rows, 2:])
+                if out_packed is not None:
+                    out_packed[:rows, :2].copy_(src_pad[:rows, 2:])
+                    out_packed[:rows, 2:].copy_(src_pad[:rows, :2])
+                return
+            if self._p2p_enabled:
+                pack_all_pad = self._top2_all_pad[: self.world_size * rows_pad * 4].view(
+                    self.world_size, rows_pad, 4
+                )
+                self.all_gather_bytes(src_pad, output=pack_all_pad)
+                pack_all = pack_all_pad[:, :rows, :]
+            else:
+                pack_all = torch.empty(
+                    (self.world_size, rows, 4), dtype=torch.int32, device=self.device
+                )
+                dist.all_gather_into_tensor(
+                    pack_all, src_pad[:rows].contiguous(), group=self.hccl_group
+                )
         else:
-            pack_all = torch.empty(
-                (self.world_size, rows, 4), dtype=torch.int32, device=self.device
-            )
-            dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
+            if local_logits.dtype == torch.bfloat16 and v_cols >= 2:
+                lg_work = local_logits.clone()
+                v1, i1 = lg_work.max(dim=-1, keepdim=True)
+                neg_inf = torch.full(
+                    (rows, 1), float("-inf"), dtype=torch.bfloat16, device=self.device
+                )
+                lg_work.scatter_(1, i1, neg_inf)
+                v2, i2 = lg_work.max(dim=-1, keepdim=True)
+                top_vals = torch.cat((v1, v2), dim=-1).float()
+                top_global_idx = torch.cat((i1, i2), dim=-1).to(torch.int32) + vocab_offset
+            else:
+                logits_f32 = local_logits.float()
+                top_vals, top_local_idx = torch.topk(
+                    logits_f32, k=2, dim=-1, largest=True, sorted=True
+                )
+                top_global_idx = top_local_idx.to(torch.int32) + vocab_offset
+
+            if self.world_size == 1 or self.hccl_group is None:
+                out_tokens[:rows].copy_(top_global_idx)
+                out_logprobs[:rows].copy_(top_vals.view(torch.int32))
+                return
+
+            local_pack = torch.cat((top_vals.view(torch.int32), top_global_idx), dim=-1).contiguous()
+            if self._p2p_enabled and rows_pad <= self._top2_local_pad.shape[0]:
+                src_pad = self._top2_local_pad[:rows_pad]
+                src_pad[:rows].copy_(local_pack)
+                pack_all_pad = self._top2_all_pad[: self.world_size * rows_pad * 4].view(
+                    self.world_size, rows_pad, 4
+                )
+                self.all_gather_bytes(src_pad, output=pack_all_pad)
+                pack_all = pack_all_pad[:, :rows, :]
+            else:
+                pack_all = torch.empty(
+                    (self.world_size, rows, 4), dtype=torch.int32, device=self.device
+                )
+                dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
 
         # Unpack [world_size, rows, 4] -> [rows, world_size * 2] and select global Top-2.
         cand_vals = (
@@ -396,8 +458,79 @@ class AscendHcclCollectives:
         best_vals, best_pos = torch.topk(cand_vals, k=2, dim=-1, largest=True, sorted=True)
         best_ids = torch.gather(cand_ids, 1, best_pos)
 
-        out_tokens[:rows].copy_(best_ids.to(torch.int32))
-        out_logprobs[:rows].copy_(best_vals.view(torch.int32))
+        out_ids_i32 = best_ids.to(torch.int32)
+        out_lp_i32 = best_vals.view(torch.int32)
+        if out_packed is not None:
+            out_packed[:rows, :2].copy_(out_ids_i32)
+            out_packed[:rows, 2:].copy_(out_lp_i32)
+        out_tokens[:rows].copy_(out_ids_i32)
+        out_logprobs[:rows].copy_(out_lp_i32)
+
+    def top1_add_argmax(
+        self,
+        local_a: torch.Tensor,
+        local_b: torch.Tensor,
+        *,
+        vocab_per_rank: int,
+        b_row_stride: int,
+        b_col_off: int,
+        out_tokens: torch.Tensor,
+    ) -> None:
+        """Single-pass fused `argmax(a + b_slice)` across TP ranks (zero writeback of sum)."""
+        rows = int(local_a.shape[0])
+        v_cols = int(local_a.shape[1])
+        rows_pad = (rows + 3) & ~3
+        used_ascendc = False
+        if (
+            local_a.device.type == "npu"
+            and local_a.dtype == torch.bfloat16
+            and local_b.dtype == torch.bfloat16
+            and local_a.is_contiguous()
+            and local_b.is_contiguous()
+            and v_cols >= 16
+            and (v_cols & 15) == 0
+            and rows_pad <= self._top1_local_pad.shape[0]
+        ):
+            from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+            ext = ascend_ops.get_ascend_ops_extension()
+            if ext is not None and ext.has_bf16_add_top1_pack():
+                src_pad = self._top1_local_pad[:rows_pad]
+                ext.bf16_add_top1_pack(
+                    local_a,
+                    local_b,
+                    src_pad,
+                    b_row_stride=b_row_stride,
+                    b_col_off=b_col_off,
+                    vocab_offset=self.rank * vocab_per_rank,
+                )
+                used_ascendc = True
+        if not used_ascendc:
+            b_flat = local_b.reshape(rows, b_row_stride)
+            local_a.add_(b_flat[:, b_col_off : b_col_off + v_cols])
+            self.top1_argmax(local_a, vocab_per_rank=vocab_per_rank, out_tokens=out_tokens)
+            return
+        src_pad = self._top1_local_pad[:rows_pad]
+        if self.world_size == 1 or self.hccl_group is None:
+            out_tokens[:rows].copy_(src_pad[:rows, 1])
+            return
+        if self._p2p_enabled:
+            pack_all_pad = self._top1_all_pad[: self.world_size * rows_pad * 2].view(
+                self.world_size, rows_pad, 2
+            )
+            self.all_gather_bytes(src_pad, output=pack_all_pad)
+            pack_all = pack_all_pad[:, :rows, :]
+        else:
+            pack_all = torch.empty(
+                (self.world_size, rows, 2), dtype=torch.int32, device=self.device
+            )
+            dist.all_gather_into_tensor(
+                pack_all, src_pad[:rows].contiguous(), group=self.hccl_group
+            )
+        cand_vals = pack_all[:, :, 0].contiguous().view(torch.float32).transpose(0, 1)
+        cand_ids = pack_all[:, :, 1].transpose(0, 1)
+        best_pos = cand_vals.argmax(dim=-1, keepdim=True)
+        out_tokens[:rows].copy_(torch.gather(cand_ids, 1, best_pos).squeeze(-1))
 
     def top1_argmax(
         self,

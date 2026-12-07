@@ -417,6 +417,103 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_swa_mla_kv_gather.restype = None
+        if hasattr(lib, "zstep_launch_bf16_top2_pack"):
+            lib.zstep_launch_bf16_top2_pack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_bf16_top2_pack.restype = None
+        if hasattr(lib, "zstep_launch_mhc_post_pre_rmsnorm_v2"):
+            lib.zstep_launch_mhc_post_pre_rmsnorm_v2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_mhc_post_pre_rmsnorm_v2.restype = None
+        if hasattr(lib, "zstep_launch_mhc_gemv_sinkhorn"):
+            lib.zstep_launch_mhc_gemv_sinkhorn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_mhc_gemv_sinkhorn.restype = None
+        if hasattr(lib, "zstep_launch_swiglu_quant_router_topk"):
+            lib.zstep_launch_swiglu_quant_router_topk.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_swiglu_quant_router_topk.restype = None
+        if hasattr(lib, "zstep_launch_bf16_add_top1_pack"):
+            lib.zstep_launch_bf16_add_top1_pack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_bf16_add_top1_pack.restype = None
+        if hasattr(lib, "zstep_launch_attn_sink_softmax_bf16"):
+            lib.zstep_launch_attn_sink_softmax_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_attn_sink_softmax_bf16.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -433,6 +530,208 @@ class _AscendCOpsBridge:
 
     def has_swa_mla_kv_gather(self) -> bool:
         return hasattr(self._lib, "zstep_launch_swa_mla_kv_gather")
+
+    def has_bf16_top2_pack(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_bf16_top2_pack")
+
+    def has_bf16_add_top1_pack(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_bf16_add_top1_pack")
+
+    def has_mhc_gemv_sinkhorn(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mhc_gemv_sinkhorn")
+
+    def has_swiglu_quant_router_topk(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_swiglu_quant_router_topk")
+
+    def has_mhc_post_pre_rmsnorm_v2(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mhc_post_pre_rmsnorm_v2")
+
+    def has_attn_sink_softmax_bf16(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_attn_sink_softmax_bf16")
+
+    def attn_sink_softmax_bf16(
+        self,
+        scores_bf16: torch.Tensor,
+        valid_bool: torch.Tensor,
+        attn_sink_f32: torch.Tensor,
+        probs_bf16: torch.Tensor,
+        *,
+        bw: int,
+        num_heads: int,
+        k_seq: int,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        if not (
+            scores_bf16.is_contiguous()
+            and valid_bool.is_contiguous()
+            and attn_sink_f32.is_contiguous()
+            and probs_bf16.is_contiguous()
+        ):
+            raise ValueError("attn_sink_softmax_bf16 requires contiguous tensors")
+        self._lib.zstep_launch_attn_sink_softmax_bf16(
+            scores_bf16.data_ptr(),
+            valid_bool.data_ptr(),
+            attn_sink_f32.data_ptr(),
+            probs_bf16.data_ptr(),
+            int(bw),
+            int(num_heads),
+            int(k_seq),
+            float(sm_scale),
+            self._stream_ptr(scores_bf16.device),
+        )
+        return probs_bf16
+
+    def bf16_add_top1_pack(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        out_pack: torch.Tensor,
+        *,
+        b_row_stride: int,
+        b_col_off: int,
+        vocab_offset: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_bf16_add_top1_pack(
+            a.data_ptr(),
+            b.data_ptr(),
+            out_pack.data_ptr(),
+            int(a.shape[0]),
+            int(a.shape[1]),
+            int(b_row_stride),
+            int(b_col_off),
+            int(vocab_offset),
+            self._stream_ptr(a.device),
+        )
+        return out_pack
+
+    def mhc_gemv_sinkhorn(
+        self,
+        x_flat_bf16: torch.Tensor,
+        w_bf16: torch.Tensor,
+        rstd: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        *,
+        ws: torch.Tensor | None = None,
+        sinkhorn_iters: int = 20,
+        hc_eps: float = 1.0e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_c = x_flat_bf16.contiguous()
+        w_c = w_bf16.contiguous()
+        rstd_c = rstd.contiguous()
+        sc_c = hc_scale.contiguous()
+        bs_c = hc_base.contiguous()
+        ws_ptr = ws.data_ptr() if ws is not None else 0
+        self._lib.zstep_launch_mhc_gemv_sinkhorn(
+            x_c.data_ptr(),
+            w_c.data_ptr(),
+            rstd_c.data_ptr(),
+            sc_c.data_ptr(),
+            bs_c.data_ptr(),
+            pre_out.data_ptr(),
+            post_out.data_ptr(),
+            comb_out.data_ptr(),
+            ws_ptr,
+            int(x_c.shape[0]),
+            int(x_c.shape[1]),
+            int(sinkhorn_iters),
+            float(hc_eps),
+            self._stream_ptr(x_c.device),
+        )
+        return pre_out, post_out, comb_out
+
+    def swiglu_quant_router_topk(
+        self,
+        gu: torch.Tensor,
+        qa_out: torch.Tensor,
+        sa_out: torch.Tensor,
+        *,
+        inter_dim: int,
+        swiglu_limit: float = 10.0,
+        logits: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        topk_w: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        logits_col_off: int = 0,
+        num_experts: int = 0,
+        top_k: int = 0,
+        valid_rows: int = -1,
+        route_scale: float = 1.5,
+    ) -> None:
+        m = int(gu.shape[0])
+        gu_stride = int(gu.shape[1])
+        if not (gu.is_contiguous() and qa_out.is_contiguous() and sa_out.is_contiguous()):
+            raise ValueError("swiglu_quant_router_topk requires contiguous gu/qa_out/sa_out")
+        has_r = (
+            logits is not None
+            and bias is not None
+            and topk_w is not None
+            and topk_ids is not None
+            and num_experts > 0
+            and top_k > 0
+        )
+        if has_r:
+            assert (
+                logits is not None
+                and bias is not None
+                and topk_w is not None
+                and topk_ids is not None
+            )
+            if not (
+                logits.is_contiguous()
+                and bias.is_contiguous()
+                and topk_w.is_contiguous()
+                and topk_ids.is_contiguous()
+            ):
+                raise ValueError(
+                    "swiglu_quant_router_topk requires contiguous logits/bias/topk_w/topk_ids"
+                )
+        lg_ptr = logits.data_ptr() if has_r and logits is not None else 0
+        bs_ptr = bias.data_ptr() if has_r and bias is not None else 0
+        tw_ptr = topk_w.data_ptr() if has_r and topk_w is not None else 0
+        ti_ptr = topk_ids.data_ptr() if has_r and topk_ids is not None else 0
+        lg_stride = int(logits.shape[1]) if has_r and logits is not None else 0
+        vr = m if valid_rows < 0 else int(valid_rows)
+        self._lib.zstep_launch_swiglu_quant_router_topk(
+            gu.data_ptr(),
+            lg_ptr,
+            bs_ptr,
+            qa_out.data_ptr(),
+            sa_out.data_ptr(),
+            tw_ptr,
+            ti_ptr,
+            m,
+            int(inter_dim),
+            gu_stride,
+            lg_stride,
+            int(logits_col_off),
+            int(num_experts) if has_r else 0,
+            int(top_k) if has_r else 0,
+            vr,
+            float(swiglu_limit),
+            float(route_scale),
+            self._stream_ptr(gu.device),
+        )
+
+    def bf16_top2_pack(
+        self,
+        logits: torch.Tensor,
+        out_pack: torch.Tensor,
+        *,
+        vocab_offset: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_bf16_top2_pack(
+            logits.data_ptr(),
+            out_pack.data_ptr(),
+            int(logits.shape[0]),
+            int(logits.shape[1]),
+            int(vocab_offset),
+            self._stream_ptr(logits.device),
+        )
+        return out_pack
 
     def swa_mla_kv_gather(
         self,
@@ -587,6 +886,10 @@ class _AscendCOpsBridge:
         norm_out: torch.Tensor,
         eps: float,
         rstd_out: torch.Tensor | None = None,
+        ws: torch.Tensor | None = None,
+        qx_out: torch.Tensor | None = None,
+        sx_out: torch.Tensor | None = None,
+        sub2_out: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         sub_c = sub_out.contiguous()
         hin_c = h_in.contiguous()
@@ -595,6 +898,34 @@ class _AscendCOpsBridge:
         pre_c = pre_mix.contiguous()
         w_c = norm_weight.contiguous()
         rstd_ptr = rstd_out.data_ptr() if rstd_out is not None else 0
+        if hasattr(self._lib, "zstep_launch_mhc_post_pre_rmsnorm_v2"):
+            sub2_c = sub2_out.contiguous() if sub2_out is not None else None
+            sub2_ptr = sub2_c.data_ptr() if sub2_c is not None else 0
+            ws_ptr = ws.data_ptr() if ws is not None else 0
+            qx_ptr = qx_out.data_ptr() if qx_out is not None else 0
+            sx_ptr = sx_out.data_ptr() if sx_out is not None else 0
+            self._lib.zstep_launch_mhc_post_pre_rmsnorm_v2(
+                sub_c.data_ptr(),
+                sub2_ptr,
+                hin_c.data_ptr(),
+                post_c.data_ptr(),
+                comb_c.data_ptr(),
+                pre_c.data_ptr(),
+                w_c.data_ptr(),
+                h_out.data_ptr(),
+                norm_out.data_ptr(),
+                rstd_ptr,
+                ws_ptr,
+                qx_ptr,
+                sx_ptr,
+                int(sub_c.shape[0]),
+                int(sub_c.shape[1]),
+                float(eps),
+                self._stream_ptr(sub_c.device),
+            )
+            return h_out, norm_out
+        if sub2_out is not None:
+            sub_c = (sub_c.float() + sub2_out.float()).to(sub_c.dtype).contiguous()
         self._lib.zstep_launch_mhc_post_pre_rmsnorm(
             sub_c.data_ptr(),
             hin_c.data_ptr(),
@@ -1319,6 +1650,24 @@ _E2M1_TABLE_VALUES: tuple[float, ...] = (
 _E2M1_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 _E4M3_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
 _UE8M0_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_MHC_POST_WS_CACHE: dict[torch.device, torch.Tensor] = {}
+_MHC_GEMV_WS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_mhc_post_ws(device: torch.device) -> torch.Tensor:
+    ws = _MHC_POST_WS_CACHE.get(device)
+    if ws is None:
+        ws = torch.zeros((3, 48, 32), dtype=torch.float32, device=device)
+        _MHC_POST_WS_CACHE[device] = ws
+    return ws
+
+
+def _get_mhc_gemv_ws(device: torch.device) -> torch.Tensor:
+    ws = _MHC_GEMV_WS_CACHE.get(device)
+    if ws is None:
+        ws = torch.zeros((5, 48, 32), dtype=torch.float32, device=device)
+        _MHC_GEMV_WS_CACHE[device] = ws
+    return ws
 
 
 def _get_e2m1_lut(device: torch.device) -> torch.Tensor:
@@ -1635,12 +1984,46 @@ def mhc_mixes_sinkhorn(
     sinkhorn_iters: int = 20,
     rstd_in: torch.Tensor | None = None,
     proj_out: torch.Tensor | None = None,
+    hc_fn_kn_nd: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute exact 4-stream mHC `(pre, post, comb)` mixes in FP32 on AI Core."""
     rows = x.shape[0]
     if x.device.type == "npu" and hc_fn_f32.dtype == x.dtype and x.dtype == torch.bfloat16:
         flat_bf16 = x.reshape(rows, -1)
         dim = int(flat_bf16.shape[1])
+        # Measured inside NPUGraph on 910C:
+        # - rows <= 6: pure-AIV fused mhc_gemv_sinkhorn (53 us) overlaps cleanly with Cube sh_w2 / Attn.
+        # - rows >  6: contiguous [K, 32] ND Cube mm (42 us flat!) + mhc_sinkhorn_bf16_rstd (12 us)
+        #   beats AIV (127-235 us) by 2.4x-4.3x and avoids NZ's 158 us non-split-K fallback.
+        if (
+            rows > 6
+            and rstd_in is not None
+            and hc_fn_kn_nd is not None
+            and int(hc_fn_kn_nd.shape[0]) == dim
+            and int(hc_fn_kn_nd.shape[1]) == 32
+        ):
+            ext = get_ascend_ops_extension()
+            if ext is not None:
+                if (
+                    proj_out is not None
+                    and proj_out.dtype == flat_bf16.dtype
+                    and proj_out.shape == (rows, 32)
+                ):
+                    torch.mm(flat_bf16, hc_fn_kn_nd, out=proj_out)
+                    proj_bf16 = proj_out
+                else:
+                    proj_bf16 = torch.mm(flat_bf16, hc_fn_kn_nd)
+                return ext.mhc_sinkhorn_bf16_rstd(
+                    proj_bf16,
+                    rstd_in,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
         if (
             rstd_in is not None
             and hc_fn_f32.shape[0] == 24
@@ -1648,6 +2031,20 @@ def mhc_mixes_sinkhorn(
             and dim % 1024 == 0
         ):
             ext = get_ascend_ops_extension()
+            if ext is not None and ext.has_mhc_gemv_sinkhorn():
+                return ext.mhc_gemv_sinkhorn(
+                    flat_bf16,
+                    hc_fn_f32,
+                    rstd_in,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    ws=_get_mhc_gemv_ws(x.device),
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
             if ext is not None and hasattr(ext._lib, "zstep_launch_mhc_gemv_bf16_f32"):
                 proj_f32 = (
                     proj_out
@@ -1658,7 +2055,7 @@ def mhc_mixes_sinkhorn(
                     )
                     else torch.empty((rows, 24), dtype=torch.float32, device=x.device)
                 )
-                if rows <= 8:
+                if rows <= 32:
                     ext.mhc_gemv_bf16_f32(flat_bf16, hc_fn_f32, rstd_in, proj_f32)
                 else:
                     proj_f32.copy_(
@@ -1806,19 +2203,27 @@ def mhc_post_pre_rmsnorm(
     norm_eps: float = 1.0e-20,
     use_ascendc: bool = True,
     rstd_out: torch.Tensor | None = None,
+    qx_out: torch.Tensor | None = None,
+    sx_out: torch.Tensor | None = None,
+    sub2_out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused mHC post-residual + next sub-layer pre-mix + RMSNorm (+ optional L2 rstd)."""
+    """Fused mHC post-residual (+ optional sub2 add) + pre-mix + RMSNorm (+ rstd & INT8 quant)."""
     if (
         use_ascendc
         and sub_out.device.type == "npu"
-        and sub_out.shape[0] >= 24
+        and sub_out.shape[0] >= 1
         and h_in.shape[1] == 4
         and h_in.shape[2] <= 5120
         and h_in.shape[2] % 64 == 0
     ):
         ext = get_ascend_ops_extension()
         if ext is not None:
-            return ext.mhc_post_pre_rmsnorm(
+            use_q = (
+                qx_out is not None
+                and sx_out is not None
+                and ext.has_mhc_post_pre_rmsnorm_v2()
+            )
+            ext.mhc_post_pre_rmsnorm(
                 sub_out,
                 h_in,
                 post_mix,
@@ -1829,8 +2234,28 @@ def mhc_post_pre_rmsnorm(
                 normed_out,
                 norm_eps,
                 rstd_out=rstd_out,
+                ws=_get_mhc_post_ws(sub_out.device),
+                qx_out=qx_out if use_q else None,
+                sx_out=sx_out if use_q else None,
+                sub2_out=sub2_out,
             )
-    mhc_post(sub_out, h_in, post_mix, comb_mix, out=h_out, use_ascendc=use_ascendc)
+            if qx_out is not None and sx_out is not None and not use_q:
+                import torch_npu
+
+                q_tmp, s_tmp = torch_npu.npu_dynamic_quant(normed_out)
+                qx_out.copy_(q_tmp)
+                sx_out.copy_(s_tmp)
+            return h_out, normed_out
+    eff_sub = (
+        sub_out
+        if sub2_out is None
+        else (
+            (sub_out.float() + sub2_out.float()).to(sub_out.dtype)
+            if use_ascendc
+            else (sub_out.float() + sub2_out.float())
+        )
+    )
+    mhc_post(eff_sub, h_in, post_mix, comb_mix, out=h_out, use_ascendc=use_ascendc)
     mhc_pre_rmsnorm(
         h_out,
         pre_mix,
@@ -1840,6 +2265,12 @@ def mhc_post_pre_rmsnorm(
         use_ascendc=use_ascendc,
         rstd_out=rstd_out,
     )
+    if qx_out is not None and sx_out is not None:
+        xf = normed_out.float()
+        amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8)
+        sc = amax / 127.0
+        qx_out.copy_(torch.round(xf / sc).clamp(-127.0, 127.0).to(torch.int8))
+        sx_out.copy_(sc.squeeze(-1))
     return h_out, normed_out
 
 
@@ -1975,14 +2406,18 @@ def sparse_mla_seq_shared_npu(
     attn_mask_pre: torch.Tensor | None = None,
     has_any_pre: torch.Tensor | None = None,
     kv_seq_pre: torch.Tensor | None = None,
+    attn_mask_add_pre: torch.Tensor | None = None,
+    cos_step: torch.Tensor | None = None,
+    neg_sin_step: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
     Gathers KV ONCE per sequence (`[B, K_seq, 1, 512]`) instead of `W` times per token,
     and executes `npu_fused_infer_attention_score` with `q: [B, W, Hq, 512]` so Cube M
-    scales by `W` (e.g., `8 -> 32` for `K=3`). When `cos_sin` and `positions_i32` are
-    provided and Ascend C is available, fuses attention-sink scaling + inverse YaRN RoPE
-    into one single `dsv41_mla_sink_inv_rope` kernel (returns `(out, inv_rope_done)`).
+    scales by `W` (e.g., `8 -> 32` for `K=3`). For long-query prefill chunks
+    (`width >= 32, num_seqs <= 4, k_seq <= 512`) where dense-mask BSND FIA underutilizes
+    AI Cores, uses Cube `torch.bmm` + exact FP32 `attn_sink` softmax + pre-gathered
+    `npu_rotary_mul` inverse RoPE (up to 1.9x faster, <=5e-4 BF16 diff).
     """
     import torch_npu
 
@@ -2003,6 +2438,75 @@ def sparse_mla_seq_shared_npu(
         else:
             kv_flat = kv_2d.index_select(0, flat_idx)
         kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
+
+    ext = get_ascend_ops_extension()
+    if (
+        ext is not None
+        and ext.has_attn_sink_softmax_bf16()
+        and dim == 512
+        and hq <= 16
+        and 0 < k_seq <= 512
+        and valid_3d.dtype == torch.bool
+        and (width >= 4 or num_seqs <= 8)
+    ):
+        kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
+        q_2 = q.view(num_seqs, width * hq, dim)
+        scores_bf16 = torch.bmm(q_2, kv_3d.transpose(1, 2))
+        ext.attn_sink_softmax_bf16(
+            scores_bf16,
+            valid_3d.contiguous(),
+            attn_sink.contiguous(),
+            scores_bf16,
+            bw=num_seqs * width,
+            num_heads=hq,
+            k_seq=k_seq,
+            sm_scale=sm_scale,
+        )
+        out_3d = out.view(num_seqs, width * hq, dim)
+        torch.bmm(scores_bf16, kv_3d, out=out_3d)
+        if cos_sin is not None and positions_i32 is not None:
+            ext.rope_inplace(out, cos_sin, positions_i32, inverse=True)
+            return out, True
+        if cos_step is not None and neg_sin_step is not None:
+            rot = torch_npu.npu_rotary_mul(
+                out[..., -64:].unsqueeze(0),
+                cos_step,
+                neg_sin_step,
+                rotary_mode="interleave",
+            ).squeeze(0)
+            out[..., -64:].copy_(rot)
+            return out, True
+        return out, False
+
+    if width >= 32 and num_seqs <= 4 and k_seq <= 512 and dim == 512:
+        kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
+        q_2 = q.view(num_seqs, width * hq, dim)
+        scores = torch.bmm(q_2, kv_3d.transpose(1, 2)).view(num_seqs, width, hq, k_seq).float()
+        scores.mul_(sm_scale)
+        if attn_mask_add_pre is not None:
+            scores.add_(attn_mask_add_pre)
+        else:
+            scores.masked_fill_(~valid_3d.unsqueeze(2), -1.0e30)
+        sink = attn_sink.float().view(1, 1, hq, 1)
+        m = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
+        probs = torch.exp(scores - m)
+        denom = probs.sum(dim=-1, keepdim=True) + torch.exp(sink - m)
+        probs = probs / denom.clamp(min=1.0e-30)
+        attn_out = torch.bmm(probs.to(q.dtype).view(num_seqs, width * hq, k_seq), kv_3d)
+        out.copy_(attn_out.view(rows, hq, dim))
+        if cos_step is not None and neg_sin_step is not None:
+            rot = torch_npu.npu_rotary_mul(
+                out[..., -64:].unsqueeze(0),
+                cos_step,
+                neg_sin_step,
+                rotary_mode="interleave",
+            ).squeeze(0)
+            out[..., -64:].copy_(rot)
+            return out, True
+        if cos_sin is not None and positions_i32 is not None:
+            apply_rope_inplace(out, cos_sin, positions_i32, rope_dim=64, inverse=True)
+            return out, True
+        return out, False
 
     if attn_mask_pre is not None and has_any_pre is not None:
         has_any = has_any_pre
