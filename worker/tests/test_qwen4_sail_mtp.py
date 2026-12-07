@@ -16,8 +16,11 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_MTP_TAIL_BUCKETS,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
+    is_qwen4_verify_graph_eligible,
     resolve_qwen4_mtp_max_batch_size,
+    select_qwen4_mtp_full_bucket,
     select_qwen4_mtp_tail_bucket,
     select_qwen4_verify_bucket,
     update_qwen4_mtp_bypass_state,
@@ -106,12 +109,18 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
 
 def test_resolve_mtp_max_batch_size_defaults_and_overrides() -> None:
     # Auto mode caps at min(max_seqs, max_step_tokens // (1+K), DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE)
-    assert DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE == 16
+    assert DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE == 64
+    assert (
+        resolve_qwen4_mtp_max_batch_size(
+            max_seqs=128, max_step_tokens=16384, num_spec_tokens=3
+        )
+        == 64
+    )
     assert (
         resolve_qwen4_mtp_max_batch_size(
             max_seqs=64, max_step_tokens=16384, num_spec_tokens=3
         )
-        == 16
+        == 64
     )
     assert (
         resolve_qwen4_mtp_max_batch_size(
@@ -119,15 +128,15 @@ def test_resolve_mtp_max_batch_size_defaults_and_overrides() -> None:
         )
         == 8
     )
-    # Explicit override unlocks graphed high-concurrency MTP buckets up to 64 (or hard cap)
+    # Explicit override lowers or raises the active MTP cap within the hard step cap
     assert (
         resolve_qwen4_mtp_max_batch_size(
             max_seqs=64,
             max_step_tokens=16384,
             num_spec_tokens=3,
-            configured_max_batch=64,
+            configured_max_batch=16,
         )
-        == 64
+        == 16
     )
     assert (
         resolve_qwen4_mtp_max_batch_size(
@@ -274,3 +283,85 @@ def test_qwen4_sail_dummy_kv_page_isolation_ratchet() -> None:
     assert "bt_t[n_active:b] = self.dummy_kv_page" in mtp_src
     assert "bt_t[n_active:b] = 0" not in mtp_src
     assert "update_qwen4_mtp_bypass_state(" in mtp_src
+
+
+def test_ragged_verify_graph_eligibility_and_active_pages() -> None:
+    # Uniform and ragged tail batches (1 <= q_len <= width) stay on CUDA Graph
+    assert is_qwen4_verify_graph_eligible([4, 4, 4, 4], width=4)
+    assert is_qwen4_verify_graph_eligible([4, 4, 3, 2, 1], width=4)
+    assert is_qwen4_verify_graph_eligible([1], width=4)
+    # Empty, zero-length, or prefill-length sequences (> width) reject verify graph
+    assert not is_qwen4_verify_graph_eligible([], width=4)
+    assert not is_qwen4_verify_graph_eligible([4, 0], width=4)
+    assert not is_qwen4_verify_graph_eligible([4, 5], width=4)
+    assert not is_qwen4_verify_graph_eligible([1], width=1)
+
+    # Active page-table prefix sizing clamps safely to [1, max_pages_per_seq]
+    assert compute_qwen4_active_pages(512, 16, 8192) == 34
+    assert compute_qwen4_active_pages(512, 16, 8192, extra_tokens=4) == 34
+    assert compute_qwen4_active_pages(0, 16, 8192) == 2
+    assert compute_qwen4_active_pages(131072, 16, 8192) == 8192
+    assert compute_qwen4_active_pages(100, 16, 4) == 4
+
+
+def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
+    captured = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+    # Normal verify steps (1 <= max_m <= K+1) hit fused full MTP graphs
+    assert (
+        select_qwen4_mtp_full_bucket(
+            num_active=1,
+            max_m=2,
+            max_last_pos=512,
+            num_draft_tokens=3,
+            max_ctx=131072,
+            captured_buckets=captured,
+        )
+        == 1
+    )
+    assert (
+        select_qwen4_mtp_full_bucket(
+            num_active=29,
+            max_m=4,
+            max_last_pos=8192,
+            num_draft_tokens=3,
+            max_ctx=131072,
+            captured_buckets=captured,
+        )
+        == 32
+    )
+    # Post-prefill chunks (max_m > K+1) or boundary near max_ctx fall back cleanly
+    assert (
+        select_qwen4_mtp_full_bucket(
+            num_active=16,
+            max_m=512,
+            max_last_pos=512,
+            num_draft_tokens=3,
+            max_ctx=131072,
+            captured_buckets=captured,
+        )
+        == 0
+    )
+    assert (
+        select_qwen4_mtp_full_bucket(
+            num_active=16,
+            max_m=4,
+            max_last_pos=131070,
+            num_draft_tokens=3,
+            max_ctx=131072,
+            captured_buckets=captured,
+        )
+        == 0
+    )
+
+    # Ratchet: fused rollback, varlen PLE n-gram, and sliced page-table staging stay wired
+    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
+    mtp_src = QWEN4_MTP_SAIL_PATH.read_text(encoding="utf-8")
+    assert "qwen4_batch_rollback_states(" in sail_src
+    assert "qwen4_ple_ngram_varlen(" in sail_src
+    assert "is_qwen4_verify_graph_eligible(" in sail_src
+    assert "pt_np[:, :mtp_active_pages].copy()" in sail_src
+    assert "pt_np=pt_np.copy()" not in sail_src
+    assert "select_qwen4_mtp_full_bucket(" in mtp_src
+    assert "self.block_table_gpu[:b, :pt_cols].copy_(" in mtp_src
+    assert "and (verify_width == 0)" in sail_src
+    assert "output=self.target_multi_hidden_buf[:rows_pad]" in sail_src

@@ -46,6 +46,7 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     max_qwen4_moe_tiles,
     qwen4_attn_prologue,
     qwen4_attn_prologue_with_idx_decode,
+    qwen4_batch_rollback_states,
     qwen4_bf16_moe_ep8_forward,
     qwen4_linear_attn_decode,
     qwen4_linear_attn_prefill_varlen,
@@ -56,12 +57,15 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     qwen4_paged_gqa_prefill_varlen_gated,
     qwen4_ple_dilated_conv,
     qwen4_ple_masked_embed,
+    qwen4_ple_ngram_varlen,
     qwen4_qsa_idx_compress_prefill,
 )
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from zstep_worker.models._qwen4_sail_mtp_policy import (
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
+    is_qwen4_verify_graph_eligible,
     resolve_qwen4_mtp_max_batch_size,
     select_qwen4_verify_bucket,
 )
@@ -448,6 +452,16 @@ class Qwen4ExpSailStepRunner:
         self._verify_ple_hist_snap: torch.Tensor | None = None
         self._verify_save_slot_ids_cpu: torch.Tensor | None = None
         self._verify_save_slot_ids_gpu: torch.Tensor | None = None
+        self._rb_dst_slots_cpu: torch.Tensor | None = None
+        self._rb_dst_slots_gpu: torch.Tensor | None = None
+        self._rb_src_slots_cpu: torch.Tensor | None = None
+        self._rb_src_slots_gpu: torch.Tensor | None = None
+        self._rb_hist_t0_cpu: torch.Tensor | None = None
+        self._rb_hist_t0_gpu: torch.Tensor | None = None
+        self._rb_hist_t1_cpu: torch.Tensor | None = None
+        self._rb_hist_t1_gpu: torch.Tensor | None = None
+        self._rb_hist_snap_flag_cpu: torch.Tensor | None = None
+        self._rb_hist_snap_flag_gpu: torch.Tensor | None = None
         self.target_multi_hidden_buf: torch.Tensor | None = None
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.longctx_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -521,6 +535,20 @@ class Qwen4ExpSailStepRunner:
             )
             self._verify_save_slot_ids_gpu = torch.full(
                 (self.max_step_tokens,), -1, dtype=torch.int32, device=self.device
+            )
+            self._rb_dst_slots_cpu = torch.zeros(self.max_seqs, dtype=torch.int32, pin_memory=True)
+            self._rb_dst_slots_gpu = torch.zeros(self.max_seqs, dtype=torch.int32, device=self.device)
+            self._rb_src_slots_cpu = torch.zeros(self.max_seqs, dtype=torch.int32, pin_memory=True)
+            self._rb_src_slots_gpu = torch.zeros(self.max_seqs, dtype=torch.int32, device=self.device)
+            self._rb_hist_t0_cpu = torch.zeros(self.max_seqs, dtype=torch.int64, pin_memory=True)
+            self._rb_hist_t0_gpu = torch.zeros(self.max_seqs, dtype=torch.int64, device=self.device)
+            self._rb_hist_t1_cpu = torch.zeros(self.max_seqs, dtype=torch.int64, pin_memory=True)
+            self._rb_hist_t1_gpu = torch.zeros(self.max_seqs, dtype=torch.int64, device=self.device)
+            self._rb_hist_snap_flag_cpu = torch.zeros(
+                self.max_seqs, dtype=torch.int32, pin_memory=True
+            )
+            self._rb_hist_snap_flag_gpu = torch.zeros(
+                self.max_seqs, dtype=torch.int32, device=self.device
             )
             self.mtp_drafter = Qwen4MtpSailDrafter(self)
             if self.decode_graph_enabled:
@@ -1008,6 +1036,12 @@ class Qwen4ExpSailStepRunner:
             (max_t, self.cfg.ple_embed_dim), dtype=torch.bfloat16, device=dev
         )
         self.ple_emb_buf = torch.empty((max_t, self.cfg.ple_embed_dim), dtype=torch.bfloat16, device=dev)
+        self.ple_t1_buf = torch.full(
+            (max_t,), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+        )
+        self.ple_t2_buf = torch.full(
+            (max_t,), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+        )
 
         # Host-pinned & GPU step metadata buffers
         self.token_ids_cpu = torch.zeros(max_t, dtype=torch.int64, pin_memory=True)
@@ -1024,11 +1058,11 @@ class Qwen4ExpSailStepRunner:
         self.query_start_loc_gpu = torch.zeros(max_b + 1, dtype=torch.int32, device=dev)
         self.row_seq_ids_cpu = torch.zeros(max_t, dtype=torch.int32, pin_memory=True)
         self.row_seq_ids_gpu = torch.zeros(max_t, dtype=torch.int32, device=dev)
-        self.block_table_cpu = torch.zeros(
-            (max_b, self.max_pages_per_seq), dtype=torch.int32, pin_memory=True
+        self.block_table_cpu = torch.full(
+            (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, pin_memory=True
         )
-        self.block_table_gpu = torch.zeros(
-            (max_b, self.max_pages_per_seq), dtype=torch.int32, device=dev
+        self.block_table_gpu = torch.full(
+            (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, device=dev
         )
         self.sample_rows_cpu = torch.zeros(max_t, dtype=torch.int64, pin_memory=True)
         self.sample_rows_gpu = torch.zeros(max_t, dtype=torch.int64, device=dev)
@@ -1037,7 +1071,7 @@ class Qwen4ExpSailStepRunner:
         self.slot_last_tok_gpu = torch.zeros(max_b, dtype=torch.int64, device=dev)
         if self.spec_method == "mtp" and self.num_spec_tokens > 0:
             self.target_multi_hidden_buf = torch.empty(
-                (max_t, hc_h), dtype=torch.bfloat16, device=dev
+                (max_t_pad, hc_h), dtype=torch.bfloat16, device=dev
             )
 
         # Output Top-2 staging
@@ -1338,27 +1372,24 @@ class Qwen4ExpSailStepRunner:
         width: int,
         save_slot_ids_gpu: torch.Tensor | None,
     ) -> torch.Tensor:
-        """CUDA-Graph-safe fixed-width PLE prefill for speculative verification."""
+        """CUDA-Graph-safe varlen PLE prefill supporting uniform & ragged verify batches."""
         ple = self.ple
         assert ple is not None
-        rows = num_seqs * width
+        rows = tok_ids.shape[0]
+        _ = width
         eos_id = self.cfg.eos_token_id
-        tok_2d = tok_ids.view(num_seqs, width)
-        pos_2d = positions.view(num_seqs, width)
-        slots_seq = req_slots.view(num_seqs, width)[:, 0].to(torch.int64)
-        is_pos0 = pos_2d[:, 0] == 0
-
-        hist = self.ple_tok_hist.index_select(0, slots_seq)  # [num_seqs, 2]
-        prev_ctx = torch.where(is_pos0.unsqueeze(-1), eos_id, hist)
-        full = torch.cat([prev_ctx, tok_2d], dim=1)  # [num_seqs, 2 + width]
-        self.ple_tok_hist.index_copy_(0, slots_seq, full[:, -2:])
-
-        cur = full[:, 2:]
-        p1 = full[:, 1:-1]
-        p2 = full[:, :-2]
-        t0 = cur.reshape(rows)
-        t1 = torch.where(cur == eos_id, eos_id, p1).reshape(rows)
-        t2 = torch.where((cur == eos_id) | (p1 == eos_id), eos_id, p2).reshape(rows)
+        t0 = tok_ids
+        t1, t2 = qwen4_ple_ngram_varlen(
+            tok_ids,
+            positions,
+            req_slots,
+            self.query_start_loc_gpu,
+            self.ple_tok_hist,
+            num_seqs=num_seqs,
+            eos_id=eos_id,
+            t1_out=self.ple_t1_buf,
+            t2_out=self.ple_t2_buf,
+        )
 
         m = ple.layer_multipliers
         mix2 = (t0 * m[0]) ^ (t1 * m[1])
@@ -1471,7 +1502,7 @@ class Qwen4ExpSailStepRunner:
         num_layers = len(self.layers)
         enable_sp_hc = (
             (not is_decode)
-            and (not capture_multi_hidden)
+            and (verify_width == 0)
             and self.world_size > 1
             and rows >= 128
             and (self.pccl_group is not None)
@@ -1847,7 +1878,14 @@ class Qwen4ExpSailStepRunner:
 
         # Capture pre-final-mixer multi-stream hidden states for MTP drafter
         if capture_multi_hidden and self.target_multi_hidden_buf is not None:
-            self.target_multi_hidden_buf[:rows].copy_(hyper)
+            if sp_active:
+                self.icn_comm.all_gather_bf16(
+                    hyper,
+                    dim=0,
+                    output=self.target_multi_hidden_buf[:rows_pad],
+                )
+            else:
+                self.target_multi_hidden_buf[:rows].copy_(hyper)
 
         # Final hyper_connection_mixer (use_combine=False) -> [rows, hidden_size]
         final_hidden_hc, _ = self._run_gated_residual_pre(
@@ -2472,6 +2510,37 @@ class Qwen4ExpSailStepRunner:
         if self.mtp_drafter is not None:
             self.mtp_drafter.capture_graphs(graph_pool, capture_stream)
 
+        # Pre-compile fused rollback kernels before serving so zero JIT occurs on the hot path
+        if (
+            self._verify_conv_scratch is not None
+            and self._verify_ssm_scratch is not None
+            and self._rb_dst_slots_gpu is not None
+            and self._rb_src_slots_gpu is not None
+        ):
+            self._rb_dst_slots_gpu[:1].fill_(self.dummy_slot)
+            self._rb_src_slots_gpu[:1].zero_()
+            if self._rb_hist_snap_flag_gpu is not None:
+                self._rb_hist_snap_flag_gpu[:1].zero_()
+            if self._rb_hist_t0_gpu is not None and self._rb_hist_t1_gpu is not None:
+                self._rb_hist_t0_gpu[:1].fill_(self.cfg.eos_token_id)
+                self._rb_hist_t1_gpu[:1].fill_(self.cfg.eos_token_id)
+            qwen4_batch_rollback_states(
+                conv_states=self.conv_states,
+                conv_scratch=self._verify_conv_scratch,
+                ssm_states=self.ssm_states,
+                ssm_scratch=self._verify_ssm_scratch,
+                dst_slots=self._rb_dst_slots_gpu,
+                src_slots=self._rb_src_slots_gpu,
+                num_rb=1,
+                ple_conv_state=self.ple_conv_state if self.ple is not None else None,
+                ple_conv_scratch=self._verify_ple_conv_scratch if self.ple is not None else None,
+                ple_tok_hist=self.ple_tok_hist if self.ple is not None else None,
+                ple_hist_snap=self._verify_ple_hist_snap if self.ple is not None else None,
+                hist_t0=self._rb_hist_t0_gpu if self.ple is not None else None,
+                hist_t1=self._rb_hist_t1_gpu if self.ple is not None else None,
+                hist_snap_flag=self._rb_hist_snap_flag_gpu if self.ple is not None else None,
+            )
+
         # Reset all states polluted by verify/MTP warmup & capture
         self.conv_states.zero_()
         self.ssm_states.zero_()
@@ -2676,11 +2745,16 @@ class Qwen4ExpSailStepRunner:
                 sl_c[num_seqs:bucket] = 1
             self.seq_lens_gpu[:bucket].copy_(self.seq_lens_cpu[:bucket], non_blocking=True)
 
-            bt_c = self.block_table_cpu[:bucket].numpy()
-            bt_c[:num_seqs] = pt_np[slot_np, :]
+            active_pages = compute_qwen4_active_pages(
+                max_decode_seq_len, self.page_block_tokens, self.max_pages_per_seq
+            )
+            bt_c = self.block_table_cpu[:bucket, :active_pages].numpy()
+            bt_c[:num_seqs] = pt_np[slot_np, :active_pages]
             if bucket > num_seqs:
                 bt_c[num_seqs:bucket] = self.dummy_kv_page
-            self.block_table_gpu[:bucket].copy_(self.block_table_cpu[:bucket], non_blocking=True)
+            self.block_table_gpu[:bucket, :active_pages].copy_(
+                self.block_table_cpu[:bucket, :active_pages], non_blocking=True
+            )
 
             pos_i64 = pos_np.astype(np.int64)
             p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
@@ -2766,8 +2840,7 @@ class Qwen4ExpSailStepRunner:
                 if (
                     is_spec_verify
                     and not need_stochastic_path
-                    and int(q_lens.min()) == width
-                    and int(q_lens.max()) == width
+                    and is_qwen4_verify_graph_eligible(q_lens, width)
                 )
                 else 0
             )
@@ -2850,9 +2923,7 @@ class Qwen4ExpSailStepRunner:
             p_c = self.positions_cpu[:copy_rows].numpy()
             p_c[:total_tokens] = pos_np
             if copy_rows > total_tokens:
-                p_c[total_tokens:copy_rows] = np.tile(
-                    np.arange(width, dtype=np.int32), copy_seqs - num_seqs
-                )
+                p_c[total_tokens:copy_rows] = 0
             self.positions_gpu[:copy_rows].copy_(
                 self.positions_cpu[:copy_rows], non_blocking=True
             )
@@ -2868,9 +2939,7 @@ class Qwen4ExpSailStepRunner:
             qsl_c = self.query_start_loc_cpu[: copy_seqs + 1].numpy()
             qsl_c[: num_seqs + 1] = q_start_np
             if copy_seqs > num_seqs:
-                qsl_c[num_seqs + 1 : copy_seqs + 1] = (
-                    np.arange(num_seqs + 1, copy_seqs + 1, dtype=np.int32) * width
-                )
+                qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
             self.query_start_loc_gpu[: copy_seqs + 1].copy_(
                 self.query_start_loc_cpu[: copy_seqs + 1], non_blocking=True
             )
@@ -2878,25 +2947,26 @@ class Qwen4ExpSailStepRunner:
             sl_c = self.seq_lens_cpu[:copy_seqs].numpy()
             sl_c[:num_seqs] = seq_lens_np
             if copy_seqs > num_seqs:
-                sl_c[num_seqs:copy_seqs] = width
+                sl_c[num_seqs:copy_seqs] = 1
             self.seq_lens_gpu[:copy_seqs].copy_(
                 self.seq_lens_cpu[:copy_seqs], non_blocking=True
             )
 
-            bt_c = self.block_table_cpu[:copy_seqs].numpy()
-            bt_c[:num_seqs] = pt_np[seq_slots_np, :]
+            active_pages = compute_qwen4_active_pages(
+                int(seq_lens_np.max()), self.page_block_tokens, self.max_pages_per_seq
+            )
+            bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
+            bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
             if copy_seqs > num_seqs:
                 bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
-            self.block_table_gpu[:copy_seqs].copy_(
-                self.block_table_cpu[:copy_seqs], non_blocking=True
+            self.block_table_gpu[:copy_seqs, :active_pages].copy_(
+                self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
             )
 
             rseq_c = self.row_seq_ids_cpu[:copy_rows].numpy()
             rseq_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
             if copy_rows > total_tokens:
-                rseq_c[total_tokens:copy_rows] = np.repeat(
-                    np.arange(num_seqs, copy_seqs, dtype=np.int32), width
-                )
+                rseq_c[total_tokens:copy_rows] = 0
             self.row_seq_ids_gpu[:copy_rows].copy_(
                 self.row_seq_ids_cpu[:copy_rows], non_blocking=True
             )
@@ -3013,6 +3083,15 @@ class Qwen4ExpSailStepRunner:
             num_out = num_sample
 
         self.end_events[parity].record()
+        mtp_pt_copy: np.ndarray | None = None
+        if is_speculative:
+            mtp_active_pages = compute_qwen4_active_pages(
+                int(pos_np.max()),
+                self.page_block_tokens,
+                self.max_pages_per_seq,
+                extra_tokens=self.num_spec_tokens + 1,
+            )
+            mtp_pt_copy = pt_np[:, :mtp_active_pages].copy()
         return _Qwen4LaunchedStep(
             parity=parity,
             num_out=num_out,
@@ -3023,44 +3102,103 @@ class Qwen4ExpSailStepRunner:
             tok_np=tok_np.copy() if is_speculative else None,
             pos_np=pos_np.copy() if is_speculative else None,
             q_start_np=q_start_np.copy() if is_speculative else None,
-            pt_np=pt_np.copy() if is_speculative else None,
+            pt_np=mtp_pt_copy,
         )
 
     def _rollback_recurrent_states(
         self, verified: list[VerifiedSequence], step: _Qwen4LaunchedStep
     ) -> None:
-        if self._verify_conv_scratch is None or self._verify_ssm_scratch is None:
+        if (
+            self._verify_conv_scratch is None
+            or self._verify_ssm_scratch is None
+            or self._rb_dst_slots_cpu is None
+            or self._rb_dst_slots_gpu is None
+            or self._rb_src_slots_cpu is None
+            or self._rb_src_slots_gpu is None
+        ):
             return
         assert step.tok_np is not None and step.pos_np is not None
         eos_id = self.cfg.eos_token_id
+        dst_np = self._rb_dst_slots_cpu.numpy()
+        src_np = self._rb_src_slots_cpu.numpy()
+        has_ple_hist = (
+            self.ple is not None
+            and self._verify_ple_conv_scratch is not None
+            and self._verify_ple_hist_snap is not None
+            and self._rb_hist_t0_cpu is not None
+            and self._rb_hist_t0_gpu is not None
+            and self._rb_hist_t1_cpu is not None
+            and self._rb_hist_t1_gpu is not None
+            and self._rb_hist_snap_flag_cpu is not None
+            and self._rb_hist_snap_flag_gpu is not None
+        )
+        t0_np = self._rb_hist_t0_cpu.numpy() if has_ple_hist and self._rb_hist_t0_cpu is not None else None
+        t1_np = self._rb_hist_t1_cpu.numpy() if has_ple_hist and self._rb_hist_t1_cpu is not None else None
+        sf_np = (
+            self._rb_hist_snap_flag_cpu.numpy()
+            if has_ple_hist and self._rb_hist_snap_flag_cpu is not None
+            else None
+        )
+        num_rb = 0
         for sequence in verified:
             num_drafts = len(sequence.rows) - 1
             num_accepted = len(sequence.accepted_tokens)
             if num_drafts <= 0 or num_accepted > num_drafts:
                 continue
-            scratch_slot = sequence.batch_index * 8 + num_accepted - 1
-            self.conv_states[:, sequence.req_slot].copy_(
-                self._verify_conv_scratch[:, scratch_slot]
+            dst_np[num_rb] = sequence.req_slot
+            src_np[num_rb] = sequence.batch_index * 8 + num_accepted - 1
+            if t0_np is not None and t1_np is not None and sf_np is not None:
+                r0 = sequence.rows[0]
+                if num_accepted >= 2:
+                    sf_np[num_rb] = 0
+                    t0_np[num_rb] = int(step.tok_np[r0 + num_accepted - 2])
+                    t1_np[num_rb] = int(step.tok_np[r0 + num_accepted - 1])
+                elif int(step.pos_np[r0]) == 0:
+                    sf_np[num_rb] = 0
+                    t0_np[num_rb] = eos_id
+                    t1_np[num_rb] = int(step.tok_np[r0])
+                else:
+                    sf_np[num_rb] = 1
+                    t0_np[num_rb] = 0
+                    t1_np[num_rb] = int(step.tok_np[r0])
+            num_rb += 1
+
+        if num_rb == 0:
+            return
+
+        self._rb_dst_slots_gpu[:num_rb].copy_(self._rb_dst_slots_cpu[:num_rb], non_blocking=True)
+        self._rb_src_slots_gpu[:num_rb].copy_(self._rb_src_slots_cpu[:num_rb], non_blocking=True)
+        if has_ple_hist:
+            assert (
+                self._rb_hist_t0_gpu is not None
+                and self._rb_hist_t0_cpu is not None
+                and self._rb_hist_t1_gpu is not None
+                and self._rb_hist_t1_cpu is not None
+                and self._rb_hist_snap_flag_gpu is not None
+                and self._rb_hist_snap_flag_cpu is not None
             )
-            self.ssm_states[:, sequence.req_slot].copy_(
-                self._verify_ssm_scratch[:, scratch_slot]
+            self._rb_hist_t0_gpu[:num_rb].copy_(self._rb_hist_t0_cpu[:num_rb], non_blocking=True)
+            self._rb_hist_t1_gpu[:num_rb].copy_(self._rb_hist_t1_cpu[:num_rb], non_blocking=True)
+            self._rb_hist_snap_flag_gpu[:num_rb].copy_(
+                self._rb_hist_snap_flag_cpu[:num_rb], non_blocking=True
             )
-            if self.ple is not None and self._verify_ple_conv_scratch is not None:
-                self.ple_conv_state[sequence.req_slot].copy_(
-                    self._verify_ple_conv_scratch[scratch_slot]
-                )
-                if self._verify_ple_hist_snap is not None:
-                    r0 = sequence.rows[0]
-                    acc_toks = [int(step.tok_np[r0 + i]) for i in range(num_accepted)]
-                    if int(step.pos_np[r0]) == 0:
-                        prev_ctx = torch.full(
-                            (2,), eos_id, dtype=torch.int64, device=self.device
-                        )
-                    else:
-                        prev_ctx = self._verify_ple_hist_snap[sequence.req_slot]
-                    acc_t = torch.tensor(acc_toks, dtype=torch.int64, device=self.device)
-                    full = torch.cat([prev_ctx, acc_t], dim=0)
-                    self.ple_tok_hist[sequence.req_slot].copy_(full[-2:])
+
+        qwen4_batch_rollback_states(
+            conv_states=self.conv_states,
+            conv_scratch=self._verify_conv_scratch,
+            ssm_states=self.ssm_states,
+            ssm_scratch=self._verify_ssm_scratch,
+            dst_slots=self._rb_dst_slots_gpu,
+            src_slots=self._rb_src_slots_gpu,
+            num_rb=num_rb,
+            ple_conv_state=self.ple_conv_state if self.ple is not None else None,
+            ple_conv_scratch=self._verify_ple_conv_scratch if self.ple is not None else None,
+            ple_tok_hist=self.ple_tok_hist if has_ple_hist else None,
+            ple_hist_snap=self._verify_ple_hist_snap if has_ple_hist else None,
+            hist_t0=self._rb_hist_t0_gpu if has_ple_hist else None,
+            hist_t1=self._rb_hist_t1_gpu if has_ple_hist else None,
+            hist_snap_flag=self._rb_hist_snap_flag_gpu if has_ple_hist else None,
+        )
 
     @torch.inference_mode()
     def finish(

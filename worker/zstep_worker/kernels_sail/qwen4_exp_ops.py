@@ -4779,3 +4779,251 @@ def qwen4_ple_masked_embed(
         num_warps=4,
     )
     return out
+
+
+@triton.jit
+def _qwen4_ple_ngram_varlen_kernel(
+    tok_ids_ptr,
+    positions_ptr,
+    req_slots_ptr,
+    query_start_loc_ptr,
+    ple_tok_hist_ptr,
+    t1_out_ptr,
+    t2_out_ptr,
+    eos_id: tl.int64,
+):
+    """CUDA-Graph-safe varlen PLE 2-token history update & EOS-aware n-gram shift."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slots_ptr + q_start).to(tl.int64)
+    pos0 = tl.load(positions_ptr + q_start).to(tl.int32)
+    if pos0 == 0:
+        prev2 = eos_id
+        prev1 = eos_id
+    else:
+        prev2 = tl.load(ple_tok_hist_ptr + slot * 2 + 0).to(tl.int64)
+        prev1 = tl.load(ple_tok_hist_ptr + slot * 2 + 1).to(tl.int64)
+
+    for row in range(q_start, q_end):
+        cur = tl.load(tok_ids_ptr + row).to(tl.int64)
+        is_cur_eos = cur == eos_id
+        is_prev1_eos = prev1 == eos_id
+        out_t1 = tl.where(is_cur_eos, eos_id, prev1)
+        out_t2 = tl.where(is_cur_eos | is_prev1_eos, eos_id, prev2)
+        tl.store(t1_out_ptr + row, out_t1)
+        tl.store(t2_out_ptr + row, out_t2)
+        prev2 = prev1
+        prev1 = cur
+
+    tl.store(ple_tok_hist_ptr + slot * 2 + 0, prev2)
+    tl.store(ple_tok_hist_ptr + slot * 2 + 1, prev1)
+
+
+def qwen4_ple_ngram_varlen(
+    tok_ids: torch.Tensor,
+    positions: torch.Tensor,
+    req_slots: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    ple_tok_hist: torch.Tensor,
+    *,
+    num_seqs: int,
+    eos_id: int,
+    t1_out: torch.Tensor,
+    t2_out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute EOS-aware shifted PLE n-gram tokens `(t1, t2)` for ragged/uniform batches."""
+    rows = tok_ids.shape[0]
+    _qwen4_ple_ngram_varlen_kernel[(num_seqs,)](
+        tok_ids,
+        positions,
+        req_slots,
+        query_start_loc,
+        ple_tok_hist,
+        t1_out,
+        t2_out,
+        int(eos_id),
+        num_warps=1,
+    )
+    return t1_out[:rows], t2_out[:rows]
+
+
+@triton.jit
+def _qwen4_gdn_ssm_rollback_kernel(
+    ssm_states_ptr,
+    ssm_scratch_ptr,
+    dst_slots_ptr,
+    src_slots_ptr,
+    stride_dst_layer: tl.int64,
+    stride_dst_slot: tl.int64,
+    stride_src_layer: tl.int64,
+    stride_src_slot: tl.int64,
+    elems_per_slot: tl.int64,
+    TILE_ELEMS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rb_idx = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(2).to(tl.int64)
+
+    dst_slot = tl.load(dst_slots_ptr + rb_idx).to(tl.int64)
+    src_slot = tl.load(src_slots_ptr + rb_idx).to(tl.int64)
+    dst_base = ssm_states_ptr + layer * stride_dst_layer + dst_slot * stride_dst_slot
+    src_base = ssm_scratch_ptr + layer * stride_src_layer + src_slot * stride_src_slot
+
+    offs = tl.arange(0, BLOCK).to(tl.int64)
+    tile_start = tile * TILE_ELEMS
+    for sub in tl.static_range(0, TILE_ELEMS // BLOCK):
+        idx = tile_start + sub * BLOCK + offs
+        mask = idx < elems_per_slot
+        vals = tl.load(src_base + idx, mask=mask)
+        tl.store(dst_base + idx, vals, mask=mask)
+
+
+@triton.jit
+def _qwen4_gdn_conv_rollback_kernel(
+    conv_states_ptr,
+    conv_scratch_ptr,
+    dst_slots_ptr,
+    src_slots_ptr,
+    stride_dst_layer: tl.int64,
+    stride_dst_slot: tl.int64,
+    stride_src_layer: tl.int64,
+    stride_src_slot: tl.int64,
+    elems_per_slot: tl.int64,
+    BLOCK: tl.constexpr,
+):
+    rb_idx = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(2).to(tl.int64)
+
+    dst_slot = tl.load(dst_slots_ptr + rb_idx).to(tl.int64)
+    src_slot = tl.load(src_slots_ptr + rb_idx).to(tl.int64)
+    dst_base = conv_states_ptr + layer * stride_dst_layer + dst_slot * stride_dst_slot
+    src_base = conv_scratch_ptr + layer * stride_src_layer + src_slot * stride_src_slot
+
+    idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = idx < elems_per_slot
+    vals = tl.load(src_base + idx, mask=mask)
+    tl.store(dst_base + idx, vals, mask=mask)
+
+
+@triton.jit
+def _qwen4_ple_rollback_kernel(
+    ple_conv_state_ptr,
+    ple_conv_scratch_ptr,
+    ple_tok_hist_ptr,
+    ple_hist_snap_ptr,
+    dst_slots_ptr,
+    src_slots_ptr,
+    hist_t0_ptr,
+    hist_t1_ptr,
+    hist_snap_flag_ptr,
+    stride_dst_slot: tl.int64,
+    stride_src_slot: tl.int64,
+    elems_per_slot: tl.int64,
+    HAS_HIST: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    rb_idx = tl.program_id(0).to(tl.int64)
+    tile = tl.program_id(1).to(tl.int64)
+
+    dst_slot = tl.load(dst_slots_ptr + rb_idx).to(tl.int64)
+    src_slot = tl.load(src_slots_ptr + rb_idx).to(tl.int64)
+
+    idx = tile * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    mask = idx < elems_per_slot
+    vals = tl.load(ple_conv_scratch_ptr + src_slot * stride_src_slot + idx, mask=mask)
+    tl.store(ple_conv_state_ptr + dst_slot * stride_dst_slot + idx, vals, mask=mask)
+
+    if HAS_HIST:
+        if tile == 0:
+            use_snap = tl.load(hist_snap_flag_ptr + rb_idx)
+            h0_snap = tl.load(ple_hist_snap_ptr + dst_slot * 2 + 1).to(tl.int64)
+            h0_imm = tl.load(hist_t0_ptr + rb_idx).to(tl.int64)
+            h0 = tl.where(use_snap != 0, h0_snap, h0_imm)
+            h1 = tl.load(hist_t1_ptr + rb_idx).to(tl.int64)
+            tl.store(ple_tok_hist_ptr + dst_slot * 2 + 0, h0)
+            tl.store(ple_tok_hist_ptr + dst_slot * 2 + 1, h1)
+
+
+def qwen4_batch_rollback_states(
+    *,
+    conv_states: torch.Tensor,
+    conv_scratch: torch.Tensor,
+    ssm_states: torch.Tensor,
+    ssm_scratch: torch.Tensor,
+    dst_slots: torch.Tensor,
+    src_slots: torch.Tensor,
+    num_rb: int,
+    ple_conv_state: torch.Tensor | None = None,
+    ple_conv_scratch: torch.Tensor | None = None,
+    ple_tok_hist: torch.Tensor | None = None,
+    ple_hist_snap: torch.Tensor | None = None,
+    hist_t0: torch.Tensor | None = None,
+    hist_t1: torch.Tensor | None = None,
+    hist_snap_flag: torch.Tensor | None = None,
+) -> None:
+    """Batch-rollback all rejected-draft recurrent GDN + PLE states across all layers."""
+    if num_rb <= 0:
+        return
+    num_lin = ssm_states.shape[0]
+    ssm_elems = ssm_states.stride(1)
+    ssm_tile = 4096
+    _qwen4_gdn_ssm_rollback_kernel[(num_rb, num_lin, triton.cdiv(ssm_elems, ssm_tile))](
+        ssm_states,
+        ssm_scratch,
+        dst_slots,
+        src_slots,
+        ssm_states.stride(0),
+        ssm_states.stride(1),
+        ssm_scratch.stride(0),
+        ssm_scratch.stride(1),
+        ssm_elems,
+        TILE_ELEMS=ssm_tile,
+        BLOCK=1024,
+        num_warps=4,
+    )
+    conv_elems = conv_states.stride(1)
+    _qwen4_gdn_conv_rollback_kernel[(num_rb, num_lin, triton.cdiv(conv_elems, 1024))](
+        conv_states,
+        conv_scratch,
+        dst_slots,
+        src_slots,
+        conv_states.stride(0),
+        conv_states.stride(1),
+        conv_scratch.stride(0),
+        conv_scratch.stride(1),
+        conv_elems,
+        BLOCK=1024,
+        num_warps=4,
+    )
+    if ple_conv_state is not None and ple_conv_scratch is not None:
+        ple_elems = ple_conv_state.stride(0)
+        has_hist = (
+            ple_tok_hist is not None
+            and ple_hist_snap is not None
+            and hist_t0 is not None
+            and hist_t1 is not None
+            and hist_snap_flag is not None
+        )
+        _qwen4_ple_rollback_kernel[(num_rb, triton.cdiv(ple_elems, 1024))](
+            ple_conv_state,
+            ple_conv_scratch,
+            ple_tok_hist if has_hist else dst_slots,
+            ple_hist_snap if has_hist else dst_slots,
+            dst_slots,
+            src_slots,
+            hist_t0 if has_hist else dst_slots,
+            hist_t1 if has_hist else dst_slots,
+            hist_snap_flag if has_hist else dst_slots,
+            ple_conv_state.stride(0),
+            ple_conv_scratch.stride(0),
+            ple_elems,
+            HAS_HIST=has_hist,
+            BLOCK=1024,
+            num_warps=4,
+        )

@@ -10,7 +10,7 @@ from collections.abc import Iterable
 
 QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
 QWEN4_MTP_TAIL_BUCKETS: tuple[int, ...] = QWEN4_VERIFY_GRAPH_BUCKETS
-DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 16
+DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 64
 
 
 def select_qwen4_verify_bucket(num_seqs: int, captured_buckets: Iterable[int]) -> int:
@@ -36,6 +36,59 @@ def select_qwen4_mtp_tail_bucket(
     return 0
 
 
+def is_qwen4_verify_graph_eligible(q_lens: Iterable[int], width: int) -> bool:
+    """Return True when a ragged or uniform verify batch fits the varlen verify CUDA Graph.
+
+    All sequences must have `1 <= q_len <= width`, allowing tail steps near `max_tokens`
+    (where some sequences have fewer than `K` drafts remaining) to stay on CUDA Graph
+    instead of falling back to eager execution.
+    """
+    if width <= 1:
+        return False
+    seen = False
+    for q_len in q_lens:
+        seen = True
+        if q_len < 1 or q_len > width:
+            return False
+    return seen
+
+
+def select_qwen4_mtp_full_bucket(
+    *,
+    num_active: int,
+    max_m: int,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    captured_buckets: Iterable[int],
+) -> int:
+    """Select a fused batched MTP (Step 0 accept + Steps 1..K-1 tail) CUDA Graph bucket."""
+    if (
+        num_active <= 0
+        or max_m <= 0
+        or num_draft_tokens <= 0
+        or max_m > num_draft_tokens + 1
+        or max_last_pos + num_draft_tokens > max_ctx
+    ):
+        return 0
+    return select_qwen4_mtp_tail_bucket(num_active, captured_buckets)
+
+
+def compute_qwen4_active_pages(
+    max_pos_or_len: int,
+    page_block_tokens: int,
+    max_pages_per_seq: int,
+    *,
+    extra_tokens: int = 0,
+) -> int:
+    """Return the active KV page-table column prefix needed for H2D staging."""
+    if max_pages_per_seq <= 0:
+        return 0
+    blk = max(1, page_block_tokens)
+    needed = max(1, (max(0, max_pos_or_len) + max(0, extra_tokens)) // blk + 2)
+    return min(max_pages_per_seq, needed)
+
+
 def compute_qwen4_sample_capacity(
     *,
     max_seqs: int,
@@ -59,10 +112,10 @@ def resolve_qwen4_mtp_max_batch_size(
     """Resolve the active batch size cap for SAIL Qwen4 MTP speculative decoding.
 
     When `configured_max_batch == 0` (auto), defaults to `default_max_batch`
-    (16, the measured crossover on 8x PPU-ZW810E where CUDA-Graphed 1-token
-    decode overtakes MTP-3 verify in aggregate throughput and tail latency).
-    Setting `ZSTEP_QWEN4_MTP_MAX_BATCH_SIZE` up to 64 enables graphed MTP-3
-    buckets `(24, 32, 48, 64)`.
+    (64, covering all captured fused verify + MTP-3 CUDA Graph buckets
+    `(1, 2, 4, 8, 12, 16, 24, 32, 48, 64)` on 8x PPU-ZW810E). Setting
+    `ZSTEP_QWEN4_MTP_MAX_BATCH_SIZE` overrides this cap (e.g. `16` to restrict
+    speculative verify to low concurrency, or higher up to the step token cap).
     """
     width = max(1, num_spec_tokens + 1)
     hard_cap = max(1, min(max_seqs, max_step_tokens // width))

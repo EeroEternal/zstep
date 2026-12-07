@@ -267,6 +267,7 @@ struct OnlineState {
     consecutive_prefills: usize,
     steps: u64,
     pending: Arc<AtomicU64>,
+    harvest_scratch: Vec<HarvestedOutput>,
 }
 
 enum LoopCommand {
@@ -515,6 +516,7 @@ fn run_loop(
         consecutive_prefills: 0,
         steps: 0,
         pending,
+        harvest_scratch: Vec::with_capacity(max_seqs),
     };
     let idle = Duration::from_millis(2);
     let mut draining = EngineState::from_u8(state.load(Ordering::Acquire)) == EngineState::Draining;
@@ -1338,12 +1340,13 @@ fn online_step(
     engine.wait_step_completed_fenced(step_id)?;
     let now = Instant::now();
 
-    let emitted = engine.harvested_outputs(step_id)?;
+    engine.harvested_outputs_into(step_id, &mut online.harvest_scratch)?;
 
     engine.promote_completed_prefixes(&mut online.active, max_pages_per_seq)?;
 
-    let eos_tokens = online.eos_tokens.clone();
-    for output in emitted {
+    let harvested_len = online.harvest_scratch.len();
+    for out_idx in 0..harvested_len {
+        let output = online.harvest_scratch[out_idx];
         let idx = *online
             .slot_to_active
             .get(output.req_slot as usize)
@@ -1361,14 +1364,14 @@ fn online_step(
         }
         let seq = &mut online.active[idx];
         let staged = seq.staged_verify.take();
-        let mut accepted = output.accepted_tokens;
-        accepted.truncate(
+        let accept_cap = output.accepted_len.min(
             seq.target_output_len
                 .saturating_sub(seq.generated_tokens.len()),
         );
         let generated_before = seq.generated_tokens.len();
-        let mut token_events = Vec::new();
-        for (accepted_idx, token) in accepted.into_iter().enumerate() {
+        let mut token_events: [Option<(u64, i32, Option<StepLogprob>)>; 8] = Default::default();
+        let mut token_events_len = 0usize;
+        for (accepted_idx, &token) in output.accepted_slice()[..accept_cap].iter().enumerate() {
             let request_id = {
                 let req_id_u64 = seq.request_id as u64;
                 if let Some(meta) = online.meta.get_mut(&req_id_u64) {
@@ -1395,7 +1398,7 @@ fn online_step(
             };
             let logprob = if seq.sampling.logprobs {
                 let token_logit_bits = output
-                    .accepted_logprobs_bits
+                    .accepted_logprobs_slice()
                     .get(accepted_idx)
                     .copied()
                     .unwrap_or(0);
@@ -1409,8 +1412,9 @@ fn online_step(
             } else {
                 None
             };
-            token_events.push((request_id, token, logprob));
-            if !seq.sampling.ignore_eos && eos_tokens.contains(&(token as u32)) {
+            token_events[token_events_len] = Some((request_id, token, logprob));
+            token_events_len += 1;
+            if !seq.sampling.ignore_eos && online.eos_tokens.contains(&(token as u32)) {
                 break;
             }
         }
@@ -1444,16 +1448,18 @@ fn online_step(
                 );
             }
         }
-        seq.refresh_draft_tokens(&output.next_draft_tokens, &engine.speculative);
-        for (request_id, token, logprob) in token_events {
-            emit(
-                online,
-                LoopEvent::Token {
-                    request_id,
-                    token: token as u32,
-                    logprob,
-                },
-            );
+        seq.refresh_draft_tokens(output.next_draft_slice(), &engine.speculative);
+        for event_slot in token_events.iter_mut().take(token_events_len) {
+            if let Some((request_id, token, logprob)) = event_slot.take() {
+                emit(
+                    online,
+                    LoopEvent::Token {
+                        request_id,
+                        token: token as u32,
+                        logprob,
+                    },
+                );
+            }
         }
     }
 
@@ -1878,6 +1884,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 0,
             pending: Arc::clone(&pending),
+            harvest_scratch: Vec::new(),
         };
 
         let mut rng = 0x1234_5678_9ABC_DEF0u64;
@@ -2086,6 +2093,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 1,
             pending: Arc::clone(&pending),
+            harvest_scratch: Vec::new(),
         };
         online.meta.insert(
             1,
@@ -2232,6 +2240,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 0,
             pending: Arc::clone(&pending),
+            harvest_scratch: Vec::new(),
         };
 
         let mut rng = 0xCAFE_BABE_1234_5678u64;
@@ -2466,6 +2475,7 @@ mod tests {
             consecutive_prefills: 0,
             steps: 2,
             pending: Arc::clone(&pending),
+            harvest_scratch: Vec::new(),
         };
         online.meta.insert(
             1,
