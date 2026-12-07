@@ -372,7 +372,9 @@ class DeepSeekV41AscendDSparkDrafter:
         if use_seq_shared:
             valid_draft = torch.ones((b, k), dtype=torch.bool, device=runner.device)
             seq_all_valid_3d = (
-                torch.cat((valid_ctx, valid_draft), dim=-1)[:, None, :].expand(b, k, 128 + k)
+                torch.cat((valid_ctx, valid_draft), dim=-1)[:, None, :]
+                .expand(b, k, 128 + k)
+                .contiguous()
             )
             has_any_c = seq_all_valid_3d.any(dim=-1)
             mask_b = ~seq_all_valid_3d
@@ -446,8 +448,8 @@ class DeepSeekV41AscendDSparkDrafter:
                         rstd_in=mhc_rstd_sp,
                         proj_out=mhc_proj_sp,
                         hc_fn_kn_nd=stage0.hc_attn_fn_kn_nd,
-                        aiv_max_rows=48,
-                        allow_split=False,
+                        aiv_max_rows=10,
+                        allow_split=True,
                     )
                     runner._aux_ev_done.record(runner._aux_stream)
             else:
@@ -784,8 +786,8 @@ class DeepSeekV41AscendDSparkDrafter:
                             rstd_in=mhc_rstd_sp,
                             proj_out=mhc_proj_sp,
                             hc_fn_kn_nd=stage.hc_ffn_fn_kn_nd,
-                            aiv_max_rows=48,
-                            allow_split=False,
+                            aiv_max_rows=10,
+                            allow_split=True,
                         )
                         runner._aux_ev_done.record(runner._aux_stream)
                 else:
@@ -976,8 +978,8 @@ class DeepSeekV41AscendDSparkDrafter:
                                 rstd_in=mhc_rstd_sp,
                                 proj_out=mhc_proj_sp,
                                 hc_fn_kn_nd=nxt_stage.hc_attn_fn_kn_nd,
-                                aiv_max_rows=48,
-                                allow_split=False,
+                                aiv_max_rows=10,
+                                allow_split=True,
                             )
                             runner._aux_ev_done.record(runner._aux_stream)
                     else:
