@@ -136,6 +136,40 @@ class _AscendCOpsBridge:
         ]
         lib.zstep_launch_mla_sink_inv_rope.restype = None
 
+        if hasattr(lib, "zstep_launch_mla_sink_inv_rope_quant"):
+            lib.zstep_launch_mla_sink_inv_rope_quant.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_mla_sink_inv_rope_quant.restype = None
+
+        if hasattr(lib, "zstep_launch_inv_rope_quant"):
+            lib.zstep_launch_inv_rope_quant.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_inv_rope_quant.restype = None
+
         lib.zstep_launch_mhc_sinkhorn.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -195,6 +229,27 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_qkv_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "zstep_launch_qkv_norm_rope_scatter_v2"):
+            lib.zstep_launch_qkv_norm_rope_scatter_v2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_qkv_norm_rope_scatter_v2.restype = None
 
         if hasattr(lib, "zstep_launch_kv_norm_rope_scatter"):
             lib.zstep_launch_kv_norm_rope_scatter.argtypes = [
@@ -1056,6 +1111,97 @@ class _AscendCOpsBridge:
         )
         return out
 
+    def has_mla_sink_inv_rope_quant(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mla_sink_inv_rope_quant")
+
+    def has_inv_rope_quant(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_inv_rope_quant")
+
+    def has_qkv_norm_rope_scatter_v2(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_qkv_norm_rope_scatter_v2")
+
+    def mla_sink_inv_rope_quant(
+        self,
+        ao: torch.Tensor,
+        lse: torch.Tensor,
+        attn_sink: torch.Tensor,
+        has_any: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        out_i8: torch.Tensor,
+        out_sc: torch.Tensor,
+        *,
+        num_rows: int,
+        num_heads: int,
+        width: int,
+        heads_per_group: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ao_c = ao.contiguous()
+        lse_c = lse.contiguous() if lse.dtype == torch.float32 else lse.float().contiguous()
+        sink_c = (
+            attn_sink.contiguous()
+            if attn_sink.dtype == torch.float32
+            else attn_sink.float().contiguous()
+        )
+        ha_c = has_any.to(torch.uint8).contiguous()
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        g_dim = int(heads_per_group) * 512
+        out_row_stride = int(out_i8.stride(0) // g_dim) if out_i8.ndim >= 3 else int(num_rows)
+        self._lib.zstep_launch_mla_sink_inv_rope_quant(
+            ao_c.data_ptr(),
+            lse_c.data_ptr(),
+            sink_c.data_ptr(),
+            ha_c.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out_i8.data_ptr(),
+            out_sc.data_ptr(),
+            int(num_rows),
+            int(num_heads),
+            int(width),
+            int(heads_per_group),
+            int(out_row_stride),
+            self._stream_ptr(out_i8.device),
+        )
+        return out_i8, out_sc
+
+    def inv_rope_quant(
+        self,
+        x: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        out_i8: torch.Tensor,
+        out_sc: torch.Tensor,
+        *,
+        heads_per_group: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        g_dim = int(heads_per_group) * 512
+        out_row_stride = int(out_i8.stride(0) // g_dim) if out_i8.ndim >= 3 else int(x.shape[0])
+        self._lib.zstep_launch_inv_rope_quant(
+            x.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out_i8.data_ptr(),
+            out_sc.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[1]),
+            int(heads_per_group),
+            int(out_row_stride),
+            self._stream_ptr(out_i8.device),
+        )
+        return out_i8, out_sc
+
     def mhc_sinkhorn_bf16_rstd(
         self,
         proj_bf16: torch.Tensor,
@@ -1151,14 +1297,38 @@ class _AscendCOpsBridge:
         cos_sin: torch.Tensor,
         positions_i32: torch.Tensor,
         swa_slots_i64: torch.Tensor,
-        qr_out: torch.Tensor,
+        qr_out: torch.Tensor | None,
         kv_arena: torch.Tensor,
         *,
         q_dim: int,
         kv_dim: int,
         layer_swa_base: int,
         eps: float = 1e-6,
+        qr_i8: torch.Tensor | None = None,
+        qr_sc: torch.Tensor | None = None,
     ) -> None:
+        if hasattr(self._lib, "zstep_launch_qkv_norm_rope_scatter_v2"):
+            self._lib.zstep_launch_qkv_norm_rope_scatter_v2(
+                qkv_in.data_ptr(),
+                q_norm_w.data_ptr(),
+                kv_norm_w.data_ptr(),
+                cos_sin.data_ptr(),
+                positions_i32.data_ptr(),
+                swa_slots_i64.data_ptr(),
+                qr_out.data_ptr() if qr_out is not None else 0,
+                kv_arena.data_ptr(),
+                qr_i8.data_ptr() if qr_i8 is not None else 0,
+                qr_sc.data_ptr() if qr_sc is not None else 0,
+                int(qkv_in.shape[0]),
+                int(q_dim),
+                int(kv_dim),
+                int(layer_swa_base),
+                float(eps),
+                self._stream_ptr(qkv_in.device),
+            )
+            return
+        if qr_out is None:
+            raise RuntimeError("qr_out is required when qkv_norm_rope_scatter_v2 is unavailable")
         self._lib.zstep_launch_qkv_norm_rope_scatter(
             qkv_in.data_ptr(),
             q_norm_w.data_ptr(),
@@ -2183,8 +2353,9 @@ def mhc_mixes_sinkhorn(
         flat_bf16 = x.reshape(rows, -1)
         dim = int(flat_bf16.shape[1])
         # Measured inside NPUGraph on 910C:
-        # - rows <= aiv_max_rows: pure-AIV fused mhc_gemv_sinkhorn (zero Cube cores; overlaps
-        #   cleanly with Cube GEMMs on _aux_stream when allow_split=False).
+        # - rows <= aiv_max_rows (12 on 40-AIV 910C): pure-AIV lock-free 2-stage Split-N
+        #   mhc_gemv_sinkhorn (<=20 AIVs for M<=10, 24 AIVs at M=12; zero Cube contention
+        #   and zero cross-block spin-wait, safe to overlap with MIX-24 Cube GEMMs).
         # - rows > aiv_max_rows: contiguous [K, 32] ND Cube mm + mhc_sinkhorn_bf16_rstd.
         if (
             rows > aiv_max_rows
@@ -2489,6 +2660,9 @@ def _sparse_mla_eager_npu(
     kv_gather_buf: torch.Tensor | None = None,
     cos_sin: torch.Tensor | None = None,
     positions_i32: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    heads_per_group: int = 8,
 ) -> tuple[torch.Tensor, bool]:
     """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
     rows, hq, dim = q.shape
@@ -2511,6 +2685,9 @@ def _sparse_mla_eager_npu(
                 kv_gather_buf=kv_gather_buf,
                 cos_sin=cos_sin,
                 positions_i32=positions_i32[r0:r1] if positions_i32 is not None else None,
+                out_i8=out_i8[:, r0:r1, :] if out_i8 is not None else None,
+                out_sc=out_sc[:, r0:r1] if out_sc is not None else None,
+                heads_per_group=heads_per_group,
             )
             all_inv_done = all_inv_done and done_c
         return out, all_inv_done
@@ -2547,6 +2724,28 @@ def _sparse_mla_eager_npu(
             if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
                 ext = get_ascend_ops_extension()
                 if ext is not None:
+                    if (
+                        out_i8 is not None
+                        and out_sc is not None
+                        and 0 < heads_per_group <= 8
+                        and (hq % heads_per_group) == 0
+                        and ext.has_mla_sink_inv_rope_quant()
+                    ):
+                        ext.mla_sink_inv_rope_quant(
+                            ao,
+                            lse,
+                            attn_sink,
+                            has_any.squeeze(-1),
+                            cos_sin,
+                            positions_i32,
+                            out_i8,
+                            out_sc,
+                            num_rows=rows,
+                            num_heads=hq,
+                            width=1,
+                            heads_per_group=heads_per_group,
+                        )
+                        return out, True
                     ext.mla_sink_inv_rope(
                         ao,
                         lse,
@@ -2591,7 +2790,13 @@ def _sparse_mla_eager_npu(
 
 
 def _should_use_bmm_sink_softmax(
-    *, num_seqs: int, width: int, hq: int, k_seq: int, aiv_cores: int | None = None
+    *,
+    num_seqs: int,
+    width: int,
+    hq: int,
+    k_seq: int,
+    want_quant: bool = False,
+    aiv_cores: int | None = None,
 ) -> bool:
     """Return True when BMM + AscendC `attn_sink_softmax_bf16` beats FIA on 910C."""
     if hq > 16 or not (0 < k_seq <= 512):
@@ -2604,8 +2809,14 @@ def _should_use_bmm_sink_softmax(
             return bwh * k_seq <= 550_000
         return num_seqs <= 8 and bwh <= 16384
     if width < 32:
-        return bwh * k_seq <= 110_000
-    return num_seqs <= 4 and bwh <= 4096
+        return bwh * k_seq <= 175_000
+    # Prefill crossover measured on 910C (where SWA+MLA k_seq is 255..383):
+    # - BF16 (`rope_inplace`, zero full-D quant overhead): BMM wins up to bwh <= 6144
+    #   (covers TP=8 prefill:b1..b6, saving 1.0-2.9 ms/step vs FIA; b8 routes to FIA).
+    # - W8A8 (`inv_rope_quant` vs `mla_sink_inv_rope_quant`): BMM+quant wins for bwh <= 4096
+    #   (TP=4 prefill:b1/b2 & mixed:*:p1, saving 2-5.7 ms/step), while b3/b4 (6144/8192)
+    #   route to FIA+quant (saving 7.9-15.1 ms/step).
+    return bwh <= (4096 if want_quant else 6144)
 
 
 def sparse_mla_seq_shared_npu(
@@ -2626,6 +2837,9 @@ def sparse_mla_seq_shared_npu(
     attn_mask_add_pre: torch.Tensor | None = None,
     cos_step: torch.Tensor | None = None,
     neg_sin_step: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    heads_per_group: int = 8,
 ) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
@@ -2657,6 +2871,19 @@ def sparse_mla_seq_shared_npu(
         kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
 
     ext = get_ascend_ops_extension()
+    want_quant = (
+        out_i8 is not None
+        and out_sc is not None
+        and cos_sin is not None
+        and positions_i32 is not None
+        and dim == 512
+        and hq <= 16
+        and 0 < heads_per_group <= 8
+        and (hq % heads_per_group) == 0
+        and ext is not None
+        and ext.has_mla_sink_inv_rope_quant()
+        and ext.has_inv_rope_quant()
+    )
     if (
         ext is not None
         and ext.has_attn_sink_softmax_bf16()
@@ -2667,6 +2894,7 @@ def sparse_mla_seq_shared_npu(
             width=width,
             hq=hq,
             k_seq=k_seq,
+            want_quant=want_quant,
             aiv_cores=get_npu_vector_core_num(),
         )
     ):
@@ -2685,6 +2913,11 @@ def sparse_mla_seq_shared_npu(
         )
         out_3d = out.view(num_seqs, width * hq, dim)
         torch.bmm(scores_bf16, kv_3d, out=out_3d)
+        if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+            ext.inv_rope_quant(
+                out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
+            )
+            return out, True
         if cos_sin is not None and positions_i32 is not None:
             ext.rope_inplace(out, cos_sin, positions_i32, inverse=True)
             return out, True
@@ -2699,7 +2932,13 @@ def sparse_mla_seq_shared_npu(
             return out, True
         return out, False
 
-    if width >= 32 and num_seqs <= 4 and k_seq <= 512 and dim == 512:
+    if (
+        (ext is None or not ext.has_attn_sink_softmax_bf16())
+        and width >= 32
+        and num_seqs <= 4
+        and k_seq <= 512
+        and dim == 512
+    ):
         kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
         q_2 = q.view(num_seqs, width * hq, dim)
         scores = torch.bmm(q_2, kv_3d.transpose(1, 2)).view(num_seqs, width, hq, k_seq).float()
@@ -2750,8 +2989,23 @@ def sparse_mla_seq_shared_npu(
         softmax_lse_flag=True,
     )
     if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
-        ext = get_ascend_ops_extension()
         if ext is not None:
+            if want_quant and out_i8 is not None and out_sc is not None:
+                ext.mla_sink_inv_rope_quant(
+                    ao_seq,
+                    lse_seq,
+                    attn_sink,
+                    has_any.reshape(rows),
+                    cos_sin,
+                    positions_i32,
+                    out_i8,
+                    out_sc,
+                    num_rows=rows,
+                    num_heads=hq,
+                    width=width,
+                    heads_per_group=heads_per_group,
+                )
+                return out, True
             ext.mla_sink_inv_rope(
                 ao_seq,
                 lse_seq,
@@ -2789,6 +3043,9 @@ def sparse_mla_forward(
     kv_gather_buf: torch.Tensor | None = None,
     cos_sin: torch.Tensor | None = None,
     positions_i32: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    heads_per_group: int = 8,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
@@ -2812,6 +3069,9 @@ def sparse_mla_forward(
             kv_gather_buf=kv_gather_buf,
             cos_sin=cos_sin,
             positions_i32=positions_i32,
+            out_i8=out_i8,
+            out_sc=out_sc,
+            heads_per_group=heads_per_group,
         )
         if cos_sin is not None and positions_i32 is not None:
             return res_out, inv_done

@@ -1663,18 +1663,25 @@ def test_ascend_sparse_mla_bmm_vs_fia_crossover_thresholds() -> None:
     pytest.importorskip("torch")
     from zstep_worker.kernels_ascend.dsv41_ascend_ops import _should_use_bmm_sink_softmax
 
-    # Decode / verify (w=5, TP=8 hq=16): B=1..8 use BMM, B=32 (C=64) uses FIA
-    assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=16, k_seq=132) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=5, width=5, hq=16, k_seq=132) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=8, width=5, hq=16, k_seq=132) is True
+    # Decode / verify (w=5, hq=8): B=1..16 (and B=32@K132) use BMM, B=32@K220 uses FIA
+    assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=8, k_seq=132) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=8, k_seq=220) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=220) is False
+    # Decode / verify (w=3, TP=4 hq=16): B=1..16 use BMM, B=32 uses FIA
+    assert _should_use_bmm_sink_softmax(num_seqs=1, width=3, hq=16, k_seq=130, want_quant=True) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=220, want_quant=True) is True
     assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=16, k_seq=132) is False
-    # Prefill (w=128, TP=8 hq=16): B=1..2 use BMM, B=3..8 use FIA
-    assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=16, k_seq=255) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=2, width=128, hq=16, k_seq=255) is True
-    assert _should_use_bmm_sink_softmax(num_seqs=3, width=128, hq=16, k_seq=255) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255) is False
-    assert _should_use_bmm_sink_softmax(num_seqs=8, width=128, hq=16, k_seq=255) is False
-    # TP=4 (hq=32 > 16) always routes to FIA
+    # Prefill BF16 (w=128, TP=8 hq=8): B=1..6 (bwh<=6144) use BMM, B=8 uses FIA
+    assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=8, k_seq=255) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=5, width=128, hq=8, k_seq=383) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=6, width=128, hq=8, k_seq=383) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=8, width=128, hq=8, k_seq=255) is False
+    # Prefill W8A8 (w=128, TP=4 hq=16): B=1..2 (bwh<=4096) use BMM, B=3..4 use FIA+quant
+    assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=16, k_seq=383, want_quant=True) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=2, width=128, hq=16, k_seq=383, want_quant=True) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=3, width=128, hq=16, k_seq=255, want_quant=True) is False
+    assert _should_use_bmm_sink_softmax(num_seqs=4, width=128, hq=16, k_seq=255, want_quant=True) is False
+    # hq=32 (>16) always routes to FIA
     assert _should_use_bmm_sink_softmax(num_seqs=1, width=5, hq=32, k_seq=132) is False
     assert _should_use_bmm_sink_softmax(num_seqs=1, width=128, hq=32, k_seq=255) is False
 
@@ -1768,7 +1775,7 @@ def test_ascend_mhc_post_pre_rmsnorm_null_norm_parity_on_npu() -> None:
 
 
 def test_ascend_aux_mhc_split_concurrent_mix24_stress() -> None:
-    """Verify `aiv_max_rows=10, allow_split=True` on `_aux_stream` (<=20 aux blocks) stress."""
+    """Verify lock-free 2-stage Split-N mHC parity and MIX-24 concurrent stress (`aiv_max_rows=12`)."""
     if not _has_npu():
         pytest.skip("Ascend NPU not available")
     import torch
@@ -1776,25 +1783,45 @@ def test_ascend_aux_mhc_split_concurrent_mix24_stress() -> None:
     from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
 
     dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
     aux_s = torch.npu.Stream(device=dev)
     ev1, ev2 = torch.npu.Event(), torch.npu.Event()
-    w13_nt = torch.randint(-100, 100, (2048, 5120), dtype=torch.int8, device=dev).contiguous().t()
-    s13 = torch.ones((2048,), dtype=torch.bfloat16, device=dev) * 0.01
+    w13_nt = torch.randint(-100, 100, (4096, 5120), dtype=torch.int8, device=dev).contiguous().t()
+    s13 = torch.ones((4096,), dtype=torch.bfloat16, device=dev) * 0.01
     w_hc = torch.randn((24, 20480), dtype=torch.bfloat16, device=dev) * 0.01
-    w_hc_kn = torch.randn((20480, 32), dtype=torch.bfloat16, device=dev) * 0.01
+    w_hc_kn = torch.zeros((20480, 32), dtype=torch.bfloat16, device=dev)
+    w_hc_kn[:, :24] = w_hc.t()
     scale = torch.ones((3,), dtype=torch.float32, device=dev) * 0.01
     base = torch.zeros((24,), dtype=torch.float32, device=dev)
-    for m in (1, 4, 10, 20):
+    for m in (1, 4, 8, 12, 16, 20):
         qx = torch.randint(-100, 100, (m, 5120), dtype=torch.int8, device=dev)
         sx = torch.ones((m,), dtype=torch.float32, device=dev) * 0.01
         xm = torch.randn((m, 20480), dtype=torch.bfloat16, device=dev)
-        rstd = torch.ones((m,), dtype=torch.float32, device=dev)
+        rstd = torch.zeros((m, 8), dtype=torch.float32, device=dev)
+        rstd[:, 0] = torch.rsqrt((xm.float() * xm.float()).mean(dim=-1) + 1.0e-20)
         proj = torch.empty((m, 32), dtype=torch.bfloat16, device=dev)
-        pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
-        post = torch.empty((m, 4), dtype=torch.float32, device=dev)
-        comb = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
+        pre_ref = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        post_ref = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        comb_ref = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
+        ascend_ops.mhc_mixes_sinkhorn(
+            xm,
+            w_hc,
+            scale,
+            base,
+            pre_out=pre_ref,
+            post_out=post_ref,
+            comb_out=comb_ref,
+            rstd_in=rstd,
+            proj_out=proj,
+            hc_fn_kn_nd=w_hc_kn,
+            aiv_max_rows=12,
+            allow_split=False,
+        )
+        pre = torch.empty_like(pre_ref)
+        post = torch.empty_like(post_ref)
+        comb = torch.empty_like(comb_ref)
         cur = torch.npu.current_stream(dev)
-        for _ in range(50):
+        for _ in range(100):
             ev1.record(cur)
             with torch.npu.stream(aux_s):
                 aux_s.wait_event(ev1)
@@ -1809,7 +1836,7 @@ def test_ascend_aux_mhc_split_concurrent_mix24_stress() -> None:
                     rstd_in=rstd,
                     proj_out=proj,
                     hc_fn_kn_nd=w_hc_kn,
-                    aiv_max_rows=10,
+                    aiv_max_rows=12,
                     allow_split=True,
                 )
                 ev2.record(aux_s)
@@ -1819,6 +1846,161 @@ def test_ascend_aux_mhc_split_concurrent_mix24_stress() -> None:
             cur.wait_event(ev2)
         torch.npu.synchronize(dev)
         assert torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
+        assert (pre - pre_ref).abs().max().item() < 1e-5
+        assert (post - post_ref).abs().max().item() < 1e-5
+        assert (comb - comb_ref).abs().max().item() < 1e-5
+
+
+def test_ascend_qkv_norm_rope_scatter_quant_parity_on_npu() -> None:
+    """Verify `qkv_norm_rope_scatter` fused `(qr_i8, qr_sc)` and `qr_out=None` parity on 910C."""
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    import torch
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_qkv_norm_rope_scatter_v2()
+    torch.manual_seed(2026)
+
+    q_dim, kv_dim = 1280, 512
+    q_nw = torch.randn((q_dim,), dtype=torch.bfloat16, device=dev)
+    kv_nw = torch.randn((kv_dim,), dtype=torch.bfloat16, device=dev)
+    angles = torch.randn((256, 32), dtype=torch.float32, device=dev)
+    cos_sin = torch.stack((torch.cos(angles), torch.sin(angles)), dim=-1).flatten(-2).contiguous()
+
+    for rows in (1, 5, 25, 160):
+        qkv = torch.randn((rows, q_dim + kv_dim), dtype=torch.bfloat16, device=dev)
+        pos = torch.randint(0, 256, (rows,), dtype=torch.int32, device=dev)
+        slots = torch.arange(rows, dtype=torch.int64, device=dev)
+        qr_ref = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
+        kv_ref = torch.zeros((rows + 4, kv_dim), dtype=torch.bfloat16, device=dev)
+        ext.qkv_norm_rope_scatter(
+            qkv, q_nw, kv_nw, cos_sin, pos, slots, qr_ref, kv_ref,
+            q_dim=q_dim, kv_dim=kv_dim, layer_swa_base=0,
+        )
+
+        qr_i8 = torch.empty((rows, q_dim), dtype=torch.int8, device=dev)
+        qr_sc = torch.empty((rows,), dtype=torch.float32, device=dev)
+        kv_null = torch.zeros((rows + 4, kv_dim), dtype=torch.bfloat16, device=dev)
+        ext.qkv_norm_rope_scatter(
+            qkv, q_nw, kv_nw, cos_sin, pos, slots, None, kv_null,
+            q_dim=q_dim, kv_dim=kv_dim, layer_swa_base=0, qr_i8=qr_i8, qr_sc=qr_sc,
+        )
+
+        qr_both = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
+        qr_i8_b = torch.empty((rows, q_dim), dtype=torch.int8, device=dev)
+        qr_sc_b = torch.empty((rows,), dtype=torch.float32, device=dev)
+        kv_both = torch.zeros((rows + 4, kv_dim), dtype=torch.bfloat16, device=dev)
+        ext.qkv_norm_rope_scatter(
+            qkv, q_nw, kv_nw, cos_sin, pos, slots, qr_both, kv_both,
+            q_dim=q_dim, kv_dim=kv_dim, layer_swa_base=0, qr_i8=qr_i8_b, qr_sc=qr_sc_b,
+        )
+        torch.npu.synchronize(dev)
+
+        ref_f = qr_ref.float()
+        ref_sc = ref_f.abs().amax(dim=-1).clamp(min=1.0e-8) / 127.0
+        ref_i8 = torch.round(ref_f / ref_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+        assert torch.equal(kv_null, kv_ref)
+        assert torch.equal(qr_both, qr_ref)
+        assert torch.equal(qr_i8, qr_i8_b)
+        assert torch.equal(qr_sc, qr_sc_b)
+        assert (qr_i8.int() - ref_i8.int()).abs().max().item() <= 1
+        cos_sim = torch.nn.functional.cosine_similarity(
+            (qr_i8.float() * qr_sc.unsqueeze(-1)).flatten(),
+            (ref_i8.float() * ref_sc.unsqueeze(-1)).flatten(),
+            dim=0,
+        ).item()
+        assert cos_sim > 0.9999
+
+
+def test_ascend_mla_quant_kernels_and_strided_slices_on_npu() -> None:
+    """Verify `mla_sink_inv_rope_quant` and `inv_rope_quant` on full & strided row slices."""
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    import torch
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_mla_sink_inv_rope_quant() and ext.has_inv_rope_quant()
+    torch.manual_seed(2026)
+
+    angles = torch.randn((256, 32), dtype=torch.float32, device=dev)
+    cos_sin = torch.stack((torch.cos(angles), torch.sin(angles)), dim=-1).flatten(-2).contiguous()
+
+    for hq in (8, 16):
+        ng = hq // 8
+        sink = torch.randn((hq,), dtype=torch.float32, device=dev) * 0.5
+        total_rows = 40
+        out_i8_full = torch.zeros((ng, total_rows, 4096), dtype=torch.int8, device=dev)
+        out_sc_full = torch.zeros((ng, total_rows), dtype=torch.float32, device=dev)
+
+        # Write two consecutive strided slices [0:15] and [15:35] into the larger buffer.
+        for r_beg, num_seqs, width in ((0, 3, 5), (15, 4, 5)):
+            rows = num_seqs * width
+            r_end = r_beg + rows
+            ao = torch.randn((rows, hq, 512), dtype=torch.bfloat16, device=dev)
+            lse = torch.randn((num_seqs, hq, width, 1), dtype=torch.float32, device=dev) * 2.0
+            has_any = torch.ones((rows,), dtype=torch.bool, device=dev)
+            has_any[1] = False
+            pos = torch.randint(0, 256, (rows,), dtype=torch.int32, device=dev)
+
+            ref_bf16 = torch.empty((rows, hq, 512), dtype=torch.bfloat16, device=dev)
+            ext.mla_sink_inv_rope(ao, lse, sink, has_any, cos_sin, pos, ref_bf16, width=width)
+            ext.mla_sink_inv_rope_quant(
+                ao,
+                lse,
+                sink,
+                has_any,
+                cos_sin,
+                pos,
+                out_i8_full[:, r_beg:r_end, :],
+                out_sc_full[:, r_beg:r_end],
+                num_rows=rows,
+                num_heads=hq,
+                width=width,
+                heads_per_group=8,
+            )
+            torch.npu.synchronize(dev)
+
+            ref_g = ref_bf16.view(rows, ng, 4096).permute(1, 0, 2).contiguous().float()
+            ref_sc = ref_g.abs().amax(dim=-1).clamp(min=1.0e-8) / 127.0
+            ref_i8 = torch.round(ref_g / ref_sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+            got_i8 = out_i8_full[:, r_beg:r_end, :]
+            got_sc = out_sc_full[:, r_beg:r_end]
+            assert got_i8[:, 1, :].abs().max().item() == 0
+            assert (got_i8.int() - ref_i8.int()).abs().max().item() <= 1
+            cos_sim = torch.nn.functional.cosine_similarity(
+                (got_i8.float() * got_sc.unsqueeze(-1)).flatten(),
+                (ref_i8.float() * ref_sc.unsqueeze(-1)).flatten(),
+                dim=0,
+            ).item()
+            assert cos_sim > 0.9999
+
+            # Verify inv_rope_quant on the exact same strided slice.
+            ao_inv = ao.clone()
+            ext.rope_inplace(ao_inv, cos_sin, pos, inverse=True)
+            ext.inv_rope_quant(
+                ao,
+                cos_sin,
+                pos,
+                out_i8_full[:, r_beg:r_end, :],
+                out_sc_full[:, r_beg:r_end],
+                heads_per_group=8,
+            )
+            torch.npu.synchronize(dev)
+            ref_inv_g = ao_inv.view(rows, ng, 4096).permute(1, 0, 2).contiguous().float()
+            ref_inv_sc = ref_inv_g.abs().amax(dim=-1).clamp(min=1.0e-8) / 127.0
+            ref_inv_i8 = (
+                torch.round(ref_inv_g / ref_inv_sc.unsqueeze(-1))
+                .clamp(-127.0, 127.0)
+                .to(torch.int8)
+            )
+            assert (out_i8_full[:, r_beg:r_end, :].int() - ref_inv_i8.int()).abs().max().item() <= 1
+        assert out_i8_full[:, 35:, :].abs().max().item() == 0
 
 
 def test_ascend_sparse_mla_bmm_vs_fia_crossover_48aiv() -> None:
