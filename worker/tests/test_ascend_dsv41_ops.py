@@ -1867,7 +1867,15 @@ def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
         post = torch.empty((m, 4), dtype=torch.float32, device=dev)
         comb = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
 
-        def step() -> None:
+        def step(
+            xm: torch.Tensor = xm,
+            pre: torch.Tensor = pre,
+            post: torch.Tensor = post,
+            comb: torch.Tensor = comb,
+            rstd: torch.Tensor = rstd,
+            qx: torch.Tensor = qx,
+            sx: torch.Tensor = sx,
+        ) -> None:
             cur = torch.npu.current_stream(dev)
             ev1.record(cur)
             with torch.npu.stream(aux_s):
