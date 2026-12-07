@@ -587,6 +587,8 @@ class AscendHcclCollectives:
                 )
                 self.all_gather_bytes(src_pad, output=pack_all_pad)
                 pack_all = pack_all_pad[:, :rows, :]
+                pack_rows_pad = rows_pad
+                pack_raw = pack_all_pad
             else:
                 pack_all = torch.empty(
                     (self.world_size, rows, 4), dtype=torch.int32, device=self.device
@@ -594,6 +596,8 @@ class AscendHcclCollectives:
                 dist.all_gather_into_tensor(
                     pack_all, src_pad[:rows].contiguous(), group=self.hccl_group
                 )
+                pack_rows_pad = rows
+                pack_raw = pack_all
         else:
             if local_logits.dtype == torch.bfloat16 and v_cols >= 2:
                 lg_work = local_logits.clone()
@@ -626,11 +630,38 @@ class AscendHcclCollectives:
                 )
                 self.all_gather_bytes(src_pad, output=pack_all_pad)
                 pack_all = pack_all_pad[:, :rows, :]
+                pack_rows_pad = rows_pad
+                pack_raw = pack_all_pad
             else:
                 pack_all = torch.empty(
                     (self.world_size, rows, 4), dtype=torch.int32, device=self.device
                 )
                 dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
+                pack_rows_pad = rows
+                pack_raw = pack_all
+
+        if (
+            self.device.type == "npu"
+            and self.world_size <= 16
+            and pack_raw.is_contiguous()
+            and out_tokens.is_contiguous()
+            and out_logprobs.is_contiguous()
+            and (out_packed is None or out_packed.is_contiguous())
+        ):
+            from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+            ext_red = ascend_ops.get_ascend_ops_extension()
+            if ext_red is not None and ext_red.has_tp_top2_reduce():
+                ext_red.tp_top2_reduce(
+                    pack_raw,
+                    out_tokens,
+                    out_logprobs,
+                    out_packed,
+                    world_size=self.world_size,
+                    rows=rows,
+                    rows_pad=pack_rows_pad,
+                )
+                return
 
         # Unpack [world_size, rows, 4] -> [rows, world_size * 2] and select global Top-2.
         cand_vals = (
@@ -702,6 +733,8 @@ class AscendHcclCollectives:
             )
             self.all_gather_bytes(src_pad, output=pack_all_pad)
             pack_all = pack_all_pad[:, :rows, :]
+            pack_rows_pad = rows_pad
+            pack_raw = pack_all_pad
         else:
             pack_all = torch.empty(
                 (self.world_size, rows, 2), dtype=torch.int32, device=self.device
@@ -709,6 +742,26 @@ class AscendHcclCollectives:
             dist.all_gather_into_tensor(
                 pack_all, src_pad[:rows].contiguous(), group=self.hccl_group
             )
+            pack_rows_pad = rows
+            pack_raw = pack_all
+        if (
+            self.device.type == "npu"
+            and self.world_size <= 16
+            and pack_raw.is_contiguous()
+            and out_tokens.is_contiguous()
+        ):
+            from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+            ext_red = ascend_ops.get_ascend_ops_extension()
+            if ext_red is not None and ext_red.has_tp_top1_reduce():
+                ext_red.tp_top1_reduce(
+                    pack_raw,
+                    out_tokens,
+                    world_size=self.world_size,
+                    rows=rows,
+                    rows_pad=pack_rows_pad,
+                )
+                return
         cand_vals = pack_all[:, :, 0].contiguous().view(torch.float32).transpose(0, 1)
         cand_ids = pack_all[:, :, 1].transpose(0, 1)
         best_pos = cand_vals.argmax(dim=-1, keepdim=True)
@@ -740,11 +793,33 @@ class AscendHcclCollectives:
             )
             self.all_gather_bytes(src_pad, output=pack_all_pad)
             pack_all = pack_all_pad[:, :rows, :]
+            pack_rows_pad = rows_pad
+            pack_raw = pack_all_pad
         else:
             pack_all = torch.empty(
                 (self.world_size, rows, 2), dtype=torch.int32, device=self.device
             )
             dist.all_gather_into_tensor(pack_all, local_pack, group=self.hccl_group)
+            pack_rows_pad = rows
+            pack_raw = pack_all
+        if (
+            self.device.type == "npu"
+            and self.world_size <= 16
+            and pack_raw.is_contiguous()
+            and out_tokens.is_contiguous()
+        ):
+            from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+            ext_red = ascend_ops.get_ascend_ops_extension()
+            if ext_red is not None and ext_red.has_tp_top1_reduce():
+                ext_red.tp_top1_reduce(
+                    pack_raw,
+                    out_tokens,
+                    world_size=self.world_size,
+                    rows=rows,
+                    rows_pad=pack_rows_pad,
+                )
+                return
         cand_vals = pack_all[:, :, 0].contiguous().view(torch.float32).transpose(0, 1)
         cand_ids = pack_all[:, :, 1].transpose(0, 1)
         best_pos = cand_vals.argmax(dim=-1, keepdim=True)

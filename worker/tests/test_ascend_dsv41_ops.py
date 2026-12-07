@@ -2091,3 +2091,170 @@ def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
             g.replay()
         torch.npu.synchronize(dev)
         assert torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
+
+
+def test_ascend_sparse_mla_bmm_vs_fia_crossover_40aiv() -> None:
+    """Verify 20-AIC / 40-AIV Ascend910_9362 BMM+sink_softmax vs FIA routing boundaries."""
+    pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import _should_use_bmm_sink_softmax
+
+    # DP4 verify:b16 SWA & MLA (k<=256, bwh*k <= 220_000) route to BMM
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=130, aiv_cores=40) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=255, aiv_cores=40) is True
+    # DP4 verify:b16 MLA512 (k=512, bwh*k = 393_216) routes to FIA
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=3, hq=16, k_seq=512, aiv_cores=40) is False
+    # DP2 verify:b16 & verify:b5 route to BMM
+    assert _should_use_bmm_sink_softmax(num_seqs=16, width=5, hq=8, k_seq=256, aiv_cores=40) is True
+    assert _should_use_bmm_sink_softmax(num_seqs=5, width=5, hq=8, k_seq=256, aiv_cores=40) is True
+    # DP2 verify:b32 & draft:b32 (num_seqs=32) route to FIA on 40-AIV
+    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=132, aiv_cores=40) is False
+    assert _should_use_bmm_sink_softmax(num_seqs=32, width=4, hq=8, k_seq=132, aiv_cores=40) is False
+    assert _should_use_bmm_sink_softmax(num_seqs=32, width=5, hq=8, k_seq=256, aiv_cores=40) is False
+
+
+def test_ascend_tp_top1_and_top2_reduce_parity_on_npu() -> None:
+    """Verify fused dsv41_tp_top1_reduce and dsv41_tp_top2_reduce are bit-exact across odd/even rows."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    ext = ops.get_ascend_ops_extension()
+    if ext is None or not ext.has_tp_top1_reduce() or not ext.has_tp_top2_reduce():
+        pytest.skip("tp_top1_reduce / tp_top2_reduce not built")
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(2026)
+
+    for ws in (2, 4, 8):
+        for rows in (1, 3, 5, 13, 16, 17, 32, 48, 128, 160):
+            rows_pad = (rows + 3) & ~3
+            vals = torch.randn((ws, rows_pad), dtype=torch.float32, device=dev)
+            ids = torch.randint(0, 155648, (ws, rows_pad), dtype=torch.int32, device=dev)
+            pack1 = torch.stack((vals.view(torch.int32), ids), dim=-1).contiguous()
+            out_tok1 = torch.full((rows,), -1, dtype=torch.int32, device=dev)
+            ext.tp_top1_reduce(pack1, out_tok1, world_size=ws, rows=rows, rows_pad=rows_pad)
+            torch.npu.synchronize(dev)
+
+            best_idx = vals[:, :rows].argmax(dim=0)
+            ref_tok1 = ids[:, :rows].gather(0, best_idx.unsqueeze(0)).squeeze(0)
+            assert torch.equal(out_tok1, ref_tok1), f"top1 mismatch ws={ws} rows={rows}"
+
+            vals2 = torch.randn((ws, rows_pad, 2), dtype=torch.float32, device=dev)
+            ids2 = torch.randint(0, 155648, (ws, rows_pad, 2), dtype=torch.int32, device=dev)
+            pack2 = torch.cat((vals2.view(torch.int32), ids2), dim=-1).contiguous()
+            out_tok2 = torch.full((rows, 2), -1, dtype=torch.int32, device=dev)
+            out_lp2 = torch.full((rows, 2), float("nan"), dtype=torch.float32, device=dev)
+            out_pk2 = torch.full((rows, 4), -1, dtype=torch.int32, device=dev)
+            ext.tp_top2_reduce(
+                pack2,
+                out_tok2,
+                out_lp2,
+                out_packed=out_pk2,
+                world_size=ws,
+                rows=rows,
+                rows_pad=rows_pad,
+            )
+            torch.npu.synchronize(dev)
+
+            flat_v = vals2[:, :rows, :].permute(1, 0, 2).reshape(rows, ws * 2)
+            flat_i = ids2[:, :rows, :].permute(1, 0, 2).reshape(rows, ws * 2)
+            top_v, top_idx = torch.topk(flat_v, k=2, dim=-1, largest=True, sorted=True)
+            top_i = flat_i.gather(-1, top_idx)
+            assert torch.equal(out_tok2, top_i), f"top2 tok mismatch ws={ws} rows={rows}"
+            assert torch.equal(out_lp2, top_v), f"top2 lp mismatch ws={ws} rows={rows}"
+            assert torch.equal(out_pk2[:, :2], top_i)
+            assert torch.equal(out_pk2[:, 2:], top_v.view(torch.int32))
+
+
+def test_ascend_mhc_gemv_sinkhorn_and_rmsnorm_rows20_parity_on_npu() -> None:
+    """Verify kt=4096 vertical-accumulator mhc_gemv_sinkhorn and full-chip Split-D rows=20 rmsnorm."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(2026)
+
+    w_hc = (torch.randn((24, 20480), dtype=torch.float32, device=dev) * 0.02).to(torch.bfloat16)
+    w_kn_nd = torch.nn.functional.pad(w_hc.t(), (0, 8)).contiguous()
+    scale = torch.tensor([0.05, 0.05, 0.05], dtype=torch.float32, device=dev)
+    base = torch.zeros((24,), dtype=torch.float32, device=dev)
+    base[8:24] = torch.eye(4, dtype=torch.float32, device=dev).reshape(-1)
+
+    for m in (1, 4, 12, 16, 20, 24):
+        h = (torch.randn((m, 4, 5120), dtype=torch.float32, device=dev) * 0.5).to(torch.bfloat16)
+        rstd = torch.zeros((m, 8), dtype=torch.float32, device=dev)
+        rstd[:, 0] = torch.rsqrt(h.reshape(m, -1).float().pow(2).mean(dim=-1) + 1.0e-6)
+        ref_pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        ref_post = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        ref_comb = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
+        ops.mhc_mixes_sinkhorn(
+            h,
+            w_hc,
+            scale,
+            base,
+            pre_out=ref_pre,
+            post_out=ref_post,
+            comb_out=ref_comb,
+            rstd_in=rstd,
+            hc_fn_kn_nd=w_kn_nd,
+            aiv_max_rows=0,
+        )
+        for allow_split in (False, True):
+            got_pre = torch.empty_like(ref_pre)
+            got_post = torch.empty_like(ref_post)
+            got_comb = torch.empty_like(ref_comb)
+            ops.mhc_mixes_sinkhorn(
+                h,
+                w_hc,
+                scale,
+                base,
+                pre_out=got_pre,
+                post_out=got_post,
+                comb_out=got_comb,
+                rstd_in=rstd,
+                hc_fn_kn_nd=w_kn_nd,
+                aiv_max_rows=24,
+                allow_split=allow_split,
+            )
+            torch.npu.synchronize(dev)
+            assert (got_pre - ref_pre).abs().max().item() < 5e-3
+            assert (got_post - ref_post).abs().max().item() < 5e-3
+            assert (got_comb - ref_comb).abs().max().item() < 5e-3
+
+    # Verify full-chip Split-D (40/40 AIVs at rows=20 on 40-AIV chips) is exact & race-free
+    rows = 20
+    norm_w = (torch.randn((5120,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(torch.bfloat16)
+    sub_out = torch.randn((rows, 5120), dtype=torch.bfloat16, device=dev) * 0.5
+    h_in = torch.randn((rows, 4, 5120), dtype=torch.bfloat16, device=dev) * 0.5
+    post_mix = torch.rand((rows, 4), dtype=torch.float32, device=dev) * 2.0
+    comb_mix = torch.rand((rows, 4, 4), dtype=torch.float32, device=dev)
+    comb_mix = comb_mix / comb_mix.sum(dim=-1, keepdim=True)
+    pre_mix = torch.rand((rows, 4), dtype=torch.float32, device=dev)
+    h_ref = torch.empty_like(h_in)
+    xn_ref = torch.empty((rows, 5120), dtype=torch.bfloat16, device=dev)
+    rstd_ref = torch.full((rows, 8), -1.0, dtype=torch.float32, device=dev)
+    ops.mhc_post(sub_out, h_in, post_mix, comb_mix, out=h_ref)
+    ops.mhc_pre_rmsnorm(h_ref, pre_mix, norm_w, normed_out=xn_ref, rstd_out=rstd_ref)
+    h_fus = torch.full_like(h_in, float("nan"))
+    xn_fus = torch.full_like(xn_ref, float("nan"))
+    rstd_fus = torch.full_like(rstd_ref, -1.0)
+    ops.mhc_post_pre_rmsnorm(
+        sub_out,
+        h_in,
+        post_mix,
+        comb_mix,
+        pre_mix,
+        norm_w,
+        h_out=h_fus,
+        normed_out=xn_fus,
+        rstd_out=rstd_fus,
+    )
+    torch.npu.synchronize(dev)
+    assert torch.equal(h_fus, h_ref)
+    assert (xn_fus.float() - xn_ref.float()).abs().max().item() <= 1e-2
+    assert (rstd_fus[:, 0] - rstd_ref[:, 0]).abs().max().item() < 1e-5
