@@ -730,12 +730,18 @@ fn usage_json(
     prompt_tokens: usize,
     completion_tokens: usize,
     reasoning_tokens: Option<usize>,
+    cached_tokens: Option<usize>,
 ) -> Value {
     let mut usage = json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
     });
+    if let Some(ct) = cached_tokens {
+        usage["prompt_tokens_details"] = json!({
+            "cached_tokens": ct,
+        });
+    }
     if let Some(rt) = reasoning_tokens {
         usage["completion_tokens_details"] = json!({
             "reasoning_tokens": rt,
@@ -751,6 +757,7 @@ fn usage_chunk_json(
     prompt_tokens: usize,
     completion_tokens: usize,
     reasoning_tokens: Option<usize>,
+    cached_tokens: Option<usize>,
 ) -> String {
     json!({
         "id": id,
@@ -758,7 +765,12 @@ fn usage_chunk_json(
         "created": created,
         "model": model,
         "choices": [],
-        "usage": usage_json(prompt_tokens, completion_tokens, reasoning_tokens),
+        "usage": usage_json(
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            cached_tokens,
+        ),
     })
     .to_string()
 }
@@ -1486,6 +1498,7 @@ async fn chat_completions(
                                     s.prompt_tokens,
                                     s.decoder.token_count(),
                                     s.track_reasoning_tokens.then_some(s.reasoning_tokens),
+                                    None,
                                 )
                             ));
                         }
@@ -1495,7 +1508,11 @@ async fn chat_completions(
                     }
                     Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
                 }
-                Some(LoopEvent::Finished { reason, .. }) => {
+                Some(LoopEvent::Finished {
+                    reason,
+                    cached_tokens,
+                    ..
+                }) => {
                     s.guard.disarm();
                     if !s.sent_role {
                         payloads.push(format!(
@@ -1570,6 +1587,7 @@ async fn chat_completions(
                                 s.prompt_tokens,
                                 s.decoder.token_count(),
                                 s.track_reasoning_tokens.then_some(s.reasoning_tokens),
+                                Some(cached_tokens),
                             )
                         ));
                     }
@@ -1644,6 +1662,7 @@ async fn chat_completions(
     let mut reasoning_tokens = 0usize;
     let mut finish_reason_str = "length";
     let mut stopped_by_stop_string = false;
+    let mut cached_tokens: Option<usize> = None;
     let mut failure: Option<String> = None;
 
     while let Some(event) = rx.recv().await {
@@ -1675,9 +1694,12 @@ async fn chat_completions(
                 }
             }
             LoopEvent::Finished {
-                reason: finished, ..
+                reason: finished,
+                cached_tokens: finished_cached_tokens,
+                ..
             } => {
                 guard.armed = false;
+                cached_tokens = Some(finished_cached_tokens);
                 let tail = decoder.finish(finish_reason_to_tokenizer(finished));
                 text.push_str(&tail.text);
                 if tail.finished == Some(TokenizerFinishReason::StopString) {
@@ -1753,6 +1775,7 @@ async fn chat_completions(
             prompt_tokens,
             completion_tokens,
             split_thinking.then_some(reasoning_tokens),
+            cached_tokens,
         ),
     });
     with_request_id(Json(body).into_response(), &request_id)

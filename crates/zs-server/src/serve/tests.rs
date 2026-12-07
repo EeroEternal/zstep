@@ -2549,3 +2549,76 @@ async fn mid_stream_worker_fault_transitions_probes_and_rejects_new_traffic() {
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn non_streaming_usage_reports_prompt_tokens_details_cached_tokens() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2],
+        finish: LoopFinishReason::StopToken,
+        cached_tokens: 128,
+        ..Default::default()
+    });
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let address = spawn_server(state).await;
+
+    let req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "stream": false
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(address, "POST", "/v1/chat/completions", Some(&req), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "body={body}");
+    let parsed: Value = serde_json::from_str(&body).expect("valid json");
+    assert_eq!(
+        parsed["usage"]["prompt_tokens_details"]["cached_tokens"],
+        128
+    );
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn streaming_usage_reports_prompt_tokens_details_cached_tokens() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2],
+        finish: LoopFinishReason::StopToken,
+        cached_tokens: 256,
+        ..Default::default()
+    });
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let address = spawn_server(state).await;
+
+    let req = json!({
+        "model": "zstep-test",
+        "messages": [{"role": "user", "content": "hello world"}],
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    })
+    .to_string();
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(address, "POST", "/v1/chat/completions", Some(&req), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "body={body}");
+    let usage_event = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|data| *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|ev| ev.get("usage").is_some())
+        .expect("usage SSE chunk");
+    assert_eq!(
+        usage_event["usage"]["prompt_tokens_details"]["cached_tokens"],
+        256
+    );
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
