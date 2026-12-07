@@ -44,6 +44,10 @@
 #include "aclrtlaunch_dsv41_swa_mla_kv_gather.h"
 #include "aclrtlaunch_dsv41_bf16_top2_pack.h"
 #include "aclrtlaunch_dsv41_mhc_gemv_sinkhorn.h"
+#include "aclrtlaunch_dsv41_mhc_gemv_part.h"
+#include "aclrtlaunch_dsv41_mhc_gemv_sinkhorn_finalize.h"
+#include "aclrtlaunch_dsv41_mla_sink_inv_rope_quant.h"
+#include "aclrtlaunch_dsv41_inv_rope_quant.h"
 #include "aclrtlaunch_dsv41_swiglu_quant_router_topk.h"
 #include "aclrtlaunch_dsv41_bf16_add_top1_pack.h"
 #include "aclrtlaunch_dsv41_attn_sink_softmax_bf16.h"
@@ -352,6 +356,78 @@ void zstep_launch_mla_sink_inv_rope(
         W);
 }
 
+void zstep_launch_mla_sink_inv_rope_quant(
+    void* ao,
+    void* lse,
+    void* sink,
+    void* has_any,
+    void* cos_sin,
+    void* positions,
+    void* out_i8,
+    void* out_sc,
+    int32_t num_rows,
+    int32_t H,
+    int32_t W,
+    int32_t heads_per_group,
+    int32_t out_row_stride,
+    void* stream)
+{
+    if (num_rows <= 0 || H <= 0 || W <= 0 || heads_per_group <= 0 || heads_per_group > 8
+        || (H % heads_per_group) != 0) {
+        return;
+    }
+    int32_t n_groups = H / heads_per_group;
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * n_groups);
+    ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope_quant)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        ao,
+        lse,
+        sink,
+        has_any,
+        cos_sin,
+        positions,
+        out_i8,
+        out_sc,
+        num_rows,
+        H,
+        W,
+        heads_per_group,
+        out_row_stride);
+}
+
+void zstep_launch_inv_rope_quant(
+    void* x,
+    void* cos_sin,
+    void* positions,
+    void* out_i8,
+    void* out_sc,
+    int32_t num_rows,
+    int32_t H,
+    int32_t heads_per_group,
+    int32_t out_row_stride,
+    void* stream)
+{
+    if (num_rows <= 0 || H <= 0 || heads_per_group <= 0 || heads_per_group > 8
+        || (H % heads_per_group) != 0) {
+        return;
+    }
+    int32_t n_groups = H / heads_per_group;
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * n_groups);
+    ACLRT_LAUNCH_KERNEL(dsv41_inv_rope_quant)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        cos_sin,
+        positions,
+        out_i8,
+        out_sc,
+        num_rows,
+        H,
+        heads_per_group,
+        out_row_stride);
+}
+
 void zstep_launch_mhc_sinkhorn(
     void* proj,
     void* scale,
@@ -441,7 +517,7 @@ void zstep_launch_mxfp4_gather_dequant(
         K);
 }
 
-void zstep_launch_qkv_norm_rope_scatter(
+void zstep_launch_qkv_norm_rope_scatter_v2(
     void* qkv_in,
     void* q_norm_w,
     void* kv_norm_w,
@@ -450,6 +526,8 @@ void zstep_launch_qkv_norm_rope_scatter(
     void* swa_slots,
     void* qr_out,
     void* kv_arena,
+    void* qr_i8,
+    void* qr_sc,
     int32_t num_rows,
     int32_t q_dim,
     int32_t kv_dim,
@@ -472,11 +550,48 @@ void zstep_launch_qkv_norm_rope_scatter(
         swa_slots,
         qr_out,
         kv_arena,
+        qr_i8,
+        qr_sc,
         num_rows,
         q_dim,
         kv_dim,
         layer_swa_base,
         eps);
+}
+
+void zstep_launch_qkv_norm_rope_scatter(
+    void* qkv_in,
+    void* q_norm_w,
+    void* kv_norm_w,
+    void* cos_sin,
+    void* positions,
+    void* swa_slots,
+    void* qr_out,
+    void* kv_arena,
+    int32_t num_rows,
+    int32_t q_dim,
+    int32_t kv_dim,
+    int64_t layer_swa_base,
+    float eps,
+    void* stream)
+{
+    zstep_launch_qkv_norm_rope_scatter_v2(
+        qkv_in,
+        q_norm_w,
+        kv_norm_w,
+        cos_sin,
+        positions,
+        swa_slots,
+        qr_out,
+        kv_arena,
+        nullptr,
+        nullptr,
+        num_rows,
+        q_dim,
+        kv_dim,
+        layer_swa_base,
+        eps,
+        stream);
 }
 
 void zstep_launch_kv_norm_rope_scatter(
@@ -1223,21 +1338,58 @@ void zstep_launch_mhc_gemv_sinkhorn(
         return;
     }
     int32_t splits = 1;
-    int32_t max_aux_blocks = g_max_aiv_cores >= 16 ? (g_max_aiv_cores / 2) : g_max_aiv_cores;
-    if (ws != nullptr && M <= max_aux_blocks) {
+    // Lock-free 2-stage Split-N (`dsv41_mhc_gemv_part` + `dsv41_mhc_gemv_sinkhorn_finalize`)
+    // has ZERO cross-block spin-wait (deadlock-free with MIX-24 `aclnnQuantMatmulV5` on 48-AIV
+    // chips). Cap high splits (3..12) at half the chip's AIV cores (`20` on 40-AIV, `24` on
+    // 48-AIV) so small-M `_aux_stream` leaves half the chip free for main-stream AIV kernels,
+    // while allowing `splits=2` up to `M=12` (`24` AIVs, still leaving 16/24 AIVs free and
+    // beating Cube contention on DP=4 C=64 `verify:b16` by >1 ms/step).
+    int32_t half_aiv = g_max_aiv_cores / 2;
+    if (half_aiv > 24) {
+        half_aiv = 24;
+    }
+    if (half_aiv < 1) {
+        half_aiv = 1;
+    }
+    int32_t max_s2_blocks = (g_max_aiv_cores >= 40) ? 24 : half_aiv;
+    if (ws != nullptr && M <= max_s2_blocks) {
         const int32_t cands[5] = {12, 6, 4, 3, 2};
         for (int32_t i = 0; i < 5; ++i) {
-            if (M * cands[i] <= max_aux_blocks) {
+            int32_t lim = (cands[i] == 2) ? max_s2_blocks : half_aiv;
+            if (M * cands[i] <= lim) {
                 splits = cands[i];
                 break;
             }
         }
     }
-    uint32_t block_dim = (splits > 1)
-        ? static_cast<uint32_t>(M * splits)
-        : zstep_clamp_block_dim(M);
+    if (splits > 1) {
+        ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_part)(
+            static_cast<uint32_t>(M * splits),
+            reinterpret_cast<aclrtStream>(stream),
+            x,
+            w,
+            ws,
+            M,
+            K,
+            splits);
+        ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn_finalize)(
+            zstep_clamp_block_dim(M),
+            reinterpret_cast<aclrtStream>(stream),
+            ws,
+            rstd,
+            scale,
+            base,
+            pre_out,
+            post_out,
+            comb_out,
+            M,
+            splits,
+            sinkhorn_iters,
+            hc_eps);
+        return;
+    }
     ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn)(
-        block_dim,
+        zstep_clamp_block_dim(M),
         reinterpret_cast<aclrtStream>(stream),
         x,
         w,
@@ -1247,10 +1399,10 @@ void zstep_launch_mhc_gemv_sinkhorn(
         pre_out,
         post_out,
         comb_out,
-        ws,
+        nullptr,
         M,
         K,
-        splits,
+        1,
         sinkhorn_iters,
         hc_eps);
 }
