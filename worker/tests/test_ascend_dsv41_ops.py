@@ -2294,3 +2294,330 @@ def test_ascend_mhc_gemv_sinkhorn_and_rmsnorm_rows20_parity_on_npu() -> None:
     assert torch.equal(h_fus, h_ref)
     assert (xn_fus.float() - xn_ref.float()).abs().max().item() <= 1e-2
     assert (rstd_fus[:, 0] - rstd_ref[:, 0]).abs().max().item() < 1e-5
+
+
+def test_ascend_engram_lookup_dequant_parity_and_graph_on_npu() -> None:
+    """Fused Ascend C `dsv41_engram_lookup_dequant` matches CPU ref for FP8 and int8_sym."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    if ext is None or not ext.has_engram_lookup_dequant():
+        pytest.skip("Ascend C extension lacks engram_lookup_dequant")
+
+    torch.manual_seed(601)
+    vocab_map_len = 512
+    token_map_cpu = torch.randint(0, 200, (vocab_map_len,), dtype=torch.int64)
+    token_map_cpu[0] = -1
+    token_map_cpu[7] = -1
+    mult_cpu = torch.tensor(
+        [1000003, 1000033, 1000037, 1000039], dtype=torch.int64
+    )
+    primes_cpu = torch.tensor(
+        [997 + 14 * i for i in range(24)], dtype=torch.int64
+    )
+    offsets_cpu = torch.arange(24, dtype=torch.int64) * 2048
+    total_vocab = int((offsets_cpu + primes_cpu).max().item()) + 16
+    v_start = total_vocab // 4
+    v_end = v_start + max(64, total_vocab // 16)
+    local_vocab = v_end - v_start
+    pad_comp_id = 17
+
+    weight_cpu = torch.randint(0, 256, (local_vocab, 256), dtype=torch.uint8)
+    scale_cpu = torch.randint(120, 134, (local_vocab, 8), dtype=torch.uint8)
+
+    token_map_npu = token_map_cpu.to(dev)
+    mult_npu = mult_cpu.to(dev)
+    primes_npu = primes_cpu.to(dev)
+    offsets_npu = offsets_cpu.to(dev)
+    weight_npu = weight_cpu.to(dev)
+    scale_npu = scale_cpu.to(dev)
+
+    for code_is_int8 in (False, True):
+        for rows in (1, 5, 20, 80, 160):
+            num_seqs = max(1, (rows + 4) // 5)
+            toks_cpu = torch.randint(-2, vocab_map_len + 4, (rows,), dtype=torch.int32)
+            prev_cpu = torch.randint(-1, vocab_map_len, (num_seqs, 3), dtype=torch.int32)
+            seq_cpu = torch.arange(rows, dtype=torch.int64) // 5
+            seq_cpu = seq_cpu.clamp(max=num_seqs - 1)
+            rel_cpu = torch.arange(rows, dtype=torch.int64) % 5
+
+            ref_out = torch.empty((rows, 6144), dtype=torch.bfloat16)
+            ops.engram_lookup_dequant_npu(
+                toks_cpu,
+                prev_cpu,
+                seq_cpu,
+                rel_cpu,
+                token_map_cpu,
+                mult_cpu,
+                primes_cpu,
+                offsets_cpu,
+                weight_cpu,
+                scale_cpu,
+                vocab_start_idx=v_start,
+                vocab_end_idx=v_end,
+                pad_compressed_id=pad_comp_id,
+                out=ref_out,
+                code_is_int8=code_is_int8,
+            )
+
+            out_npu = torch.full((rows, 6144), -7.0, dtype=torch.bfloat16, device=dev)
+            ops.engram_lookup_dequant_npu(
+                toks_cpu.to(dev),
+                prev_cpu.to(dev),
+                seq_cpu.to(dev),
+                rel_cpu.to(dev),
+                token_map_npu,
+                mult_npu,
+                primes_npu,
+                offsets_npu,
+                weight_npu,
+                scale_npu,
+                vocab_start_idx=v_start,
+                vocab_end_idx=v_end,
+                pad_compressed_id=pad_comp_id,
+                out=out_npu,
+                code_is_int8=code_is_int8,
+            )
+            torch.npu.synchronize()
+            max_err = (out_npu.cpu().float() - ref_out.float()).abs().max().item()
+            assert max_err < 1e-4, (
+                f"engram lookup mismatch code_is_int8={code_is_int8} rows={rows}: {max_err}"
+            )
+
+    rows_g = 40
+    num_seqs_g = 8
+    tok_g = torch.randint(0, vocab_map_len, (rows_g,), dtype=torch.int32, device=dev)
+    prev_g = torch.randint(0, vocab_map_len, (num_seqs_g, 3), dtype=torch.int32, device=dev)
+    seq_g = (torch.arange(rows_g, dtype=torch.int64, device=dev) // 5).clamp(max=num_seqs_g - 1)
+    rel_g = torch.arange(rows_g, dtype=torch.int64, device=dev) % 5
+    out_g = torch.empty((rows_g, 6144), dtype=torch.bfloat16, device=dev)
+    ops.engram_lookup_dequant_npu(
+        tok_g,
+        prev_g,
+        seq_g,
+        rel_g,
+        token_map_npu,
+        mult_npu,
+        primes_npu,
+        offsets_npu,
+        weight_npu,
+        scale_npu,
+        vocab_start_idx=v_start,
+        vocab_end_idx=v_end,
+        pad_compressed_id=pad_comp_id,
+        out=out_g,
+        code_is_int8=False,
+    )
+    torch.npu.synchronize()
+    expected_g = out_g.clone()
+    out_g.zero_()
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        ops.engram_lookup_dequant_npu(
+            tok_g,
+            prev_g,
+            seq_g,
+            rel_g,
+            token_map_npu,
+            mult_npu,
+            primes_npu,
+            offsets_npu,
+            weight_npu,
+            scale_npu,
+            vocab_start_idx=v_start,
+            vocab_end_idx=v_end,
+            pad_compressed_id=pad_comp_id,
+            out=out_g,
+            code_is_int8=False,
+        )
+    g.replay()
+    torch.npu.synchronize()
+    assert torch.equal(out_g, expected_g)
+
+
+def test_ascend_engram_gated_residual_parity_and_graph_on_npu() -> None:
+    """Fused Ascend C `dsv41_engram_gated_residual` matches CPU ref (plain + QuaRot)."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    if ext is None or not ext.has_engram_gated_residual():
+        pytest.skip("Ascend C extension lacks engram_gated_residual")
+
+    torch.manual_seed(602)
+    hidden = 5120
+    q_mat, _ = torch.linalg.qr(torch.randn(32, 32, dtype=torch.float32))
+    rot_cpu = q_mat.contiguous()
+    rot_npu = rot_cpu.to(dev)
+
+    for use_rot in (False, True):
+        for rows in (1, 5, 20, 40):
+            h_cpu = torch.randn(rows, 4, hidden, dtype=torch.bfloat16) * 0.5
+            kv_cpu = torch.randn(rows, 5 * hidden, dtype=torch.bfloat16) * 0.5
+            qk_cpu = torch.randn(4, hidden, dtype=torch.float32) * 0.25
+
+            ref_h = h_cpu.clone()
+            ops.engram_gated_residual_npu(
+                ref_h,
+                kv_cpu,
+                qk_cpu,
+                norm_eps=1.0e-20,
+                rotation_block_f32=rot_cpu if use_rot else None,
+            )
+
+            npu_h = h_cpu.to(dev)
+            ops.engram_gated_residual_npu(
+                npu_h,
+                kv_cpu.to(dev),
+                qk_cpu.to(dev),
+                norm_eps=1.0e-20,
+                rotation_block_f32=rot_npu if use_rot else None,
+            )
+            torch.npu.synchronize()
+            max_err = (npu_h.cpu().float() - ref_h.float()).abs().max().item()
+            assert max_err < 2e-2, (
+                f"engram gated residual mismatch use_rot={use_rot} rows={rows}: {max_err}"
+            )
+
+    h_init = torch.randn(16, 4, hidden, dtype=torch.bfloat16, device=dev) * 0.5
+    kv_g = torch.randn(16, 5 * hidden, dtype=torch.bfloat16, device=dev) * 0.5
+    qk_g = torch.randn(4, hidden, dtype=torch.float32, device=dev) * 0.25
+    h_eager = h_init.clone()
+    ops.engram_gated_residual_npu(
+        h_eager, kv_g, qk_g, norm_eps=1.0e-20, rotation_block_f32=rot_npu
+    )
+    torch.npu.synchronize()
+
+    h_g = h_init.clone()
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        ops.engram_gated_residual_npu(
+            h_g, kv_g, qk_g, norm_eps=1.0e-20, rotation_block_f32=rot_npu
+        )
+    h_g.copy_(h_init)
+    g.replay()
+    torch.npu.synchronize()
+    assert torch.equal(h_g, h_eager)
+
+
+def test_ascend_comp_cr2_vec_gate_512_parity_on_npu() -> None:
+    """`comp_cr2_pool_norm_rope_scatter` matches CPU ref for both sc_dim=1 and sc_dim=512."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    if ext is None or not hasattr(ext._lib, "zstep_launch_comp_cr2_pool_norm_rope_scatter"):
+        pytest.skip("Ascend C extension lacks comp_cr2_pool_norm_rope_scatter")
+
+    torch.manual_seed(603)
+    d = 512
+    rows = 16
+    eps = 1e-6
+    cos_sin_cpu = torch.randn(64, 64, dtype=torch.float32) * 0.5
+    norm_w_cpu = torch.randn(d, dtype=torch.bfloat16) * 0.25 + 1.0
+    group_pos_cpu = torch.arange(rows, dtype=torch.int32)
+    is_odd_list = [True, False, True, False] + [(i % 2 == 1) for i in range(4, rows)]
+    ring_list = [0, 1, 1, 2] + [((i - 4) // 2) & 7 for i in range(4, rows)]
+    mla_slots_cpu = torch.tensor(
+        [(i + 1) if is_odd_list[i] else 0 for i in range(rows)], dtype=torch.int64
+    )
+    c_slots_cpu = torch.tensor([1 + (i // 4) for i in range(rows)], dtype=torch.int64)
+    ring_idx_cpu = torch.tensor(ring_list, dtype=torch.int64)
+    even_cs_cpu = torch.tensor(
+        [0 if is_odd_list[i] else int(c_slots_cpu[i]) for i in range(rows)], dtype=torch.int64
+    )
+    rel_pos_cpu = torch.tensor([i % 4 for i in range(rows)], dtype=torch.int64)
+
+    for sc_dim in (1, 512):
+        stride = 1024 if sc_dim == 512 else 528
+        c_both_cpu = torch.randn(rows, stride, dtype=torch.bfloat16) * 0.5
+        if sc_dim == 1:
+            c_both_cpu[:, d + 1 :] = 0
+        state_init = torch.randn(8, 8, 2, d, dtype=torch.float32) * 0.4
+        arena_base = 4
+        arena_slots = 32
+
+        state_ref = state_init.clone()
+        lat_ref = torch.zeros(rows, d, dtype=torch.bfloat16)
+        arena_ref = torch.zeros(arena_slots, d, dtype=torch.bfloat16)
+        c_both_f32 = c_both_cpu.float()
+        nw_f32 = norm_w_cpu.float()
+        for r in range(rows):
+            cur_kv = c_both_f32[r, :d]
+            cur_sc = c_both_f32[r, d : d + sc_dim]
+            cs_ev = int(even_cs_cpu[r].item())
+            ri = int(ring_idx_cpu[r].item())
+            if cs_ev > 0:
+                state_ref[cs_ev, ri, 0] = cur_kv
+                state_ref[cs_ev, ri, 1, :sc_dim] = cur_sc
+            if int(rel_pos_cpu[r].item()) > 0 and r > 0:
+                prev_kv = c_both_f32[r - 1, :d]
+                prev_sc = c_both_f32[r - 1, d : d + sc_dim]
+            else:
+                cs_r = int(c_slots_cpu[r].item())
+                prev_kv = state_ref[cs_r, ri, 0]
+                prev_sc = state_ref[cs_r, ri, 1, :sc_dim]
+            w1 = torch.sigmoid((cur_sc - prev_sc).clamp(-80.0, 80.0))
+            pooled = prev_kv + w1 * (cur_kv - prev_kv)
+            rstd = torch.rsqrt(pooled.square().mean() + eps)
+            unrot = (pooled * rstd * nw_f32).to(torch.bfloat16)
+            lat_ref[r] = unrot
+            rot = unrot.clone()
+            gp = max(0, int(group_pos_cpu[r].item()))
+            cs_row = cos_sin_cpu[gp]
+            c_part, s_part = cs_row[0::2], cs_row[1::2]
+            x_r = (pooled * rstd * nw_f32)[d - 64 :]
+            xe, xo = x_r[0::2], x_r[1::2]
+            rot[d - 64 :: 2] = (xe * c_part - xo * s_part).to(torch.bfloat16)
+            rot[d - 63 :: 2] = (xe * s_part + xo * c_part).to(torch.bfloat16)
+            arena_ref[arena_base + int(mla_slots_cpu[r].item())] = rot
+
+        state_npu = state_init.to(dev)
+        lat_npu = torch.zeros(rows, d, dtype=torch.bfloat16, device=dev)
+        arena_npu = torch.zeros(arena_slots, d, dtype=torch.bfloat16, device=dev)
+        ext.comp_cr2_pool_norm_rope_scatter(
+            c_both_cpu.to(dev),
+            state_npu,
+            norm_w_cpu.to(dev),
+            cos_sin_cpu.to(dev),
+            group_pos_cpu.to(dev),
+            mla_slots_cpu.to(dev),
+            c_slots_cpu.to(dev),
+            ring_idx_cpu.to(dev),
+            even_cs_cpu.to(dev),
+            rel_pos_cpu.to(dev),
+            lat_npu,
+            arena_npu,
+            sc_dim=sc_dim,
+            mla_arena_base=arena_base,
+            eps=eps,
+        )
+        torch.npu.synchronize()
+        lat_err = (lat_npu.cpu().float() - lat_ref.float()).abs().max().item()
+        st_kv_err = (state_npu.cpu()[:, :, 0] - state_ref[:, :, 0]).abs().max().item()
+        st_sc_err = (
+            state_npu.cpu()[:, :, 1, :sc_dim] - state_ref[:, :, 1, :sc_dim]
+        ).abs().max().item()
+        odd_slots = [
+            arena_base + int(mla_slots_cpu[r].item()) for r in range(rows) if is_odd_list[r]
+        ]
+        ar_err = (
+            arena_npu.cpu()[odd_slots].float() - arena_ref[odd_slots].float()
+        ).abs().max().item()
+        assert lat_err < 2e-2, f"cr2 sc_dim={sc_dim} lat_err={lat_err}"
+        assert st_kv_err < 1e-4, f"cr2 sc_dim={sc_dim} st_kv_err={st_kv_err}"
+        assert st_sc_err < 1e-4, f"cr2 sc_dim={sc_dim} st_sc_err={st_sc_err}"
+        assert ar_err < 2e-2, f"cr2 sc_dim={sc_dim} ar_err={ar_err}"

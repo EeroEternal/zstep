@@ -53,6 +53,8 @@
 #include "aclrtlaunch_dsv41_attn_sink_softmax_bf16.h"
 #include "aclrtlaunch_dsv41_tp_top1_reduce.h"
 #include "aclrtlaunch_dsv41_tp_top2_reduce.h"
+#include "aclrtlaunch_dsv41_engram_lookup_dequant.h"
+#include "aclrtlaunch_dsv41_engram_gated_residual.h"
 
 extern "C" {
 
@@ -642,6 +644,7 @@ void zstep_launch_comp_cr2_pool_norm_rope_scatter(
     void* latent_unrot_out,
     void* kv_arena,
     int32_t num_rows,
+    int32_t sc_dim,
     int64_t mla_arena_base,
     float eps,
     void* stream)
@@ -666,6 +669,7 @@ void zstep_launch_comp_cr2_pool_norm_rope_scatter(
         latent_unrot_out,
         kv_arena,
         num_rows,
+        sc_dim,
         mla_arena_base,
         eps);
 }
@@ -1559,6 +1563,85 @@ void zstep_launch_tp_top2_reduce(
         world_size,
         rows,
         rows_pad);
+}
+
+
+void zstep_launch_engram_lookup_dequant(
+    void* token_ids,
+    void* prev_window,
+    void* row_seq_ids,
+    void* row_rel_pos,
+    void* token_map,
+    void* multipliers,
+    void* primes,
+    void* offsets,
+    void* weight_u8,
+    void* scale_u8,
+    void* code_lut_f32,
+    void* scale_lut_f32,
+    void* out,
+    int32_t rows,
+    int32_t num_seqs,
+    int32_t vocab_map_len,
+    int64_t vocab_start_idx,
+    int64_t vocab_end_idx,
+    int64_t local_vocab,
+    int64_t pad_compressed_id,
+    void* stream)
+{
+    if (rows <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(rows * 24);
+    ACLRT_LAUNCH_KERNEL(dsv41_engram_lookup_dequant)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        token_ids,
+        prev_window,
+        row_seq_ids,
+        row_rel_pos,
+        token_map,
+        multipliers,
+        primes,
+        offsets,
+        weight_u8,
+        scale_u8,
+        code_lut_f32,
+        scale_lut_f32,
+        out,
+        rows,
+        num_seqs,
+        vocab_map_len,
+        vocab_start_idx,
+        vocab_end_idx,
+        local_vocab,
+        pad_compressed_id);
+}
+
+void zstep_launch_engram_gated_residual(
+    void* h_stream,
+    void* h_orig,
+    void* kv_proj,
+    void* qk_prod_f32,
+    int32_t rows,
+    int32_t H,
+    float norm_eps,
+    void* stream)
+{
+    if (rows <= 0 || H <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(rows * 4);
+    ACLRT_LAUNCH_KERNEL(dsv41_engram_gated_residual)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        h_stream,
+        h_orig,
+        kv_proj,
+        qk_prod_f32,
+        rows,
+        H,
+        norm_eps);
 }
 
 } // extern "C"
