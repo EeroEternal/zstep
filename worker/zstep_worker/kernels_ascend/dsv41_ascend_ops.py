@@ -2035,6 +2035,24 @@ def _find_cann_root() -> Path | None:
     return None
 
 
+_NPU_VEC_CORES: int | None = None
+
+
+def get_npu_vector_core_num() -> int:
+    """Return physical AIV core count on device 0 (48 on 9392, 40 on 9362, 0 on CPU)."""
+    global _NPU_VEC_CORES
+    if _NPU_VEC_CORES is None:
+        cores = 0
+        with suppress(Exception):
+            import torch_npu
+
+            if torch.npu.is_available():
+                props = torch_npu.npu.get_device_properties(0)
+                cores = int(getattr(props, "vector_core_num", 0))
+        _NPU_VEC_CORES = cores
+    return _NPU_VEC_CORES
+
+
 def _detect_soc_version() -> str:
     with suppress(Exception):
         import torch_npu  # noqa: F401
@@ -2772,12 +2790,24 @@ def _sparse_mla_eager_npu(
 
 
 def _should_use_bmm_sink_softmax(
-    *, num_seqs: int, width: int, hq: int, k_seq: int, want_quant: bool = False
+    *,
+    num_seqs: int,
+    width: int,
+    hq: int,
+    k_seq: int,
+    want_quant: bool = False,
+    aiv_cores: int | None = None,
 ) -> bool:
     """Return True when BMM + AscendC `attn_sink_softmax_bf16` beats FIA on 910C."""
     if hq > 16 or not (0 < k_seq <= 512):
         return False
     bwh = num_seqs * width * hq
+    if aiv_cores is not None and aiv_cores >= 48:
+        # Measured on 24-AIC / 48-AIV Ascend910_9392: BMM + attn_sink_softmax_bf16 beats
+        # FIA by 15-28 us/layer across verify b1..b32 (DP2/DP4) and 42-44 us/layer on w=256 prefill.
+        if width < 32:
+            return bwh * k_seq <= 550_000
+        return num_seqs <= 8 and bwh <= 16384
     if width < 32:
         return bwh * k_seq <= 175_000
     # Prefill crossover measured on 910C (where SWA+MLA k_seq is 255..383):
@@ -2860,7 +2890,12 @@ def sparse_mla_seq_shared_npu(
         and dim == 512
         and valid_3d.dtype == torch.bool
         and _should_use_bmm_sink_softmax(
-            num_seqs=num_seqs, width=width, hq=hq, k_seq=k_seq, want_quant=want_quant
+            num_seqs=num_seqs,
+            width=width,
+            hq=hq,
+            k_seq=k_seq,
+            want_quant=want_quant,
+            aiv_cores=get_npu_vector_core_num(),
         )
     ):
         kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
