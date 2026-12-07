@@ -2578,6 +2578,14 @@ class DeepSeekV41AscendStepRunner:
         self.o_lora_buf = torch.zeros(
             (max_r, local_o_lora_dim), dtype=torch.bfloat16, device=self.device
         )
+        self._wo_a_grp_bufs: tuple[torch.Tensor, ...] | None = (
+            tuple(
+                torch.zeros((max_r, self.o_lora_rank), dtype=torch.bfloat16, device=self.device)
+                for _ in range(self.o_groups // self.tp_size)
+            )
+            if self.tp_size < self.o_groups
+            else None
+        )
         self.sub_local_buf = torch.zeros(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )
@@ -3245,7 +3253,9 @@ class DeepSeekV41AscendStepRunner:
             c_offs_i64 = c_offs.to(torch.int64)
             seq_ids_2d = self.row_seq_ids_npu[:rows, None]
             phys_mla_p = self._remap_mla_pages_npu(
-                self.mla_bt_npu[seq_ids_2d, (c_offs_i64 // lat_pp)[None, :]]
+                ascend_ops.gather_bt_2d(
+                    self.mla_bt_npu, seq_ids_2d, (c_offs_i64 // lat_pp)[None, :]
+                )
             )
             mla_slots = (
                 self.mla_arena_base[kv_src]
@@ -3357,7 +3367,9 @@ class DeepSeekV41AscendStepRunner:
         )
 
         seq_ids_2d = self.row_seq_ids_npu[:rows, None]
-        logical_mla_p = self.mla_bt_npu[seq_ids_2d, top_c_sorted // lat_pp]
+        logical_mla_p = ascend_ops.gather_bt_2d(
+            self.mla_bt_npu, seq_ids_2d, top_c_sorted // lat_pp
+        )
         if (
             self.flash_offload is not None
             and self._flash_page_hits_npu is not None
@@ -3540,7 +3552,9 @@ class DeepSeekV41AscendStepRunner:
             s_win_p = p_b[:, None] - 127 + self._w_offs_ext[:w_ext][None, :]
             s_val_win = s_win_p >= 0
             s_safe_wp = s_win_p.clamp(min=0)
-            s_phys = self.swa_bt_npu[s_ids[:, None], (s_safe_wp // 128).to(torch.int64)]
+            s_phys = ascend_ops.gather_bt_2d(
+                self.swa_bt_npu, s_ids[:, None], (s_safe_wp // 128).to(torch.int64)
+            )
             s_val_swa = s_val_win & (s_phys > 0)
             s_base = (s_phys * 128 + (s_safe_wp % 128)).to(torch.int32)
             q_w = self._w_offs_ext[:w_s]
@@ -3599,7 +3613,9 @@ class DeepSeekV41AscendStepRunner:
             valid_win = win_p >= 0
             safe_wp = win_p.clamp(min=0)
             seq_ids_2d = self.row_seq_ids_npu[:rows, None]
-            phys_swa_p = self.swa_bt_npu[seq_ids_2d, (safe_wp // 128).to(torch.int64)]
+            phys_swa_p = ascend_ops.gather_bt_2d(
+                self.swa_bt_npu, seq_ids_2d, (safe_wp // 128).to(torch.int64)
+            )
             valid_swa = valid_win & (phys_swa_p > 0)
             base_swa_win_slots = (phys_swa_p * 128 + (safe_wp % 128)).to(torch.int32)
         else:
@@ -3646,7 +3662,9 @@ class DeepSeekV41AscendStepRunner:
                 q_pos_t = torch.arange(
                     p_beg, p_end + 1, dtype=torch.int32, device=self.device
                 )
-                phys_p = self.swa_bt_npu[s_i, (k_pos_t // 128).to(torch.int64)]
+                phys_p = ascend_ops.gather_bt_2d(
+                    self.swa_bt_npu, s_i, (k_pos_t // 128).to(torch.int64)
+                )
                 swa_valid_1d = phys_p > 0
                 swa_base_1d = (phys_p * 128 + (k_pos_t % 128)).to(torch.int32)
                 band_2d = (k_pos_t[None, :] <= q_pos_t[:, None]) & (
@@ -3917,6 +3935,8 @@ class DeepSeekV41AscendStepRunner:
                         rstd_in=mhc_rstd,
                         proj_out=mhc_proj,
                         hc_fn_kn_nd=lw.hc_attn_fn_kn_nd,
+                        aiv_max_rows=48,
+                        allow_split=False,
                     )
                     self._aux_ev_done.record(self._aux_stream)
             else:
@@ -4102,9 +4122,11 @@ class DeepSeekV41AscendStepRunner:
                                     c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                     c_i64_l = c_offs_l.to(torch.int64)
                                     reg_phys_mla = self._remap_mla_pages_npu(
-                                        self.mla_bt_npu[
-                                            reg_seq_ids[:, None], (c_i64_l // lat_pp_l)[None, :]
-                                        ]
+                                        ascend_ops.gather_bt_2d(
+                                            self.mla_bt_npu,
+                                            reg_seq_ids[:, None],
+                                            (c_i64_l // lat_pp_l)[None, :],
+                                        )
                                     )
                                     reg_mla_rel = (
                                         reg_phys_mla * lat_pp_l
@@ -4286,9 +4308,11 @@ class DeepSeekV41AscendStepRunner:
                                 c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                 c_i64_l = c_offs_l.to(torch.int64)
                                 seq_phys_mla = self._remap_mla_pages_npu(
-                                    self.mla_bt_npu[
-                                        seq_ids_1d[:, None], (c_i64_l // lat_pp_l)[None, :]
-                                    ]
+                                    ascend_ops.gather_bt_2d(
+                                        self.mla_bt_npu,
+                                        seq_ids_1d[:, None],
+                                        (c_i64_l // lat_pp_l)[None, :],
+                                    )
                                 )
                                 seq_mla_rel = (
                                     seq_phys_mla * lat_pp_l
@@ -4446,7 +4470,9 @@ class DeepSeekV41AscendStepRunner:
                                 c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                 c_i64_l = c_offs_l.to(torch.int64)
                                 seq_phys_mla = self._remap_mla_pages_npu(
-                                    self.mla_bt_npu[s_i, c_i64_l // lat_pp_l]
+                                    ascend_ops.gather_bt_2d(
+                                        self.mla_bt_npu, s_i, c_i64_l // lat_pp_l
+                                    )
                                 )
                                 seq_mla_rel = (
                                     seq_phys_mla * lat_pp_l
@@ -4546,7 +4572,9 @@ class DeepSeekV41AscendStepRunner:
                     valid_win = win_p >= 0
                     safe_wp = win_p.clamp(min=0)
                     seq_ids_2d = self.row_seq_ids_npu[:rows, None]
-                    phys_swa_p = self.swa_bt_npu[seq_ids_2d, (safe_wp // 128).to(torch.int64)]
+                    phys_swa_p = ascend_ops.gather_bt_2d(
+                        self.swa_bt_npu, seq_ids_2d, (safe_wp // 128).to(torch.int64)
+                    )
                     valid_swa = valid_win & (phys_swa_p > 0)
                     base_swa_win_slots = (phys_swa_p * 128 + (safe_wp % 128)).to(torch.int32)
                 layer_swa_topk = torch.where(
@@ -4596,15 +4624,26 @@ class DeepSeekV41AscendStepRunner:
             if lw.wo_a_nz_groups is not None:
                 n_og = len(lw.wo_a_nz_groups)
                 heads_per_og = self.local_heads // n_og
-                for g_i, wg in enumerate(lw.wo_a_nz_groups):
-                    o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
-                        rows, -1
-                    )
-                    torch.mm(
-                        o_g,
-                        wg,
-                        out=o_lora[:, g_i * self.o_lora_rank : (g_i + 1) * self.o_lora_rank],
-                    )
+                if self._wo_a_grp_bufs is not None and len(self._wo_a_grp_bufs) == n_og:
+                    grp_outs = []
+                    for g_i, wg in enumerate(lw.wo_a_nz_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        g_out = self._wo_a_grp_bufs[g_i][:rows]
+                        torch.mm(o_g, wg, out=g_out)
+                        grp_outs.append(g_out)
+                    torch.cat(grp_outs, dim=-1, out=o_lora)
+                else:
+                    for g_i, wg in enumerate(lw.wo_a_nz_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        torch.mm(
+                            o_g,
+                            wg,
+                            out=o_lora[:, g_i * self.o_lora_rank : (g_i + 1) * self.o_lora_rank],
+                        )
             elif lw.wo_a_bf16.dim() == 3:
                 n_og = lw.wo_a_bf16.shape[0]
                 o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
@@ -4693,6 +4732,8 @@ class DeepSeekV41AscendStepRunner:
                         rstd_in=mhc_rstd,
                         proj_out=mhc_proj,
                         hc_fn_kn_nd=lw.hc_ffn_fn_kn_nd,
+                        aiv_max_rows=48,
+                        allow_split=False,
                     )
                     self._aux_ev_done.record(self._aux_stream)
             else:
