@@ -28,7 +28,10 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from zstep_worker.ascend_config import build_mega_moe_active_mask_slice
+from zstep_worker.ascend_config import (
+    build_mega_moe_active_mask_slice,
+    resolve_w8a8_attn_enabled,
+)
 from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
 from zstep_worker.kernels_ascend.flash_offload import AscendFlashOffloadEngine
@@ -1076,7 +1079,7 @@ class DeepSeekV41AscendStepRunner:
                     .to(torch.int8)
                     .contiguous()
                 )
-                self.dspark_lm_head_i8 = q_lm.t()
+                self.dspark_lm_head_i8 = ascend_ops.cast_weight_nz(q_lm, enable=nz).t()
                 self.dspark_lm_head_i8_scale = sc_lm.squeeze(-1).to(torch.bfloat16).contiguous()
                 del lm_f, sc_lm, q_lm
 
@@ -1124,11 +1127,19 @@ class DeepSeekV41AscendStepRunner:
                 else None
             )
             # Enable zero-dynQ W8A8 wq_b / wo_a where CANN 9.3 W8A8 GEMMs + fused AIV quant
-            # beat BF16 NZ end-to-end (TP <= 4: wq_b 1280->8192 and multi-group wo_a 2x4096->1024,
-            # also eliminating per-group ViewCopy and freeing ~710 MiB/die HBM). On TP >= 8
-            # (wq_b 1280->4096, single-group wo_a), BF16 NZ + rope_inplace stays faster.
+            # beat BF16 NZ end-to-end: on bandwidth-bound 40-AIV 9362 (TP <= 4) W8A8 wins and
+            # frees ~1.07 GiB/die HBM, while on full-clock 24-AIC/48-AIV 9392 (192 MB L2) BF16 NZ
+            # beats W8A8 across rows=5..1024 (-0.5..1.15 ms/step on verify). Override via
+            # ZSTEP_ASCEND_W8A8_ATTN=1/0.
+            _aiv_cores_load = (
+                ascend_ops.get_npu_vector_core_num() if self.device.type == "npu" else 0
+            )
+            _allow_w8a8_attn = resolve_w8a8_attn_enabled(
+                self.ascend_cfg.w8a8_attn, aiv_cores=_aiv_cores_load
+            )
             can_w8a8_wq_b = (
-                (self._mega_moe_enabled or self._cube_moe_enabled)
+                _allow_w8a8_attn
+                and (self._mega_moe_enabled or self._cube_moe_enabled)
                 and ext_load is not None
                 and ext_load.has_qkv_norm_rope_scatter_v2()
                 and local_q_dim >= 8192
@@ -1137,7 +1148,8 @@ class DeepSeekV41AscendStepRunner:
                 and self.head_dim == 512
             )
             can_w8a8_wo_a = (
-                (self._mega_moe_enabled or self._cube_moe_enabled)
+                _allow_w8a8_attn
+                and (self._mega_moe_enabled or self._cube_moe_enabled)
                 and ext_load is not None
                 and ext_load.has_mla_sink_inv_rope_quant()
                 and ext_load.has_inv_rope_quant()
@@ -2963,11 +2975,12 @@ class DeepSeekV41AscendStepRunner:
         self._aux_ev_start = torch.npu.Event() if self.device.type == "npu" else None
         self._aux_ev_done = torch.npu.Event() if self.device.type == "npu" else None
         self._aiv_cores = ascend_ops.get_npu_vector_core_num() if self.device.type == "npu" else 0
-        # On 48-AIV Ascend910_9392 (24 AIC), shared_w13_i8 launches blk=24/mix=24 (all 48 AIV
-        # cores), so cross-block spin-wait splits on _aux_stream deadlock under NPUGraph;
-        # splits=1 (~52 us) is deadlock-free and pure-AIV beats Cube mHC up to rows=48.
-        self._aux_mhc_aiv_max_rows = 48 if self._aiv_cores >= 48 else 24
-        self._aux_mhc_allow_split = self._aiv_cores < 48
+        # Lock-free 2-stage Split-N mHC (gemv_part + sinkhorn_finalize) has zero cross-block
+        # spin-wait and is deadlock-free under NPUGraph against MIX-24 (N=4608) on both 40-AIV
+        # and 48-AIV chips. Vertical-acc 2-stage wins through M=20 (<=40 AIVs) and splits=1
+        # beats Cube through M=40 (always leaving >=8 AIVs free) on 48-AIV; 40-AIV uses M<=24.
+        self._aux_mhc_aiv_max_rows = 40 if self._aiv_cores >= 48 else 24
+        self._aux_mhc_allow_split = True
         self.shared_out_buf = torch.empty(
             (max_r, self.hidden_size), dtype=torch.bfloat16, device=self.device
         )

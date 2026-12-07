@@ -75,6 +75,19 @@ def test_ascend_runtime_config_defaults_and_overrides() -> None:
         is False
     )
 
+    from zstep_worker.ascend_config import resolve_w8a8_attn_enabled
+
+    assert cfg.w8a8_attn is None
+    assert AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W8A8_ATTN": "auto"}).w8a8_attn is None
+    assert AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W8A8_ATTN": "1"}).w8a8_attn is True
+    assert AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W8A8_ATTN": "0"}).w8a8_attn is False
+    with pytest.raises(ValueError, match="ZSTEP_ASCEND_W8A8_ATTN"):
+        AscendRuntimeConfig.from_env({"ZSTEP_ASCEND_W8A8_ATTN": "bogus"})
+    assert resolve_w8a8_attn_enabled(None, aiv_cores=40) is True
+    assert resolve_w8a8_attn_enabled(None, aiv_cores=48) is False
+    assert resolve_w8a8_attn_enabled(True, aiv_cores=48) is True
+    assert resolve_w8a8_attn_enabled(False, aiv_cores=40) is False
+
 
 def test_ascend_dspark_draft_bucket_eager_fallback_above_max_graph() -> None:
     """Regression: num_seqs > max(draft_buckets) must return 0 (eager fallback), never raise."""
@@ -2025,7 +2038,7 @@ def test_ascend_sparse_mla_bmm_vs_fia_crossover_48aiv() -> None:
 
 
 def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
-    """Verify NPUGraph concurrent MIX-24 (N=4608) + aux_stream mhc(allow_split=False) has zero deadlock."""
+    """Verify NPUGraph MIX-24 (N=4608) + lock-free 2-stage mHC has 0 deadlock and <1e-5 parity."""
     if not _has_npu():
         pytest.skip("Ascend NPU not available")
     import torch
@@ -2044,7 +2057,23 @@ def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
         qx = torch.randint(-100, 100, (m, 5120), dtype=torch.int8, device=dev)
         sx = torch.ones((m,), dtype=torch.float32, device=dev) * 0.01
         xm = torch.randn((m, 20480), dtype=torch.bfloat16, device=dev)
-        rstd = torch.ones((m,), dtype=torch.float32, device=dev)
+        rstd = torch.ones((m, 8), dtype=torch.float32, device=dev)
+        pre_ref = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        post_ref = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        comb_ref = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
+        ascend_ops.mhc_mixes_sinkhorn(
+            xm,
+            w_hc,
+            scale,
+            base,
+            pre_out=pre_ref,
+            post_out=post_ref,
+            comb_out=comb_ref,
+            rstd_in=rstd,
+            aiv_max_rows=40,
+            allow_split=False,
+        )
+        torch.npu.synchronize(dev)
         pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
         post = torch.empty((m, 4), dtype=torch.float32, device=dev)
         comb = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
@@ -2071,8 +2100,8 @@ def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
                     post_out=post,
                     comb_out=comb,
                     rstd_in=rstd,
-                    aiv_max_rows=48,
-                    allow_split=False,
+                    aiv_max_rows=40,
+                    allow_split=True,
                 )
                 ev2.record(aux_s)
             _ = torch_npu.npu_quant_matmul(
@@ -2090,7 +2119,14 @@ def test_ascend_aux_mhc_no_split_npugraph_mix24_stress() -> None:
         for _ in range(10):
             g.replay()
         torch.npu.synchronize(dev)
-        assert torch.isfinite(pre).all() and torch.isfinite(post).all() and torch.isfinite(comb).all()
+        assert (
+            torch.isfinite(pre).all()
+            and torch.isfinite(post).all()
+            and torch.isfinite(comb).all()
+        )
+        assert (pre - pre_ref).abs().max().item() < 1e-5
+        assert (post - post_ref).abs().max().item() < 1e-5
+        assert (comb - comb_ref).abs().max().item() < 1e-5
 
 
 def test_ascend_sparse_mla_bmm_vs_fia_crossover_40aiv() -> None:
