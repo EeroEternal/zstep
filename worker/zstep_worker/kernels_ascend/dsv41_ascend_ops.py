@@ -1814,6 +1814,23 @@ _MEGA_MOE_OPS_CACHE: tuple[Any, Any] | None = None
 _MEGA_MOE_OPS_PROBED = False
 
 
+def mega_moe_supports_shared_fusion(soc_version: str | None = None) -> bool:
+    """Return True only on Ascend 950 (`arch35`) where `aclnnMegaMoe` executes shared experts."""
+    from zstep_worker.ascend_config import (
+        mega_moe_supports_shared_fusion as _supports_shared,
+    )
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return _supports_shared(soc)
+
+
+def _wrap_guarded_mega_moe(raw_fn: Any, *, soc_version: str | None = None) -> Any:
+    from zstep_worker.ascend_config import wrap_guarded_mega_moe
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return wrap_guarded_mega_moe(raw_fn, soc_version=soc)
+
+
 def load_cann_mega_moe_ops() -> tuple[Any, Any] | None:
     """Lazily load CANN 9.2+ `cann_ops_transformer` MegaMoE (`get_symm_buffer_for_mega_moe`, `mega_moe`).
 
@@ -1853,7 +1870,10 @@ def load_cann_mega_moe_ops() -> tuple[Any, Any] | None:
         cc = importlib.import_module("cann_ops_transformer.ops.mc2.common.comm_context")
         if hasattr(cc, "comm_context_op_builder"):
             cc.comm_context_op_builder.load()
-        _MEGA_MOE_OPS_CACHE = (mm.get_symm_buffer_for_mega_moe, mm.mega_moe)
+        _MEGA_MOE_OPS_CACHE = (
+            mm.get_symm_buffer_for_mega_moe,
+            _wrap_guarded_mega_moe(mm.mega_moe),
+        )
     except Exception:
         _MEGA_MOE_OPS_CACHE = None
     return _MEGA_MOE_OPS_CACHE

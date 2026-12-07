@@ -48,7 +48,7 @@ class AscendHcclCollectives:
         self.hccl_op_expansion_mode = hccl_op_expansion_mode
         if self.world_size > 1:
             os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
-            os.environ.setdefault("HCCL_BUFFSIZE", "16")
+            os.environ.setdefault("HCCL_BUFFSIZE", "128")
 
         # Static NPUGraph-safe staging buffers for distributed Top-2 greedy argmax.
         self._max_top2_rows = int(max_top2_rows)
@@ -596,7 +596,7 @@ def init_hccl_group(
     from datetime import timedelta
 
     os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
-    os.environ.setdefault("HCCL_BUFFSIZE", "16")
+    os.environ.setdefault("HCCL_BUFFSIZE", "128")
     if not dist.is_initialized():
         dist.init_process_group(
             backend="hccl",
