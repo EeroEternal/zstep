@@ -15,7 +15,7 @@ Matches `Qwen4ExpMultiTokenPredictor` (`residual_linear_shared` fusion):
 
 Supports CUDA Graph capture for both short-context (`<= 2048`) and long-context (`> 2048`)
 paths across single-sequence accept-update (`m = 1..K+1`) and batched multi-concurrency
-(`B = 1, 2, 4, 8`) fused `K-1` autoregressive tail drafting.
+(`B = 1..64`) fused `K-1` autoregressive tail drafting.
 """
 
 from __future__ import annotations
@@ -42,9 +42,14 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
     qwen4_paged_gqa_prefill_varlen_gated,
     qwen4_qsa_idx_compress_prefill,
 )
+from zstep_worker.models._qwen4_sail_mtp_policy import (
+    QWEN4_MTP_TAIL_BUCKETS as MTP_TAIL_BUCKETS,
+)
+from zstep_worker.models._qwen4_sail_mtp_policy import (
+    select_qwen4_mtp_tail_bucket,
+    update_qwen4_mtp_bypass_state,
+)
 from zstep_worker.spec_decode import VerifiedSequence
-
-MTP_TAIL_BUCKETS: tuple[int, ...] = (1, 2, 4, 8)
 
 
 class Qwen4MtpSailDrafter:
@@ -61,11 +66,14 @@ class Qwen4MtpSailDrafter:
         self.sm_scale: float = 1.0 / math.sqrt(self.cfg.head_dim)
         self.idx_sm_scale: float = 1.0 / math.sqrt(self.cfg.indexer_head_dim)
 
-        # Dedicated 1-layer KV + QSA indexer caches for MTP
-        num_pages = runner.num_kv_pages + 1
+        # Dedicated 1-layer KV + QSA indexer caches for MTP (+1 dummy page for graph padding)
+        self.dummy_kv_page: int = int(getattr(runner, "dummy_kv_page", runner.num_kv_pages))
+        num_pages = self.dummy_kv_page + 1
         blk = runner.page_block_tokens
         hd = self.cfg.head_dim
         state_slots = runner.max_seqs + 1  # +1 for dummy_slot padding
+        self.max_batch_size: int = int(getattr(runner, "mtp_max_batch_size", runner.max_seqs))
+        self._bypassed_slots: set[int] = set()
         self.k_cache = torch.zeros((num_pages, blk, hd), dtype=torch.bfloat16, device=self.device)
         self.v_cache = torch.zeros((num_pages, blk, hd), dtype=torch.bfloat16, device=self.device)
         self.idx_k_comp_cache = torch.zeros(
@@ -152,7 +160,7 @@ class Qwen4MtpSailDrafter:
         if self.rank == 0:
             print(
                 f"[MTP] Qwen4MtpSailDrafter loaded (k={self.num_draft_tokens}, "
-                f"kv_pages={num_pages}, TP={self.world_size})",
+                f"kv_pages={num_pages}, max_batch={self.max_batch_size}, TP={self.world_size})",
                 flush=True,
             )
 
@@ -281,19 +289,23 @@ class Qwen4MtpSailDrafter:
         self.idx_k_comp_cache.zero_()
         self.idx_k_raw_tail.zero_()
         self._pending_chunk_tail.clear()
+        self._bypassed_slots.clear()
 
     def capture_graphs(
         self, graph_pool: Any, capture_stream: torch.cuda.Stream
     ) -> None:
-        """Capture short-ctx & long-ctx CUDA Graphs for MTP accept (m=1..K+1) & batched tail (B=1,2,4,8)."""
+        """Capture short-ctx & long-ctx CUDA Graphs for MTP accept (m=1..K+1) & batched tail."""
         runner = self.runner
+        if runner.runtime_config.disable_draft_graphs:
+            return
         k = self.num_draft_tokens
         capture_lc = (
             not runner._disable_sparse_indexer and runner.max_model_len > self.cfg.indexer_budget
         )
         lc_pos_base = self.cfg.indexer_budget + 8
+        dummy_slot_base = self.dummy_kv_page * runner.page_block_tokens
 
-        self.block_table_gpu.zero_()
+        self.block_table_gpu.fill_(self.dummy_kv_page)
         self.req_slots_gpu[: k + 1].zero_()
         self.row_seq_ids_gpu[: k + 1].zero_()
         self.tokens_gpu[: k + 1].zero_()
@@ -310,7 +322,8 @@ class Qwen4MtpSailDrafter:
                     torch.arange(pos_start, pos_start + m, dtype=torch.int32, device=self.device)
                 )
                 self.slot_mapping_gpu[:m].copy_(
-                    torch.arange(1, m + 1, dtype=torch.int64, device=self.device)
+                    dummy_slot_base
+                    + torch.arange(1, m + 1, dtype=torch.int64, device=self.device)
                 )
                 self.seq_lens_gpu[:1].fill_(pos_start + m)
                 max_sl = runner.max_model_len if is_lc else m
@@ -350,10 +363,11 @@ class Qwen4MtpSailDrafter:
                 else:
                     self.mtp_accept_graphs[m] = g_acc
 
-        # 2. Batched autoregressive tail graphs (B in {1, 2, 4, 8}, short-ctx & long-ctx)
-        if k > 1:
+        # 2. Batched autoregressive tail graphs (short-ctx & long-ctx)
+        max_tail_b = min(runner.max_seqs, self.max_batch_size)
+        if k > 1 and max_tail_b > 0:
             for b in MTP_TAIL_BUCKETS:
-                if b > runner.max_seqs:
+                if b > max_tail_b:
                     continue
                 self.tail_req_slots_gpu[:b].copy_(
                     torch.arange(b, dtype=torch.int32, device=self.device)
@@ -368,7 +382,7 @@ class Qwen4MtpSailDrafter:
                     pos_base = lc_pos_base if is_lc else 2
                     for step in range(1, k):
                         self.tail_positions_gpu[step - 1, :b].fill_(pos_base + step - 1)
-                        self.tail_slot_mapping_gpu[step - 1, :b].fill_(step + 1)
+                        self.tail_slot_mapping_gpu[step - 1, :b].fill_(dummy_slot_base + step + 1)
                         self.tail_seq_lens_gpu[step - 1, :b].fill_(pos_base + step)
                     max_sl = runner.max_model_len if is_lc else 1
 
@@ -729,6 +743,28 @@ class Qwen4MtpSailDrafter:
             int(runner.max_pages_per_seq * runner.page_block_tokens),
         )
         # Collect active sequences that need draft tokens after handling chunked prefill tails
+        step_slots: list[int] = []
+        step_start_pos: list[int] = []
+        for seq_idx in range(len(query_start_loc) - 1):
+            begin = int(query_start_loc[seq_idx])
+            end = int(query_start_loc[seq_idx + 1])
+            if end <= begin:
+                continue
+            step_slots.append(int(req_slot_ids[begin]))
+            step_start_pos.append(int(positions[begin]))
+
+        step_bypassed = update_qwen4_mtp_bypass_state(
+            step_slots=step_slots,
+            start_positions=step_start_pos,
+            verified_slots=(seq.req_slot for seq in verified),
+            bypassed_slots=self._bypassed_slots,
+            max_batch_size=self.max_batch_size,
+        )
+        for bypassed_slot in step_bypassed:
+            self._pending_chunk_tail.pop(bypassed_slot, None)
+        if len(step_bypassed) == len(step_slots):
+            return {}
+
         active_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, torch.Tensor]] = []
 
         for seq_idx in range(len(query_start_loc) - 1):
@@ -738,6 +774,8 @@ class Qwen4MtpSailDrafter:
                 continue
             sequence = by_seq.get(seq_idx)
             req_slot = int(req_slot_ids[begin])
+            if req_slot in step_bypassed:
+                continue
             pt_row = page_table_np[req_slot]
             start_pos = int(positions[begin])
             is_continuing_prefill = start_pos > 0 and (
@@ -967,16 +1005,16 @@ class Qwen4MtpSailDrafter:
         # Steps 1..K-1: Batched CUDA Graph tail for ALL n_active sequences simultaneously
         last_positions = [int(item[2][-1]) for item in active_items]
         max_last_pos = max(last_positions)
-        tail_bucket = next((b for b in MTP_TAIL_BUCKETS if b >= n_active), 0)
         tail_is_lc = (
             not runner._disable_sparse_indexer and max_last_pos + k > self.cfg.indexer_budget
         )
         active_tail_graphs = (
             self.longctx_mtp_tail_graphs if tail_is_lc else self.mtp_tail_graphs
         )
+        tail_bucket = select_qwen4_mtp_tail_bucket(n_active, active_tail_graphs)
         n_drafted_per_seq = [1] * n_active
 
-        if k > 1 and tail_bucket in active_tail_graphs and max_last_pos + k <= max_ctx:
+        if k > 1 and tail_bucket > 0 and max_last_pos + k <= max_ctx:
             b = tail_bucket
             rs_t = self.tail_req_slots_cpu[:b].numpy()
             bt_t = self.block_table_cpu[:b].numpy()
@@ -1001,7 +1039,7 @@ class Qwen4MtpSailDrafter:
 
             if b > n_active:
                 rs_t[n_active:b] = runner.dummy_slot
-                bt_t[n_active:b] = 0
+                bt_t[n_active:b] = self.dummy_kv_page
                 pos_t[:, n_active:b] = 1
                 sm_t[:, n_active:b] = -1
                 sl_t[:, n_active:b] = 1

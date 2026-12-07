@@ -215,6 +215,7 @@ class WorkerRuntimeConfig:
     sail_indexer_candidate_sparse: int = 0
     sail_observe_path: str = ""
     qwen4_disable_sparse_indexer: bool = False
+    qwen4_mtp_max_batch_size: int = 0
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -394,6 +395,14 @@ class WorkerRuntimeConfig:
         )
         ascend = AscendRuntimeConfig.from_env(env)
 
+        qwen4_mtp_max_batch_size = env_int(
+            "ZSTEP_QWEN4_MTP_MAX_BATCH_SIZE", 0, environ=env
+        )
+        if qwen4_mtp_max_batch_size < 0:
+            raise ValueError(
+                f"ZSTEP_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
+            )
+
         return cls(
             spec_method=spec_method,
             num_spec_tokens=num_spec_tokens,
@@ -482,6 +491,7 @@ class WorkerRuntimeConfig:
             qwen4_disable_sparse_indexer=env_flag(
                 "ZSTEP_QWEN4_DISABLE_SPARSE_INDEXER", default=False, environ=env
             ),
+            qwen4_mtp_max_batch_size=qwen4_mtp_max_batch_size,
             hy4_engram_host_offload=env_flag(
                 "ZSTEP_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
