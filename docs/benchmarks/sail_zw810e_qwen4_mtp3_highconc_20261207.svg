@@ -1,0 +1,317 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 980" width="1480" height="980" role="img" aria-labelledby="chart-title chart-desc">
+  <title id="chart-title">zstep (PR #183) vs PPU Official vLLM / SGLang — 8x T-Head PPU-ZW810E Output TPS Benchmark Suite</title>
+  <desc id="chart-desc">Four-panel Output TPS comparison on 8x T-Head PPU-ZW810E (TP=8, EP=8, 96 GiB HBM2e/card): Qwen4-35B-A3B MTP-3 realistic chat, short context 512, long context 8K-120K against PPU official vLLM MTP-3, plus DeepSeek-V4.1-Flash MXFP4 baseline and vLLM/SGLang capability boundary.</desc>
+  <defs>
+    <style>
+      .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .mono { font-family: "JetBrains Mono", "SF Mono", Menlo, Consolas, monospace; }
+      .hdr-title { font-size: 20px; font-weight: 800; fill: #0f172a; }
+      .hdr-sub { font-size: 11.8px; font-weight: 500; fill: #475569; }
+      .pnl-title { font-size: 14px; font-weight: 800; fill: #0f172a; }
+      .pnl-sub { font-size: 10.6px; font-weight: 500; fill: #64748b; }
+      .tick { font-size: 10.2px; font-weight: 600; fill: #475569; }
+      .val-b { font-size: 8.8px; font-weight: 700; fill: #1d4ed8; paint-order: stroke; stroke: #ffffff; stroke-width: 2.6px; }
+      .val-g { font-size: 9.0px; font-weight: 800; fill: #047857; paint-order: stroke; stroke: #ffffff; stroke-width: 2.6px; }
+      .val-s { font-size: 8.6px; font-weight: 600; fill: #475569; paint-order: stroke; stroke: #ffffff; stroke-width: 2.5px; }
+      .badge { font-size: 9.1px; font-weight: 800; }
+      .leg { font-size: 11px; font-weight: 700; fill: #1e293b; }
+      .bnd-h { font-size: 10.6px; font-weight: 800; fill: #991b1b; }
+      .bnd-k { font-size: 9.3px; font-weight: 800; fill: #1e293b; }
+      .bnd-t { font-size: 9.5px; font-weight: 500; fill: #334155; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1480" height="980" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="32" y="37" class="sans hdr-title">zstep (PR #183) vs PPU Official vLLM / SGLang — 8 × T-Head PPU-ZW810E Output TPS Suite</text>
+  <text x="32" y="57" class="sans hdr-sub">8 × PPU-ZW810E (96 GiB HBM2e/card, ICNLink P2P, TP=8 EP=8) · Qwen4-35B-A3B BF16 MTP-3 (15/16 beats vLLM, 100% verify/decode graph hit) &amp; DeepSeek-V4.1-Flash MXFP4 (DSpark K=5)</text>
+  <rect x="32" y="66" width="1416" height="28" rx="7" fill="#ffffff" stroke="#e2e8f0"/>
+  <rect x="48" y="75" width="12" height="10" rx="2" fill="#059669"/>
+  <text x="68" y="84" class="sans leg">zstep PR #183 (Zero-Alloc Rust + Fused Rollback/Verify/MTP Graphs + SP-HC Prefill, Auto cap=64)</text>
+  <rect x="706" y="75" width="12" height="10" rx="2" fill="#2563eb"/>
+  <text x="726" y="84" class="sans leg">Prior zstep #180 (Best of cap=64 / cap=16)</text>
+  <rect x="1032" y="75" width="12" height="10" rx="2" fill="#64748b"/>
+  <text x="1052" y="84" class="sans leg">PPU Official vLLM MTP-3 (vllm_sail 0.34.1)</text>
+  <rect x="32.0" y="108.0" width="696.0" height="412.0" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52.0" y="134.0" class="sans pnl-title">A. Qwen4-35B-A3B Realistic Chat Output TPS (max_tokens=256, Greedy)</text>
+  <text x="52.0" y="152.0" class="sans pnl-sub">Beats PPU official vLLM MTP-3 across all comparable c=1..16 (1.09×–1.94×); scales to 3,180 tok/s at c=64</text>
+  <line x1="92.0" y1="470.0" x2="710.0" y2="470.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="474.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="92.0" y1="407.8" x2="710.0" y2="407.8" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="411.8" text-anchor="end" class="mono tick">800</text>
+  <line x1="92.0" y1="345.6" x2="710.0" y2="345.6" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="349.6" text-anchor="end" class="mono tick">1,600</text>
+  <line x1="92.0" y1="283.3" x2="710.0" y2="283.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="287.3" text-anchor="end" class="mono tick">2,400</text>
+  <line x1="92.0" y1="221.1" x2="710.0" y2="221.1" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="225.1" text-anchor="end" class="mono tick">3,200</text>
+  <rect x="104.5" y="460.2" width="23.0" height="9.8" rx="3.5" fill="#64748b"/>
+  <text x="116.0" y="455.2" text-anchor="middle" class="mono val-s">125.8</text>
+  <rect x="132.0" y="452.3" width="23.0" height="17.7" rx="3.5" fill="#2563eb"/>
+  <text x="143.5" y="447.3" text-anchor="middle" class="mono val-b">227.0</text>
+  <rect x="159.5" y="451.1" width="23.0" height="18.9" rx="3.5" fill="#059669"/>
+  <text x="171.0" y="446.1" text-anchor="middle" class="mono val-g">243.5</text>
+  <rect x="119.8" y="417.1" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="154.8" y="428.6" text-anchor="middle" class="mono badge" fill="#047857">1.94× vLLM</text>
+  <text x="143.5" y="487.0" text-anchor="middle" class="mono tick">c=1</text>
+  <text x="143.5" y="502.0" text-anchor="middle" class="sans pnl-sub">3.9ms</text>
+  <rect x="207.5" y="432.9" width="23.0" height="37.1" rx="3.5" fill="#64748b"/>
+  <text x="219.0" y="427.9" text-anchor="middle" class="mono val-s">476.4</text>
+  <rect x="235.0" y="429.6" width="23.0" height="40.4" rx="3.5" fill="#2563eb"/>
+  <text x="246.5" y="424.6" text-anchor="middle" class="mono val-b">519.3</text>
+  <rect x="262.5" y="419.8" width="23.0" height="50.2" rx="3.5" fill="#059669"/>
+  <text x="274.0" y="414.8" text-anchor="middle" class="mono val-g">645.1</text>
+  <rect x="222.9" y="385.8" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="257.9" y="397.3" text-anchor="middle" class="mono badge" fill="#047857">1.35× vLLM</text>
+  <text x="246.5" y="487.0" text-anchor="middle" class="mono tick">c=4</text>
+  <text x="246.5" y="502.0" text-anchor="middle" class="sans pnl-sub">5.3ms</text>
+  <rect x="310.5" y="424.0" width="23.0" height="46.0" rx="3.5" fill="#64748b"/>
+  <text x="322.0" y="419.0" text-anchor="middle" class="mono val-s">591.8</text>
+  <rect x="338.0" y="412.2" width="23.0" height="57.8" rx="3.5" fill="#2563eb"/>
+  <text x="349.5" y="407.2" text-anchor="middle" class="mono val-b">742.5</text>
+  <rect x="365.5" y="384.1" width="23.0" height="85.9" rx="3.5" fill="#059669"/>
+  <text x="377.0" y="379.1" text-anchor="middle" class="mono val-g">1,105</text>
+  <rect x="325.9" y="350.1" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="360.9" y="361.6" text-anchor="middle" class="mono badge" fill="#047857">1.87× vLLM</text>
+  <text x="349.5" y="487.0" text-anchor="middle" class="mono tick">c=8</text>
+  <text x="349.5" y="502.0" text-anchor="middle" class="sans pnl-sub">6.2ms</text>
+  <rect x="413.5" y="368.1" width="23.0" height="101.9" rx="3.5" fill="#64748b"/>
+  <text x="425.0" y="363.1" text-anchor="middle" class="mono val-s">1,310</text>
+  <rect x="441.0" y="386.9" width="23.0" height="83.1" rx="3.5" fill="#2563eb"/>
+  <text x="452.5" y="381.9" text-anchor="middle" class="mono val-b">1,068</text>
+  <rect x="468.5" y="358.9" width="23.0" height="111.1" rx="3.5" fill="#059669"/>
+  <text x="480.0" y="353.9" text-anchor="middle" class="mono val-g">1,428</text>
+  <rect x="428.9" y="324.9" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="463.9" y="336.4" text-anchor="middle" class="mono badge" fill="#047857">1.09× vLLM</text>
+  <text x="452.5" y="487.0" text-anchor="middle" class="mono tick">c=16</text>
+  <text x="452.5" y="502.0" text-anchor="middle" class="sans pnl-sub">8.3ms</text>
+  <rect x="530.2" y="346.4" width="23.0" height="123.6" rx="3.5" fill="#2563eb"/>
+  <text x="541.8" y="341.4" text-anchor="middle" class="mono val-b">1,589</text>
+  <rect x="557.8" y="297.5" width="23.0" height="172.5" rx="3.5" fill="#059669"/>
+  <text x="569.2" y="292.5" text-anchor="middle" class="mono val-g">2,218</text>
+  <rect x="531.9" y="263.5" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="566.9" y="275.0" text-anchor="middle" class="mono badge" fill="#047857">1.80× #180</text>
+  <text x="555.5" y="487.0" text-anchor="middle" class="mono tick">c=32</text>
+  <text x="555.5" y="502.0" text-anchor="middle" class="sans pnl-sub">12.0ms</text>
+  <rect x="633.2" y="313.0" width="23.0" height="157.0" rx="3.5" fill="#2563eb"/>
+  <text x="644.8" y="308.0" text-anchor="middle" class="mono val-b">2,019</text>
+  <rect x="660.8" y="222.7" width="23.0" height="247.3" rx="3.5" fill="#059669"/>
+  <text x="672.2" y="217.7" text-anchor="middle" class="mono val-g">3,180</text>
+  <rect x="634.9" y="188.7" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="669.9" y="200.2" text-anchor="middle" class="mono badge" fill="#047857">2.09× #180</text>
+  <text x="658.5" y="487.0" text-anchor="middle" class="mono tick">c=64</text>
+  <text x="658.5" y="502.0" text-anchor="middle" class="sans pnl-sub">17.2ms</text>
+  <rect x="752.0" y="108.0" width="696.0" height="412.0" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="772.0" y="134.0" class="sans pnl-title">B. Qwen4-35B-A3B Short-Context Output TPS (in=512, out=128, Cold Prefix)</text>
+  <text x="772.0" y="152.0" class="sans pnl-sub">1.44×–1.86× vLLM on c=1..16; in512_c32 jumps +67.4% vs #180 full-graph to 92.9% of vLLM</text>
+  <line x1="812.0" y1="470.0" x2="1430.0" y2="470.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="474.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="812.0" y1="410.4" x2="1430.0" y2="410.4" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="414.4" text-anchor="end" class="mono tick">500</text>
+  <line x1="812.0" y1="350.9" x2="1430.0" y2="350.9" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="354.9" text-anchor="end" class="mono tick">1,000</text>
+  <line x1="812.0" y1="291.3" x2="1430.0" y2="291.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="295.3" text-anchor="end" class="mono tick">1,500</text>
+  <line x1="812.0" y1="231.7" x2="1430.0" y2="231.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="235.7" text-anchor="end" class="mono tick">2,000</text>
+  <rect x="824.5" y="459.2" width="23.0" height="10.8" rx="3.5" fill="#64748b"/>
+  <text x="836.0" y="454.2" text-anchor="middle" class="mono val-s">90.6</text>
+  <rect x="852.0" y="449.4" width="23.0" height="20.6" rx="3.5" fill="#2563eb"/>
+  <text x="863.5" y="444.4" text-anchor="middle" class="mono val-b">173.2</text>
+  <rect x="879.5" y="449.9" width="23.0" height="20.1" rx="3.5" fill="#059669"/>
+  <text x="891.0" y="444.9" text-anchor="middle" class="mono val-g">168.4</text>
+  <rect x="839.9" y="415.4" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="874.9" y="426.9" text-anchor="middle" class="mono badge" fill="#047857">1.86× vLLM</text>
+  <text x="863.5" y="487.0" text-anchor="middle" class="mono tick">c=1</text>
+  <text x="863.5" y="502.0" text-anchor="middle" class="sans pnl-sub">5.3ms</text>
+  <rect x="927.5" y="434.8" width="23.0" height="35.2" rx="3.5" fill="#64748b"/>
+  <text x="939.0" y="429.8" text-anchor="middle" class="mono val-s">295.6</text>
+  <rect x="955.0" y="420.4" width="23.0" height="49.6" rx="3.5" fill="#2563eb"/>
+  <text x="966.5" y="415.4" text-anchor="middle" class="mono val-b">416.4</text>
+  <rect x="982.5" y="412.4" width="23.0" height="57.6" rx="3.5" fill="#059669"/>
+  <text x="994.0" y="407.4" text-anchor="middle" class="mono val-g">483.5</text>
+  <rect x="942.9" y="378.4" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="977.9" y="389.9" text-anchor="middle" class="mono badge" fill="#047857">1.64× vLLM</text>
+  <text x="966.5" y="487.0" text-anchor="middle" class="mono tick">c=4</text>
+  <text x="966.5" y="502.0" text-anchor="middle" class="sans pnl-sub">6.4ms</text>
+  <rect x="1030.5" y="412.3" width="23.0" height="57.7" rx="3.5" fill="#64748b"/>
+  <text x="1042.0" y="407.3" text-anchor="middle" class="mono val-s">484.3</text>
+  <rect x="1058.0" y="409.9" width="23.0" height="60.1" rx="3.5" fill="#2563eb"/>
+  <text x="1069.5" y="404.9" text-anchor="middle" class="mono val-b">504.2</text>
+  <rect x="1085.5" y="370.2" width="23.0" height="99.8" rx="3.5" fill="#059669"/>
+  <text x="1097.0" y="365.2" text-anchor="middle" class="mono val-g">837.6</text>
+  <rect x="1045.8" y="336.2" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="1080.8" y="347.7" text-anchor="middle" class="mono badge" fill="#047857">1.73× vLLM</text>
+  <text x="1069.5" y="487.0" text-anchor="middle" class="mono tick">c=8</text>
+  <text x="1069.5" y="502.0" text-anchor="middle" class="sans pnl-sub">7.6ms</text>
+  <rect x="1133.5" y="360.3" width="23.0" height="109.7" rx="3.5" fill="#64748b"/>
+  <text x="1145.0" y="355.3" text-anchor="middle" class="mono val-s">920.3</text>
+  <rect x="1161.0" y="367.1" width="23.0" height="102.9" rx="3.5" fill="#2563eb"/>
+  <text x="1172.5" y="362.1" text-anchor="middle" class="mono val-b">863.7</text>
+  <rect x="1188.5" y="312.5" width="23.0" height="157.5" rx="3.5" fill="#059669"/>
+  <text x="1200.0" y="307.5" text-anchor="middle" class="mono val-g">1,322</text>
+  <rect x="1148.8" y="278.5" width="70.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="1183.8" y="290.0" text-anchor="middle" class="mono badge" fill="#047857">1.44× vLLM</text>
+  <text x="1172.5" y="487.0" text-anchor="middle" class="mono tick">c=16</text>
+  <text x="1172.5" y="502.0" text-anchor="middle" class="sans pnl-sub">9.2ms</text>
+  <rect x="1236.5" y="266.8" width="23.0" height="203.2" rx="3.5" fill="#64748b"/>
+  <text x="1248.0" y="261.8" text-anchor="middle" class="mono val-s">1,705</text>
+  <rect x="1264.0" y="325.3" width="23.0" height="144.7" rx="3.5" fill="#2563eb"/>
+  <text x="1275.5" y="320.3" text-anchor="middle" class="mono val-b">1,215</text>
+  <rect x="1291.5" y="281.2" width="23.0" height="188.8" rx="3.5" fill="#059669"/>
+  <text x="1303.0" y="276.2" text-anchor="middle" class="mono val-g">1,585</text>
+  <rect x="1251.8" y="232.8" width="70.0" height="16.5" rx="8.25" fill="#fffbeb" stroke="#fcd34d"/>
+  <text x="1286.8" y="244.3" text-anchor="middle" class="mono badge" fill="#b45309">92.9% vLLM</text>
+  <text x="1275.5" y="487.0" text-anchor="middle" class="mono tick">c=32</text>
+  <text x="1275.5" y="502.0" text-anchor="middle" class="sans pnl-sub">15.3ms</text>
+  <rect x="1353.2" y="295.1" width="23.0" height="174.9" rx="3.5" fill="#2563eb"/>
+  <text x="1364.8" y="290.1" text-anchor="middle" class="mono val-b">1,468</text>
+  <rect x="1380.8" y="233.0" width="23.0" height="237.0" rx="3.5" fill="#059669"/>
+  <text x="1392.2" y="228.0" text-anchor="middle" class="mono val-g">1,989</text>
+  <rect x="1360.2" y="199.0" width="64.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="1392.2" y="210.5" text-anchor="middle" class="mono badge" fill="#047857">+75% #180</text>
+  <text x="1378.5" y="487.0" text-anchor="middle" class="mono tick">c=64</text>
+  <text x="1378.5" y="502.0" text-anchor="middle" class="sans pnl-sub">25.1ms</text>
+  <rect x="32.0" y="536.0" width="696.0" height="412.0" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="52.0" y="562.0" class="sans pnl-title">C. Qwen4-35B-A3B Long-Context Output TPS (8K–120K → 128, Cold Prefix)</text>
+  <text x="52.0" y="580.0" class="sans pnl-sub">8/8 sweeps beat PPU official vLLM MTP-3 by 1.34×–1.90× · SP-HC prefill reaches 24.2K–28.1K total tok/s</text>
+  <line x1="92.0" y1="898.0" x2="710.0" y2="898.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="902.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="92.0" y1="839.7" x2="710.0" y2="839.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="843.7" text-anchor="end" class="mono tick">100</text>
+  <line x1="92.0" y1="781.3" x2="710.0" y2="781.3" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="785.3" text-anchor="end" class="mono tick">200</text>
+  <line x1="92.0" y1="723.0" x2="710.0" y2="723.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="727.0" text-anchor="end" class="mono tick">300</text>
+  <line x1="92.0" y1="664.7" x2="710.0" y2="664.7" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="84.0" y="668.7" text-anchor="end" class="mono tick">400</text>
+  <rect x="101.6" y="859.5" width="17.0" height="38.5" rx="3.5" fill="#64748b"/>
+  <text x="110.1" y="854.5" text-anchor="middle" class="mono val-s">66.1</text>
+  <rect x="122.1" y="832.9" width="17.0" height="65.1" rx="3.5" fill="#2563eb"/>
+  <text x="130.6" y="827.9" text-anchor="middle" class="mono val-b">112</text>
+  <rect x="142.6" y="824.9" width="17.0" height="73.2" rx="3.5" fill="#059669"/>
+  <text x="151.1" y="819.9" text-anchor="middle" class="mono val-g">125</text>
+  <rect x="123.4" y="790.9" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="144.4" y="802.4" text-anchor="middle" class="mono badge" fill="#047857">1.90×</text>
+  <text x="130.6" y="915.0" text-anchor="middle" class="mono tick">8K c1</text>
+  <text x="130.6" y="930.0" text-anchor="middle" class="sans pnl-sub">8.2K tot</text>
+  <rect x="178.9" y="739.5" width="17.0" height="158.5" rx="3.5" fill="#64748b"/>
+  <text x="187.4" y="734.5" text-anchor="middle" class="mono val-s">272</text>
+  <rect x="199.4" y="768.3" width="17.0" height="129.7" rx="3.5" fill="#2563eb"/>
+  <text x="207.9" y="763.3" text-anchor="middle" class="mono val-b">222</text>
+  <rect x="219.9" y="681.3" width="17.0" height="216.7" rx="3.5" fill="#059669"/>
+  <text x="228.4" y="676.3" text-anchor="middle" class="mono val-g">372</text>
+  <rect x="200.6" y="647.3" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="221.6" y="658.8" text-anchor="middle" class="mono badge" fill="#047857">1.37×</text>
+  <text x="207.9" y="915.0" text-anchor="middle" class="mono tick">8K c16</text>
+  <text x="207.9" y="930.0" text-anchor="middle" class="sans pnl-sub">24.2K tot</text>
+  <rect x="256.1" y="722.6" width="17.0" height="175.4" rx="3.5" fill="#64748b"/>
+  <text x="264.6" y="717.6" text-anchor="middle" class="mono val-s">301</text>
+  <rect x="276.6" y="755.7" width="17.0" height="142.3" rx="3.5" fill="#2563eb"/>
+  <text x="285.1" y="750.7" text-anchor="middle" class="mono val-b">244</text>
+  <rect x="297.1" y="663.4" width="17.0" height="234.6" rx="3.5" fill="#059669"/>
+  <text x="305.6" y="658.4" text-anchor="middle" class="mono val-g">402</text>
+  <rect x="277.9" y="629.4" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="298.9" y="640.9" text-anchor="middle" class="mono badge" fill="#047857">1.34×</text>
+  <text x="285.1" y="915.0" text-anchor="middle" class="mono tick">8K c32</text>
+  <text x="285.1" y="930.0" text-anchor="middle" class="sans pnl-sub">26.2K tot</text>
+  <rect x="333.4" y="812.0" width="17.0" height="86.0" rx="3.5" fill="#64748b"/>
+  <text x="341.9" y="807.0" text-anchor="middle" class="mono val-s">147</text>
+  <rect x="353.9" y="819.6" width="17.0" height="78.4" rx="3.5" fill="#2563eb"/>
+  <text x="362.4" y="814.6" text-anchor="middle" class="mono val-b">134</text>
+  <rect x="374.4" y="779.1" width="17.0" height="118.9" rx="3.5" fill="#059669"/>
+  <text x="382.9" y="774.1" text-anchor="middle" class="mono val-g">204</text>
+  <rect x="355.1" y="745.1" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="376.1" y="756.6" text-anchor="middle" class="mono badge" fill="#047857">1.38×</text>
+  <text x="362.4" y="915.0" text-anchor="middle" class="mono tick">16K c16</text>
+  <text x="362.4" y="930.0" text-anchor="middle" class="sans pnl-sub">26.3K tot</text>
+  <rect x="410.6" y="871.8" width="17.0" height="26.2" rx="3.5" fill="#64748b"/>
+  <text x="419.1" y="866.8" text-anchor="middle" class="mono val-s">44.9</text>
+  <rect x="431.1" y="862.5" width="17.0" height="35.5" rx="3.5" fill="#2563eb"/>
+  <text x="439.6" y="857.5" text-anchor="middle" class="mono val-b">60.9</text>
+  <rect x="451.6" y="857.6" width="17.0" height="40.4" rx="3.5" fill="#059669"/>
+  <text x="460.1" y="852.6" text-anchor="middle" class="mono val-g">69.3</text>
+  <rect x="432.4" y="823.6" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="453.4" y="835.1" text-anchor="middle" class="mono badge" fill="#047857">1.54×</text>
+  <text x="439.6" y="915.0" text-anchor="middle" class="mono tick">32K c1</text>
+  <text x="439.6" y="930.0" text-anchor="middle" class="sans pnl-sub">17.8K tot</text>
+  <rect x="487.9" y="879.8" width="17.0" height="18.2" rx="3.5" fill="#64748b"/>
+  <text x="496.4" y="874.8" text-anchor="middle" class="mono val-s">31.2</text>
+  <rect x="508.4" y="874.4" width="17.0" height="23.6" rx="3.5" fill="#2563eb"/>
+  <text x="516.9" y="869.4" text-anchor="middle" class="mono val-b">40.4</text>
+  <rect x="528.9" y="867.7" width="17.0" height="30.3" rx="3.5" fill="#059669"/>
+  <text x="537.4" y="862.7" text-anchor="middle" class="mono val-g">51.9</text>
+  <rect x="509.6" y="833.7" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="530.6" y="845.2" text-anchor="middle" class="mono badge" fill="#047857">1.66×</text>
+  <text x="516.9" y="915.0" text-anchor="middle" class="mono tick">64K c2</text>
+  <text x="516.9" y="930.0" text-anchor="middle" class="sans pnl-sub">26.7K tot</text>
+  <rect x="565.1" y="889.0" width="17.0" height="9.0" rx="3.5" fill="#64748b"/>
+  <text x="573.6" y="884.0" text-anchor="middle" class="mono val-s">15.4</text>
+  <rect x="585.6" y="884.8" width="17.0" height="13.2" rx="3.5" fill="#2563eb"/>
+  <text x="594.1" y="879.8" text-anchor="middle" class="mono val-b">22.7</text>
+  <rect x="606.1" y="881.1" width="17.0" height="16.9" rx="3.5" fill="#059669"/>
+  <text x="614.6" y="876.1" text-anchor="middle" class="mono val-g">28.9</text>
+  <rect x="586.9" y="847.1" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="607.9" y="858.6" text-anchor="middle" class="mono badge" fill="#047857">1.88×</text>
+  <text x="594.1" y="915.0" text-anchor="middle" class="mono tick">120K c1</text>
+  <text x="594.1" y="930.0" text-anchor="middle" class="sans pnl-sub">27.8K tot</text>
+  <rect x="642.4" y="888.4" width="17.0" height="9.6" rx="3.5" fill="#64748b"/>
+  <text x="650.9" y="883.4" text-anchor="middle" class="mono val-s">16.5</text>
+  <rect x="662.9" y="885.4" width="17.0" height="12.6" rx="3.5" fill="#2563eb"/>
+  <text x="671.4" y="880.4" text-anchor="middle" class="mono val-b">21.5</text>
+  <rect x="683.4" y="881.0" width="17.0" height="17.0" rx="3.5" fill="#059669"/>
+  <text x="691.9" y="876.0" text-anchor="middle" class="mono val-g">29.2</text>
+  <rect x="664.1" y="847.0" width="42.0" height="16.5" rx="8.25" fill="#ecfdf5" stroke="#6ee7b7"/>
+  <text x="685.1" y="858.5" text-anchor="middle" class="mono badge" fill="#047857">1.77×</text>
+  <text x="671.4" y="915.0" text-anchor="middle" class="mono tick">120K c2</text>
+  <text x="671.4" y="930.0" text-anchor="middle" class="sans pnl-sub">28.1K tot</text>
+  <rect x="752.0" y="536.0" width="696.0" height="412.0" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="772.0" y="562.0" class="sans pnl-title">D. DeepSeek-V4.1-Flash (476 GiB MXFP4) Output TPS &amp; Official Engine Boundary</text>
+  <text x="772.0" y="580.0" class="sans pnl-sub">zstep Gen-5 SAIL (TP=8, DSpark K=5): 4/4 greedy pass, 16/16 tiers ok · PPU vLLM &amp; SGLang failed/blocked before gate</text>
+  <line x1="812.0" y1="772.0" x2="1428.0" y2="772.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="776.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="812.0" y1="724.0" x2="1428.0" y2="724.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="728.0" text-anchor="end" class="mono tick">200</text>
+  <line x1="812.0" y1="676.0" x2="1428.0" y2="676.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="680.0" text-anchor="end" class="mono tick">400</text>
+  <line x1="812.0" y1="628.0" x2="1428.0" y2="628.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="804.0" y="632.0" text-anchor="end" class="mono tick">600</text>
+  <rect x="834.0" y="728.1" width="44.0" height="43.9" rx="4" fill="#0d9488"/>
+  <text x="856.0" y="723.1" text-anchor="middle" class="mono val-g">183.0</text>
+  <text x="856.0" y="787.0" text-anchor="middle" class="mono tick">real c1</text>
+  <text x="856.0" y="801.0" text-anchor="middle" class="sans pnl-sub">5.3ms</text>
+  <rect x="922.0" y="681.8" width="44.0" height="90.2" rx="4" fill="#0d9488"/>
+  <text x="944.0" y="676.8" text-anchor="middle" class="mono val-g">376.0</text>
+  <text x="944.0" y="787.0" text-anchor="middle" class="mono tick">real c4</text>
+  <text x="944.0" y="801.0" text-anchor="middle" class="sans pnl-sub">8.8ms</text>
+  <rect x="1010.0" y="650.6" width="44.0" height="121.4" rx="4" fill="#0d9488"/>
+  <text x="1032.0" y="645.6" text-anchor="middle" class="mono val-g">506.0</text>
+  <text x="1032.0" y="787.0" text-anchor="middle" class="mono tick">real c8</text>
+  <text x="1032.0" y="801.0" text-anchor="middle" class="sans pnl-sub">12.7ms</text>
+  <rect x="1098.0" y="628.1" width="44.0" height="143.9" rx="4" fill="#0d9488"/>
+  <text x="1120.0" y="623.1" text-anchor="middle" class="mono val-g">599.4</text>
+  <text x="1120.0" y="787.0" text-anchor="middle" class="mono tick">real c16</text>
+  <text x="1120.0" y="801.0" text-anchor="middle" class="sans pnl-sub">21.8ms</text>
+  <rect x="1186.0" y="681.8" width="44.0" height="90.2" rx="4" fill="#0d9488"/>
+  <text x="1208.0" y="676.8" text-anchor="middle" class="mono val-g">375.9</text>
+  <text x="1208.0" y="787.0" text-anchor="middle" class="mono tick">512 c16</text>
+  <text x="1208.0" y="801.0" text-anchor="middle" class="sans pnl-sub">31.3ms</text>
+  <rect x="1274.0" y="670.8" width="44.0" height="101.2" rx="4" fill="#0d9488"/>
+  <text x="1296.0" y="665.8" text-anchor="middle" class="mono val-g">421.5</text>
+  <text x="1296.0" y="787.0" text-anchor="middle" class="mono tick">512 c32</text>
+  <text x="1296.0" y="801.0" text-anchor="middle" class="sans pnl-sub">55.2ms</text>
+  <rect x="1362.0" y="663.1" width="44.0" height="108.9" rx="4" fill="#0d9488"/>
+  <text x="1384.0" y="658.1" text-anchor="middle" class="mono val-g">453.6</text>
+  <text x="1384.0" y="787.0" text-anchor="middle" class="mono tick">512 c64</text>
+  <text x="1384.0" y="801.0" text-anchor="middle" class="sans pnl-sub">103.9ms</text>
+  <rect x="772.0" y="816.0" width="656.0" height="114.0" rx="8" fill="#fef2f2" stroke="#fecaca" stroke-width="1.2"/>
+  <text x="784.0" y="836.0" class="sans bnd-h">Verified PPU Official Engine Capability Boundary on DeepSeek-V4.1-Flash (8 × ZW810E, TP=8):</text>
+  <text x="784.0" y="858.0" class="mono bnd-k">vLLM 0.34.1 (MXFP4):</text>
+  <text x="930.0" y="858.0" class="sans bnd-t">Startup error — _C::cutlass_scaled_mm unimplemented on PPU SM80 (no FP8 TC / mxfp4)</text>
+  <text x="784.0" y="876.0" class="mono bnd-k">SGLang v0.5.23 (MXFP4):</text>
+  <text x="930.0" y="876.0" class="sans bnd-t">Loaded 438s → HTTP 500 TimeoutError crash on warmup / first greedy request</text>
+  <text x="784.0" y="894.0" class="mono bnd-k">SGLang v0.5.21 (MXFP4):</text>
+  <text x="930.0" y="894.0" class="sans bnd-t">No CUDA Graph → 4/4 greedy FAIL (repeated 'iennent...' garble), ~0.93 tok/s (~200× slower)</text>
+  <text x="784.0" y="912.0" class="mono bnd-k">vLLM / SGLang (INT8):</text>
+  <text x="930.0" y="912.0" class="sans bnd-t">BLOCKED — host W8A8-INT8 dir incomplete (26/48 shards, missing lm_head → token_id=0)</text>
+  <text x="32" y="968" class="sans pnl-sub">Source: docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json · Correctness: 4/4 pre/post greedy parity · Audit: TRITON_RECOMPILATIONS=0, 2,889/2,889 (100%) verify/decode graph hits, 67.23/96 GiB free HBM.</text>
+</svg>

@@ -67,6 +67,14 @@
 | `dspark_c1` (`c = 1`) | `47.86` | `75.93` | `124.34` | **`132.43`** | **`662.14`** | **`1.07×` / `2.77×`** (`4.08×` vs Gen-0 non-spec) | `5.90` → **`5.87`** (`med 4.10 ms`) | `280.10` → **`220.50`** (`1.27×`) |
 | `dspark_c8` (`c = 8`) | `57.94` | `165.84` | `240.20` | **`270.59`** | **`1,352.95`** | **`1.13×` / `4.67×`** | `24.11` → **`22.55`** (`med 20.31 ms`) | `328.01` → **`268.14`** (`1.22×`) |
 
+## External Engine Comparison (`vLLM` / `SGLang`) & Companion `Qwen4-35B-A3B` Report
+
+For the head-to-head comparison against PPU official `vLLM` (`vllm_sail 0.34.1`) and `SGLang` (`v0.5.23` / `v0.5.21`) on the same `8 × T-Head PPU-ZW810E` (`TP=8`) platform — including the verified **4-configuration capability boundary on `DeepSeek-V4.1-Flash` (`476 GiB` MXFP4 & incomplete host W8A8-INT8 dir)**, the `zstep` Gen-5 `DSpark K=5` streaming benchmark (`183.0–599.4 tok/s` Output TPS, `4/4` greedy pass), and the **`15/16` wins (`1.09×–1.94×`) over PPU official `vLLM` MTP-3 on `Qwen4-35B-A3B`** — see:
+
+- **[24 — `8 × PPU-ZW810E` SAIL `Qwen4-35B-A3B` MTP-3 & `DeepSeek-V4.1-Flash` vs `vLLM`/`SGLang` Benchmark Report](24-ppu-zw810e-sail-qwen4-mtp-highconc-benchmark.md)** (§2–§3 for `Qwen4` vs `vLLM`, §5 for `DeepSeek-V4.1-Flash` vs `vLLM`/`SGLang`)
+- **4-Panel Comparison Chart**: [`docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg`](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg)
+- **Sanitized JSON Archive**: [`docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json`](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json)
+
 ## Correctness, Headroom & Runtime Guarantees
 
 - **Greedy Parity**: `128 / 128` (`100.0%`) exact token match on `prime_squares_table` (both standard and `DSpark K=5`), `chunked_vs_unchunked_exact_match = True`, plus `posix_shm_tlb_shootdown` improved from `0/64` to `23/64` (standard) / `19/64` (`DSpark K=5`).
