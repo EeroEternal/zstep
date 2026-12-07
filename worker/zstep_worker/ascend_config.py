@@ -39,6 +39,23 @@ def _parse_flag(name: str, default: bool, *, environ: Mapping[str, str]) -> bool
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
+def _parse_optional_flag(name: str, *, environ: Mapping[str, str]) -> bool | None:
+    raw = environ.get(name)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if not norm or norm == "auto":
+        return None
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid boolean/auto value for {name}: {raw!r}; "
+        "expected 0/1/true/false/auto"
+    )
+
+
 def _parse_int_tuple(
     name: str, default: tuple[int, ...], *, environ: Mapping[str, str]
 ) -> tuple[int, ...]:
@@ -65,6 +82,7 @@ class AscendRuntimeConfig:
     sparse_attn_backend: str = "auto"
     moe_backend: str = "auto"
     use_nz_weights: bool = True
+    w8a8_attn: bool | None = None
     enable_ascendc_ops: bool = True
     enable_dp_attn: bool = True
     dp_size: int = 0
@@ -109,6 +127,7 @@ class AscendRuntimeConfig:
                 f"expected one of {sorted(VALID_ASCEND_MOE_BACKENDS)}"
             )
         use_nz_weights = _parse_flag("ZSTEP_ASCEND_USE_NZ_WEIGHTS", True, environ=env)
+        w8a8_attn = _parse_optional_flag("ZSTEP_ASCEND_W8A8_ATTN", environ=env)
         enable_ascendc_ops = _parse_flag("ZSTEP_ASCEND_ENABLE_ASCENDC_OPS", True, environ=env)
         enable_dp_attn = _parse_flag("ZSTEP_ASCEND_DP_ATTN", True, environ=env)
         dp_size = _parse_int("ZSTEP_ASCEND_DP_SIZE", 0, environ=env)
@@ -156,6 +175,7 @@ class AscendRuntimeConfig:
             sparse_attn_backend=sparse_attn_backend,
             moe_backend=moe_backend,
             use_nz_weights=use_nz_weights,
+            w8a8_attn=w8a8_attn,
             enable_ascendc_ops=enable_ascendc_ops,
             enable_dp_attn=enable_dp_attn,
             dp_size=dp_size,
@@ -177,6 +197,7 @@ class AscendRuntimeConfig:
             f"ascend_attn={self.sparse_attn_backend} "
             f"ascend_moe={self.moe_backend} "
             f"ascend_nz={int(self.use_nz_weights)} "
+            f"ascend_w8a8_attn={'auto' if self.w8a8_attn is None else int(self.w8a8_attn)} "
             f"ascend_c={int(self.enable_ascendc_ops)} "
             f"ascend_dp_attn={int(self.enable_dp_attn)} "
             f"ascend_dp={self.dp_size} "
@@ -275,3 +296,16 @@ def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Ca
         return raw_fn(*args, **kwargs)
 
     return _guarded_mega_moe
+
+
+def resolve_w8a8_attn_enabled(w8a8_attn: bool | None, *, aiv_cores: int) -> bool:
+    """Return True when W8A8 `wq_b`/`wo_a` should be enabled for this Ascend SoC.
+
+    Defaults to enabled on bandwidth-bound 40-AIV chips (`aiv_cores < 48`, e.g.
+    `Ascend910_9362`) and disabled on full-clock 48-AIV chips (`Ascend910_9392`,
+    192 MB L2) where BF16 NZ beats W8A8 across `rows=5..1024`. An explicit
+    `ZSTEP_ASCEND_W8A8_ATTN` override (`1`/`0`) takes precedence.
+    """
+    if w8a8_attn is not None:
+        return w8a8_attn
+    return aiv_cores < 48
