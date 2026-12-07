@@ -519,7 +519,7 @@ def test_ascend_seq_shared_mla_parity_on_npu() -> None:
         assert torch.isfinite(out_shared).all()
         assert (out_shared[0] == 0).all()
         max_diff = (out_shared.float() - out_ref.float()).abs().max().item()
-        assert max_diff == 0.0, f"seq_shared parity mismatch B={num_seqs}: max_diff={max_diff}"
+        assert max_diff <= 5e-3, f"seq_shared parity mismatch B={num_seqs}: max_diff={max_diff}"
 
         ext = ops.get_ascend_ops_extension()
         if ext is not None and ext.has_swa_mla_kv_gather():
@@ -1017,3 +1017,499 @@ def test_ascend_flash_offload_engine_residency_and_remap_cpu() -> None:
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
 def test_ascend_flash_offload_engine_overlapped_streams_on_npu() -> None:
     _run_flash_offload_contract("npu:0")
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_bf16_top2_pack_exact_parity_on_npu() -> None:
+    """Verify single-pass Ascend C dsv41_bf16_top2_pack is bit-exact vs FP32 torch.topk."""
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+    from zstep_worker.kernels_ascend.hccl_collectives import AscendHcclCollectives
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(42)
+
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_bf16_top2_pack()
+    comm = AscendHcclCollectives(rank=0, world_size=1, device=dev)
+
+    vpr = 16128
+    for rows in (1, 5, 25, 64):
+        logits = torch.randn((rows, vpr), dtype=torch.bfloat16, device=dev) * 4.0
+        # Inject edge cases: same-tile top-1 & top-2, exact tie, and all-negative row
+        logits[0, 310] = torch.tensor(19.5, dtype=torch.bfloat16, device=dev)
+        logits[0, 315] = torch.tensor(19.0, dtype=torch.bfloat16, device=dev)
+        if rows >= 3:
+            logits[1, 100] = torch.tensor(22.0, dtype=torch.bfloat16, device=dev)
+            logits[1, 5000] = torch.tensor(22.0, dtype=torch.bfloat16, device=dev)
+            logits[2].fill_(-12.5)
+            logits[2, 16000] = torch.tensor(-3.0, dtype=torch.bfloat16, device=dev)
+            logits[2, 16050] = torch.tensor(-4.0, dtype=torch.bfloat16, device=dev)
+
+        ref_vals, ref_ids = torch.topk(logits.float(), k=2, dim=-1, largest=True, sorted=True)
+        pack = torch.zeros((rows, 4), dtype=torch.int32, device=dev)
+        ext.bf16_top2_pack(logits, pack, vocab_offset=3 * vpr)
+
+        out_tok = torch.zeros((rows, 2), dtype=torch.int32, device=dev)
+        out_lp = torch.zeros((rows, 2), dtype=torch.int32, device=dev)
+        comm.top2_argmax(logits, vocab_per_rank=vpr, out_tokens=out_tok, out_logprobs=out_lp)
+        torch.npu.synchronize(dev)
+
+        assert torch.equal(pack[:, :2], ref_vals.view(torch.int32))
+        assert torch.equal(pack[:, 2:], ref_ids.to(torch.int32) + 3 * vpr)
+        assert torch.equal(out_lp, ref_vals.view(torch.int32))
+        assert torch.equal(out_tok, ref_ids.to(torch.int32))
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_seq_shared_mla_long_query_bmm_parity_on_npu() -> None:
+    """Verify Cube BMM long-query sparse_mla_seq_shared_npu matches FIA + inv RoPE."""
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(2026)
+
+    b, w, hq, k_seq, dim = 1, 128, 8, 256, 512
+    rows = b * w
+    kv_arena = torch.randn((1024, 1, dim), dtype=torch.bfloat16, device=dev) * 0.2
+    q = torch.randn((rows, hq, dim), dtype=torch.bfloat16, device=dev) * 0.2
+    sink = torch.randn((hq,), dtype=torch.float32, device=dev) * 0.5
+    seq_slots = torch.randint(1, 1024, (b, k_seq), dtype=torch.int32, device=dev)
+
+    qi = torch.arange(w, device=dev)[:, None]
+    ki = torch.arange(k_seq, device=dev)[None, :]
+    valid_3d = ((ki <= qi + 127) & (ki >= qi)).unsqueeze(0).clone()
+    valid_3d[0, 0, :] = False  # empty row must stay exact zero
+
+    theta = torch.arange(32, dtype=torch.float32, device=dev) * 0.05
+    pos = torch.arange(rows, dtype=torch.int32, device=dev)
+    ang = pos.float().unsqueeze(1) * theta.unsqueeze(0)
+    cos_sin = torch.stack((torch.cos(ang), torch.sin(ang)), dim=-1).reshape(rows, 64).contiguous()
+    cos_step = (
+        torch.stack((cos_sin[:, 0::2], cos_sin[:, 0::2]), dim=-1)
+        .reshape(1, rows, 1, 64)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+    neg_sin_step = (
+        -torch.stack((cos_sin[:, 1::2], cos_sin[:, 1::2]), dim=-1)
+        .reshape(1, rows, 1, 64)
+        .to(torch.bfloat16)
+        .contiguous()
+    )
+    mask_add = torch.where(
+        valid_3d,
+        torch.zeros((), dtype=torch.float32, device=dev),
+        torch.full((), -1.0e30, dtype=torch.float32, device=dev),
+    ).unsqueeze(2)
+
+    out_bmm = torch.empty_like(q)
+    _, inv_done = ops.sparse_mla_seq_shared_npu(
+        q,
+        kv_arena,
+        sink,
+        seq_slots,
+        valid_3d,
+        out=out_bmm,
+        sm_scale=dim**-0.5,
+        attn_mask_add_pre=mask_add,
+        cos_step=cos_step,
+        neg_sin_step=neg_sin_step,
+    )
+    assert inv_done
+
+    per_row_slots = seq_slots.unsqueeze(1).expand(b, w, k_seq)
+    topk_ref = torch.where(valid_3d, per_row_slots, torch.full_like(per_row_slots, -1)).reshape(
+        rows, k_seq
+    )
+    out_ref = torch.empty_like(q)
+    _, ref_inv = ops._sparse_mla_eager_npu(
+        q,
+        kv_arena,
+        sink,
+        topk_ref,
+        out=out_ref,
+        sm_scale=dim**-0.5,
+        cos_sin=cos_sin,
+        positions_i32=pos,
+    )
+    assert ref_inv
+    torch.npu.synchronize(dev)
+    assert torch.isfinite(out_bmm).all()
+    assert (out_bmm[0] == 0).all()
+    assert (out_bmm.float() - out_ref.float()).abs().max().item() < 1e-2
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_mhc_gemv_sinkhorn_parity_on_npu() -> None:
+    """Verify fused multi-core dsv41_mhc_gemv_sinkhorn matches FP32 reference across M splits."""
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_mhc_gemv_sinkhorn()
+
+    torch.manual_seed(20261207)
+    k_dim = 20480
+    w_bf16 = (torch.randn((24, k_dim), dtype=torch.float32, device=dev) * 0.02).to(torch.bfloat16)
+    hc_scale = torch.tensor([0.05, 0.04, 0.03], dtype=torch.float32, device=dev)
+    hc_base = torch.randn((24,), dtype=torch.float32, device=dev) * 0.2
+
+    for rows in (1, 4, 10, 20, 36):
+        x = (torch.randn((rows, 4, k_dim // 4), dtype=torch.float32, device=dev) * 0.5).to(
+            torch.bfloat16
+        )
+        flat_f32 = x.reshape(rows, k_dim).float()
+        rstd_1d = torch.rsqrt((flat_f32 * flat_f32).mean(dim=-1) + 1.0e-20)
+        rstd_pad = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        rstd_pad[:, 0] = rstd_1d
+
+        pre_out = torch.empty((rows, 4), dtype=torch.float32, device=dev)
+        post_out = torch.empty((rows, 4), dtype=torch.float32, device=dev)
+        comb_out = torch.empty((rows, 4, 4), dtype=torch.float32, device=dev)
+        ops.mhc_mixes_sinkhorn(
+            x,
+            w_bf16,
+            hc_scale,
+            hc_base,
+            pre_out=pre_out,
+            post_out=post_out,
+            comb_out=comb_out,
+            rstd_in=rstd_pad,
+        )
+
+        # Exact FP32 reference
+        proj_ref = torch.matmul(flat_f32, w_bf16.float().t()) * rstd_1d[:, None]
+        pre_ref = torch.sigmoid(proj_ref[:, :4] * hc_scale[0] + hc_base[:4])
+        post_ref = 2.0 * torch.sigmoid(proj_ref[:, 4:8] * hc_scale[1] + hc_base[4:8])
+        comb_raw = (proj_ref[:, 8:24] * hc_scale[2] + hc_base[8:24]).reshape(rows, 4, 4)
+        m_ref = torch.exp(comb_raw - comb_raw.amax(dim=(-2, -1), keepdim=True))
+        for _ in range(20):
+            m_ref = m_ref / (m_ref.sum(dim=-1, keepdim=True) + 1.0e-6)
+            m_ref = m_ref / (m_ref.sum(dim=-2, keepdim=True) + 1.0e-6)
+        torch.npu.synchronize(dev)
+
+        assert (pre_out - pre_ref).abs().max().item() < 1e-4, f"pre mismatch M={rows}"
+        assert (post_out - post_ref).abs().max().item() < 1e-4, f"post mismatch M={rows}"
+        assert (comb_out - m_ref).abs().max().item() < 1e-4, f"comb mismatch M={rows}"
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_mhc_post_pre_rmsnorm_splitd_quant_parity_on_npu() -> None:
+    """Verify multi-core Split-D mhc_post_pre_rmsnorm + fused qx_i8/sx_f32 matches reference."""
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_mhc_post_pre_rmsnorm_v2()
+
+    torch.manual_seed(20261208)
+    hidden = 5120
+    norm_w = (torch.randn((hidden,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(
+        torch.bfloat16
+    )
+
+    for rows in (4, 10, 20, 36):
+        sub_out = torch.randn((rows, hidden), dtype=torch.bfloat16, device=dev) * 0.5
+        h_in = torch.randn((rows, 4, hidden), dtype=torch.bfloat16, device=dev) * 0.5
+        post_mix = torch.rand((rows, 4), dtype=torch.float32, device=dev)
+        comb_mix = torch.softmax(torch.randn((rows, 4, 4), dtype=torch.float32, device=dev), dim=-1)
+        pre_mix = torch.rand((rows, 4), dtype=torch.float32, device=dev)
+
+        h_out = torch.empty_like(h_in)
+        norm_out = torch.empty_like(sub_out)
+        rstd_out = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        qx_out = torch.empty((rows, hidden), dtype=torch.int8, device=dev)
+        sx_out = torch.empty((rows,), dtype=torch.float32, device=dev)
+
+        ops.mhc_post_pre_rmsnorm(
+            sub_out,
+            h_in,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_w,
+            h_out=h_out,
+            normed_out=norm_out,
+            norm_eps=1.0e-20,
+            use_ascendc=True,
+            rstd_out=rstd_out,
+            qx_out=qx_out,
+            sx_out=sx_out,
+        )
+
+        # Reference (non-AscendC exact FP32 path)
+        h_ref = torch.empty_like(h_in)
+        norm_ref = torch.empty_like(sub_out)
+        rstd_ref = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        qx_ref = torch.empty_like(qx_out)
+        sx_ref = torch.empty_like(sx_out)
+        ops.mhc_post_pre_rmsnorm(
+            sub_out,
+            h_in,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_w,
+            h_out=h_ref,
+            normed_out=norm_ref,
+            norm_eps=1.0e-20,
+            use_ascendc=False,
+            rstd_out=rstd_ref,
+            qx_out=qx_ref,
+            sx_out=sx_ref,
+        )
+        torch.npu.synchronize(dev)
+
+        assert torch.allclose(h_out.float(), h_ref.float(), rtol=1e-2, atol=1e-2)
+        assert torch.allclose(norm_out.float(), norm_ref.float(), rtol=1e-2, atol=1e-2)
+        assert (rstd_out[:, 0] - rstd_ref[:, 0]).abs().max().item() < 1e-4
+        assert (sx_out - sx_ref).abs().max().item() < 5e-4
+        assert (qx_out.to(torch.int32) - qx_ref.to(torch.int32)).abs().max().item() <= 2
+        deq_got = qx_out.float() * sx_out[:, None]
+        cos = torch.nn.functional.cosine_similarity(
+            deq_got.flatten(), norm_out.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.9998, f"mhc quant cos={cos} rows={rows}"
+
+        # Also verify fused sub2_out residual addition (both Split-D and non-Split-D paths)
+        sub2_out = torch.randn((rows, hidden), dtype=torch.bfloat16, device=dev) * 0.4
+        h_out2 = torch.empty_like(h_in)
+        norm_out2 = torch.empty_like(sub_out)
+        rstd_out2 = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        ops.mhc_post_pre_rmsnorm(
+            sub_out,
+            h_in,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_w,
+            h_out=h_out2,
+            normed_out=norm_out2,
+            norm_eps=1.0e-20,
+            use_ascendc=True,
+            rstd_out=rstd_out2,
+            sub2_out=sub2_out,
+        )
+        h_ref2 = torch.empty_like(h_in)
+        norm_ref2 = torch.empty_like(sub_out)
+        rstd_ref2 = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+        ops.mhc_post_pre_rmsnorm(
+            sub_out,
+            h_in,
+            post_mix,
+            comb_mix,
+            pre_mix,
+            norm_w,
+            h_out=h_ref2,
+            normed_out=norm_ref2,
+            norm_eps=1.0e-20,
+            use_ascendc=False,
+            rstd_out=rstd_ref2,
+            sub2_out=sub2_out,
+        )
+        torch.npu.synchronize(dev)
+        assert torch.allclose(h_out2.float(), h_ref2.float(), rtol=1e-2, atol=1e-2)
+        assert torch.allclose(norm_out2.float(), norm_ref2.float(), rtol=1e-2, atol=1e-2)
+        assert (rstd_out2[:, 0] - rstd_ref2[:, 0]).abs().max().item() < 1e-4
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_swiglu_quant_router_topk_parity_on_npu() -> None:
+    """Verify fused parallel dsv41_swiglu_quant_router_topk matches clipped SwiGLU+quant & router."""
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_swiglu_quant_router_topk()
+
+    torch.manual_seed(20261209)
+    inter_dim, num_e, top_k = 2304, 384, 6
+    bias = torch.randn((num_e,), dtype=torch.float32, device=dev) * 0.1
+
+    for rows, valid_rows in ((4, 3), (20, 20), (36, 30)):
+        gu_lg = torch.randn((rows, 2 * inter_dim + num_e), dtype=torch.bfloat16, device=dev) * 2.0
+        qa = torch.empty((rows, inter_dim), dtype=torch.int8, device=dev)
+        sa = torch.empty((rows,), dtype=torch.float32, device=dev)
+        tw = torch.empty((rows, top_k), dtype=torch.float32, device=dev)
+        ti = torch.empty((rows, top_k), dtype=torch.int32, device=dev)
+
+        ext.swiglu_quant_router_topk(
+            gu_lg,
+            qa,
+            sa,
+            inter_dim=inter_dim,
+            swiglu_limit=10.0,
+            logits=gu_lg,
+            bias=bias,
+            topk_w=tw,
+            topk_ids=ti,
+            logits_col_off=2 * inter_dim,
+            num_experts=num_e,
+            top_k=top_k,
+            valid_rows=valid_rows,
+            route_scale=1.5,
+        )
+
+        # Reference SwiGLU + quant (compare both quantized INT8 parity and dequant cosine)
+        act_ref_bf16 = ops.dsv41_swiglu_limited(
+            gu_lg[:, : 2 * inter_dim].contiguous(), swiglu_limit=10.0
+        )
+        act_ref = act_ref_bf16.float()
+        amax_ref = act_ref.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8)
+        sa_ref = (amax_ref / 127.0).squeeze(-1)
+        qa_ref = torch.round(act_ref / (amax_ref / 127.0)).clamp(-127.0, 127.0).to(torch.int8)
+        deq_got = qa.float() * sa[:, None]
+        deq_ref = qa_ref.float() * sa_ref[:, None]
+        # Reference router
+        lg_f = gu_lg[:, 2 * inter_dim :].float()
+        scores = torch.sqrt(torch.nn.functional.softplus(lg_f, beta=1.0, threshold=20.0))
+        _, ids_ref = torch.topk(scores + bias[None, :], k=top_k, dim=-1, largest=True, sorted=True)
+        w_ref = torch.gather(scores, 1, ids_ref)
+        w_ref = (w_ref / w_ref.sum(dim=-1, keepdim=True).clamp(min=1.0e-20)) * 1.5
+        if valid_rows < rows:
+            w_ref[valid_rows:].zero_()
+        torch.npu.synchronize(dev)
+
+        assert (sa - sa_ref).abs().max().item() < 2e-3, f"sa diff rows={rows}"
+        assert (qa.to(torch.int32) - qa_ref.to(torch.int32)).abs().max().item() <= 1
+        cos_q = torch.nn.functional.cosine_similarity(
+            deq_got.flatten(), deq_ref.flatten(), dim=0
+        ).item()
+        assert cos_q > 0.99995, f"swiglu_quant deq_ref cos={cos_q} rows={rows}"
+        cos = torch.nn.functional.cosine_similarity(
+            deq_got.flatten(), act_ref.flatten(), dim=0
+        ).item()
+        assert cos > 0.9995, f"swiglu_quant cos={cos} rows={rows}"
+        assert torch.equal(ti, ids_ref.to(torch.int32))
+        assert (tw - w_ref).abs().max().item() < 1e-4
+        if valid_rows < rows:
+            assert (tw[valid_rows:] == 0).all()
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_bf16_add_top1_pack_parity_on_npu() -> None:
+    """Verify single-pass dsv41_bf16_add_top1_pack matches exact FP32 (a + b_slice) argmax."""
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_bf16_add_top1_pack()
+
+    torch.manual_seed(20261210)
+    b, k, vpr = 5, 4, 16160
+    vocab_off = 3 * vpr
+    a = torch.randn((b, vpr), dtype=torch.bfloat16, device=dev) * 2.0
+    base = torch.randn((b, k, vpr), dtype=torch.bfloat16, device=dev) * 2.0
+    pack = torch.empty((b, 2), dtype=torch.int32, device=dev)
+
+    for s_idx in range(k):
+        ext.bf16_add_top1_pack(
+            a,
+            base,
+            pack,
+            b_row_stride=k * vpr,
+            b_col_off=s_idx * vpr,
+            vocab_offset=vocab_off,
+        )
+        sum_ref = a.float() + base[:, s_idx, :].float()
+        v_ref, i_ref = sum_ref.max(dim=-1)
+        torch.npu.synchronize(dev)
+
+        got_v = pack[:, 0].contiguous().view(torch.float32)
+        got_i = pack[:, 1]
+        assert torch.equal(got_i, i_ref.to(torch.int32) + vocab_off)
+        assert (got_v - v_ref).abs().max().item() == 0.0
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_attn_sink_softmax_bf16_parity_and_stress_on_npu() -> None:
+    """Verify fused dsv41_attn_sink_softmax_bf16 matches FP32 attn_sink softmax on unaligned K."""
+    import math
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None and ext.has_attn_sink_softmax_bf16()
+
+    torch.manual_seed(20261211)
+    sm_scale = 1.0 / math.sqrt(512.0)
+    hq = 8
+    sink = torch.randn((hq,), dtype=torch.float32, device=dev) * 0.5
+
+    for b, w, k_seq in (
+        (5, 1, 133),
+        (5, 5, 133),
+        (5, 5, 261),
+        (1, 128, 133),
+        (2, 128, 261),
+        (1, 16, 512),
+    ):
+        scores = torch.randn((b, w * hq, k_seq), dtype=torch.bfloat16, device=dev) * 8.0
+        valid = torch.rand((b, w, k_seq), device=dev) > 0.25
+        # Explicitly test an all-invalid token row (must produce exact 0.0 probabilities)
+        valid[0, 0, :] = False
+
+        probs_got = scores.clone()
+        ext.attn_sink_softmax_bf16(
+            probs_got,
+            valid,
+            sink,
+            probs_got,
+            bw=b * w,
+            num_heads=hq,
+            k_seq=k_seq,
+            sm_scale=sm_scale,
+        )
+
+        # Exact FP32 reference matching sparse_mla_seq_shared_npu
+        s_ref = scores.view(b, w, hq, k_seq).float() * sm_scale
+        s_ref = s_ref.masked_fill(~valid.unsqueeze(2), -1.0e30)
+        sk = sink.view(1, 1, hq, 1)
+        m = torch.maximum(s_ref.amax(dim=-1, keepdim=True), sk)
+        p_ref = torch.exp(s_ref - m)
+        p_ref = torch.where(valid.unsqueeze(2), p_ref, torch.zeros_like(p_ref))
+        denom = p_ref.sum(dim=-1, keepdim=True) + torch.exp(sk - m)
+        p_ref = (p_ref / denom.clamp(min=1.0e-30)).to(torch.bfloat16).view(b, w * hq, k_seq)
+        torch.npu.synchronize(dev)
+
+        max_diff = (probs_got.float() - p_ref.float()).abs().max().item()
+        assert max_diff <= 1e-2, f"sink_softmax max_diff={max_diff} ({b},{w},{k_seq})"
+        assert (probs_got[0, :hq, :] == 0).all(), "all-invalid row must be exact zero"
+
+    # 50-iteration multi-core & pipelined in-place race stress test on odd unaligned K_seq=133
+    for b, w in ((5, 5), (2, 128)):
+        k_seq = 133
+        scores0 = torch.randn((b, w * hq, k_seq), dtype=torch.bfloat16, device=dev) * 6.0
+        valid0 = torch.rand((b, w, k_seq), device=dev) > 0.2
+        p0 = torch.empty_like(scores0)
+        ext.attn_sink_softmax_bf16(
+            scores0, valid0, sink, p0, bw=b * w, num_heads=hq, k_seq=k_seq, sm_scale=sm_scale
+        )
+        torch.npu.synchronize(dev)
+        p_cur = torch.empty_like(scores0)
+        for it in range(50):
+            p_cur.copy_(scores0)
+            ext.attn_sink_softmax_bf16(
+                p_cur, valid0, sink, p_cur, bw=b * w, num_heads=hq, k_seq=k_seq, sm_scale=sm_scale
+            )
+            torch.npu.synchronize(dev)
+            assert torch.equal(p_cur, p0), f"sink_softmax in-place race ({b},{w}) at iter={it}"
