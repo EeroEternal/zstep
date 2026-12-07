@@ -51,6 +51,8 @@
 #include "aclrtlaunch_dsv41_swiglu_quant_router_topk.h"
 #include "aclrtlaunch_dsv41_bf16_add_top1_pack.h"
 #include "aclrtlaunch_dsv41_attn_sink_softmax_bf16.h"
+#include "aclrtlaunch_dsv41_tp_top1_reduce.h"
+#include "aclrtlaunch_dsv41_tp_top2_reduce.h"
 
 extern "C" {
 
@@ -232,7 +234,7 @@ void zstep_launch_mhc_post_pre_rmsnorm_v2(
             int32_t d_part = hidden_size / sp;
             if ((hidden_size % sp) == 0 && (d_part % 64) == 0 && d_part <= 2560
                 && (d_part <= 1280 || (d_part % 1280) == 0)
-                && num_rows * sp <= (g_max_aiv_cores > 8 ? g_max_aiv_cores - 8 : g_max_aiv_cores)) {
+                && num_rows * sp <= g_max_aiv_cores) {
                 splits = sp;
                 break;
             }
@@ -1341,9 +1343,9 @@ void zstep_launch_mhc_gemv_sinkhorn(
     // Lock-free 2-stage Split-N (`dsv41_mhc_gemv_part` + `dsv41_mhc_gemv_sinkhorn_finalize`)
     // has ZERO cross-block spin-wait (deadlock-free with MIX-24 `aclnnQuantMatmulV5` on 48-AIV
     // chips). Cap high splits (3..12) at half the chip's AIV cores (`20` on 40-AIV, `24` on
-    // 48-AIV) so small-M `_aux_stream` leaves half the chip free for main-stream AIV kernels,
-    // while allowing `splits=2` up to `M=12` (`24` AIVs, still leaving 16/24 AIVs free and
-    // beating Cube contention on DP=4 C=64 `verify:b16` by >1 ms/step).
+    // 48-AIV) and cap `splits=2` at `g_max_aiv_cores - 8` (`32` on 40-AIV, `40` on 48-AIV) so
+    // `_aux_stream` ALWAYS leaves >= 8 AIVs free for main-stream kernels (`M<=16` uses
+    // `splits=2` <=32 AIVs, while `M=17..24` uses `splits=1` avoiding 40/40 AIV starvation).
     int32_t half_aiv = g_max_aiv_cores / 2;
     if (half_aiv > 24) {
         half_aiv = 24;
@@ -1351,7 +1353,7 @@ void zstep_launch_mhc_gemv_sinkhorn(
     if (half_aiv < 1) {
         half_aiv = 1;
     }
-    int32_t max_s2_blocks = (g_max_aiv_cores >= 40) ? 24 : half_aiv;
+    int32_t max_s2_blocks = (g_max_aiv_cores > 8) ? (g_max_aiv_cores - 8) : half_aiv;
     if (ws != nullptr && M <= max_s2_blocks) {
         const int32_t cands[5] = {12, 6, 4, 3, 2};
         for (int32_t i = 0; i < 5; ++i) {
@@ -1509,6 +1511,54 @@ void zstep_launch_attn_sink_softmax_bf16(
         H,
         K_seq,
         sm_scale);
+}
+
+void zstep_launch_tp_top1_reduce(
+    void* pack_all,
+    void* out_tokens,
+    int32_t world_size,
+    int32_t rows,
+    int32_t rows_pad,
+    void* stream)
+{
+    if (world_size <= 0 || world_size > 16 || rows <= 0 || rows_pad < rows) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim((rows + 7) / 8);
+    ACLRT_LAUNCH_KERNEL(dsv41_tp_top1_reduce)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        pack_all,
+        out_tokens,
+        world_size,
+        rows,
+        rows_pad);
+}
+
+void zstep_launch_tp_top2_reduce(
+    void* pack_all,
+    void* out_tokens,
+    void* out_logprobs,
+    void* out_packed,
+    int32_t world_size,
+    int32_t rows,
+    int32_t rows_pad,
+    void* stream)
+{
+    if (world_size <= 0 || world_size > 16 || rows <= 0 || rows_pad < rows) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim((rows + 3) / 4);
+    ACLRT_LAUNCH_KERNEL(dsv41_tp_top2_reduce)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        pack_all,
+        out_tokens,
+        out_logprobs,
+        out_packed,
+        world_size,
+        rows,
+        rows_pad);
 }
 
 } // extern "C"

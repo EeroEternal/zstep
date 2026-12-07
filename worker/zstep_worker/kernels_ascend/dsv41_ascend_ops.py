@@ -612,6 +612,28 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_attn_sink_softmax_bf16.restype = None
+        if hasattr(lib, "zstep_launch_tp_top1_reduce"):
+            lib.zstep_launch_tp_top1_reduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_tp_top1_reduce.restype = None
+        if hasattr(lib, "zstep_launch_tp_top2_reduce"):
+            lib.zstep_launch_tp_top2_reduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_tp_top2_reduce.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -646,6 +668,62 @@ class _AscendCOpsBridge:
 
     def has_attn_sink_softmax_bf16(self) -> bool:
         return hasattr(self._lib, "zstep_launch_attn_sink_softmax_bf16")
+
+    def has_tp_top1_reduce(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_tp_top1_reduce")
+
+    def has_tp_top2_reduce(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_tp_top2_reduce")
+
+    def tp_top1_reduce(
+        self,
+        pack_all: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        world_size: int,
+        rows: int,
+        rows_pad: int,
+    ) -> torch.Tensor:
+        if not (pack_all.is_contiguous() and out_tokens.is_contiguous()):
+            raise ValueError("tp_top1_reduce requires contiguous tensors")
+        self._lib.zstep_launch_tp_top1_reduce(
+            pack_all.data_ptr(),
+            out_tokens.data_ptr(),
+            int(world_size),
+            int(rows),
+            int(rows_pad),
+            self._stream_ptr(out_tokens.device),
+        )
+        return out_tokens
+
+    def tp_top2_reduce(
+        self,
+        pack_all: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprobs: torch.Tensor,
+        out_packed: torch.Tensor | None,
+        *,
+        world_size: int,
+        rows: int,
+        rows_pad: int,
+    ) -> None:
+        if not (
+            pack_all.is_contiguous()
+            and out_tokens.is_contiguous()
+            and out_logprobs.is_contiguous()
+            and (out_packed is None or out_packed.is_contiguous())
+        ):
+            raise ValueError("tp_top2_reduce requires contiguous tensors")
+        self._lib.zstep_launch_tp_top2_reduce(
+            pack_all.data_ptr(),
+            out_tokens.data_ptr(),
+            out_logprobs.data_ptr(),
+            out_packed.data_ptr() if out_packed is not None else 0,
+            int(world_size),
+            int(rows),
+            int(rows_pad),
+            self._stream_ptr(out_tokens.device),
+        )
 
     def attn_sink_softmax_bf16(
         self,
@@ -1089,7 +1167,11 @@ class _AscendCOpsBridge:
             if attn_sink.dtype == torch.float32
             else attn_sink.float().contiguous()
         )
-        ha_c = has_any.to(torch.uint8).contiguous()
+        ha_c = (
+            has_any.contiguous()
+            if has_any.dtype in (torch.uint8, torch.bool)
+            else has_any.to(torch.uint8).contiguous()
+        )
         cs_c = cos_sin.contiguous()
         pos_c = (
             positions_i32.contiguous()
@@ -1143,7 +1225,11 @@ class _AscendCOpsBridge:
             if attn_sink.dtype == torch.float32
             else attn_sink.float().contiguous()
         )
-        ha_c = has_any.to(torch.uint8).contiguous()
+        ha_c = (
+            has_any.contiguous()
+            if has_any.dtype in (torch.uint8, torch.bool)
+            else has_any.to(torch.uint8).contiguous()
+        )
         cs_c = cos_sin.contiguous()
         pos_c = (
             positions_i32.contiguous()
@@ -2809,7 +2895,10 @@ def _should_use_bmm_sink_softmax(
             return bwh * k_seq <= 550_000
         return num_seqs <= 8 and bwh <= 16384
     if width < 32:
-        return bwh * k_seq <= 175_000
+        # Measured on 40-AIV Ascend910_9362: BMM + attn_sink_softmax_bf16 beats FIA
+        # up through DP=4 verify:b16 (B=16, W=3, Hq=16, K=255 -> 195,840, -11 us/layer),
+        # while B>16 (DP=2 verify:b32 & draft:b32) is 13.5-18 us/layer faster on FIA.
+        return num_seqs <= 16 and bwh * k_seq <= 220_000
     # Prefill crossover measured on 910C (where SWA+MLA k_seq is 255..383):
     # - BF16 (`rope_inplace`, zero full-D quant overhead): BMM wins up to bwh <= 6144
     #   (covers TP=8 prefill:b1..b6, saving 1.0-2.9 ms/step vs FIA; b8 routes to FIA).
