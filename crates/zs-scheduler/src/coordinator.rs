@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use zs_shm::{EventFd, SharedMemoryArena, ShmError, ShmLayout};
 use zs_wire::{
-    StepHeader, StepOpcode, WORKER_STATUS_ERROR, WORKER_STATUS_READY, WORKER_STATUS_RUNNING,
+    MAX_WORKERS, StepHeader, StepOpcode, WORKER_STATUS_ERROR, WORKER_STATUS_READY,
+    WORKER_STATUS_RUNNING,
 };
 
 const INHERITED_PLAN_FD_BASE: i32 = 100;
@@ -636,14 +637,14 @@ impl WorkerCoordinator {
         let deadline = start_now + timeout;
         let stall_limit = self.config.heartbeat_timeout.min(timeout);
         let world_size = self.config.geometry.world_size as usize;
-        let mut hb_tracker = Vec::with_capacity(world_size);
-        for peer in 0..world_size {
+        let mut hb_tracker = [(0u64, start_now); MAX_WORKERS];
+        for (peer, slot_entry) in hb_tracker.iter_mut().enumerate().take(world_size) {
             let hb = self
                 .arena
                 .worker_state(peer)?
                 .heartbeat_ns
                 .load(Ordering::Acquire);
-            hb_tracker.push((hb, start_now));
+            *slot_entry = (hb, start_now);
         }
 
         for rank in 0..world_size {
@@ -686,7 +687,7 @@ impl WorkerCoordinator {
                                 initializing,
                                 stall_limit,
                                 Instant::now(),
-                                &mut hb_tracker,
+                                &mut hb_tracker[..world_size],
                             ) {
                                 let _ = self.arena.signal_abort();
                                 return Err(err);

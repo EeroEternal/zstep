@@ -2002,7 +2002,14 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         request_counter: AtomicU64::new(0),
     });
 
+    // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens
+    // of NUMA-remote cores and contending with the latency-critical `zstep-serve-loop` thread.
+    let http_worker_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, 8);
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(http_worker_threads)
         .enable_all()
         .build()?;
     runtime.block_on(async move {

@@ -24,7 +24,7 @@
 //! `zs_kv::BlockLease`) and overlaps next-step decode preparation (`in_flight_depth = 1`)
 //! while the 8 GPU workers execute the current step.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -162,14 +162,33 @@ pub struct StepTop2Logits {
 /// Generated token IDs paired with per-step Top-2 logit diagnostics for a batch of prompts.
 pub type GreedyTop2Batch = (Vec<Vec<i32>>, Vec<Vec<StepTop2Logits>>);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct HarvestedOutput {
     req_slot: u32,
-    accepted_tokens: Vec<i32>,
-    accepted_logprobs_bits: Vec<u32>,
-    next_draft_tokens: Vec<i32>,
+    accepted_tokens: [i32; 8],
+    accepted_len: usize,
+    accepted_logprobs_bits: [u32; 8],
+    next_draft_tokens: [i32; 8],
+    next_draft_len: usize,
     runner_up_token: i32,
     runner_up_logprob_bits: u32,
+}
+
+impl HarvestedOutput {
+    #[inline]
+    fn accepted_slice(&self) -> &[i32] {
+        &self.accepted_tokens[..self.accepted_len]
+    }
+
+    #[inline]
+    fn accepted_logprobs_slice(&self) -> &[u32] {
+        &self.accepted_logprobs_bits[..self.accepted_len]
+    }
+
+    #[inline]
+    fn next_draft_slice(&self) -> &[i32] {
+        &self.next_draft_tokens[..self.next_draft_len]
+    }
 }
 
 /// Per-request sampling configuration forwarded to GPU workers via SHM v5.
@@ -465,7 +484,11 @@ impl ActiveSequence {
                 shadow_page_table[slot_row_base + page_col] = pid;
             }
             mark_dirty_pt_slot(dirty_pt_slots, slot_id);
-            self.kv_leases.extend(lease.split_individual());
+            if lease.len() == 1 {
+                self.kv_leases.push(lease);
+            } else {
+                self.kv_leases.extend(lease.split_individual());
+            }
         }
         Ok(())
     }
@@ -681,7 +704,8 @@ pub struct ServingEngine {
     slot_pool: SlotPool,
     kv_pool: BlockPool,
     pub(crate) ledger: ZsLedger,
-    inflight_step_fences: HashMap<u64, (SlotToken, Vec<i32>)>,
+    inflight_step_fences: [Option<(u64, SlotToken)>; 2],
+    inflight_shared_readers: [Vec<i32>; 2],
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
     recurrent_pool: Option<BlockPool>,
@@ -1563,7 +1587,8 @@ impl ServingEngine {
             slot_pool: SlotPool::new(geometry.max_seqs),
             kv_pool: BlockPool::new(CacheGroupKind::GlobalAndIndex, num_kv_pages),
             ledger,
-            inflight_step_fences: HashMap::new(),
+            inflight_step_fences: [None, None],
+            inflight_shared_readers: [Vec::new(), Vec::new()],
             prefix_tree: None,
             dram_cache: None,
             recurrent_pool: None,
@@ -1654,7 +1679,9 @@ impl ServingEngine {
     /// sequences' private/shared KV pages to it, and publish `step_id` to workers.
     fn publish_step_fenced(&mut self, step_id: u64, active: &[ActiveSequence]) -> Result<()> {
         let token = self.ledger.acquire_slot().map_err(ledger_err)?;
-        let mut shared_readers = Vec::new();
+        let slot_idx = (step_id & 1) as usize;
+        let shared_readers = &mut self.inflight_shared_readers[slot_idx];
+        shared_readers.clear();
         for seq in active {
             let req_id = seq.request_id as u64;
             for lease in &seq.kv_leases {
@@ -1671,8 +1698,7 @@ impl ServingEngine {
                 }
             }
         }
-        self.inflight_step_fences
-            .insert(step_id, (token, shared_readers));
+        self.inflight_step_fences[slot_idx] = Some((step_id, token));
         self.coordinator.publish_step(step_id)
     }
 
@@ -1685,10 +1711,15 @@ impl ServingEngine {
                 .quarantine_inflight_pages(QuarantineReason::HardwareFault);
             return Err(err);
         }
-        if let Some((token, shared_readers)) = self.inflight_step_fences.remove(&step_id) {
-            for pid in shared_readers {
+        let slot_idx = (step_id & 1) as usize;
+        if let Some((stored_sid, token)) = self.inflight_step_fences[slot_idx]
+            && stored_sid == step_id
+        {
+            self.inflight_step_fences[slot_idx] = None;
+            for &pid in &self.inflight_shared_readers[slot_idx] {
                 self.ledger.release_shared_reader(pid).map_err(ledger_err)?;
             }
+            self.inflight_shared_readers[slot_idx].clear();
             self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
             let _drained = self.ledger.finish_slot(token).map_err(ledger_err)?;
         }
@@ -2277,7 +2308,12 @@ impl ServingEngine {
         Ok(())
     }
 
-    fn harvested_outputs(&mut self, step_id: u64) -> Result<Vec<HarvestedOutput>> {
+    fn harvested_outputs_into(
+        &mut self,
+        step_id: u64,
+        out: &mut Vec<HarvestedOutput>,
+    ) -> Result<()> {
+        out.clear();
         let result = self.coordinator.result_slot(step_id)?;
         if result.completed_step_id()? != step_id {
             return Err(EngineError::Protocol(format!(
@@ -2291,30 +2327,39 @@ impl ServingEngine {
                 header.status_code
             )));
         }
-        result.outputs()?[..header.num_seq_results as usize]
-            .iter()
-            .map(|output| {
-                let count = output.num_accepted as usize;
-                if count == 0 || count > output.accepted_tokens.len() {
-                    return Err(EngineError::Protocol(format!(
-                        "invalid num_accepted={count} on step {step_id}"
-                    )));
+        for output in &result.outputs()?[..header.num_seq_results as usize] {
+            let count = output.num_accepted as usize;
+            if count == 0 || count > output.accepted_tokens.len() {
+                return Err(EngineError::Protocol(format!(
+                    "invalid num_accepted={count} on step {step_id}"
+                )));
+            }
+            let mut next_draft_tokens = [-1i32; 8];
+            let mut next_draft_len = 0usize;
+            for &token in &output.next_draft_tokens {
+                if token >= 0 || token == -2 {
+                    next_draft_tokens[next_draft_len] = token;
+                    next_draft_len += 1;
                 }
-                Ok(HarvestedOutput {
-                    req_slot: output.req_slot,
-                    accepted_tokens: output.accepted_tokens[..count].to_vec(),
-                    accepted_logprobs_bits: output.accepted_logprobs_bits[..count].to_vec(),
-                    next_draft_tokens: output
-                        .next_draft_tokens
-                        .iter()
-                        .copied()
-                        .filter(|&token| token >= 0 || token == -2)
-                        .collect(),
-                    runner_up_token: output.accepted_tokens[1],
-                    runner_up_logprob_bits: output.accepted_logprobs_bits[1],
-                })
-            })
-            .collect()
+            }
+            out.push(HarvestedOutput {
+                req_slot: output.req_slot,
+                accepted_tokens: output.accepted_tokens,
+                accepted_len: count,
+                accepted_logprobs_bits: output.accepted_logprobs_bits,
+                next_draft_tokens,
+                next_draft_len,
+                runner_up_token: output.accepted_tokens[1],
+                runner_up_logprob_bits: output.accepted_logprobs_bits[1],
+            });
+        }
+        Ok(())
+    }
+
+    fn harvested_outputs(&mut self, step_id: u64) -> Result<Vec<HarvestedOutput>> {
+        let mut out = Vec::new();
+        self.harvested_outputs_into(step_id, &mut out)?;
+        Ok(out)
     }
 
     fn plan_flags(&mut self, step_id: u64) -> Result<u32> {
@@ -2918,13 +2963,12 @@ impl ServingEngine {
                     continue;
                 }
                 let seq = &mut active[idx];
-                let mut accepted = output.accepted_tokens;
-                accepted.truncate(
+                let accept_cap = output.accepted_len.min(
                     seq.target_output_len
                         .saturating_sub(seq.generated_tokens.len()),
                 );
                 if let Some((start_pos, _)) = seq.staged_verify.take() {
-                    seq.current_seq_len = start_pos + accepted.len();
+                    seq.current_seq_len = start_pos + accept_cap;
                     let dummy_page = self.coordinator.config().launch.num_kv_pages as i32;
                     let mut page_table = ShadowPageTableHandle::new(
                         &mut self.shadow_page_table,
@@ -2940,7 +2984,8 @@ impl ServingEngine {
                         &mut page_table,
                     )?;
                 }
-                for (accepted_idx, tok) in accepted.into_iter().enumerate() {
+                for (accepted_idx, &tok) in output.accepted_slice()[..accept_cap].iter().enumerate()
+                {
                     if let Some(prev_t) = seq.last_token_time {
                         let itl = now.duration_since(prev_t).as_micros() as u64;
                         itls_us.push(itl);
@@ -2960,7 +3005,7 @@ impl ServingEngine {
                     if collect_top2 {
                         let top1_logit = f32::from_bits(
                             output
-                                .accepted_logprobs_bits
+                                .accepted_logprobs_slice()
                                 .get(accepted_idx)
                                 .copied()
                                 .unwrap_or(0),
@@ -2975,7 +3020,7 @@ impl ServingEngine {
                         });
                     }
                 }
-                seq.refresh_draft_tokens(&output.next_draft_tokens, &self.speculative);
+                seq.refresh_draft_tokens(output.next_draft_slice(), &self.speculative);
             }
 
             // `decode_continues_for_all` guaranteed that no sequence retires after `step_id`.
@@ -3837,15 +3882,11 @@ impl ServingEngine {
         page_block_tokens: usize,
         max_pages_per_seq: usize,
     ) -> Result<()> {
-        let config = self.speculative.clone();
-        let mut staged_tokens = Vec::new();
-        let mut staged_positions = Vec::new();
-        let mut staged_slots = Vec::new();
-        let mut staged_lookbacks = Vec::new();
-        let mut staged_seq_lens = Vec::new();
-        let mut query_start_loc = vec![0i32];
+        let num_spec_tokens = self.speculative.num_speculative_tokens;
         let mut num_seqs = 0usize;
+        let mut total_tokens = 0usize;
 
+        // Pass 1: reserve lookahead KV pages and update SWA LRU without heap allocations.
         for seq in active
             .iter_mut()
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
@@ -3857,14 +3898,12 @@ impl ServingEngine {
             let k_eff = seq
                 .pending_draft_tokens
                 .len()
-                .min(config.num_speculative_tokens)
+                .min(num_spec_tokens)
                 .min(remaining.saturating_sub(1));
-            let mut rows = Vec::with_capacity(k_eff + 1);
-            rows.push(seq.last_token);
-            rows.extend_from_slice(&seq.pending_draft_tokens[..k_eff]);
-            let target_len = start_pos + rows.len();
+            let row_count = k_eff + 1;
+            let target_len = start_pos + row_count;
             let max_req_len = seq.prompt_tokens.len() + seq.target_output_len;
-            let lookahead_len = (target_len + config.num_speculative_tokens).min(max_req_len);
+            let lookahead_len = (target_len + num_spec_tokens).min(max_req_len);
             seq.ensure_kv_pages_with_cache(
                 lookahead_len,
                 page_block_tokens,
@@ -3883,17 +3922,7 @@ impl ServingEngine {
                 target_len.saturating_sub(1),
                 page_block_tokens,
             );
-
-            for (row, &token) in rows.iter().enumerate() {
-                staged_tokens.push(token);
-                staged_positions.push((start_pos + row) as i32);
-                staged_slots.push(seq.slot_lease.id() as i32);
-            }
-            staged_lookbacks.extend_from_slice(&seq.lookback_window(start_pos));
-            staged_seq_lens.push(target_len as i32);
-            query_start_loc.push(staged_tokens.len() as i32);
-            seq.staged_verify = Some((start_pos, k_eff));
-            seq.current_seq_len = target_len;
+            total_tokens += row_count;
             num_seqs += 1;
         }
 
@@ -3902,14 +3931,126 @@ impl ServingEngine {
                 "speculative decode scheduled zero prompt-complete sequences".to_owned(),
             ));
         }
-        let total_tokens = staged_tokens.len();
+
+        // Pass 2: stage directly into SHM plan buffers (zero per-step Vec allocations).
         let mut plan = self.coordinator.plan_slot_mut(step_id)?;
-        plan.token_ids_mut()?[..total_tokens].copy_from_slice(&staged_tokens);
-        plan.positions_mut()?[..total_tokens].copy_from_slice(&staged_positions);
-        plan.req_slot_ids_mut()?[..total_tokens].copy_from_slice(&staged_slots);
-        plan.engram_prev_window_mut()?[..num_seqs * 3].copy_from_slice(&staged_lookbacks);
-        plan.seq_lens_mut()?[..num_seqs].copy_from_slice(&staged_seq_lens);
-        plan.query_start_loc_mut()?[..=num_seqs].copy_from_slice(&query_start_loc);
+        {
+            let token_ids = plan.token_ids_mut()?;
+            let mut cursor = 0usize;
+            for seq in active
+                .iter()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            {
+                let remaining = seq
+                    .target_output_len
+                    .saturating_sub(seq.generated_tokens.len());
+                let k_eff = seq
+                    .pending_draft_tokens
+                    .len()
+                    .min(num_spec_tokens)
+                    .min(remaining.saturating_sub(1));
+                token_ids[cursor] = seq.last_token;
+                cursor += 1;
+                token_ids[cursor..cursor + k_eff]
+                    .copy_from_slice(&seq.pending_draft_tokens[..k_eff]);
+                cursor += k_eff;
+            }
+        }
+        {
+            let positions = plan.positions_mut()?;
+            let mut cursor = 0usize;
+            for seq in active
+                .iter()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            {
+                let start_pos = seq.current_seq_len;
+                let remaining = seq
+                    .target_output_len
+                    .saturating_sub(seq.generated_tokens.len());
+                let row_count = seq
+                    .pending_draft_tokens
+                    .len()
+                    .min(num_spec_tokens)
+                    .min(remaining.saturating_sub(1))
+                    + 1;
+                for row in 0..row_count {
+                    positions[cursor + row] = (start_pos + row) as i32;
+                }
+                cursor += row_count;
+            }
+        }
+        {
+            let req_slots = plan.req_slot_ids_mut()?;
+            let mut cursor = 0usize;
+            for seq in active
+                .iter()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            {
+                let remaining = seq
+                    .target_output_len
+                    .saturating_sub(seq.generated_tokens.len());
+                let row_count = seq
+                    .pending_draft_tokens
+                    .len()
+                    .min(num_spec_tokens)
+                    .min(remaining.saturating_sub(1))
+                    + 1;
+                req_slots[cursor..cursor + row_count].fill(seq.slot_lease.id() as i32);
+                cursor += row_count;
+            }
+        }
+        {
+            let engram_prev = plan.engram_prev_window_mut()?;
+            for (seq_idx, seq) in active
+                .iter()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                .enumerate()
+            {
+                let lookback = seq.lookback_window(seq.current_seq_len);
+                engram_prev[seq_idx * 3..seq_idx * 3 + 3].copy_from_slice(&lookback);
+            }
+        }
+        {
+            let seq_lens = plan.seq_lens_mut()?;
+            for (seq_idx, seq) in active
+                .iter()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                .enumerate()
+            {
+                let remaining = seq
+                    .target_output_len
+                    .saturating_sub(seq.generated_tokens.len());
+                let row_count = seq
+                    .pending_draft_tokens
+                    .len()
+                    .min(num_spec_tokens)
+                    .min(remaining.saturating_sub(1))
+                    + 1;
+                seq_lens[seq_idx] = (seq.current_seq_len + row_count) as i32;
+            }
+        }
+        {
+            let query_start_loc = plan.query_start_loc_mut()?;
+            query_start_loc[0] = 0;
+            let mut cursor = 0usize;
+            for (seq_idx, seq) in active
+                .iter()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                .enumerate()
+            {
+                let remaining = seq
+                    .target_output_len
+                    .saturating_sub(seq.generated_tokens.len());
+                let row_count = seq
+                    .pending_draft_tokens
+                    .len()
+                    .min(num_spec_tokens)
+                    .min(remaining.saturating_sub(1))
+                    + 1;
+                cursor += row_count;
+                query_start_loc[seq_idx + 1] = cursor as i32;
+            }
+        }
         {
             let sample_rows = plan.sample_row_indices_mut()?;
             for (row, dst) in sample_rows[..total_tokens].iter_mut().enumerate() {
@@ -3940,6 +4081,22 @@ impl ServingEngine {
             flags: 0,
             _reserved: [0; 3],
         };
+        for seq in active
+            .iter_mut()
+            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+        {
+            let start_pos = seq.current_seq_len;
+            let remaining = seq
+                .target_output_len
+                .saturating_sub(seq.generated_tokens.len());
+            let k_eff = seq
+                .pending_draft_tokens
+                .len()
+                .min(num_spec_tokens)
+                .min(remaining.saturating_sub(1));
+            seq.staged_verify = Some((start_pos, k_eff));
+            seq.current_seq_len = start_pos + k_eff + 1;
+        }
         Ok(())
     }
 

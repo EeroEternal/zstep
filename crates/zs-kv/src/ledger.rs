@@ -509,9 +509,10 @@ impl ZsLedger {
             }
         }
 
-        let bound_pages = std::mem::take(&mut self.slot_bound_pages[idx]);
+        let bound_len = self.slot_bound_pages[idx].len();
         let mut drained_pages = Vec::new();
-        for pid in bound_pages {
+        for i in 0..bound_len {
+            let pid = self.slot_bound_pages[idx][i];
             let pid_usize = self.page_index(pid)?;
             match self.pages[pid_usize] {
                 KvPageState::Private {
@@ -534,6 +535,7 @@ impl ZsLedger {
                 _ => {}
             }
         }
+        self.slot_bound_pages[idx].clear();
         self.assert_conservation()?;
         self.record_event("finish_slot", None, None, Some(token));
         for &pid in &drained_pages {

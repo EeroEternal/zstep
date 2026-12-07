@@ -46,6 +46,7 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     QWEN4_MTP_TAIL_BUCKETS as MTP_TAIL_BUCKETS,
 )
 from zstep_worker.models._qwen4_sail_mtp_policy import (
+    select_qwen4_mtp_full_bucket,
     select_qwen4_mtp_tail_bucket,
     update_qwen4_mtp_bypass_state,
 )
@@ -100,8 +101,11 @@ class Qwen4MtpSailDrafter:
         self.positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
         self.req_slots_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
         self.slot_mapping_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
-        self.block_table_cpu = torch.zeros(
-            (max_b, runner.max_pages_per_seq), dtype=torch.int32, pin_memory=True
+        self.block_table_cpu = torch.full(
+            (max_b, runner.max_pages_per_seq),
+            self.dummy_kv_page,
+            dtype=torch.int32,
+            pin_memory=True,
         )
         self.seq_lens_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
         self.qsl_cpu = torch.zeros(max_b + 1, dtype=torch.int32, pin_memory=True)
@@ -112,24 +116,34 @@ class Qwen4MtpSailDrafter:
         self.positions_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
         self.req_slots_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
         self.slot_mapping_gpu = torch.zeros(mt, dtype=torch.int64, device=self.device)
-        self.block_table_gpu = torch.zeros(
-            (max_b, runner.max_pages_per_seq), dtype=torch.int32, device=self.device
+        self.block_table_gpu = torch.full(
+            (max_b, runner.max_pages_per_seq),
+            self.dummy_kv_page,
+            dtype=torch.int32,
+            device=self.device,
         )
         self.seq_lens_gpu = torch.zeros(max_b, dtype=torch.int32, device=self.device)
         self.qsl_gpu = torch.zeros(max_b + 1, dtype=torch.int32, device=self.device)
         self.row_seq_ids_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
         self.batch_last_rows_gpu = torch.zeros(max_b, dtype=torch.int64, device=self.device)
 
+        max_full_rows = min(mt, max_b * (k + 1))
+        self.accept_src_rows_cpu = torch.zeros(max_full_rows, dtype=torch.int64, pin_memory=True)
+        self.accept_src_rows_gpu = torch.zeros(max_full_rows, dtype=torch.int64, device=self.device)
+
         self.hyper_buf = torch.empty((mt, hc * h), dtype=torch.bfloat16, device=self.device)
         self.hc_norm_buf = torch.empty((mt, hc * h), dtype=torch.bfloat16, device=self.device)
         self.accept_multi_h_buf = torch.empty(
-            (k + 1, hc * h), dtype=torch.bfloat16, device=self.device
+            (max_full_rows, hc * h), dtype=torch.bfloat16, device=self.device
         )
         self.step_multi_h_buf = torch.empty(
             (max_b, hc * h), dtype=torch.bfloat16, device=self.device
         )
 
         tail_n = max(1, k - 1)
+        self.tail_tokens_gpu = torch.zeros(max_b, dtype=torch.int64, device=self.device)
+        self.tail_qsl_gpu = torch.arange(0, max_b + 1, dtype=torch.int32, device=self.device)
+        self.tail_row_seq_ids_gpu = torch.arange(0, max_b, dtype=torch.int32, device=self.device)
         self.tail_req_slots_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
         self.tail_req_slots_gpu = torch.zeros(max_b, dtype=torch.int32, device=self.device)
         self.tail_positions_cpu = torch.zeros((tail_n, max_b), dtype=torch.int32, pin_memory=True)
@@ -152,8 +166,8 @@ class Qwen4MtpSailDrafter:
         self._draft_done_event = torch.cuda.Event()
         self._pending_chunk_tail: dict[int, tuple[int, torch.Tensor]] = {}
 
-        self.mtp_accept_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.longctx_mtp_accept_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.mtp_full_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.longctx_mtp_full_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.mtp_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.longctx_mtp_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
 
@@ -294,89 +308,151 @@ class Qwen4MtpSailDrafter:
     def capture_graphs(
         self, graph_pool: Any, capture_stream: torch.cuda.Stream
     ) -> None:
-        """Capture short-ctx & long-ctx CUDA Graphs for MTP accept (m=1..K+1) & batched tail."""
+        """Capture fused batched MTP (Step 0 accept + Steps 1..K-1 tail) & post-prefill tail graphs."""
         runner = self.runner
         if runner.runtime_config.disable_draft_graphs:
             return
         k = self.num_draft_tokens
+        width = k + 1
         capture_lc = (
             not runner._disable_sparse_indexer and runner.max_model_len > self.cfg.indexer_budget
         )
         lc_pos_base = self.cfg.indexer_budget + 8
         dummy_slot_base = self.dummy_kv_page * runner.page_block_tokens
+        max_tail_b = min(runner.max_seqs, self.max_batch_size)
 
         self.block_table_gpu.fill_(self.dummy_kv_page)
-        self.req_slots_gpu[: k + 1].zero_()
-        self.row_seq_ids_gpu[: k + 1].zero_()
-        self.tokens_gpu[: k + 1].zero_()
         self.accept_multi_h_buf.zero_()
         self.step_multi_h_buf.zero_()
+        if runner.target_multi_hidden_buf is not None:
+            runner.target_multi_hidden_buf[: min(runner.max_step_tokens, max_tail_b * width)].zero_()
 
-        # 1. Single-sequence accept-update graphs (short-ctx & long-ctx)
-        for m in range(1, k + 2):
-            self.qsl_gpu[0] = 0
-            self.qsl_gpu[1] = m
-            for is_lc in (False, True) if capture_lc else (False,):
-                pos_start = lc_pos_base if is_lc else 1
-                self.positions_gpu[:m].copy_(
-                    torch.arange(pos_start, pos_start + m, dtype=torch.int32, device=self.device)
+        # 1. Fused batched MTP full graphs (Step 0 varlen accept + Steps 1..K-1 autoregressive tail)
+        if runner.target_multi_hidden_buf is not None and max_tail_b > 0:
+            for b in MTP_TAIL_BUCKETS:
+                max_rows = b * width
+                if b > max_tail_b or max_rows > runner.max_step_tokens:
+                    continue
+                self.tokens_gpu[:max_rows].zero_()
+                self.req_slots_gpu[:max_rows].copy_(
+                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
                 )
-                self.slot_mapping_gpu[:m].copy_(
-                    dummy_slot_base
-                    + torch.arange(1, m + 1, dtype=torch.int64, device=self.device)
+                self.row_seq_ids_gpu[:max_rows].copy_(
+                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
                 )
-                self.seq_lens_gpu[:1].fill_(pos_start + m)
-                max_sl = runner.max_model_len if is_lc else m
-
-                def _run_accept(m_val: int = m, sl_val: int = max_sl) -> None:
-                    sh, mh = self._forward_mtp(
-                        tokens_gpu=self.tokens_gpu[:m_val],
-                        positions_gpu=self.positions_gpu[:m_val],
-                        req_slots_gpu=self.req_slots_gpu[:m_val],
-                        slot_mapping_gpu=self.slot_mapping_gpu[:m_val],
-                        block_table_gpu=self.block_table_gpu[:1],
-                        seq_lens_gpu=self.seq_lens_gpu[:1],
-                        query_start_loc_gpu=self.qsl_gpu[:2],
-                        row_seq_ids_gpu=self.row_seq_ids_gpu[:m_val],
-                        multi_hidden_in=self.accept_multi_h_buf[:m_val],
-                        rows=m_val,
-                        num_seqs=1,
-                        max_q_len=m_val,
-                        is_decode=(m_val == 1),
-                        max_seq_len=sl_val,
+                self.qsl_gpu[: b + 1].copy_(
+                    torch.arange(0, max_rows + 1, width, dtype=torch.int32, device=self.device)
+                )
+                self.batch_last_rows_gpu[:b].copy_(
+                    torch.arange(k, max_rows, width, dtype=torch.int64, device=self.device)
+                )
+                self.accept_src_rows_gpu[:max_rows].copy_(
+                    torch.arange(max_rows, dtype=torch.int64, device=self.device)
+                )
+                self.tail_req_slots_gpu[:b].copy_(
+                    torch.arange(b, dtype=torch.int32, device=self.device)
+                )
+                for is_lc in (False, True) if capture_lc else (False,):
+                    pos_start = lc_pos_base if is_lc else 1
+                    self.positions_gpu[:max_rows].copy_(
+                        torch.arange(
+                            pos_start, pos_start + width, dtype=torch.int32, device=self.device
+                        ).repeat(b)
                     )
-                    runner._sample_rows_into_argmax(sh[-1:], None, 1, all_ranks=True)
-                    self.tail_draft_out_gpu[0, 0].copy_(runner.out_tokens_gpu[0, 0])
-                    self.step_multi_h_buf[:1].copy_(mh[-1:])
+                    self.slot_mapping_gpu[:max_rows].copy_(
+                        (
+                            dummy_slot_base
+                            + torch.arange(1, width + 1, dtype=torch.int64, device=self.device)
+                        ).repeat(b)
+                    )
+                    self.seq_lens_gpu[:b].fill_(pos_start + width)
+                    for step in range(1, k):
+                        self.tail_positions_gpu[step - 1, :b].fill_(pos_start + k + step)
+                        self.tail_slot_mapping_gpu[step - 1, :b].fill_(
+                            dummy_slot_base + width + step
+                        )
+                        self.tail_seq_lens_gpu[step - 1, :b].fill_(pos_start + width + step)
+                    max_sl = runner.max_model_len if is_lc else width
 
-                with torch.cuda.stream(capture_stream):
-                    for _ in range(2):
-                        _run_accept()
-                capture_stream.synchronize()
+                    def _run_full(
+                        b_val: int = b, rows_val: int = max_rows, sl_val: int = max_sl
+                    ) -> None:
+                        torch.index_select(
+                            runner.target_multi_hidden_buf,
+                            0,
+                            self.accept_src_rows_gpu[:rows_val],
+                            out=self.accept_multi_h_buf[:rows_val],
+                        )
+                        sh0, mh0 = self._forward_mtp(
+                            tokens_gpu=self.tokens_gpu[:rows_val],
+                            positions_gpu=self.positions_gpu[:rows_val],
+                            req_slots_gpu=self.req_slots_gpu[:rows_val],
+                            slot_mapping_gpu=self.slot_mapping_gpu[:rows_val],
+                            block_table_gpu=self.block_table_gpu[:b_val],
+                            seq_lens_gpu=self.seq_lens_gpu[:b_val],
+                            query_start_loc_gpu=self.qsl_gpu[: b_val + 1],
+                            row_seq_ids_gpu=self.row_seq_ids_gpu[:rows_val],
+                            multi_hidden_in=self.accept_multi_h_buf[:rows_val],
+                            rows=rows_val,
+                            num_seqs=b_val,
+                            max_q_len=width,
+                            is_decode=False,
+                            max_seq_len=sl_val,
+                        )
+                        runner._sample_rows_into_argmax(
+                            sh0, self.batch_last_rows_gpu[:b_val], b_val, all_ranks=True
+                        )
+                        self.tail_draft_out_gpu[:b_val, 0].copy_(runner.out_tokens_gpu[:b_val, 0])
+                        torch.index_select(
+                            mh0, 0, self.batch_last_rows_gpu[:b_val], out=self.step_multi_h_buf[:b_val]
+                        )
+                        for step in range(1, k):
+                            self.tail_tokens_gpu[:b_val].copy_(
+                                runner.out_tokens_gpu[:b_val, 0].to(torch.int64)
+                            )
+                            sh_s, mh_s = self._forward_mtp(
+                                tokens_gpu=self.tail_tokens_gpu[:b_val],
+                                positions_gpu=self.tail_positions_gpu[step - 1, :b_val],
+                                req_slots_gpu=self.tail_req_slots_gpu[:b_val],
+                                slot_mapping_gpu=self.tail_slot_mapping_gpu[step - 1, :b_val],
+                                block_table_gpu=self.block_table_gpu[:b_val],
+                                seq_lens_gpu=self.tail_seq_lens_gpu[step - 1, :b_val],
+                                query_start_loc_gpu=self.tail_qsl_gpu[: b_val + 1],
+                                row_seq_ids_gpu=self.tail_row_seq_ids_gpu[:b_val],
+                                multi_hidden_in=self.step_multi_h_buf[:b_val],
+                                rows=b_val,
+                                num_seqs=b_val,
+                                max_q_len=1,
+                                is_decode=True,
+                                max_seq_len=sl_val,
+                            )
+                            runner._sample_rows_into_argmax(sh_s, None, b_val, all_ranks=True)
+                            self.tail_draft_out_gpu[:b_val, step].copy_(
+                                runner.out_tokens_gpu[:b_val, 0]
+                            )
+                            self.step_multi_h_buf[:b_val].copy_(mh_s)
 
-                g_acc = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_acc, pool=graph_pool, stream=capture_stream):
-                    _run_accept()
-                capture_stream.synchronize()
-                if is_lc:
-                    self.longctx_mtp_accept_graphs[m] = g_acc
-                else:
-                    self.mtp_accept_graphs[m] = g_acc
+                    with torch.cuda.stream(capture_stream):
+                        for _ in range(2):
+                            _run_full()
+                    capture_stream.synchronize()
 
-        # 2. Batched autoregressive tail graphs (short-ctx & long-ctx)
-        max_tail_b = min(runner.max_seqs, self.max_batch_size)
+                    g_full = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_full, pool=graph_pool, stream=capture_stream):
+                        _run_full()
+                    capture_stream.synchronize()
+                    if is_lc:
+                        self.longctx_mtp_full_graphs[b] = g_full
+                    else:
+                        self.mtp_full_graphs[b] = g_full
+
+        # 2. Standalone batched autoregressive tail graphs (for post-prefill steps with max_m > K+1)
         if k > 1 and max_tail_b > 0:
             for b in MTP_TAIL_BUCKETS:
                 if b > max_tail_b:
                     continue
                 self.tail_req_slots_gpu[:b].copy_(
                     torch.arange(b, dtype=torch.int32, device=self.device)
-                )
-                self.row_seq_ids_gpu[:b].copy_(
-                    torch.arange(b, dtype=torch.int32, device=self.device)
-                )
-                self.qsl_gpu[: b + 1].copy_(
-                    torch.arange(0, b + 1, dtype=torch.int32, device=self.device)
                 )
                 for is_lc in (False, True) if capture_lc else (False,):
                     pos_base = lc_pos_base if is_lc else 2
@@ -388,18 +464,18 @@ class Qwen4MtpSailDrafter:
 
                     def _run_tail(b_val: int = b, sl_val: int = max_sl) -> None:
                         for step in range(1, k):
-                            self.tokens_gpu[:b_val].copy_(
+                            self.tail_tokens_gpu[:b_val].copy_(
                                 runner.out_tokens_gpu[:b_val, 0].to(torch.int64)
                             )
                             sh_s, mh_s = self._forward_mtp(
-                                tokens_gpu=self.tokens_gpu[:b_val],
+                                tokens_gpu=self.tail_tokens_gpu[:b_val],
                                 positions_gpu=self.tail_positions_gpu[step - 1, :b_val],
                                 req_slots_gpu=self.tail_req_slots_gpu[:b_val],
                                 slot_mapping_gpu=self.tail_slot_mapping_gpu[step - 1, :b_val],
                                 block_table_gpu=self.block_table_gpu[:b_val],
                                 seq_lens_gpu=self.tail_seq_lens_gpu[step - 1, :b_val],
-                                query_start_loc_gpu=self.qsl_gpu[: b_val + 1],
-                                row_seq_ids_gpu=self.row_seq_ids_gpu[:b_val],
+                                query_start_loc_gpu=self.tail_qsl_gpu[: b_val + 1],
+                                row_seq_ids_gpu=self.tail_row_seq_ids_gpu[:b_val],
                                 multi_hidden_in=self.step_multi_h_buf[:b_val],
                                 rows=b_val,
                                 num_seqs=b_val,
@@ -430,8 +506,8 @@ class Qwen4MtpSailDrafter:
         self.reset_caches()
         if self.rank == 0:
             print(
-                f"[MTP] captured accept_graphs={sorted(self.mtp_accept_graphs.keys())}, "
-                f"longctx_accept_graphs={sorted(self.longctx_mtp_accept_graphs.keys())}, "
+                f"[MTP] captured full_graphs={sorted(self.mtp_full_graphs.keys())}, "
+                f"longctx_full_graphs={sorted(self.longctx_mtp_full_graphs.keys())}, "
                 f"tail_graphs={sorted(self.mtp_tail_graphs.keys())}, "
                 f"longctx_tail_graphs={sorted(self.longctx_mtp_tail_graphs.keys())}",
                 flush=True,
@@ -684,12 +760,13 @@ class Qwen4MtpSailDrafter:
         self.req_slots_cpu[:rows].fill_(req_slot)
 
         pos_i64 = positions.astype(np.int64, copy=False)
-        p_col = np.clip(pos_i64 // runner.page_block_tokens, 0, runner.max_pages_per_seq - 1)
+        pt_cols = int(page_table_row.shape[0])
+        p_col = np.clip(pos_i64 // runner.page_block_tokens, 0, pt_cols - 1)
         phys_p = page_table_row[p_col].astype(np.int64)
         self.slot_mapping_cpu[:rows].numpy()[:] = (
             phys_p * runner.page_block_tokens + (pos_i64 % runner.page_block_tokens)
         )
-        self.block_table_cpu[0].numpy()[:] = page_table_row
+        self.block_table_cpu[0, :pt_cols].numpy()[:] = page_table_row
         max_seq_len = int(pos_i64[-1]) + 1
         self.seq_lens_cpu[0] = max_seq_len
         self.qsl_cpu[0] = 0
@@ -700,7 +777,9 @@ class Qwen4MtpSailDrafter:
         self.positions_gpu[:rows].copy_(self.positions_cpu[:rows], non_blocking=True)
         self.req_slots_gpu[:rows].copy_(self.req_slots_cpu[:rows], non_blocking=True)
         self.slot_mapping_gpu[:rows].copy_(self.slot_mapping_cpu[:rows], non_blocking=True)
-        self.block_table_gpu[0].copy_(self.block_table_cpu[0], non_blocking=True)
+        self.block_table_gpu[0, :pt_cols].copy_(
+            self.block_table_cpu[0, :pt_cols], non_blocking=True
+        )
         self.seq_lens_gpu[:1].copy_(self.seq_lens_cpu[:1], non_blocking=True)
         self.qsl_gpu[:2].copy_(self.qsl_cpu[:2], non_blocking=True)
         self.row_seq_ids_gpu[:rows].copy_(self.row_seq_ids_cpu[:rows], non_blocking=True)
@@ -765,7 +844,9 @@ class Qwen4MtpSailDrafter:
         if len(step_bypassed) == len(step_slots):
             return {}
 
-        active_items: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, torch.Tensor]] = []
+        active_items: list[
+            tuple[int, np.ndarray, np.ndarray, np.ndarray, torch.Tensor, np.ndarray]
+        ] = []
 
         for seq_idx in range(len(query_start_loc) - 1):
             begin = int(query_start_loc[seq_idx])
@@ -835,6 +916,7 @@ class Qwen4MtpSailDrafter:
                 mtp_tokens[-1] = sequence.accepted_tokens[0]
                 mtp_positions = positions[begin:end].astype(np.int32, copy=False)
                 mtp_hidden = target_multi_hidden[begin:end]
+                src_rows_np = np.arange(begin, end, dtype=np.int64)
             else:
                 m_acc = len(sequence.accepted_tokens)
                 mtp_tokens = np.asarray(sequence.accepted_tokens, dtype=np.int64)
@@ -843,11 +925,13 @@ class Qwen4MtpSailDrafter:
                 if acc_rows == tuple(range(r0, r0 + m_acc)):
                     mtp_positions = positions[r0 : r0 + m_acc].astype(np.int32, copy=False)
                     mtp_hidden = target_multi_hidden[r0 : r0 + m_acc]
+                    src_rows_np = np.arange(r0, r0 + m_acc, dtype=np.int64)
                 else:
                     row_list = list(acc_rows)
+                    src_rows_np = np.asarray(row_list, dtype=np.int64)
                     mtp_positions = positions[row_list].astype(np.int32, copy=False)
                     mtp_hidden = target_multi_hidden[
-                        torch.tensor(row_list, dtype=torch.int64, device=self.device)
+                        torch.from_numpy(src_rows_np).to(self.device)
                     ]
 
             valid_ctx = (mtp_positions >= 0) & (mtp_positions < max_ctx)
@@ -856,72 +940,175 @@ class Qwen4MtpSailDrafter:
                     continue
                 mtp_tokens = mtp_tokens[valid_ctx]
                 mtp_positions = mtp_positions[valid_ctx]
+                src_rows_np = src_rows_np[valid_ctx]
                 mtp_hidden = mtp_hidden[
                     torch.from_numpy(np.flatnonzero(valid_ctx)).to(self.device)
                 ]
 
-            active_items.append((req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden))
+            active_items.append(
+                (req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden, src_rows_np)
+            )
 
         if not active_items:
             return {}
 
         n_active = len(active_items)
-
-        # Step 0 (accept-update -> draft_0 + step_multi_h_buf[:n_active])
-        if n_active == 1:
-            req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden = active_items[0]
-            m = int(mtp_tokens.shape[0])
-            last_pos = int(mtp_positions[-1])
-            is_lc = (
-                not runner._disable_sparse_indexer and last_pos + 1 > self.cfg.indexer_budget
+        pt_cols = int(page_table_np.shape[1])
+        last_positions = [int(item[2][-1]) for item in active_items]
+        max_last_pos = max(last_positions)
+        max_m = max(int(item[1].shape[0]) for item in active_items)
+        full_is_lc = (
+            not runner._disable_sparse_indexer and max_last_pos + k > self.cfg.indexer_budget
+        )
+        active_full_graphs = (
+            self.longctx_mtp_full_graphs if full_is_lc else self.mtp_full_graphs
+        )
+        full_bucket = (
+            select_qwen4_mtp_full_bucket(
+                num_active=n_active,
+                max_m=max_m,
+                max_last_pos=max_last_pos,
+                num_draft_tokens=k,
+                max_ctx=max_ctx,
+                captured_buckets=active_full_graphs,
             )
-            acc_graphs = self.longctx_mtp_accept_graphs if is_lc else self.mtp_accept_graphs
-            if m in acc_graphs:
-                self.tokens_cpu[:m].numpy()[:] = mtp_tokens.astype(np.int64, copy=False)
-                self.positions_cpu[:m].numpy()[:] = mtp_positions.astype(np.int32, copy=False)
-                self.req_slots_cpu[:m].fill_(req_slot)
+            if target_multi_hidden is runner.target_multi_hidden_buf
+            else 0
+        )
+
+        # Fast path: single fused CUDA Graph replay covering Step 0 accept + Steps 1..K-1 tail
+        if full_bucket > 0:
+            b = full_bucket
+            width = k + 1
+            max_rows = b * width
+            tok_c = self.tokens_cpu[:max_rows].numpy()
+            pos_c = self.positions_cpu[:max_rows].numpy()
+            rs_c = self.req_slots_cpu[:max_rows].numpy()
+            sm_c = self.slot_mapping_cpu[:max_rows].numpy()
+            rseq_c = self.row_seq_ids_cpu[:max_rows].numpy()
+            src_r_c = self.accept_src_rows_cpu[:max_rows].numpy()
+            qsl_c = self.qsl_cpu[: b + 1].numpy()
+            sl_c = self.seq_lens_cpu[:b].numpy()
+            bt_c = self.block_table_cpu[:b, :pt_cols].numpy()
+            last_rows_c = self.batch_last_rows_cpu[:b].numpy()
+            rs_t = self.tail_req_slots_cpu[:b].numpy()
+            pos_t = self.tail_positions_cpu[: max(1, k - 1), :b].numpy()
+            sm_t = self.tail_slot_mapping_cpu[: max(1, k - 1), :b].numpy()
+            sl_t = self.tail_seq_lens_cpu[: max(1, k - 1), :b].numpy()
+
+            cur = 0
+            qsl_c[0] = 0
+            blk = runner.page_block_tokens
+            max_col = pt_cols - 1
+            for idx_s, (req_slot, mtp_tokens, mtp_positions, pt_row, _, src_rows_np) in enumerate(
+                active_items
+            ):
+                m_i = int(mtp_tokens.shape[0])
+                tok_c[cur : cur + m_i] = mtp_tokens.astype(np.int64, copy=False)
+                pos_c[cur : cur + m_i] = mtp_positions.astype(np.int32, copy=False)
+                rs_c[cur : cur + m_i] = req_slot
+                rseq_c[cur : cur + m_i] = idx_s
+                src_r_c[cur : cur + m_i] = src_rows_np
                 pos_i64 = mtp_positions.astype(np.int64, copy=False)
-                p_col = np.clip(
-                    pos_i64 // runner.page_block_tokens, 0, runner.max_pages_per_seq - 1
-                )
+                p_col = np.clip(pos_i64 // blk, 0, max_col)
                 phys_p = pt_row[p_col].astype(np.int64)
-                self.slot_mapping_cpu[:m].numpy()[:] = (
-                    phys_p * runner.page_block_tokens + (pos_i64 % runner.page_block_tokens)
-                )
-                self.block_table_cpu[0].numpy()[:] = pt_row
-                self.seq_lens_cpu[0] = last_pos + 1
-                self.qsl_cpu[0] = 0
-                self.qsl_cpu[1] = m
-                self.row_seq_ids_cpu[:m].zero_()
+                sm_c[cur : cur + m_i] = phys_p * blk + (pos_i64 % blk)
+                bt_c[idx_s] = pt_row
+                lp = last_positions[idx_s]
+                sl_c[idx_s] = lp + 1
+                last_rows_c[idx_s] = cur + m_i - 1
+                cur += m_i
+                qsl_c[idx_s + 1] = cur
 
-                self.tokens_gpu[:m].copy_(self.tokens_cpu[:m], non_blocking=True)
-                self.positions_gpu[:m].copy_(self.positions_cpu[:m], non_blocking=True)
-                self.req_slots_gpu[:m].copy_(self.req_slots_cpu[:m], non_blocking=True)
-                self.slot_mapping_gpu[:m].copy_(self.slot_mapping_cpu[:m], non_blocking=True)
-                self.block_table_gpu[0].copy_(self.block_table_cpu[0], non_blocking=True)
-                self.seq_lens_gpu[:1].copy_(self.seq_lens_cpu[:1], non_blocking=True)
-                self.qsl_gpu[:2].copy_(self.qsl_cpu[:2], non_blocking=True)
-                self.row_seq_ids_gpu[:m].copy_(self.row_seq_ids_cpu[:m], non_blocking=True)
-                self.accept_multi_h_buf[:m].copy_(mtp_hidden)
+                rs_t[idx_s] = req_slot
+                for step in range(1, k):
+                    np_pos = lp + step
+                    tp_col = min(np_pos // blk, max_col)
+                    t_phys = int(pt_row[tp_col])
+                    pos_t[step - 1, idx_s] = np_pos
+                    sm_t[step - 1, idx_s] = t_phys * blk + (np_pos % blk)
+                    sl_t[step - 1, idx_s] = np_pos + 1
 
-                acc_graphs[m].replay()
-                self.draft_tokens_gpu[0, 0].copy_(self.tail_draft_out_gpu[0, 0])
-            else:
-                sample_h, multi_h = self._stage_and_run_seq(
-                    tokens=mtp_tokens,
-                    positions=mtp_positions,
-                    req_slot=req_slot,
-                    page_table_row=pt_row,
-                    multi_hidden=mtp_hidden,
+            if cur < max_rows:
+                tok_c[cur:max_rows] = 0
+                pos_c[cur:max_rows] = 0
+                rs_c[cur:max_rows] = runner.dummy_slot
+                sm_c[cur:max_rows] = -1
+                rseq_c[cur:max_rows] = 0
+                src_r_c[cur:max_rows] = 0
+            if n_active < b:
+                qsl_c[n_active + 1 : b + 1] = cur
+                sl_c[n_active:b] = 1
+                last_rows_c[n_active:b] = 0
+                bt_c[n_active:b] = self.dummy_kv_page
+                rs_t[n_active:b] = runner.dummy_slot
+                if k > 1:
+                    pos_t[: k - 1, n_active:b] = 0
+                    sm_t[: k - 1, n_active:b] = -1
+                    sl_t[: k - 1, n_active:b] = 1
+
+            self.tokens_gpu[:max_rows].copy_(self.tokens_cpu[:max_rows], non_blocking=True)
+            self.positions_gpu[:max_rows].copy_(self.positions_cpu[:max_rows], non_blocking=True)
+            self.req_slots_gpu[:max_rows].copy_(self.req_slots_cpu[:max_rows], non_blocking=True)
+            self.slot_mapping_gpu[:max_rows].copy_(
+                self.slot_mapping_cpu[:max_rows], non_blocking=True
+            )
+            self.row_seq_ids_gpu[:max_rows].copy_(
+                self.row_seq_ids_cpu[:max_rows], non_blocking=True
+            )
+            self.accept_src_rows_gpu[:max_rows].copy_(
+                self.accept_src_rows_cpu[:max_rows], non_blocking=True
+            )
+            self.qsl_gpu[: b + 1].copy_(self.qsl_cpu[: b + 1], non_blocking=True)
+            self.seq_lens_gpu[:b].copy_(self.seq_lens_cpu[:b], non_blocking=True)
+            self.block_table_gpu[:b, :pt_cols].copy_(
+                self.block_table_cpu[:b, :pt_cols], non_blocking=True
+            )
+            self.batch_last_rows_gpu[:b].copy_(
+                self.batch_last_rows_cpu[:b], non_blocking=True
+            )
+            if k > 1:
+                self.tail_req_slots_gpu[:b].copy_(
+                    self.tail_req_slots_cpu[:b], non_blocking=True
                 )
-                runner._sample_rows_into_argmax(sample_h[-1:], None, 1, all_ranks=True)
-                self.draft_tokens_gpu[0, 0].copy_(runner.out_tokens_gpu[0, 0])
-                self.step_multi_h_buf[:1].copy_(multi_h[-1:])
+                self.tail_positions_gpu[: k - 1, :b].copy_(
+                    self.tail_positions_cpu[: k - 1, :b], non_blocking=True
+                )
+                self.tail_slot_mapping_gpu[: k - 1, :b].copy_(
+                    self.tail_slot_mapping_cpu[: k - 1, :b], non_blocking=True
+                )
+                self.tail_seq_lens_gpu[: k - 1, :b].copy_(
+                    self.tail_seq_lens_cpu[: k - 1, :b], non_blocking=True
+                )
+
+            active_full_graphs[b].replay()
+            self.draft_tokens_cpu[:n_active].copy_(
+                self.tail_draft_out_gpu[:n_active], non_blocking=True
+            )
+            self._draft_done_event.record()
+            self._draft_done_event.synchronize()
+            drafts_np = self.draft_tokens_cpu[:n_active].numpy()
+            return {
+                active_items[i][0]: [int(drafts_np[i, j]) for j in range(k)]
+                for i in range(n_active)
+            }
+
+        # Fallback Step 0 (prefill chunks with max_m > K+1 or near max_ctx)
+        if n_active == 1:
+            req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden, _ = active_items[0]
+            sample_h, multi_h = self._stage_and_run_seq(
+                tokens=mtp_tokens,
+                positions=mtp_positions,
+                req_slot=req_slot,
+                page_table_row=pt_row,
+                multi_hidden=mtp_hidden,
+            )
+            runner._sample_rows_into_argmax(sample_h[-1:], None, 1, all_ranks=True)
+            self.draft_tokens_gpu[0, 0].copy_(runner.out_tokens_gpu[0, 0])
+            self.step_multi_h_buf[:1].copy_(multi_h[-1:])
         else:
-            # Batched varlen accept-update across all n_active sequences in ONE forward pass
             total_m = sum(int(item[1].shape[0]) for item in active_items)
-            max_m = max(int(item[1].shape[0]) for item in active_items)
-            max_last_pos_acc = max(int(item[2][-1]) for item in active_items)
+            max_last_pos_acc = max_last_pos
 
             tok_c = self.tokens_cpu[:total_m].numpy()
             pos_c = self.positions_cpu[:total_m].numpy()
@@ -930,13 +1117,14 @@ class Qwen4MtpSailDrafter:
             rseq_c = self.row_seq_ids_cpu[:total_m].numpy()
             qsl_c = self.qsl_cpu[: n_active + 1].numpy()
             sl_c = self.seq_lens_cpu[:n_active].numpy()
-            bt_c = self.block_table_cpu[:n_active].numpy()
+            bt_c = self.block_table_cpu[:n_active, :pt_cols].numpy()
             last_rows_c = self.batch_last_rows_cpu[:n_active].numpy()
 
             cur = 0
             qsl_c[0] = 0
             hidden_chunks: list[torch.Tensor] = []
-            for idx_s, (req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden) in enumerate(
+            max_col = pt_cols - 1
+            for idx_s, (req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden, _) in enumerate(
                 active_items
             ):
                 m_i = int(mtp_tokens.shape[0])
@@ -945,9 +1133,7 @@ class Qwen4MtpSailDrafter:
                 rs_c[cur : cur + m_i] = req_slot
                 rseq_c[cur : cur + m_i] = idx_s
                 pos_i64 = mtp_positions.astype(np.int64, copy=False)
-                p_col = np.clip(
-                    pos_i64 // runner.page_block_tokens, 0, runner.max_pages_per_seq - 1
-                )
+                p_col = np.clip(pos_i64 // runner.page_block_tokens, 0, max_col)
                 phys_p = pt_row[p_col].astype(np.int64)
                 sm_c[cur : cur + m_i] = (
                     phys_p * runner.page_block_tokens + (pos_i64 % runner.page_block_tokens)
@@ -970,8 +1156,8 @@ class Qwen4MtpSailDrafter:
             )
             self.qsl_gpu[: n_active + 1].copy_(self.qsl_cpu[: n_active + 1], non_blocking=True)
             self.seq_lens_gpu[:n_active].copy_(self.seq_lens_cpu[:n_active], non_blocking=True)
-            self.block_table_gpu[:n_active].copy_(
-                self.block_table_cpu[:n_active], non_blocking=True
+            self.block_table_gpu[:n_active, :pt_cols].copy_(
+                self.block_table_cpu[:n_active, :pt_cols], non_blocking=True
             )
             self.batch_last_rows_gpu[:n_active].copy_(
                 self.batch_last_rows_cpu[:n_active], non_blocking=True
@@ -1003,32 +1189,29 @@ class Qwen4MtpSailDrafter:
             )
 
         # Steps 1..K-1: Batched CUDA Graph tail for ALL n_active sequences simultaneously
-        last_positions = [int(item[2][-1]) for item in active_items]
-        max_last_pos = max(last_positions)
-        tail_is_lc = (
-            not runner._disable_sparse_indexer and max_last_pos + k > self.cfg.indexer_budget
-        )
+        tail_is_lc = full_is_lc
         active_tail_graphs = (
             self.longctx_mtp_tail_graphs if tail_is_lc else self.mtp_tail_graphs
         )
         tail_bucket = select_qwen4_mtp_tail_bucket(n_active, active_tail_graphs)
         n_drafted_per_seq = [1] * n_active
+        max_col = pt_cols - 1
 
         if k > 1 and tail_bucket > 0 and max_last_pos + k <= max_ctx:
             b = tail_bucket
             rs_t = self.tail_req_slots_cpu[:b].numpy()
-            bt_t = self.block_table_cpu[:b].numpy()
+            bt_t = self.block_table_cpu[:b, :pt_cols].numpy()
             pos_t = self.tail_positions_cpu[: k - 1, :b].numpy()
             sm_t = self.tail_slot_mapping_cpu[: k - 1, :b].numpy()
             sl_t = self.tail_seq_lens_cpu[: k - 1, :b].numpy()
 
-            for i, (req_slot, _, _, pt_row, _) in enumerate(active_items):
+            for i, (req_slot, _, _, pt_row, _, _) in enumerate(active_items):
                 rs_t[i] = req_slot
                 bt_t[i] = pt_row
                 lp = last_positions[i]
                 for step in range(1, k):
                     np_pos = lp + step
-                    p_col = min(np_pos // runner.page_block_tokens, runner.max_pages_per_seq - 1)
+                    p_col = min(np_pos // runner.page_block_tokens, max_col)
                     phys_p = int(pt_row[p_col])
                     pos_t[step - 1, i] = np_pos
                     sm_t[step - 1, i] = (
@@ -1040,12 +1223,14 @@ class Qwen4MtpSailDrafter:
             if b > n_active:
                 rs_t[n_active:b] = runner.dummy_slot
                 bt_t[n_active:b] = self.dummy_kv_page
-                pos_t[:, n_active:b] = 1
+                pos_t[:, n_active:b] = 0
                 sm_t[:, n_active:b] = -1
                 sl_t[:, n_active:b] = 1
 
             self.tail_req_slots_gpu[:b].copy_(self.tail_req_slots_cpu[:b], non_blocking=True)
-            self.block_table_gpu[:b].copy_(self.block_table_cpu[:b], non_blocking=True)
+            self.block_table_gpu[:b, :pt_cols].copy_(
+                self.block_table_cpu[:b, :pt_cols], non_blocking=True
+            )
             self.tail_positions_gpu[: k - 1, :b].copy_(
                 self.tail_positions_cpu[: k - 1, :b], non_blocking=True
             )
@@ -1062,21 +1247,16 @@ class Qwen4MtpSailDrafter:
             active_tail_graphs[b].replay()
             self.draft_tokens_gpu[:n_active, 1:k].copy_(self.tail_draft_out_gpu[:n_active, 1:k])
         elif k > 1:
-            # Eager fallback for n_active > 8 or boundary near max_ctx
             rs_t = self.tail_req_slots_cpu[:n_active].numpy()
-            bt_t = self.block_table_cpu[:n_active].numpy()
-            for i, (req_slot, _, _, pt_row, _) in enumerate(active_items):
+            bt_t = self.block_table_cpu[:n_active, :pt_cols].numpy()
+            for i, (req_slot, _, _, pt_row, _, _) in enumerate(active_items):
                 rs_t[i] = req_slot
                 bt_t[i] = pt_row
             self.tail_req_slots_gpu[:n_active].copy_(
                 self.tail_req_slots_cpu[:n_active], non_blocking=True
             )
-            self.block_table_gpu[:n_active].copy_(
-                self.block_table_cpu[:n_active], non_blocking=True
-            )
-            self.row_seq_ids_cpu[:n_active].copy_(torch.arange(n_active, dtype=torch.int32))
-            self.row_seq_ids_gpu[:n_active].copy_(
-                self.row_seq_ids_cpu[:n_active], non_blocking=True
+            self.block_table_gpu[:n_active, :pt_cols].copy_(
+                self.block_table_cpu[:n_active, :pt_cols], non_blocking=True
             )
             for step in range(1, k):
                 if max_last_pos + step >= max_ctx:
@@ -1084,9 +1264,9 @@ class Qwen4MtpSailDrafter:
                 pos_s = self.tail_positions_cpu[step - 1, :n_active].numpy()
                 sm_s = self.tail_slot_mapping_cpu[step - 1, :n_active].numpy()
                 sl_s = self.tail_seq_lens_cpu[step - 1, :n_active].numpy()
-                for i, (_, _, _, pt_row, _) in enumerate(active_items):
+                for i, (_, _, _, pt_row, _, _) in enumerate(active_items):
                     np_pos = min(last_positions[i] + step, max_ctx - 1)
-                    p_col = min(np_pos // runner.page_block_tokens, runner.max_pages_per_seq - 1)
+                    p_col = min(np_pos // runner.page_block_tokens, max_col)
                     phys_p = int(pt_row[p_col])
                     pos_s[i] = np_pos
                     sm_s[i] = (
@@ -1094,7 +1274,7 @@ class Qwen4MtpSailDrafter:
                     )
                     sl_s[i] = np_pos + 1
                     n_drafted_per_seq[i] = step + 1
-                self.tokens_gpu[:n_active].copy_(
+                self.tail_tokens_gpu[:n_active].copy_(
                     runner.out_tokens_gpu[:n_active, 0].to(torch.int64)
                 )
                 self.tail_positions_gpu[step - 1, :n_active].copy_(
@@ -1107,14 +1287,14 @@ class Qwen4MtpSailDrafter:
                     self.tail_seq_lens_cpu[step - 1, :n_active], non_blocking=True
                 )
                 sh_s, mh_s = self._forward_mtp(
-                    tokens_gpu=self.tokens_gpu[:n_active],
+                    tokens_gpu=self.tail_tokens_gpu[:n_active],
                     positions_gpu=self.tail_positions_gpu[step - 1, :n_active],
                     req_slots_gpu=self.tail_req_slots_gpu[:n_active],
                     slot_mapping_gpu=self.tail_slot_mapping_gpu[step - 1, :n_active],
                     block_table_gpu=self.block_table_gpu[:n_active],
                     seq_lens_gpu=self.tail_seq_lens_gpu[step - 1, :n_active],
-                    query_start_loc_gpu=self.qsl_gpu[: n_active + 1],
-                    row_seq_ids_gpu=self.row_seq_ids_gpu[:n_active],
+                    query_start_loc_gpu=self.tail_qsl_gpu[: n_active + 1],
+                    row_seq_ids_gpu=self.tail_row_seq_ids_gpu[:n_active],
                     multi_hidden_in=self.step_multi_h_buf[:n_active],
                     rows=n_active,
                     num_seqs=n_active,
