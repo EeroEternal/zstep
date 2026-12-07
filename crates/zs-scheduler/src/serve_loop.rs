@@ -130,6 +130,7 @@ pub enum LoopEvent {
     Finished {
         request_id: u64,
         reason: LoopFinishReason,
+        cached_tokens: usize,
     },
     Failed {
         request_id: u64,
@@ -840,6 +841,7 @@ fn reclaim_stopped_and_cancelled(
                 LoopEvent::Finished {
                     request_id: id,
                     reason,
+                    cached_tokens: 0,
                 },
             );
             online.meta.remove(&id);
@@ -877,6 +879,7 @@ fn reclaim_stopped_and_cancelled(
         let is_cancel = online.cancelled.contains(&id);
         let drained = online.draining_finished.remove(&id);
         if is_stop || is_cancel || drained.is_some() {
+            let cached_tokens = online.active[index].cached_prefix_tokens;
             rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table);
             retire_active_at(
                 index,
@@ -904,6 +907,7 @@ fn reclaim_stopped_and_cancelled(
                 LoopEvent::Finished {
                     request_id: id,
                     reason,
+                    cached_tokens,
                 },
             );
             online.meta.remove(&id);
@@ -955,7 +959,7 @@ fn retire_completed_sequences(
     let mut any_retired = false;
     let mut index = 0;
     while index < online.active.len() {
-        let (request_id, prefill_done, generated, target, last_token, ignore_eos) = {
+        let (request_id, prefill_done, generated, target, last_token, ignore_eos, cached_tokens) = {
             let seq = &online.active[index];
             (
                 seq.request_id as u64,
@@ -964,6 +968,7 @@ fn retire_completed_sequences(
                 seq.target_output_len,
                 seq.last_token,
                 seq.sampling.ignore_eos,
+                seq.cached_prefix_tokens,
             )
         };
         let drained = online.draining_finished.remove(&request_id);
@@ -985,7 +990,14 @@ fn retire_completed_sequences(
             } else {
                 LoopFinishReason::Length
             });
-            emit(online, LoopEvent::Finished { request_id, reason });
+            emit(
+                online,
+                LoopEvent::Finished {
+                    request_id,
+                    reason,
+                    cached_tokens,
+                },
+            );
             online.meta.remove(&request_id);
             if reason == LoopFinishReason::Cancelled {
                 metrics.cancelled.fetch_add(1, Ordering::Relaxed);
@@ -1519,6 +1531,7 @@ pub struct MockScript {
     pub max_pages_per_seq: usize,
     pub kv_capacity: usize,
     pub fail_after: Option<usize>,
+    pub cached_tokens: usize,
 }
 
 impl Default for MockScript {
@@ -1533,6 +1546,7 @@ impl Default for MockScript {
             max_pages_per_seq: 256,
             kv_capacity: 49_152,
             fail_after: None,
+            cached_tokens: 0,
         }
     }
 }
@@ -1664,6 +1678,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         (sink)(LoopEvent::Finished {
                             request_id: id,
                             reason,
+                            cached_tokens: 0,
                         });
                         mock_pending.fetch_sub(1, Ordering::Relaxed);
                     } else {
@@ -1685,6 +1700,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         (seq.sink)(LoopEvent::Finished {
                             request_id: id,
                             reason,
+                            cached_tokens: script.cached_tokens,
                         });
                         mock_pending.fetch_sub(1, Ordering::Relaxed);
                     } else {
@@ -1809,6 +1825,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         (seq.sink)(LoopEvent::Finished {
                             request_id: seq.id,
                             reason: script.finish,
+                            cached_tokens: script.cached_tokens,
                         });
                         mock_pending.fetch_sub(1, Ordering::Relaxed);
                         match script.finish {
@@ -2149,7 +2166,8 @@ mod tests {
             recorded.as_slice(),
             [LoopEvent::Finished {
                 request_id: 1,
-                reason: LoopFinishReason::StopToken
+                reason: LoopFinishReason::StopToken,
+                cached_tokens: 0,
             }]
         ));
     }
