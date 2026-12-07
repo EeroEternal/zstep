@@ -302,8 +302,7 @@ class DeepSeekV41AscendDSparkDrafter:
         win_p = last_p[:, None] - 127 + self._w_offs_128[None, :]
         valid_win = win_p >= 0
         safe_wp = win_p.clamp(min=0)
-        b_arange = self._b_arange_i64[:b, None]
-        phys_p = self.draft_swa_bt_npu[b_arange, (safe_wp // 128).to(torch.int64)]
+        phys_p = self.draft_swa_bt_npu[:b].gather(1, (safe_wp // 128).to(torch.int64))
         valid_ctx = valid_win & (phys_p > 0)
         base_ctx_slots = (phys_p * 128 + (safe_wp % 128)).to(torch.int32)
 
@@ -404,6 +403,8 @@ class DeepSeekV41AscendDSparkDrafter:
                         sinkhorn_iters=runner.hc_sinkhorn_iters,
                         rstd_in=mhc_rstd_sp,
                         proj_out=mhc_proj_sp,
+                        aiv_max_rows=48,
+                        allow_split=False,
                     )
                     runner._aux_ev_done.record(runner._aux_stream)
             else:
@@ -627,17 +628,28 @@ class DeepSeekV41AscendDSparkDrafter:
             if stage.wo_a_nz_groups is not None:
                 n_og = len(stage.wo_a_nz_groups)
                 heads_per_og = runner.local_heads // n_og
-                for g_i, wg in enumerate(stage.wo_a_nz_groups):
-                    o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
-                        rows, -1
-                    )
-                    torch.mm(
-                        o_g,
-                        wg,
-                        out=o_lora[
-                            :, g_i * runner.o_lora_rank : (g_i + 1) * runner.o_lora_rank
-                        ],
-                    )
+                if runner._wo_a_grp_bufs is not None and len(runner._wo_a_grp_bufs) == n_og:
+                    grp_outs = []
+                    for g_i, wg in enumerate(stage.wo_a_nz_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        g_out = runner._wo_a_grp_bufs[g_i][:rows]
+                        torch.mm(o_g, wg, out=g_out)
+                        grp_outs.append(g_out)
+                    torch.cat(grp_outs, dim=-1, out=o_lora)
+                else:
+                    for g_i, wg in enumerate(stage.wo_a_nz_groups):
+                        o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
+                            rows, -1
+                        )
+                        torch.mm(
+                            o_g,
+                            wg,
+                            out=o_lora[
+                                :, g_i * runner.o_lora_rank : (g_i + 1) * runner.o_lora_rank
+                            ],
+                        )
             elif stage.wo_a_bf16.dim() == 3:
                 n_og = stage.wo_a_bf16.shape[0]
                 o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
@@ -726,6 +738,8 @@ class DeepSeekV41AscendDSparkDrafter:
                             sinkhorn_iters=runner.hc_sinkhorn_iters,
                             rstd_in=mhc_rstd_sp,
                             proj_out=mhc_proj_sp,
+                            aiv_max_rows=48,
+                            allow_split=False,
                         )
                         runner._aux_ev_done.record(runner._aux_stream)
                 else:
@@ -914,6 +928,8 @@ class DeepSeekV41AscendDSparkDrafter:
                                 sinkhorn_iters=runner.hc_sinkhorn_iters,
                                 rstd_in=mhc_rstd_sp,
                                 proj_out=mhc_proj_sp,
+                                aiv_max_rows=48,
+                                allow_split=False,
                             )
                             runner._aux_ev_done.record(runner._aux_stream)
                     else:

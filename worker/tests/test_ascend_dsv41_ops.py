@@ -1513,3 +1513,63 @@ def test_ascend_attn_sink_softmax_bf16_parity_and_stress_on_npu() -> None:
             )
             torch.npu.synchronize(dev)
             assert torch.equal(p_cur, p0), f"sink_softmax in-place race ({b},{w}) at iter={it}"
+
+
+def test_ascend_gather_bt_2d_parity() -> None:
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    import torch
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+    dev = torch.device("npu:0")
+    bt = torch.randint(0, 1024, (64, 256), dtype=torch.int32, device=dev)
+    r_i64 = torch.tensor([3, 0, 17, 63], dtype=torch.int64, device=dev)[:, None]
+    r_i32 = r_i64.to(torch.int32)
+    c_2d = torch.randint(0, 256, (4, 132), dtype=torch.int64, device=dev)
+    c_1d_row = torch.randint(0, 256, (1, 128), dtype=torch.int64, device=dev)
+    c_1d = torch.randint(0, 256, (96,), dtype=torch.int64, device=dev)
+    assert torch.equal(ascend_ops.gather_bt_2d(bt, r_i64, c_2d), bt[r_i64, c_2d])
+    assert torch.equal(ascend_ops.gather_bt_2d(bt, r_i32, c_2d), bt[r_i64, c_2d])
+    assert torch.equal(ascend_ops.gather_bt_2d(bt, r_i64, c_1d_row), bt[r_i64, c_1d_row])
+    assert torch.equal(ascend_ops.gather_bt_2d(bt, 7, c_1d), bt[7, c_1d])
+
+
+def test_ascend_aux_mhc_no_split_concurrent_mix24_stress() -> None:
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    import torch
+    import torch_npu
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
+
+    dev = torch.device("npu:0")
+    aux_s = torch.npu.Stream(device=dev)
+    ev1, ev2 = torch.npu.Event(), torch.npu.Event()
+    w13_nt = torch.randint(-100, 100, (4608, 5120), dtype=torch.int8, device=dev).contiguous().t()
+    s13 = torch.ones((4608,), dtype=torch.bfloat16, device=dev)
+    w_hc = torch.randn((24, 20480), dtype=torch.bfloat16, device=dev)
+    scale = torch.ones((3,), dtype=torch.float32, device=dev)
+    base = torch.zeros((24,), dtype=torch.float32, device=dev)
+    for m in (1, 4, 10):
+        qx = torch.randint(-100, 100, (m, 5120), dtype=torch.int8, device=dev)
+        sx = torch.ones((m,), dtype=torch.float32, device=dev)
+        xm = torch.randn((m, 20480), dtype=torch.bfloat16, device=dev)
+        rstd = torch.ones((m,), dtype=torch.float32, device=dev)
+        pre = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        post = torch.empty((m, 4), dtype=torch.float32, device=dev)
+        comb = torch.empty((m, 4, 4), dtype=torch.float32, device=dev)
+        cur = torch.npu.current_stream(dev)
+        for _ in range(50):
+            ev1.record(cur)
+            with torch.npu.stream(aux_s):
+                aux_s.wait_event(ev1)
+                ascend_ops.mhc_mixes_sinkhorn(
+                    xm, w_hc, scale, base,
+                    pre_out=pre, post_out=post, comb_out=comb,
+                    rstd_in=rstd, aiv_max_rows=48, allow_split=False,
+                )
+                ev2.record(aux_s)
+            _ = torch_npu.npu_quant_matmul(
+                qx, w13_nt, s13, pertoken_scale=sx, output_dtype=torch.bfloat16
+            )
+            cur.wait_event(ev2)
+        torch.npu.synchronize(dev)
