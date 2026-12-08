@@ -248,6 +248,9 @@ class WorkerRuntimeConfig:
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
     ascend_graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    ascend_no_aclnn: bool = False
+    ascend_aot_ops_lib: str = ""
+    ascend_p2p_bootstrap_mode: str = "auto"
 
     @classmethod
     def from_env(
@@ -528,6 +531,9 @@ class WorkerRuntimeConfig:
             ascend_allow_synthetic_weights=ascend.allow_synthetic_weights,
             ascend_observe_path=ascend.observe_path,
             ascend_graph_tiers=ascend.graph_tiers,
+            ascend_no_aclnn=ascend.no_aclnn,
+            ascend_aot_ops_lib=ascend.aot_ops_lib,
+            ascend_p2p_bootstrap_mode=ascend.p2p_bootstrap_mode,
         )
 
     @property
@@ -619,6 +625,9 @@ class WorkerRuntimeConfig:
             allow_synthetic_weights=self.ascend_allow_synthetic_weights,
             observe_path=self.ascend_observe_path,
             graph_tiers=self.ascend_graph_tiers,
+            no_aclnn=self.ascend_no_aclnn,
+            aot_ops_lib=self.ascend_aot_ops_lib,
+            p2p_bootstrap_mode=self.ascend_p2p_bootstrap_mode,
         )
 
     def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:

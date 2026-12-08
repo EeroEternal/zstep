@@ -485,6 +485,9 @@ def test_ascend_runtime_config_roundtrip_all_fields() -> None:
         "ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS": "1",
         "ZSTEP_ASCEND_OBSERVE_PATH": "/tmp/obs_test.json",
         "ZSTEP_ASCEND_GRAPH_TIERS": "512,4096",
+        "ZSTEP_ASCEND_NO_ACLNN": "1",
+        "ZSTEP_ASCEND_AOT_OPS_LIB": "/opt/zstep/libzstep_ascend_ops.so",
+        "ZSTEP_ASCEND_P2P_BOOTSTRAP": "file",
     }
     defaults = AscendRuntimeConfig()
     direct = AscendRuntimeConfig.from_env(non_default_env)
@@ -497,4 +500,34 @@ def test_ascend_runtime_config_roundtrip_all_fields() -> None:
             "add an override so WorkerRuntimeConfig.ascend forwarding is verified."
         )
     assert via_worker == direct
+
+
+def test_ascend_runtime_config_thin_aot_knobs() -> None:
+    from zstep_worker.ascend_config import AscendRuntimeConfig
+
+    default_cfg = WorkerRuntimeConfig.from_env({}).ascend
+    assert default_cfg == AscendRuntimeConfig.from_env({})
+    assert default_cfg.no_aclnn is False
+    assert default_cfg.aot_ops_lib == ""
+    assert default_cfg.p2p_bootstrap_mode == "auto"
+
+    env = {
+        "ZSTEP_ASCEND_NO_ACLNN": "1",
+        "ZSTEP_ASCEND_AOT_OPS_LIB": " /opt/zstep/libzstep_ascend_ops.so ",
+        "ZSTEP_ASCEND_P2P_BOOTSTRAP": "FILE",
+        "ZSTEP_ASCEND_W8A8_ATTN": "1",
+        "ZSTEP_ASCEND_MIX_MLA": "0",
+        "ZSTEP_ASCEND_MIX_SPARSE_PREFILL": "0",
+    }
+    custom_cfg = WorkerRuntimeConfig.from_env(env).ascend
+    assert custom_cfg == AscendRuntimeConfig.from_env(env)
+    assert custom_cfg.no_aclnn is True
+    assert custom_cfg.aot_ops_lib == "/opt/zstep/libzstep_ascend_ops.so"
+    assert custom_cfg.p2p_bootstrap_mode == "file"
+    frag = custom_cfg.format_log_fragment()
+    assert "ascend_no_aclnn=1" in frag
+    assert "ascend_p2p_boot=file" in frag
+
+    with pytest.raises(ValueError, match="ZSTEP_ASCEND_P2P_BOOTSTRAP"):
+        WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_P2P_BOOTSTRAP": "invalid"})
 

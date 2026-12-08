@@ -28,6 +28,20 @@ import torch.nn.functional as F
 _ASCEND_EXT: _AscendCOpsBridge | None = None
 _ASCEND_EXT_TRIED: bool = False
 _ASCEND_EXT_ERROR: str = ""
+_ASCEND_EXT_PATH: str = ""
+_ASCEND_NO_ACLNN: bool = False
+_W8A8_GEMM_WS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def set_ascend_no_aclnn_mode(enabled: bool) -> None:
+    """Configure whether Ascend hot-path helpers bypass `aclnn`/`torch_npu` via Ascend C."""
+    global _ASCEND_NO_ACLNN
+    _ASCEND_NO_ACLNN = bool(enabled)
+
+
+def is_ascend_no_aclnn_mode() -> bool:
+    """Return True when zero-`aclnn` standalone Ascend C dispatch mode is active."""
+    return _ASCEND_NO_ACLNN
 
 
 class _AscendCOpsBridge:
@@ -743,15 +757,93 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_engram_gated_residual.restype = None
+        if hasattr(lib, "zstep_launch_rmsnorm_bf16"):
+            lib.zstep_launch_rmsnorm_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_rmsnorm_bf16.restype = None
+        if hasattr(lib, "zstep_launch_swiglu_limited_bf16"):
+            lib.zstep_launch_swiglu_limited_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_swiglu_limited_bf16.restype = None
+        if hasattr(lib, "zstep_launch_dynamic_quant_i8"):
+            lib.zstep_launch_dynamic_quant_i8.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_dynamic_quant_i8.restype = None
+        if hasattr(lib, "zstep_launch_cube_bf16_gemm"):
+            lib.zstep_launch_cube_bf16_gemm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_cube_bf16_gemm.restype = None
+        if hasattr(lib, "zstep_launch_mix_w8a8_gemm"):
+            lib.zstep_launch_mix_w8a8_gemm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_mix_w8a8_gemm.restype = None
+        self._aiv_cores: int = 40
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
+            vec_cores = 0
             if hasattr(torch, "npu") and hasattr(torch.npu, "get_device_properties"):
-                props = torch.npu.get_device_properties(0)
-                vec_cores = int(getattr(props, "vector_core_num", 0) or 0)
-                if vec_cores > 0:
-                    lib.zstep_set_max_aiv_cores(vec_cores)
+                with suppress(Exception):
+                    props = torch.npu.get_device_properties(0)
+                    vec_cores = int(getattr(props, "vector_core_num", 0) or 0)
+            if vec_cores <= 0 and hasattr(lib, "zstep_rt_get_core_counts"):
+                with suppress(Exception):
+                    lib.zstep_rt_get_core_counts.argtypes = [
+                        ctypes.c_int32,
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.POINTER(ctypes.c_int32),
+                    ]
+                    lib.zstep_rt_get_core_counts.restype = ctypes.c_int32
+                    aic_c = ctypes.c_int32(0)
+                    aiv_c = ctypes.c_int32(0)
+                    if lib.zstep_rt_get_core_counts(0, ctypes.byref(aic_c), ctypes.byref(aiv_c)) == 0:
+                        vec_cores = int(aiv_c.value)
+            if vec_cores > 0:
+                self._aiv_cores = vec_cores
+                lib.zstep_set_max_aiv_cores(vec_cores)
         self._lib = lib
+        self._so_path = so_path
 
     @staticmethod
     def _stream_ptr(device: torch.device) -> int:
@@ -801,6 +893,33 @@ class _AscendCOpsBridge:
 
     def has_engram_gated_residual(self) -> bool:
         return hasattr(self._lib, "zstep_launch_engram_gated_residual")
+
+    def has_rmsnorm_bf16(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_rmsnorm_bf16")
+
+    def has_swiglu_limited_bf16(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_swiglu_limited_bf16")
+
+    def has_dynamic_quant_i8(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_dynamic_quant_i8")
+
+    def has_cube_bf16_gemm(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_cube_bf16_gemm")
+
+    def has_mix_w8a8_gemm(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mix_w8a8_gemm")
+
+    def has_standalone_ops(self) -> bool:
+        return (
+            self.has_rmsnorm_bf16()
+            and self.has_swiglu_limited_bf16()
+            and self.has_dynamic_quant_i8()
+            and self.has_cube_bf16_gemm()
+            and self.has_mix_w8a8_gemm()
+        )
+
+    def has_thin_runtime(self) -> bool:
+        return hasattr(self._lib, "zstep_rt_probe_caps")
 
     def engram_lookup_dequant(
         self,
@@ -2427,6 +2546,133 @@ class _AscendCOpsBridge:
         )
         return y_all
 
+    def rmsnorm_bf16(
+        self,
+        x: Any,
+        weight: Any,
+        out: Any,
+        *,
+        eps: float = 1.0e-20,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        rows = int(x.numel() // x.shape[-1])
+        hidden = int(x.shape[-1])
+        s = self._stream_ptr(x.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.zstep_launch_rmsnorm_bf16(
+            x.data_ptr(),
+            weight.data_ptr(),
+            out.data_ptr(),
+            rows,
+            hidden,
+            float(eps),
+            s,
+        )
+        return out
+
+    def swiglu_limited_bf16(
+        self,
+        gate_up: Any,
+        out: Any,
+        *,
+        limit: float = 10.0,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        inter = int(out.shape[-1])
+        rows = int(out.numel() // inter)
+        s = self._stream_ptr(gate_up.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.zstep_launch_swiglu_limited_bf16(
+            gate_up.data_ptr(),
+            out.data_ptr(),
+            rows,
+            inter,
+            float(limit),
+            s,
+        )
+        return out
+
+    def dynamic_quant_i8(
+        self,
+        x: Any,
+        qx: Any,
+        scale: Any,
+        *,
+        stream_ptr: int | None = None,
+    ) -> tuple[Any, Any]:
+        k = int(x.shape[-1])
+        rows = int(x.numel() // k)
+        s = self._stream_ptr(x.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.zstep_launch_dynamic_quant_i8(
+            x.data_ptr(),
+            qx.data_ptr(),
+            scale.data_ptr(),
+            rows,
+            k,
+            s,
+        )
+        return qx, scale
+
+    def cube_bf16_gemm(
+        self,
+        a: Any,
+        b: Any,
+        c: Any,
+        *,
+        batch: int = 1,
+        m: int,
+        n: int,
+        k: int,
+        trans_b: bool = False,
+        out_f32: bool = False,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        s = self._stream_ptr(a.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.zstep_launch_cube_bf16_gemm(
+            a.data_ptr(),
+            b.data_ptr(),
+            c.data_ptr(),
+            int(batch),
+            int(m),
+            int(n),
+            int(k),
+            1 if trans_b else 0,
+            1 if out_f32 else 0,
+            s,
+        )
+        return c
+
+    def mix_w8a8_gemm(
+        self,
+        x_i8: Any,
+        w_i8: Any,
+        x_sc: Any,
+        w_sc: Any,
+        ws_i32: Any,
+        out: Any,
+        *,
+        m: int,
+        n: int,
+        k: int,
+        trans_b: bool = True,
+        w_sc_is_bf16: bool = True,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        s = self._stream_ptr(x_i8.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.zstep_launch_mix_w8a8_gemm(
+            x_i8.data_ptr(),
+            w_i8.data_ptr(),
+            x_sc.data_ptr(),
+            w_sc.data_ptr(),
+            ws_i32.data_ptr(),
+            out.data_ptr(),
+            int(m),
+            int(n),
+            int(k),
+            1 if trans_b else 0,
+            1 if w_sc_is_bf16 else 0,
+            s,
+        )
+        return out
+
 
 # Exact IEEE-754 FP4 E2M1 magnitude table (nibble 0..15 -> signed float32)
 _E2M1_TABLE_VALUES: tuple[float, ...] = (
@@ -2584,34 +2830,55 @@ def get_npu_vector_core_num() -> int:
 
 def _detect_soc_version() -> str:
     with suppress(Exception):
-        import torch_npu  # noqa: F401
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            name = str(torch.npu.get_device_name(0))
+            if name.startswith("Ascend"):
+                return name
+    with suppress(Exception):
+        from zstep_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
 
-        name = str(torch.npu.get_device_name(0))
-        if name.startswith("Ascend"):
-            return name
+        caps = probe_ascend_capabilities()
+        if caps.soc_version.startswith("Ascend"):
+            return caps.soc_version
     return "Ascend910_9382"
 
 
-def get_ascend_ops_extension(*, force_rebuild: bool = False) -> _AscendCOpsBridge | None:
-    """Build (if needed) and load `libzstep_ascend_ops.so` via pure C ABI."""
-    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_ERROR
+def get_ascend_ops_extension(
+    *,
+    force_rebuild: bool = False,
+    aot_ops_lib: str = "",
+) -> _AscendCOpsBridge | None:
+    """Resolve pre-compiled AOT `libzstep_ascend_ops.so` (or build on-demand) via pure C ABI.
+
+    Does not require `torch_npu` to load a pre-compiled AOT binary; compatible with both
+    `torch.Tensor` (`torch_npu`) and standalone `NpuBuffer` (`aclrt_runtime`).
+    """
+    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_ERROR, _ASCEND_EXT_PATH
     if _ASCEND_EXT is not None and not force_rebuild:
-        return _ASCEND_EXT
-    if _ASCEND_EXT_TRIED and not force_rebuild:
+        if not aot_ops_lib or str(aot_ops_lib) == _ASCEND_EXT_PATH:
+            return _ASCEND_EXT
+    if _ASCEND_EXT_TRIED and not force_rebuild and not aot_ops_lib:
         return None
     _ASCEND_EXT_TRIED = True
 
+    from zstep_worker.kernels_ascend.aclrt_runtime import resolve_aot_ops_library
+
     csrc_dir = Path(__file__).resolve().parent / "csrc"
     build_dir = csrc_dir / "build"
-    so_path = build_dir / "libzstep_ascend_ops.so"
 
     try:
-        import torch_npu  # noqa: F401
-
-        if force_rebuild or not so_path.is_file():
+        so_path: Path | None = None
+        if not force_rebuild:
+            so_path = resolve_aot_ops_library(
+                explicit_path=aot_ops_lib,
+                soc_version=_detect_soc_version(),
+            )
+        if so_path is None:
+            if aot_ops_lib:
+                raise FileNotFoundError(f"Configured AOT library missing: {aot_ops_lib}")
             cann_root = _find_cann_root()
             if cann_root is None:
-                _ASCEND_EXT_ERROR = "CANN ascendc.cmake not found"
+                _ASCEND_EXT_ERROR = "CANN ascendc.cmake not found and no prebuilt AOT .so present"
                 return None
             soc_version = _detect_soc_version()
             build_dir.mkdir(parents=True, exist_ok=True)
@@ -2628,8 +2895,10 @@ def get_ascend_ops_extension(*, force_rebuild: bool = False) -> _AscendCOpsBridg
             ]
             subprocess.run(cfg_cmd, check=True)
             subprocess.run(["cmake", "--build", str(build_dir), "-j16"], check=True)
+            so_path = build_dir / "libzstep_ascend_ops.so"
 
         _ASCEND_EXT = _AscendCOpsBridge(so_path)
+        _ASCEND_EXT_PATH = str(so_path)
         _ASCEND_EXT_ERROR = ""
         return _ASCEND_EXT
     except Exception as exc:
@@ -2648,7 +2917,7 @@ def last_ascendc_error() -> str:
 
 def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor:
     """Optionally cast 2D/3D BF16 linear weights to Ascend FRACTAL_NZ (format=29)."""
-    if not enable or weight.device.type != "npu":
+    if not enable or _ASCEND_NO_ACLNN or weight.device.type != "npu":
         return weight
     with suppress(Exception):
         import torch_npu
@@ -2656,6 +2925,222 @@ def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor
         torch.npu.config.allow_internal_format = True
         return torch_npu.npu_format_cast(weight.contiguous(), 29)
     return weight
+
+
+def _get_w8a8_gemm_ws(device: torch.device, max_aic: int = 24) -> torch.Tensor:
+    ws = _W8A8_GEMM_WS_CACHE.get(device)
+    need = max(max_aic, 24) * 2 * 64 * 128
+    if ws is None or ws.numel() < need:
+        ws = torch.empty((need,), dtype=torch.int32, device=device)
+        _W8A8_GEMM_WS_CACHE[device] = ws
+    return ws
+
+
+def dense_bf16_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    out_f32: bool = False,
+    no_aclnn: bool | None = None,
+) -> torch.Tensor:
+    """Dense BF16 GEMM (`[M, K] @ [K, N]` or `[B, M, K] @ [B, K, N]`) with zero-`aclnn` Ascend C path."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if (
+        use_standalone
+        and a.device.type == "npu"
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and a.dim() in (2, 3)
+        and b.dim() == a.dim()
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_cube_bf16_gemm():
+            a_c = a if a.is_contiguous() else a.contiguous()
+            if a_c.dim() == 2:
+                batch = 1
+                m, k = int(a_c.shape[0]), int(a_c.shape[1])
+                n = int(b.shape[1])
+                if b.is_contiguous():
+                    b_raw = b
+                    trans_b = False
+                elif b.transpose(0, 1).is_contiguous():
+                    b_raw = b.transpose(0, 1)
+                    trans_b = True
+                else:
+                    b_raw = b.contiguous()
+                    trans_b = False
+                out_shape: tuple[int, ...] = (m, n)
+            else:
+                batch, m, k = int(a_c.shape[0]), int(a_c.shape[1]), int(a_c.shape[2])
+                n = int(b.shape[2])
+                if b.is_contiguous():
+                    b_raw = b
+                    trans_b = False
+                elif b.transpose(1, 2).is_contiguous():
+                    b_raw = b.transpose(1, 2)
+                    trans_b = True
+                else:
+                    b_raw = b.contiguous()
+                    trans_b = False
+                out_shape = (batch, m, n)
+            out_dtype = torch.float32 if out_f32 else torch.bfloat16
+            if out is not None and out.is_contiguous() and out.dtype == out_dtype:
+                c = out
+            else:
+                c = torch.empty(out_shape, dtype=out_dtype, device=a_c.device)
+            ext.cube_bf16_gemm(
+                a_c,
+                b_raw,
+                c,
+                batch=batch,
+                m=m,
+                n=n,
+                k=k,
+                trans_b=trans_b,
+                out_f32=out_f32,
+            )
+            if out is not None and c is not out:
+                out.copy_(c)
+                return out
+            return c
+
+    if a.dim() == 3:
+        res = torch.bmm(a, b, out=out) if (out is not None and not out_f32) else torch.bmm(a, b)
+    elif out is not None and not out_f32 and b.is_contiguous():
+        res = torch.mm(a, b, out=out)
+    elif out is not None and not out_f32:
+        res = torch.matmul(a, b, out=out)
+    else:
+        res = torch.mm(a, b) if b.is_contiguous() else torch.matmul(a, b)
+    if out_f32 and res.dtype != torch.float32:
+        res = res.float()
+    if out is not None and res is not out:
+        out.copy_(res)
+        return out
+    return res
+
+
+def dense_dynamic_quant_i8(
+    x: torch.Tensor,
+    *,
+    qx_out: torch.Tensor | None = None,
+    scale_out: torch.Tensor | None = None,
+    no_aclnn: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row dynamic INT8 activation quantization with zero-`aclnn` Ascend C path."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if use_standalone and x.device.type == "npu" and x.dtype == torch.bfloat16:
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_dynamic_quant_i8():
+            x_c = x if x.is_contiguous() else x.contiguous()
+            rows = int(x_c.numel() // x_c.shape[-1])
+            qx = (
+                qx_out
+                if (qx_out is not None and qx_out.is_contiguous())
+                else torch.empty(x_c.shape, dtype=torch.int8, device=x_c.device)
+            )
+            sc = (
+                scale_out
+                if (scale_out is not None and scale_out.is_contiguous())
+                else torch.empty((rows,), dtype=torch.float32, device=x_c.device)
+            )
+            ext.dynamic_quant_i8(x_c, qx, sc)
+            return qx, sc
+
+    if x.device.type == "npu":
+        import torch_npu
+
+        qx, sc = torch_npu.npu_dynamic_quant(x)
+        if qx_out is not None:
+            qx_out.copy_(qx)
+            qx = qx_out
+        if scale_out is not None:
+            scale_out.copy_(sc)
+            sc = scale_out
+        return qx, sc
+
+    xf = x.float()
+    amax = xf.abs().amax(dim=-1).clamp_min(1.0e-8)
+    sc = amax / 127.0
+    qx = torch.round(xf / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    return qx, sc
+
+
+def dense_w8a8_gemm(
+    x_i8: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    x_scale: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    no_aclnn: bool | None = None,
+) -> torch.Tensor:
+    """Dense W8A8 INT8 GEMM (`[M, K] @ [K, N]` -> BF16) with zero-`aclnn` MIX Ascend C path."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if use_standalone and x_i8.device.type == "npu":
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_mix_w8a8_gemm():
+            x_c = x_i8 if x_i8.is_contiguous() else x_i8.contiguous()
+            m, k = int(x_c.shape[0]), int(x_c.shape[1])
+            n = int(w_i8.shape[1])
+            if w_i8.transpose(0, 1).is_contiguous():
+                w_raw = w_i8.transpose(0, 1)
+                trans_b = True
+            elif w_i8.is_contiguous():
+                w_raw = w_i8
+                trans_b = False
+            else:
+                w_raw = w_i8.transpose(0, 1).contiguous()
+                trans_b = True
+            xs_c = x_scale if (x_scale.is_contiguous() and x_scale.dtype == torch.float32) else x_scale.to(torch.float32).contiguous()
+            ws_is_bf16 = w_scale.dtype == torch.bfloat16
+            wsc_c = w_scale if w_scale.is_contiguous() else w_scale.contiguous()
+            c = (
+                out
+                if (out is not None and out.is_contiguous() and out.dtype == torch.bfloat16)
+                else torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+            )
+            ws_i32 = _get_w8a8_gemm_ws(x_c.device, max_aic=max(ext._aiv_cores // 2, 24))
+            ext.mix_w8a8_gemm(
+                x_c,
+                w_raw,
+                xs_c,
+                wsc_c,
+                ws_i32,
+                c,
+                m=m,
+                n=n,
+                k=k,
+                trans_b=trans_b,
+                w_sc_is_bf16=ws_is_bf16,
+            )
+            if out is not None and c is not out:
+                out.copy_(c)
+                return out
+            return c
+
+    if x_i8.device.type == "npu":
+        import torch_npu
+
+        res = torch_npu.npu_quant_matmul(
+            x_i8,
+            w_i8,
+            w_scale,
+            pertoken_scale=x_scale,
+            output_dtype=torch.bfloat16,
+        )
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    acc = torch.matmul(x_i8.float(), w_i8.float()) * x_scale.float().unsqueeze(-1) * w_scale.float().unsqueeze(0)
+    res = acc.to(torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 _MEGA_MOE_OPS_CACHE: tuple[Any, Any] | None = None
@@ -2738,9 +3223,26 @@ def rmsnorm_bf16(
     *,
     eps: float = 1.0e-20,
     out: torch.Tensor | None = None,
+    no_aclnn: bool | None = None,
 ) -> torch.Tensor:
-    """Exact RMSNorm in BF16 (dispatches to `torch_npu.npu_rms_norm` on NPU)."""
+    """Exact RMSNorm in BF16 (Ascend C standalone when `no_aclnn` active, else `npu_rms_norm`)."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
     if x.device.type == "npu":
+        if use_standalone and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+            ext = get_ascend_ops_extension()
+            if ext is not None and ext.has_rmsnorm_bf16():
+                x_c = x if x.is_contiguous() else x.contiguous()
+                w_c = weight if weight.is_contiguous() else weight.contiguous()
+                dst = (
+                    out
+                    if (out is not None and out.is_contiguous() and out.dtype == torch.bfloat16)
+                    else torch.empty_like(x_c)
+                )
+                ext.rmsnorm_bf16(x_c, w_c, dst, eps=eps)
+                if out is not None and dst is not out:
+                    out.copy_(dst)
+                    return out
+                return dst
         with suppress(Exception):
             import torch_npu
 
@@ -2797,7 +3299,8 @@ def apply_rope_inplace(
     `npu_rotary_mul` Slice+RoPE+ViewCopy overhead) and `npu_rotary_mul` for larger prefills.
     """
     if (
-        x.shape[0] >= 1024
+        not _ASCEND_NO_ACLNN
+        and x.shape[0] >= 1024
         and rope_dim == 64
         and x.device.type == "npu"
         and x.dim() == 3
@@ -4093,9 +4596,9 @@ def dsv41_router_topk(
             else gate_weight_f32.to(torch.bfloat16)
         )
         logits_bf16 = (
-            torch.mm(x_norm, gw_bf16)
+            dense_bf16_gemm(x_norm, gw_bf16)
             if gw_bf16.shape[0] == x_norm.shape[1]
-            else torch.matmul(x_norm, gw_bf16.t())
+            else dense_bf16_gemm(x_norm, gw_bf16.t())
         )
         num_e = int(logits_bf16.shape[1])
         if num_e % 64 == 0 and num_e <= 512 and top_k <= 16:
@@ -4133,20 +4636,30 @@ def dsv41_swiglu_limited(
     gate_up: torch.Tensor,
     *,
     swiglu_limit: float = 10.0,
+    no_aclnn: bool | None = None,
 ) -> torch.Tensor:
     """SwiGLU with DeepSeek-V4.1 clamping (`gate <= limit`, `-limit <= up <= limit`)."""
-    if gate_up.device.type == "npu" and swiglu_limit > 0.0:
-        import torch_npu
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if gate_up.device.type == "npu":
+        if use_standalone and gate_up.dtype == torch.bfloat16:
+            ext = get_ascend_ops_extension()
+            if ext is not None and ext.has_swiglu_limited_bf16():
+                gu_c = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+                out_shape = (*gu_c.shape[:-1], int(gu_c.shape[-1]) // 2)
+                out = torch.empty(out_shape, dtype=torch.bfloat16, device=gu_c.device)
+                return ext.swiglu_limited_bf16(gu_c, out, limit=float(swiglu_limit))
+        if swiglu_limit > 0.0:
+            import torch_npu
 
-        if hasattr(torch_npu, "npu_clipped_swiglu"):
-            return torch_npu.npu_clipped_swiglu(
-                gate_up,
-                dim=-1,
-                alpha=1.0,
-                limit=float(swiglu_limit),
-                bias=0.0,
-                interleaved=False,
-            )
+            if hasattr(torch_npu, "npu_clipped_swiglu"):
+                return torch_npu.npu_clipped_swiglu(
+                    gate_up,
+                    dim=-1,
+                    alpha=1.0,
+                    limit=float(swiglu_limit),
+                    bias=0.0,
+                    interleaved=False,
+                )
     gate, up = gate_up.chunk(2, dim=-1)
     if swiglu_limit > 0.0:
         gate = gate.clamp(max=swiglu_limit)

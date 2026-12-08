@@ -285,8 +285,19 @@ class DeepSeekV41AscendStepRunner:
         self.device = torch.device("npu", self.rank)
 
         # Build/load custom Ascend C kernels on rank 0 first if enabled.
+        ascend_ops.set_ascend_no_aclnn_mode(self.ascend_cfg.no_aclnn)
         if self.ascend_cfg.enable_ascendc_ops and self.rank == 0:
-            ascend_ops.get_ascend_ops_extension()
+            ascend_ops.get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            from zstep_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
+
+            caps = probe_ascend_capabilities(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib, device_id=self.rank
+            )
+            print(
+                f"DeepSeekV41AscendStepRunner: capabilities {caps.format_summary()} "
+                f"no_aclnn={int(self.ascend_cfg.no_aclnn)}",
+                flush=True,
+            )
 
         self.hccl_group = init_hccl_group(
             rank=self.rank,
@@ -318,7 +329,7 @@ class DeepSeekV41AscendStepRunner:
             self.tp_group = self.hccl_group
             self.dp_group = None
         if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
-            ascend_ops.get_ascend_ops_extension()
+            ascend_ops.get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
 
         # Parse DeepSeek-V4.1 config.json
         raw_cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))
@@ -433,6 +444,34 @@ class DeepSeekV41AscendStepRunner:
             self.max_seqs, int(bridge.superblock.max_decode_graph_seqs)
         )
 
+        use_file_p2p_boot = self.world_size > 1 and (
+            self.ascend_cfg.p2p_bootstrap_mode == "file"
+            or (self.ascend_cfg.p2p_bootstrap_mode == "auto" and self.ascend_cfg.no_aclnn)
+        )
+        p2p_store_dir = Path(f"{dist_init_file}.p2p_ipc")
+        world_p2p_boot = None
+        tp_p2p_boot = None
+        dp_p2p_boot = None
+        if use_file_p2p_boot:
+            from zstep_worker.kernels_ascend.aclrt_runtime import FileP2pBootstrap
+
+            world_p2p_boot = FileP2pBootstrap(
+                p2p_store_dir, rank=self.rank, world_size=self.world_size, namespace="world"
+            )
+            if self.ep_size > 1:
+                tp_p2p_boot = FileP2pBootstrap(
+                    p2p_store_dir,
+                    rank=self.tp_rank,
+                    world_size=self.tp_size,
+                    namespace=f"tp_ep{self.ep_rank}",
+                )
+                dp_p2p_boot = FileP2pBootstrap(
+                    p2p_store_dir,
+                    rank=self.dp_rank,
+                    world_size=self.dp_size,
+                    namespace=f"dp_tp{self.tp_rank}",
+                )
+
         self.comm = AscendHcclCollectives(
             rank=self.rank,
             world_size=self.world_size,
@@ -440,6 +479,7 @@ class DeepSeekV41AscendStepRunner:
             hccl_group=self.hccl_group,
             hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
             max_top2_rows=max(self.max_step_tokens, 512),
+            p2p_bootstrap=world_p2p_boot,
         )
         if self.ep_size > 1:
             self.tp_comm = AscendHcclCollectives(
@@ -450,6 +490,7 @@ class DeepSeekV41AscendStepRunner:
                 hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
                 max_top2_rows=max(self.max_step_tokens, 512),
                 enable_mc_p2p=True,
+                p2p_bootstrap=tp_p2p_boot,
             )
             self.dp_comm = AscendHcclCollectives(
                 rank=self.dp_rank,
@@ -458,6 +499,7 @@ class DeepSeekV41AscendStepRunner:
                 hccl_group=self.dp_group,
                 hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
                 max_top2_rows=max(self.max_step_tokens, 512),
+                p2p_bootstrap=dp_p2p_boot,
             )
         else:
             self.tp_comm = self.comm
@@ -505,13 +547,31 @@ class DeepSeekV41AscendStepRunner:
         self._h2d_mega_active_mask_cpu: list[torch.Tensor] | None = None
         self._last_mega_mask_key: tuple[int, int | None] | None = None
         _cube_ext = ascend_ops.get_ascend_ops_extension() if self.ascend_cfg.enable_ascendc_ops else None
+        _want_mega_moe = (
+            not self.ascend_cfg.no_aclnn
+            and not self.ascend_cfg.enable_cube_moe
+            and self.ascend_cfg.enable_mega_moe
+            and self.moe_ep_size == self.world_size
+            and self.world_size >= 8
+            and self.hccl_group is not None
+            and self.ascend_cfg.use_nz_weights
+        )
+        _mega_ops = ascend_ops.load_cann_mega_moe_ops() if _want_mega_moe else None
+        _auto_cube_fallback = (
+            self.ascend_cfg.no_aclnn
+            or (
+                self.ascend_cfg.enable_mega_moe
+                and _mega_ops is None
+                and not self.ascend_cfg.enable_cube_moe
+            )
+        )
         if (
-            self.ascend_cfg.enable_cube_moe
+            (self.ascend_cfg.enable_cube_moe or _auto_cube_fallback)
             and _cube_ext is not None
             and _cube_ext.has_cube_w8a8_moe()
             and self.moe_ep_size == self.world_size
             and self.world_size >= 8
-            and self.hccl_group is not None
+            and (self.hccl_group is not None or self.comm._p2p_enabled)
             and (self.hidden_size % 256 == 0)
             and (self.moe_inter_size % 256 == 0)
         ):
@@ -522,7 +582,10 @@ class DeepSeekV41AscendStepRunner:
             max_slots = self._cube_moe_max_slots
             self._cube_moe_enabled = True
             self._cube_w4a8_enabled = bool(
-                self.ascend_cfg.enable_cube_w4a8_moe
+                (
+                    self.ascend_cfg.enable_cube_w4a8_moe
+                    or (_auto_cube_fallback and self.ascend_cfg.enable_mega_w4a8)
+                )
                 and _cube_ext.has_mix_w4a8_moe()
             )
             self._mega_moe_max_tok_per_die = max_tok_per_die
@@ -579,7 +642,7 @@ class DeepSeekV41AscendStepRunner:
                 (max_tok_per_die, self.hidden_size), dtype=torch.bfloat16, device=self.device
             )
             self._cube_ep_comm = self.comm
-            if self.dspark_enabled and self.ascend_cfg.enable_mega_moe:
+            if self.dspark_enabled and self.ascend_cfg.enable_mega_moe and not self.ascend_cfg.no_aclnn:
                 mm_ops = ascend_ops.load_cann_mega_moe_ops()
                 if mm_ops is not None:
                     get_sym_buf, mega_moe_fn = mm_ops
@@ -600,14 +663,8 @@ class DeepSeekV41AscendStepRunner:
                     except Exception:
                         self._dspark_mega_moe_sym_buf = None
                         self._dspark_mega_moe_max_tok_per_die = 0
-        elif (
-            self.ascend_cfg.enable_mega_moe
-            and self.moe_ep_size == self.world_size
-            and self.world_size >= 8
-            and self.hccl_group is not None
-            and self.ascend_cfg.use_nz_weights
-        ):
-            mm_ops = ascend_ops.load_cann_mega_moe_ops()
+        elif _mega_ops is not None:
+            mm_ops = _mega_ops
             if mm_ops is not None:
                 get_sym_buf, mega_moe_fn = mm_ops
                 max_tok_per_die = max(
@@ -811,7 +868,7 @@ class DeepSeekV41AscendStepRunner:
         """Explicit synthetic BF16/MXFP4 weight initialization for architecture benchmarking."""
         gen = torch.Generator(device="cpu")
         gen.manual_seed(2026 + self.rank)
-        nz = self.ascend_cfg.use_nz_weights
+        nz = self.ascend_cfg.use_nz_weights and not self.ascend_cfg.no_aclnn
 
         def _randn_bf16(shape: tuple[int, ...], scale: float = 0.02) -> torch.Tensor:
             return (torch.randn(shape, generator=gen, dtype=torch.float32) * scale).to(
@@ -959,7 +1016,7 @@ class DeepSeekV41AscendStepRunner:
         vpr = self.vocab_per_rank
         ipr = self.inter_per_rank
         local_q_dim = self.local_heads * self.head_dim
-        nz = self.ascend_cfg.use_nz_weights
+        nz = self.ascend_cfg.use_nz_weights and not self.ascend_cfg.no_aclnn
 
         shards: dict[str, Any] = {}
 
@@ -3267,7 +3324,7 @@ class DeepSeekV41AscendStepRunner:
             tok_beg, valid_sp = sp_slice
             if valid_sp > 0:
                 kv_proj = self.engram_kv_buf[:valid_sp]
-                torch.matmul(
+                ascend_ops.dense_bf16_gemm(
                     red_emb[tok_beg : tok_beg + valid_sp], eng.wkv_bf16.t(), out=kv_proj
                 )
                 ascend_ops.engram_gated_residual_npu(
@@ -3275,7 +3332,7 @@ class DeepSeekV41AscendStepRunner:
                 )
             return
         kv_proj = self.engram_kv_buf[:rows]
-        torch.matmul(red_emb, eng.wkv_bf16.t(), out=kv_proj)
+        ascend_ops.dense_bf16_gemm(red_emb, eng.wkv_bf16.t(), out=kv_proj)
         ascend_ops.engram_gated_residual_npu(
             h_stream, kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
         )
@@ -3331,7 +3388,7 @@ class DeepSeekV41AscendStepRunner:
             assert x_norm is not None
             if cr == 1:
                 lat_buf = self.comp_lat_buf[:rows]
-                torch.matmul(x_norm, comp.wkv_weight.t(), out=lat_buf)
+                ascend_ops.dense_bf16_gemm(x_norm, comp.wkv_weight.t(), out=lat_buf)
                 ascend_ops.rmsnorm_bf16(
                     lat_buf, comp.norm_weight, eps=self.norm_eps, out=lat_buf
                 )
@@ -3383,7 +3440,7 @@ class DeepSeekV41AscendStepRunner:
                         _is_seq_start_pre,
                     ) = comp_cr2_ctx
                     assert even_cs_pre is not None
-                    c_both_bf16 = torch.mm(x_norm, comp.wboth_bf16_t)
+                    c_both_bf16 = ascend_ops.dense_bf16_gemm(x_norm, comp.wboth_bf16_t)
                     lat_buf = self.comp_lat_buf[:rows]
                     ext_comp.comp_cr2_pool_norm_rope_scatter(
                         c_both_bf16,
@@ -3569,9 +3626,9 @@ class DeepSeekV41AscendStepRunner:
                 and idx_in_page_slots is not None
             )
             k_lat = (
-                torch.mm(latent, idx.wk_bf16)
+                ascend_ops.dense_bf16_gemm(latent, idx.wk_bf16)
                 if idx.wk_bf16.shape[0] == self.head_dim
-                else torch.matmul(latent, idx.wk_bf16.t())
+                else ascend_ops.dense_bf16_gemm(latent, idx.wk_bf16.t())
             )
             ext_idx = (
                 ascend_ops.get_ascend_ops_extension()
@@ -3674,7 +3731,7 @@ class DeepSeekV41AscendStepRunner:
             return None if idx.is_candidate_source else candidates_mask
 
         q_idx_flat = self.idx_q_buf[:rows].view(rows, -1)
-        torch.matmul(qr, idx.wq_b_bf16.t(), out=q_idx_flat)
+        ascend_ops.dense_bf16_gemm(qr, idx.wq_b_bf16.t(), out=q_idx_flat)
         q_idx = q_idx_flat.view(rows, self.index_local_heads, self.index_head_dim)
         ascend_ops.apply_rope_inplace(
             q_idx,
@@ -3685,11 +3742,11 @@ class DeepSeekV41AscendStepRunner:
         )
         w_idx = self.idx_weights_buf[:rows]
         if x_norm is not None:
-            torch.matmul(x_norm, idx.weights_proj_bf16.t(), out=w_idx)
+            ascend_ops.dense_bf16_gemm(x_norm, idx.weights_proj_bf16.t(), out=w_idx)
         else:
             assert qx_in is not None and sx_in is not None
             x_idx = qx_in.to(torch.bfloat16) * sx_in.to(torch.bfloat16).unsqueeze(-1)
-            torch.matmul(x_idx, idx.weights_proj_bf16.t(), out=w_idx)
+            ascend_ops.dense_bf16_gemm(x_idx, idx.weights_proj_bf16.t(), out=w_idx)
 
         k_pages = self.indexer_k_cache[kv_src].index_select(
             0, self.mla_bt_npu[:num_seqs, :pages_needed].reshape(-1).to(torch.int64)
@@ -4483,24 +4540,21 @@ class DeepSeekV41AscendStepRunner:
             fused_qr_quant_done = False
             qkv_in: torch.Tensor | None = None
             if lw.wq_kv_i8 is not None and lw.wq_kv_i8_scale is not None:
-                import torch_npu
-
                 if use_wq_kv_q and qx_ag is not None and sx_ag is not None:
                     qkv_qx_in, qkv_sx_in = qx_ag[:rows], sx_ag[:rows]
                 else:
                     assert x_norm is not None
-                    qkv_qx_in, qkv_sx_in = torch_npu.npu_dynamic_quant(x_norm)
-                qkv_in = torch_npu.npu_quant_matmul(
+                    qkv_qx_in, qkv_sx_in = ascend_ops.dense_dynamic_quant_i8(x_norm)
+                qkv_in = ascend_ops.dense_w8a8_gemm(
                     qkv_qx_in,
                     lw.wq_kv_i8,
                     lw.wq_kv_i8_scale,
-                    pertoken_scale=qkv_sx_in,
-                    output_dtype=torch.bfloat16,
+                    qkv_sx_in,
                 )
             elif lw.wq_kv_t_bf16 is not None:
                 assert x_norm is not None
                 qkv_in = self.qkv_in_buf[:rows]
-                torch.mm(x_norm, lw.wq_kv_t_bf16, out=qkv_in)
+                ascend_ops.dense_bf16_gemm(x_norm, lw.wq_kv_t_bf16, out=qkv_in)
             if qkv_in is not None:
                 if ext_attn is not None:
                     want_qr_q = use_wq_b_i8 and ext_attn.has_qkv_norm_rope_scatter_v2()
@@ -4582,26 +4636,23 @@ class DeepSeekV41AscendStepRunner:
                 )
 
             if use_wq_b_i8 and lw.wq_b_i8 is not None and lw.wq_b_i8_scale is not None:
-                import torch_npu
-
                 if not fused_qr_quant_done:
-                    qr_i8_in, qr_sc_in = torch_npu.npu_dynamic_quant(qr)
+                    qr_i8_in, qr_sc_in = ascend_ops.dense_dynamic_quant_i8(qr)
                 else:
                     qr_i8_in, qr_sc_in = qr_i8, qr_sc
-                q_out = torch_npu.npu_quant_matmul(
+                q_out = ascend_ops.dense_w8a8_gemm(
                     qr_i8_in,
                     lw.wq_b_i8,
                     lw.wq_b_i8_scale,
-                    pertoken_scale=qr_sc_in,
-                    output_dtype=torch.bfloat16,
+                    qr_sc_in,
                 )
                 q = q_out.view(rows, self.local_heads, self.head_dim)
             else:
                 q_flat = self.q_buf[:rows].view(rows, -1)
                 if lw.wq_b_bf16.shape[0] == self.q_lora_rank:
-                    torch.mm(qr, lw.wq_b_bf16, out=q_flat)
+                    ascend_ops.dense_bf16_gemm(qr, lw.wq_b_bf16, out=q_flat)
                 else:
-                    torch.matmul(qr, lw.wq_b_bf16.t(), out=q_flat)
+                    ascend_ops.dense_bf16_gemm(qr, lw.wq_b_bf16.t(), out=q_flat)
                 q = q_flat.view(rows, self.local_heads, self.head_dim)
             ascend_ops.apply_rope_inplace(
                 q,
@@ -5267,8 +5318,6 @@ class DeepSeekV41AscendStepRunner:
                         sin_interleave=sin_int,
                     )
                     if use_wo_a_i8 and attn_o_i8 is not None and attn_o_sc is not None:
-                        import torch_npu
-
                         n_og_fb = attn_o_i8.shape[0]
                         heads_per_og_fb = self.local_heads // n_og_fb
                         for g_i in range(n_og_fb):
@@ -5281,7 +5330,7 @@ class DeepSeekV41AscendStepRunner:
                                 .reshape(rows, -1)
                                 .contiguous()
                             )
-                            qg_fb, sg_fb = torch_npu.npu_dynamic_quant(o_g_fb)
+                            qg_fb, sg_fb = ascend_ops.dense_dynamic_quant_i8(o_g_fb)
                             attn_o_i8[g_i].copy_(qg_fb)
                             attn_o_sc[g_i].copy_(sg_fb)
             o_lora = self.o_lora_buf[:rows]
@@ -5290,25 +5339,21 @@ class DeepSeekV41AscendStepRunner:
                 and attn_o_i8 is not None
                 and attn_o_sc is not None
             ):
-                import torch_npu
-
                 if len(lw.wo_a_i8_groups) == 1:
                     wg_i8, wg_sc = lw.wo_a_i8_groups[0]
-                    o_lora = torch_npu.npu_quant_matmul(
+                    o_lora = ascend_ops.dense_w8a8_gemm(
                         attn_o_i8[0],
                         wg_i8,
                         wg_sc,
-                        pertoken_scale=attn_o_sc[0],
-                        output_dtype=torch.bfloat16,
+                        attn_o_sc[0],
                     )
                 else:
                     grp_outs_i8 = [
-                        torch_npu.npu_quant_matmul(
+                        ascend_ops.dense_w8a8_gemm(
                             attn_o_i8[g_i],
                             wg_i8,
                             wg_sc,
-                            pertoken_scale=attn_o_sc[g_i],
-                            output_dtype=torch.bfloat16,
+                            attn_o_sc[g_i],
                         )
                         for g_i, (wg_i8, wg_sc) in enumerate(lw.wo_a_i8_groups)
                     ]
@@ -5323,7 +5368,7 @@ class DeepSeekV41AscendStepRunner:
                             rows, -1
                         )
                         g_out = self._wo_a_grp_bufs[g_i][:rows]
-                        torch.mm(o_g, wg, out=g_out)
+                        ascend_ops.dense_bf16_gemm(o_g, wg, out=g_out)
                         grp_outs.append(g_out)
                     torch.cat(grp_outs, dim=-1, out=o_lora)
                 else:
@@ -5331,7 +5376,7 @@ class DeepSeekV41AscendStepRunner:
                         o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
                             rows, -1
                         )
-                        torch.mm(
+                        ascend_ops.dense_bf16_gemm(
                             o_g,
                             wg,
                             out=o_lora[:, g_i * self.o_lora_rank : (g_i + 1) * self.o_lora_rank],
@@ -5340,23 +5385,25 @@ class DeepSeekV41AscendStepRunner:
                 n_og = lw.wo_a_bf16.shape[0]
                 o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
                 o_lora.copy_(
-                    torch.bmm(o_grp, lw.wo_a_bf16).transpose(0, 1).reshape(rows, -1)
+                    ascend_ops.dense_bf16_gemm(o_grp, lw.wo_a_bf16)
+                    .transpose(0, 1)
+                    .reshape(rows, -1)
                 )
             else:
                 o_flat = attn_o.view(rows, -1)
                 if lw.wo_a_bf16.shape[0] == o_flat.shape[1]:
-                    torch.mm(o_flat, lw.wo_a_bf16, out=o_lora)
+                    ascend_ops.dense_bf16_gemm(o_flat, lw.wo_a_bf16, out=o_lora)
                 else:
-                    torch.matmul(o_flat, lw.wo_a_bf16.t(), out=o_lora)
+                    ascend_ops.dense_bf16_gemm(o_flat, lw.wo_a_bf16.t(), out=o_lora)
             attn_local = (
                 self._mm_x_pad_buf[:rows]
                 if (use_sp8 and rows < pad_rows and self._mm_x_pad_buf is not None)
                 else self.sub_local_buf[:rows]
             )
             if lw.wo_b_bf16.shape[1] == self.hidden_size:
-                torch.mm(o_lora, lw.wo_b_bf16, out=attn_local)
+                ascend_ops.dense_bf16_gemm(o_lora, lw.wo_b_bf16, out=attn_local)
             else:
-                torch.matmul(o_lora, lw.wo_b_bf16.t(), out=attn_local)
+                ascend_ops.dense_bf16_gemm(o_lora, lw.wo_b_bf16.t(), out=attn_local)
 
             if can_aux_overlap_attn:
                 assert self._aux_ev_done is not None
@@ -5459,8 +5506,6 @@ class DeepSeekV41AscendStepRunner:
                     and lw.shared_w2_i8 is not None
                     and lw.shared_w2_i8_scale is not None
                 ):
-                    import torch_npu
-
                     qa_sh = self._sh_qa_buf[:m_chunk]
                     sa_sh = self._sh_sa_buf[:m_chunk]
                     topk_w_s = self._sh_topk_w_buf[:m_chunk]
@@ -5469,14 +5514,13 @@ class DeepSeekV41AscendStepRunner:
                         lw.shared_w13_i8 is not None
                         and lw.shared_w13_i8_scale is not None
                     )
-                    sh_gu = torch_npu.npu_quant_matmul(
+                    sh_gu = ascend_ops.dense_w8a8_gemm(
                         qx_slice,
                         lw.shared_w13_i8,
                         lw.shared_w13_i8_scale,
-                        pertoken_scale=sx_slice,
-                        output_dtype=torch.bfloat16,
+                        sx_slice,
                     )
-                    r_logits = torch.mm(x_slice, lw.gate_weight_f32)
+                    r_logits = ascend_ops.dense_bf16_gemm(x_slice, lw.gate_weight_f32)
                     ext_attn.swiglu_quant_router_topk(
                         sh_gu,
                         qa_sh,
@@ -5493,12 +5537,11 @@ class DeepSeekV41AscendStepRunner:
                         valid_rows=valid_sp_rows,
                         route_scale=self.routed_scaling_factor,
                     )
-                    sh_sp = torch_npu.npu_quant_matmul(
+                    sh_sp = ascend_ops.dense_w8a8_gemm(
                         qa_sh,
                         lw.shared_w2_i8,
                         lw.shared_w2_i8_scale,
-                        pertoken_scale=sa_sh,
-                        output_dtype=torch.bfloat16,
+                        sa_sh,
                     )
                     if self._cube_moe_enabled and valid_sp_rows < m_chunk:
                         topk_ids_s = topk_ids_s.clone()
@@ -5506,17 +5549,17 @@ class DeepSeekV41AscendStepRunner:
                     router_done = True
                 elif lw.shared_w13_bf16.numel() > 0:
                     sh_gu = (
-                        torch.mm(x_slice, lw.shared_w13_bf16)
+                        ascend_ops.dense_bf16_gemm(x_slice, lw.shared_w13_bf16)
                         if lw.shared_w13_bf16.shape[0] == self.hidden_size
-                        else torch.matmul(x_slice, lw.shared_w13_bf16.t())
+                        else ascend_ops.dense_bf16_gemm(x_slice, lw.shared_w13_bf16.t())
                     )
                     sh_act = ascend_ops.dsv41_swiglu_limited(
                         sh_gu, swiglu_limit=self.swiglu_limit
                     )
                     if lw.shared_w2_bf16.shape[1] == self.hidden_size:
-                        torch.mm(sh_act, lw.shared_w2_bf16, out=sh_sp)
+                        ascend_ops.dense_bf16_gemm(sh_act, lw.shared_w2_bf16, out=sh_sp)
                     else:
-                        torch.matmul(sh_act, lw.shared_w2_bf16.t(), out=sh_sp)
+                        ascend_ops.dense_bf16_gemm(sh_act, lw.shared_w2_bf16.t(), out=sh_sp)
                 else:
                     assert (
                         lw.shared_w13_i8 is not None
@@ -5524,28 +5567,23 @@ class DeepSeekV41AscendStepRunner:
                         and lw.shared_w2_i8 is not None
                         and lw.shared_w2_i8_scale is not None
                     )
-                    import torch_npu
-
-                    qx_sh, sx_sh = torch_npu.npu_dynamic_quant(x_slice)
-                    sh_gu = torch_npu.npu_quant_matmul(
+                    qx_sh, sx_sh = ascend_ops.dense_dynamic_quant_i8(x_slice)
+                    sh_gu = ascend_ops.dense_w8a8_gemm(
                         qx_sh,
                         lw.shared_w13_i8,
                         lw.shared_w13_i8_scale,
-                        pertoken_scale=sx_sh,
-                        output_dtype=torch.bfloat16,
+                        sx_sh,
                     )
                     sh_act = ascend_ops.dsv41_swiglu_limited(
                         sh_gu, swiglu_limit=self.swiglu_limit
                     )
-                    qa_sh, sa_sh = torch_npu.npu_dynamic_quant(sh_act)
-                    sh_sp.copy_(
-                        torch_npu.npu_quant_matmul(
-                            qa_sh,
-                            lw.shared_w2_i8,
-                            lw.shared_w2_i8_scale,
-                            pertoken_scale=sa_sh,
-                            output_dtype=torch.bfloat16,
-                        )
+                    qa_sh, sa_sh = ascend_ops.dense_dynamic_quant_i8(sh_act)
+                    ascend_ops.dense_w8a8_gemm(
+                        qa_sh,
+                        lw.shared_w2_i8,
+                        lw.shared_w2_i8_scale,
+                        sa_sh,
+                        out=sh_sp,
                     )
                 if not router_done:
                     topk_w_s, topk_ids_s = ascend_ops.dsv41_router_topk(
@@ -6006,13 +6044,13 @@ class DeepSeekV41AscendStepRunner:
                 assert self._mm_out_ag_buf is not None
                 mx_sp = self.sub_local_buf[:mhc_rows]
                 if self.dspark_main_proj_bf16.shape[1] == self.hidden_size:
-                    torch.mm(
+                    ascend_ops.dense_bf16_gemm(
                         self.dspark_aux_cat_buf[:mhc_rows],
                         self.dspark_main_proj_bf16,
                         out=mx_sp,
                     )
                 else:
-                    torch.matmul(
+                    ascend_ops.dense_bf16_gemm(
                         self.dspark_aux_cat_buf[:mhc_rows],
                         self.dspark_main_proj_bf16.t(),
                         out=mx_sp,
@@ -6043,11 +6081,11 @@ class DeepSeekV41AscendStepRunner:
             else:
                 mx = self.dspark_main_x_buf[:rows]
                 if self.dspark_main_proj_bf16.shape[1] == self.hidden_size:
-                    torch.mm(
+                    ascend_ops.dense_bf16_gemm(
                         self.dspark_aux_cat_buf[:rows], self.dspark_main_proj_bf16, out=mx
                     )
                 else:
-                    torch.matmul(
+                    ascend_ops.dense_bf16_gemm(
                         self.dspark_aux_cat_buf[:rows], self.dspark_main_proj_bf16.t(), out=mx
                     )
                 ascend_ops.rmsnorm_bf16(
@@ -6061,7 +6099,7 @@ class DeepSeekV41AscendStepRunner:
                     and self._mtp_kv3_buf is not None
                 ):
                     kv3 = self._mtp_kv3_buf[:rows]
-                    torch.mm(mx, self.mtp_wkv_fused_bf16, out=kv3)
+                    ascend_ops.dense_bf16_gemm(mx, self.mtp_wkv_fused_bf16, out=kv3)
                     for stg_i, stage in enumerate(self.mtp_layers):
                         mkv = self.kv_buf[:rows]
                         mkv.copy_(
@@ -6147,20 +6185,17 @@ class DeepSeekV41AscendStepRunner:
             and self.dspark_lm_head_i8 is not None
             and self.dspark_lm_head_i8_scale is not None
         ):
-            import torch_npu
-
             if qx is None or sx is None:
                 assert hidden is not None
-                qx, sx = torch_npu.npu_dynamic_quant(hidden)
-            return torch_npu.npu_quant_matmul(
+                qx, sx = ascend_ops.dense_dynamic_quant_i8(hidden)
+            return ascend_ops.dense_w8a8_gemm(
                 qx,
                 self.dspark_lm_head_i8,
                 self.dspark_lm_head_i8_scale,
-                pertoken_scale=sx,
-                output_dtype=torch.bfloat16,
+                sx,
             )
         assert hidden is not None
-        torch.matmul(hidden, self.lm_head_weight.t(), out=out)
+        ascend_ops.dense_bf16_gemm(hidden, self.lm_head_weight.t(), out=out)
         return out
 
     def _run_decode_bucket_forward(

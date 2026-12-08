@@ -85,6 +85,11 @@
 #include "aclrtlaunch_qwen4_mtp_fuse_streams.h"
 #include "aclrtlaunch_qwen4_mtp_idx_k_tail_copy.h"
 #include "aclrtlaunch_qwen4_mix_w8a8_moe.h"
+#include "aclrtlaunch_dsv41_rmsnorm_bf16.h"
+#include "aclrtlaunch_dsv41_swiglu_limited_bf16.h"
+#include "aclrtlaunch_dsv41_dynamic_quant_i8.h"
+#include "aclrtlaunch_dsv41_cube_bf16_gemm.h"
+#include "aclrtlaunch_dsv41_mix_w8a8_gemm.h"
 
 extern "C" {
 
@@ -2382,4 +2387,150 @@ void zstep_launch_indexer_topk_slots_f32(
         K);
 }
 
+void zstep_launch_rmsnorm_bf16(
+    void* x,
+    void* weight,
+    void* out,
+    int32_t M,
+    int32_t H,
+    float eps,
+    void* stream)
+{
+    if (M <= 0 || H <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(M);
+    ACLRT_LAUNCH_KERNEL(dsv41_rmsnorm_bf16)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        weight,
+        out,
+        M,
+        H,
+        eps);
+}
+
+void zstep_launch_swiglu_limited_bf16(
+    void* gate_up,
+    void* out,
+    int32_t M,
+    int32_t I,
+    float limit,
+    void* stream)
+{
+    if (M <= 0 || I <= 0) {
+        return;
+    }
+    int64_t chunks = (static_cast<int64_t>(I) + 2047) / 2048;
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(M) * chunks);
+    ACLRT_LAUNCH_KERNEL(dsv41_swiglu_limited_bf16)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        gate_up,
+        out,
+        M,
+        I,
+        limit);
+}
+
+void zstep_launch_dynamic_quant_i8(
+    void* x,
+    void* qx,
+    void* scale,
+    int32_t M,
+    int32_t K,
+    void* stream)
+{
+    if (M <= 0 || K <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(M);
+    ACLRT_LAUNCH_KERNEL(dsv41_dynamic_quant_i8)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x,
+        qx,
+        scale,
+        M,
+        K);
+}
+
+void zstep_launch_cube_bf16_gemm(
+    void* a,
+    void* b,
+    void* c,
+    int32_t batch,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t trans_b,
+    int32_t out_f32,
+    void* stream)
+{
+    if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) {
+        return;
+    }
+    int64_t m_tiles = (static_cast<int64_t>(M) + 127) / 128;
+    int64_t n_tiles = (static_cast<int64_t>(N) + 127) / 128;
+    int64_t total_tasks = static_cast<int64_t>(batch) * m_tiles * n_tiles;
+    int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
+    if (max_aic <= 0) {
+        max_aic = 20;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(total_tasks < max_aic ? total_tasks : max_aic);
+    ACLRT_LAUNCH_KERNEL(dsv41_cube_bf16_gemm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        a,
+        b,
+        c,
+        batch,
+        M,
+        N,
+        K,
+        trans_b,
+        out_f32);
+}
+
+void zstep_launch_mix_w8a8_gemm(
+    void* x_i8,
+    void* w_i8,
+    void* x_sc,
+    void* w_sc,
+    void* ws_i32,
+    void* out,
+    int32_t M,
+    int32_t N,
+    int32_t K,
+    int32_t trans_b,
+    int32_t w_sc_is_bf16,
+    void* stream)
+{
+    if (M <= 0 || N <= 0 || K <= 0) {
+        return;
+    }
+    int64_t m_tiles = (static_cast<int64_t>(M) + 63) / 64;
+    int64_t n_tiles = (static_cast<int64_t>(N) + 127) / 128;
+    int64_t total_tasks = m_tiles * n_tiles;
+    int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
+    if (max_aic <= 0) {
+        max_aic = 20;
+    }
+    uint32_t block_dim = static_cast<uint32_t>(total_tasks < max_aic ? total_tasks : max_aic);
+    ACLRT_LAUNCH_KERNEL(dsv41_mix_w8a8_gemm)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        x_i8,
+        w_i8,
+        x_sc,
+        w_sc,
+        ws_i32,
+        out,
+        M,
+        N,
+        K,
+        trans_b,
+        w_sc_is_bf16);
+}
 } // extern "C"

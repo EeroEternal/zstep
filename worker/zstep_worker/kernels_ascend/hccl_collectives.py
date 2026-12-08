@@ -46,6 +46,7 @@ class AscendHcclCollectives:
         hccl_op_expansion_mode: str = "AIV",
         max_top2_rows: int = 512,
         enable_mc_p2p: bool = False,
+        p2p_bootstrap: Any | None = None,
     ) -> None:
         self.rank = int(rank)
         self.world_size = int(world_size)
@@ -53,6 +54,7 @@ class AscendHcclCollectives:
         self.hccl_group = hccl_group
         self.hccl_op_expansion_mode = hccl_op_expansion_mode
         self._enable_mc_p2p = bool(enable_mc_p2p)
+        self._p2p_bootstrap = p2p_bootstrap
         if self.world_size > 1:
             os.environ.setdefault("HCCL_OP_EXPANSION_MODE", hccl_op_expansion_mode)
             os.environ.setdefault("HCCL_BUFFSIZE", "128")
@@ -111,8 +113,15 @@ class AscendHcclCollectives:
         self._p2p_mc_local_ptr: int = 0
         self._p2p_mc_export_key: bytes | None = None
         self._p2p_mc_enabled: bool = False
-        if self.world_size > 1 and self.hccl_group is not None and self.device.type == "npu":
+        if (
+            self.world_size > 1
+            and (self.hccl_group is not None or self._p2p_bootstrap is not None)
+            and self.device.type == "npu"
+        ):
             self._init_hccs_p2p()
+
+    def _is_local_only(self) -> bool:
+        return self.world_size == 1 or (self.hccl_group is None and not self._p2p_enabled)
 
     def _init_hccs_p2p(self) -> None:
         from zstep_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
@@ -178,8 +187,16 @@ class AscendHcclCollectives:
                 acl.aclrtFree(local_ptr)
                 return
             my_key = key_buf.value
-            gathered: list[Any] = [None] * self.world_size
-            dist.all_gather_object(gathered, (my_key, my_dev), group=self.hccl_group)
+            if self._p2p_bootstrap is not None:
+                raw_gathered = self._p2p_bootstrap.all_gather_json(
+                    "p2p_sym", {"key": my_key.decode("latin1"), "dev": my_dev}
+                )
+                gathered: list[Any] = [
+                    (entry["key"].encode("latin1"), int(entry["dev"])) for entry in raw_gathered
+                ]
+            else:
+                gathered = [None] * self.world_size
+                dist.all_gather_object(gathered, (my_key, my_dev), group=self.hccl_group)
 
             peer_ptrs: list[int] = []
             for p in range(self.world_size):
@@ -221,8 +238,16 @@ class AscendHcclCollectives:
                         == 0
                     ):
                         mc_key = mc_key_buf.value
-                        mc_gathered: list[Any] = [None] * self.world_size
-                        dist.all_gather_object(mc_gathered, mc_key, group=self.hccl_group)
+                        if self._p2p_bootstrap is not None:
+                            mc_raw = self._p2p_bootstrap.all_gather_json(
+                                "p2p_mc_sym", {"key": mc_key.decode("latin1")}
+                            )
+                            mc_gathered: list[Any] = [
+                                entry["key"].encode("latin1") for entry in mc_raw
+                            ]
+                        else:
+                            mc_gathered = [None] * self.world_size
+                            dist.all_gather_object(mc_gathered, mc_key, group=self.hccl_group)
                         mc_ptrs: list[int] = []
                         ok_mc = True
                         for p in range(self.world_size):
@@ -262,7 +287,7 @@ class AscendHcclCollectives:
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dst = tensor if output is None else output
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             if dst.data_ptr() != tensor.data_ptr():
                 dst.copy_(tensor)
             return dst
@@ -313,7 +338,7 @@ class AscendHcclCollectives:
         *,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             output.copy_(local_tensor)
             return output
         chunk_bytes = int(local_tensor.numel() * local_tensor.element_size())
@@ -388,7 +413,7 @@ class AscendHcclCollectives:
         out_sx: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Fused single-handshake AllGather of per-token quantized `(qx [M, H] i8, sx [M] f32)`."""
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             out_qx.copy_(local_qx)
             out_sx.copy_(local_sx)
             return out_qx, out_sx
@@ -461,7 +486,7 @@ class AscendHcclCollectives:
         *,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             output.copy_(local_tensor)
             return output
         n = int(local_tensor.numel())
@@ -484,7 +509,7 @@ class AscendHcclCollectives:
         *,
         output: torch.Tensor,
     ) -> torch.Tensor:
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             output.copy_(input_tensor[: output.shape[0]])
             return output
         slice_elems = int(output.numel())
@@ -574,7 +599,7 @@ class AscendHcclCollectives:
 
         if use_ascendc_pack:
             src_pad = self._top2_local_pad[:rows_pad]
-            if self.world_size == 1 or self.hccl_group is None:
+            if self._is_local_only():
                 out_logprobs[:rows].copy_(src_pad[:rows, :2])
                 out_tokens[:rows].copy_(src_pad[:rows, 2:])
                 if out_packed is not None:
@@ -616,7 +641,7 @@ class AscendHcclCollectives:
                 )
                 top_global_idx = top_local_idx.to(torch.int32) + vocab_offset
 
-            if self.world_size == 1 or self.hccl_group is None:
+            if self._is_local_only():
                 out_tokens[:rows].copy_(top_global_idx)
                 out_logprobs[:rows].copy_(top_vals.view(torch.int32))
                 return
@@ -724,7 +749,7 @@ class AscendHcclCollectives:
             self.top1_argmax(local_a, vocab_per_rank=vocab_per_rank, out_tokens=out_tokens)
             return
         src_pad = self._top1_local_pad[:rows_pad]
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             out_tokens[:rows].copy_(src_pad[:rows, 1])
             return
         if self._p2p_enabled:
@@ -778,7 +803,7 @@ class AscendHcclCollectives:
         rows = local_logits.shape[0]
         local_max, local_idx = local_logits.max(dim=-1)
         local_gid = local_idx.to(torch.int32) + (self.rank * vocab_per_rank)
-        if self.world_size == 1 or self.hccl_group is None:
+        if self._is_local_only():
             out_tokens[:rows].copy_(local_gid)
             return
         local_pack = torch.stack(

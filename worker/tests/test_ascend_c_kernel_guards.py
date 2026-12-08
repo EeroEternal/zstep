@@ -16,6 +16,10 @@ DeepGEMM-Ascend #39-#43 pipeline event-drain fixes:
 4. [ZStep-AscendC-04] Every `SetFlag<HardEvent::X>` in a kernel has a matching
    `WaitFlag<HardEvent::X>` event drain (preventing stale hardware event counter
    leaks across consecutive `NPUGraph` replays).
+5. [ZStep-AscendC-05] Every Ascend C `.cpp` translation unit declares at most one
+   `KERNEL_TASK_TYPE_DEFAULT(...)` mode (`ascendc_preprocess` binds one device
+   handle per TU; mixing `AIC_ONLY` and `MIX_AIC_1_2` launches MIX kernels with
+   zero AIV cores and deadlocks on cross-core sync).
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ _GLOBAL_KERNEL_RE = re.compile(
     r'extern\s+"C"\s+__global__\s+__aicore__\s+void\s+(\w+)\s*\('
 )
 _TASK_TYPE_RE = re.compile(
-    r"\bKERNEL_TASK_TYPE_DEFAULT\s*\(\s*KERNEL_TYPE_(?:AIV_ONLY|AIC_ONLY|MIX_AIC_1_2)\s*\)"
+    r"\bKERNEL_TASK_TYPE_DEFAULT\s*\(\s*(KERNEL_TYPE_(?:AIV_ONLY|AIC_ONLY|MIX_AIC_1_2))\s*\)"
 )
 _LOOP_RE = re.compile(r"\b(?:for|while)\s*\(")
 _SET_FLAG_RE = re.compile(
@@ -143,6 +147,15 @@ def _iter_loops(body: str, base_line: int) -> list[tuple[int, str, str]]:
 def scan_ascend_c_kernel_source(source: str, rel_path: str) -> list[str]:
     """Audit one Ascend C kernel file for task-type and pipeline event-drain hazards."""
     violations: list[str] = []
+    clean_source = _strip_cpp_comments(source)
+    tu_task_types = sorted(set(_TASK_TYPE_RE.findall(clean_source)))
+    if len(tu_task_types) > 1:
+        violations.append(
+            f"[ZStep-AscendC-05] {rel_path}: mixes multiple `KERNEL_TASK_TYPE_DEFAULT` modes "
+            f"{tu_task_types} | `ascendc_preprocess` binds one kernel handle per `.cpp` TU, "
+            "silently launching MIX kernels with zero AIV cores (deadlock) or vice versa "
+            "| Fix: split `AIC_ONLY`, `AIV_ONLY`, and `MIX_AIC_1_2` kernels into separate `.cpp` files."
+        )
     for kernel in _extract_global_kernels(source):
         if not _TASK_TYPE_RE.search(kernel.body):
             violations.append(
@@ -219,10 +232,18 @@ def scan_ascend_c_kernel_source(source: str, rel_path: str) -> list[str]:
     return violations
 
 
+_HOST_ONLY_CPP_FILES: frozenset[str] = frozenset(
+    {
+        "aclrt_thin_runtime.cpp",
+        "torch_bridge.cpp",
+    }
+)
+
+
 def discover_ascend_kernel_files(csrc_dir: Path = ASCEND_CSRC_DIR) -> tuple[Path, ...]:
-    """Return all Ascend C kernel `.cpp` sources (excluding the host torch bridge)."""
+    """Return all Ascend C device kernel `.cpp` sources (excluding host runtime/bridge shims)."""
     return tuple(
-        sorted(p for p in csrc_dir.glob("*.cpp") if p.name != "torch_bridge.cpp")
+        sorted(p for p in csrc_dir.glob("*.cpp") if p.name not in _HOST_ONLY_CPP_FILES)
     )
 
 
@@ -324,3 +345,14 @@ def test_ascend_c_kernel_guards_catch_synthetic_hazards() -> None:
     }
     """
     assert scan_ascend_c_kernel_source(good_kernel, "kernels_ascend/csrc/good.cpp") == []
+
+    mixed_tu = """
+    extern "C" __global__ __aicore__ void k1(GM_ADDR x) {
+        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+    }
+    extern "C" __global__ __aicore__ void k2(GM_ADDR x) {
+        KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    }
+    """
+    hits6 = scan_ascend_c_kernel_source(mixed_tu, "kernels_ascend/csrc/mixed.cpp")
+    assert any("[ZStep-AscendC-05]" in h for h in hits6)

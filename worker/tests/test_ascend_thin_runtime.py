@@ -1,0 +1,422 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Tests for zero-`aclnn` / zero-`torch_npu` / zero-`HCCL` thin AscendCL runtime
+and self-contained AOT Ascend C operator stack (`aclrt_runtime.py` + `libzstep_ascend_ops.so`).
+
+CPU-safe unit tests run on every Linux CI machine without Ascend hardware;
+hardware tests automatically run on Ascend 910C machines under both baseline
+(CANN 9.1.0) and newer (CANN 9.3.x) runtimes.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from pathlib import Path
+import threading
+
+import numpy as np
+import pytest
+
+from zstep_worker.kernels_ascend.aclrt_runtime import (
+    AscendCapabilities,
+    AscendThinRuntime,
+    FileP2pBootstrap,
+    align_hbm_bytes,
+    bf16_from_f32,
+    f32_from_bf16,
+    probe_ascend_capabilities,
+    resolve_aot_ops_library,
+)
+
+
+def test_bf16_numpy_roundtrip_and_rne() -> None:
+    vals = np.array([0.0, -0.0, 1.0, -2.5, 3.1415927, 1e-6, -127.0, 65504.0], dtype=np.float32)
+    packed = bf16_from_f32(vals)
+    assert packed.dtype == np.uint16
+    unpacked = f32_from_bf16(packed)
+    assert unpacked.dtype == np.float32
+    np.testing.assert_allclose(unpacked, vals, rtol=1e-2, atol=1e-6)
+
+    # Tie-to-even check: 1.0 + 0.5 ULP (0x3F808000) rounds down to 1.0 (even LSB 0),
+    # while 1.0078125 + 0.5 ULP (0x3F818000) rounds up to 1.015625 (even LSB 0).
+    ties = np.array([0x3F808000, 0x3F818000], dtype=np.uint32).view(np.float32)
+    tie_bf16 = bf16_from_f32(ties)
+    assert int(tie_bf16[0]) == 0x3F80
+    assert int(tie_bf16[1]) == 0x3F82
+
+
+def test_align_hbm_bytes() -> None:
+    assert align_hbm_bytes(0) == 512
+    assert align_hbm_bytes(1) == 512
+    assert align_hbm_bytes(512) == 512
+    assert align_hbm_bytes(513) == 1024
+    assert align_hbm_bytes(4096) == 4096
+
+
+def test_file_p2p_bootstrap_concurrent_all_gather(tmp_path: Path) -> None:
+    world_size = 4
+    results: list[list[dict[str, object]] | None] = [None] * world_size
+    errors: list[BaseException] = []
+
+    def _worker(rank: int) -> None:
+        try:
+            boot = FileP2pBootstrap(
+                tmp_path / "ipc_store",
+                rank=rank,
+                world_size=world_size,
+                namespace="tp4",
+                timeout_sec=10.0,
+            )
+            gathered = boot.all_gather_json("keys", {"rank": rank, "key": f"k{rank}"})
+            boot.barrier("ready")
+            results[rank] = gathered
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(world_size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15.0)
+
+    assert not errors, f"FileP2pBootstrap errors: {errors}"
+    expected = [{"rank": r, "key": f"k{r}"} for r in range(world_size)]
+    for r in range(world_size):
+        assert results[r] == expected
+
+
+def test_resolve_aot_ops_library_explicit_and_missing(tmp_path: Path) -> None:
+    fake_so = tmp_path / "libzstep_ascend_ops_custom.so"
+    fake_so.write_bytes(b"\x7fELF")
+    assert resolve_aot_ops_library(explicit_path=str(fake_so)) == fake_so
+
+    with pytest.raises(FileNotFoundError):
+        resolve_aot_ops_library(explicit_path=str(tmp_path / "does_not_exist.so"))
+
+
+def test_capabilities_format_summary() -> None:
+    caps = AscendCapabilities(
+        available=True,
+        soc_version="Ascend910_9392",
+        cann_version="9.1.0",
+        device_count=16,
+        aic_cores=24,
+        aiv_cores=48,
+        has_aclgraph=True,
+        has_ipc_p2p=True,
+        has_device_info=True,
+        has_mem_info=True,
+        has_torch_npu=False,
+        has_cann_mega_moe=False,
+        aot_ops_path="/opt/zstep/libzstep_ascend_ops.so",
+    )
+    summary = caps.format_summary()
+    assert "soc=Ascend910_9392" in summary
+    assert "cann=9.1.0" in summary
+    assert "aic=24 aiv=48" in summary
+    assert "torch_npu=0" in summary
+    assert "mega_moe=0" in summary
+
+
+def _get_live_aot_so_or_skip() -> tuple[AscendCapabilities, str]:
+    caps = probe_ascend_capabilities()
+    if not caps.available or not caps.aot_ops_path:
+        pytest.skip("Ascend NPU or prebuilt libzstep_ascend_ops.so not available")
+    return caps, caps.aot_ops_path
+
+
+def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
+    ops.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
+    ops.zstep_set_max_aiv_cores(aiv_cores)
+
+    ops.zstep_launch_rmsnorm_bf16.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_void_p,
+    ]
+    ops.zstep_launch_swiglu_limited_bf16.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_void_p,
+    ]
+    ops.zstep_launch_dynamic_quant_i8.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    ops.zstep_launch_cube_bf16_gemm.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+    ops.zstep_launch_mix_w8a8_gemm.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ]
+
+
+def test_thin_runtime_standalone_ops_and_aclgraph_on_npu() -> None:
+    caps, so_path = _get_live_aot_so_or_skip()
+    rng = np.random.default_rng(1234)
+
+    with AscendThinRuntime(0, ops_lib_path=so_path) as rt:
+        ops = rt.ops_lib
+        assert ops is not None
+        _bind_standalone_ops(ops, max(caps.aiv_cores, 40))
+        stream = rt.default_stream
+
+        # 1. RMSNorm (H <= 4096 and H > 4096)
+        for m, h in [(1, 512), (7, 1536), (16, 4096), (5, 5120)]:
+            x = f32_from_bf16(bf16_from_f32(rng.standard_normal((m, h)).astype(np.float32)))
+            w = f32_from_bf16(bf16_from_f32((1.0 + 0.1 * rng.standard_normal(h)).astype(np.float32)))
+            ref = (x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)) * w
+            dx = rt.from_numpy(x, dtype_name="bf16")
+            dw = rt.from_numpy(w, dtype_name="bf16")
+            do = rt.alloc((m, h), "bf16")
+            ops.zstep_launch_rmsnorm_bf16(
+                dx.data_ptr(), dw.data_ptr(), do.data_ptr(), m, h, 1e-6, stream.ptr
+            )
+            stream.synchronize()
+            got = do.to_numpy(as_float32=True)
+            assert float(np.max(np.abs(got - ref))) < 2.5e-2
+
+        # 2. Clamped SwiGLU
+        for m, inter, lim in [(1, 512, 10.0), (13, 2048, 10.0), (8, 4096, 0.0)]:
+            gu = f32_from_bf16(
+                bf16_from_f32((3.0 * rng.standard_normal((m, 2 * inter))).astype(np.float32))
+            )
+            g, u = gu[:, :inter], gu[:, inter:]
+            if lim > 0.0:
+                g = np.minimum(g, lim)
+                u = np.clip(u, -lim, lim)
+            ref = (g / (1.0 + np.exp(-g))) * u
+            dg = rt.from_numpy(gu, dtype_name="bf16")
+            do = rt.alloc((m, inter), "bf16")
+            ops.zstep_launch_swiglu_limited_bf16(
+                dg.data_ptr(), do.data_ptr(), m, inter, lim, stream.ptr
+            )
+            stream.synchronize()
+            got = do.to_numpy(as_float32=True)
+            rel = float(np.max(np.abs(got - ref)) / (np.max(np.abs(ref)) + 1e-5))
+            assert rel < 1.5e-2
+
+        # 3. Dynamic INT8 Quant
+        for m, k in [(1, 512), (7, 1536), (16, 4096), (5, 5120)]:
+            x = f32_from_bf16(bf16_from_f32(rng.standard_normal((m, k)).astype(np.float32)))
+            dx = rt.from_numpy(x, dtype_name="bf16")
+            dq = rt.alloc((m, k), "int8")
+            ds = rt.alloc((m,), "fp32")
+            ops.zstep_launch_dynamic_quant_i8(
+                dx.data_ptr(), dq.data_ptr(), ds.data_ptr(), m, k, stream.ptr
+            )
+            stream.synchronize()
+            deq = dq.to_numpy().astype(np.float32) * ds.to_numpy()[:, None]
+            cos = float(np.sum(x * deq) / (np.linalg.norm(x) * np.linalg.norm(deq) + 1e-12))
+            assert cos > 0.9995
+
+        # 4. Pure-AIC BF16 GEMM + BMM
+        for batch, m, n, k, tb, f32o in [
+            (1, 1, 384, 4096, 1, 1),
+            (1, 7, 2048, 4096, 0, 0),
+            (1, 64, 4096, 1536, 1, 0),
+            (1, 130, 300, 512, 0, 0),
+            (4, 16, 512, 512, 0, 0),
+        ]:
+            a = f32_from_bf16(
+                bf16_from_f32((0.05 * rng.standard_normal((batch, m, k))).astype(np.float32))
+            )
+            b_shape = (batch, n, k) if tb else (batch, k, n)
+            b = f32_from_bf16(
+                bf16_from_f32((0.05 * rng.standard_normal(b_shape)).astype(np.float32))
+            )
+            ref = np.matmul(a, np.swapaxes(b, -1, -2) if tb else b)
+            da = rt.from_numpy(a, dtype_name="bf16")
+            db = rt.from_numpy(b, dtype_name="bf16")
+            dc = rt.alloc((batch, m, n), "fp32" if f32o else "bf16")
+            ops.zstep_launch_cube_bf16_gemm(
+                da.data_ptr(), db.data_ptr(), dc.data_ptr(), batch, m, n, k, tb, f32o, stream.ptr
+            )
+            stream.synchronize()
+            got = dc.to_numpy(as_float32=True)
+            cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+            assert cos > 0.9999
+
+        # 5. Single-Kernel MIX_AIC_1_2 W8A8 GEMM + Fused Dequant
+        ws_i32 = rt.alloc((max(caps.aic_cores, 24) * 2 * 64 * 128,), "int32")
+        for m, n, k, tb, wbf in [
+            (1, 384, 4096, 1, 1),
+            (7, 2048, 4096, 1, 1),
+            (64, 4096, 1536, 1, 0),
+            (130, 300, 512, 0, 1),
+            (16, 4096, 4096, 1, 1),
+        ]:
+            xi = rng.integers(-60, 61, size=(m, k), dtype=np.int8)
+            wi_shape = (n, k) if tb else (k, n)
+            wi = rng.integers(-60, 61, size=wi_shape, dtype=np.int8)
+            xsc = (0.01 + 0.02 * rng.random(m)).astype(np.float32)
+            wsc_raw = (0.01 + 0.02 * rng.random(n)).astype(np.float32)
+            wsc = f32_from_bf16(bf16_from_f32(wsc_raw)) if wbf else wsc_raw
+            ref = (xi.astype(np.int32) @ (wi.T if tb else wi).astype(np.int32)).astype(
+                np.float32
+            ) * xsc[:, None] * wsc[None, :]
+            dxi = rt.from_numpy(xi, dtype_name="int8")
+            dwi = rt.from_numpy(wi, dtype_name="int8")
+            dxs = rt.from_numpy(xsc, dtype_name="fp32")
+            dws = rt.from_numpy(wsc, dtype_name="bf16" if wbf else "fp32")
+            do = rt.alloc((m, n), "bf16")
+            ops.zstep_launch_mix_w8a8_gemm(
+                dxi.data_ptr(),
+                dwi.data_ptr(),
+                dxs.data_ptr(),
+                dws.data_ptr(),
+                ws_i32.data_ptr(),
+                do.data_ptr(),
+                m,
+                n,
+                k,
+                tb,
+                wbf,
+                stream.ptr,
+            )
+            stream.synchronize()
+            got = do.to_numpy(as_float32=True)
+            cos = float(np.sum(got * ref) / (np.linalg.norm(got) * np.linalg.norm(ref) + 1e-12))
+            assert cos > 0.9999
+
+        # 6. Direct ACLGraph (aclmdlRI) capture + bit-exact replay of multi-kernel pipeline
+        if rt.has_aclgraph:
+            arena = rt.create_arena(32 * 1024 * 1024)
+            m, h, inter = 8, 512, 512
+            x0 = f32_from_bf16(bf16_from_f32(rng.standard_normal((m, h)).astype(np.float32)))
+            w_norm = f32_from_bf16(bf16_from_f32(np.ones(h, dtype=np.float32)))
+            w13_i8 = rng.integers(-50, 51, size=(2 * inter, h), dtype=np.int8)
+            w13_sc = f32_from_bf16(bf16_from_f32(0.02 * np.ones(2 * inter, dtype=np.float32)))
+            w2_i8 = rng.integers(-50, 51, size=(h, inter), dtype=np.int8)
+            w2_sc = f32_from_bf16(bf16_from_f32(0.02 * np.ones(h, dtype=np.float32)))
+
+            bx = arena.alloc((m, h), "bf16")
+            bwn = arena.alloc((h,), "bf16")
+            bn = arena.alloc((m, h), "bf16")
+            bq1 = arena.alloc((m, h), "int8")
+            bs1 = arena.alloc((m,), "fp32")
+            bw13 = arena.alloc((2 * inter, h), "int8")
+            bws13 = arena.alloc((2 * inter,), "bf16")
+            bgu = arena.alloc((m, 2 * inter), "bf16")
+            bact = arena.alloc((m, inter), "bf16")
+            bq2 = arena.alloc((m, inter), "int8")
+            bs2 = arena.alloc((m,), "fp32")
+            bw2 = arena.alloc((h, inter), "int8")
+            bws2 = arena.alloc((h,), "bf16")
+            by = arena.alloc((m, h), "bf16")
+
+            bx.copy_from_numpy(x0, stream=stream)
+            bwn.copy_from_numpy(w_norm, stream=stream)
+            bw13.copy_from_numpy(w13_i8, stream=stream)
+            bws13.copy_from_numpy(w13_sc, stream=stream)
+            bw2.copy_from_numpy(w2_i8, stream=stream)
+            bws2.copy_from_numpy(w2_sc, stream=stream)
+
+            def _run_ffn_block() -> None:
+                ops.zstep_launch_rmsnorm_bf16(
+                    bx.data_ptr(), bwn.data_ptr(), bn.data_ptr(), m, h, 1e-6, stream.ptr
+                )
+                ops.zstep_launch_dynamic_quant_i8(
+                    bn.data_ptr(), bq1.data_ptr(), bs1.data_ptr(), m, h, stream.ptr
+                )
+                ops.zstep_launch_mix_w8a8_gemm(
+                    bq1.data_ptr(),
+                    bw13.data_ptr(),
+                    bs1.data_ptr(),
+                    bws13.data_ptr(),
+                    ws_i32.data_ptr(),
+                    bgu.data_ptr(),
+                    m,
+                    2 * inter,
+                    h,
+                    1,
+                    1,
+                    stream.ptr,
+                )
+                ops.zstep_launch_swiglu_limited_bf16(
+                    bgu.data_ptr(), bact.data_ptr(), m, inter, 10.0, stream.ptr
+                )
+                ops.zstep_launch_dynamic_quant_i8(
+                    bact.data_ptr(), bq2.data_ptr(), bs2.data_ptr(), m, inter, stream.ptr
+                )
+                ops.zstep_launch_mix_w8a8_gemm(
+                    bq2.data_ptr(),
+                    bw2.data_ptr(),
+                    bs2.data_ptr(),
+                    bws2.data_ptr(),
+                    ws_i32.data_ptr(),
+                    by.data_ptr(),
+                    m,
+                    h,
+                    inter,
+                    1,
+                    1,
+                    stream.ptr,
+                )
+
+            _run_ffn_block()
+            stream.synchronize()
+            eager_y = by.to_numpy(as_float32=True)
+            by.zero_(stream=stream)
+            stream.synchronize()
+
+            with rt.capture_graph(stream) as graph:
+                _run_ffn_block()
+            graph.replay(stream)
+            stream.synchronize()
+            graph_y = by.to_numpy(as_float32=True)
+            np.testing.assert_array_equal(graph_y, eager_y)
+            graph.close()
+            arena.close()
+
+
+def test_thin_runtime_coexists_with_torch_npu_in_same_process() -> None:
+    """Calling `probe_ascend_capabilities` + `AscendThinRuntime` before `torch_npu` must not break `torch_npu`."""
+    if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD", "").strip() == "0":
+        pytest.skip("torch_npu autoload explicitly disabled for zero-torch_npu run")
+    caps, so_path = _get_live_aot_so_or_skip()
+    if not caps.has_torch_npu:
+        pytest.skip("torch_npu not installed in this environment")
+    with AscendThinRuntime(0, ops_lib_path=so_path) as rt:
+        assert rt.device_count() >= 1
+
+    import torch
+    import torch_npu
+
+    assert torch_npu is not None
+    torch.npu.set_device(0)
+    t = torch.ones(16, dtype=torch.bfloat16, device="npu:0")
+    assert float(t.sum().item()) == 16.0
