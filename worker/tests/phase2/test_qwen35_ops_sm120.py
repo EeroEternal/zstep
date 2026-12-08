@@ -977,3 +977,319 @@ def test_moe_align_block_size_256_all_warps_scan() -> None:
         cursor += t
     assert sorted(seen_pairs) == list(range(num_pairs))
 
+
+@pytest.mark.parametrize("prefill_mode", ["flashinfer", "triton_wy"])
+@pytest.mark.parametrize("use_sigmoid_gate", [False, True])
+def test_linear_attn_prefill_chunk_wy_and_apc_checkpoints(
+    monkeypatch: pytest.MonkeyPatch, prefill_mode: str, use_sigmoid_gate: bool
+) -> None:
+    if prefill_mode == "flashinfer" and qwen35_ops._flashinfer_gdn_prefill_fn() is None:
+        pytest.skip("flashinfer.gdn_prefill not installed")
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(20261208)
+    lens = [192, 137]
+    num_seqs = len(lens)
+    total_rows = sum(lens)
+    qkvzba = torch.randn((total_rows, 1544), device=device, dtype=torch.bfloat16) * 0.15
+    conv_w = torch.randn((1024, 4), device=device, dtype=torch.bfloat16) * 0.15
+    a_log = torch.log(torch.empty(4, device=device, dtype=torch.float32).uniform_(0.5, 4.0))
+    dt_bias = torch.ones(4, device=device, dtype=torch.bfloat16) * 0.5
+    norm_w = torch.ones(128, device=device, dtype=torch.float32)
+
+    qsl = torch.tensor([0, lens[0], total_rows], device=device, dtype=torch.int32)
+    pos = torch.cat(
+        [
+            torch.arange(lens[0], device=device, dtype=torch.int32),
+            torch.arange(lens[1], device=device, dtype=torch.int32) + 64,
+        ]
+    )
+    slots = torch.tensor([1] * lens[0] + [3] * lens[1], device=device, dtype=torch.int32)
+    init_conv = torch.randn((6, 1024, 3), device=device, dtype=torch.bfloat16) * 0.1
+    init_ssm = torch.randn((6, 4, 128, 128), device=device, dtype=torch.float32) * 0.05
+    init_cconv = torch.randn((8, 1024, 3), device=device, dtype=torch.bfloat16) * 0.1
+    init_cssm = torch.randn((8, 4, 128, 128), device=device, dtype=torch.float32) * 0.05
+    restore_ids = torch.tensor([-1, 0], device=device, dtype=torch.int32)
+    save_ids = torch.full((total_rows,), -1, device=device, dtype=torch.int32)
+    save_ids[63] = 2
+    save_ids[127] = 3
+    save_ids[lens[0] + 127] = 4
+
+    monkeypatch.setenv("ZSTEP_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("ZSTEP_QWEN_GDN_PREFILL_MODE", "recurrent")
+    cs_ref, ss_ref = init_conv.clone(), init_ssm.clone()
+    ccs_ref, css_ref = init_cconv.clone(), init_cssm.clone()
+    go_ref = torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16)
+    qwen35_ops.linear_attn_prefill_varlen(
+        qkvzba,
+        cs_ref,
+        conv_w,
+        a_log,
+        dt_bias,
+        ss_ref,
+        norm_w,
+        qsl,
+        pos,
+        slots,
+        qkv_conv_buf=torch.empty((total_rows, 1024), device=device, dtype=torch.bfloat16),
+        raw_out_buf=torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16),
+        gated_out_buf=go_ref,
+        num_seqs=num_seqs,
+        eps=1.0e-6,
+        cached_conv_state=ccs_ref,
+        cached_ssm_state=css_ref,
+        restore_slot_ids=restore_ids,
+        save_slot_ids=save_ids,
+        use_sigmoid_gate=use_sigmoid_gate,
+        max_seq_len=max(lens),
+        save_chunk_aligned=True,
+        has_save_slots=True,
+    )
+
+    monkeypatch.setenv("ZSTEP_QWEN_GDN_PREFILL_MODE", prefill_mode)
+    cs_got, ss_got = init_conv.clone(), init_ssm.clone()
+    ccs_got, css_got = init_cconv.clone(), init_cssm.clone()
+    go_got = torch.empty_like(go_ref)
+    qwen35_ops.linear_attn_prefill_varlen(
+        qkvzba,
+        cs_got,
+        conv_w,
+        a_log,
+        dt_bias,
+        ss_got,
+        norm_w,
+        qsl,
+        pos,
+        slots,
+        qkv_conv_buf=torch.empty((total_rows, 1024), device=device, dtype=torch.bfloat16),
+        raw_out_buf=torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16),
+        gated_out_buf=go_got,
+        num_seqs=num_seqs,
+        eps=1.0e-6,
+        cached_conv_state=ccs_got,
+        cached_ssm_state=css_got,
+        restore_slot_ids=restore_ids,
+        save_slot_ids=save_ids,
+        use_sigmoid_gate=use_sigmoid_gate,
+        max_seq_len=max(lens),
+        save_chunk_aligned=True,
+        has_save_slots=True,
+    )
+
+    torch.testing.assert_close(cs_got, cs_ref, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(ccs_got, ccs_ref, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(ss_got, ss_ref, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(css_got, css_ref, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(go_got, go_ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("batch_size,width", [(3, 4), (3, 8), (3, 16), (32, 4)])
+def test_linear_attn_spec_verify_cluster4_mtp_parity(
+    monkeypatch: pytest.MonkeyPatch, batch_size: int, width: int
+) -> None:
+    device = torch.device("cuda", 0)
+    torch.manual_seed(9001 + batch_size * 31 + width)
+    total_rows = batch_size * width
+    qkvzba = torch.randn((total_rows, 1544), device=device, dtype=torch.bfloat16) * 0.15
+    conv_w = torch.randn((1024, 4), device=device, dtype=torch.bfloat16) * 0.15
+    a_log = torch.log(torch.empty(4, device=device, dtype=torch.float32).uniform_(0.5, 4.0))
+    dt_bias = torch.ones(4, device=device, dtype=torch.bfloat16) * 0.5
+    norm_w = torch.ones(128, device=device, dtype=torch.float32)
+
+    qsl = torch.arange(0, batch_size + 1, device=device, dtype=torch.int32) * width
+    pos = (torch.arange(width, device=device, dtype=torch.int32) + 50).repeat(batch_size)
+    slots = torch.arange(batch_size, device=device, dtype=torch.int32).repeat_interleave(width)
+    init_conv = torch.randn((batch_size + 2, 1024, 3), device=device, dtype=torch.bfloat16) * 0.1
+    init_ssm = (
+        torch.randn((batch_size + 2, 4, 128, 128), device=device, dtype=torch.float32) * 0.05
+    )
+    r_ids = torch.full((batch_size,), -1, device=device, dtype=torch.int32)
+    s_ids = torch.full((total_rows,), -1, device=device, dtype=torch.int32)
+    for b in range(batch_size):
+        for r in range(width - 1):
+            s_ids[b * width + r] = b * 16 + r
+
+    monkeypatch.setenv("ZSTEP_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("ZSTEP_QWEN_GDN_PREFILL_MODE", "recurrent")
+    cs_ref, ss_ref = init_conv.clone(), init_ssm.clone()
+    ccs_ref = torch.zeros((batch_size * 16, 1024, 3), device=device, dtype=torch.bfloat16)
+    css_ref = torch.zeros((batch_size * 16, 4, 128, 128), device=device, dtype=torch.float32)
+    go_ref = torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16)
+    qwen35_ops.linear_attn_prefill_varlen(
+        qkvzba,
+        cs_ref,
+        conv_w,
+        a_log,
+        dt_bias,
+        ss_ref,
+        norm_w,
+        qsl,
+        pos,
+        slots,
+        qkv_conv_buf=torch.empty((total_rows, 1024), device=device, dtype=torch.bfloat16),
+        raw_out_buf=torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16),
+        gated_out_buf=go_ref,
+        num_seqs=batch_size,
+        eps=1.0e-6,
+        cached_conv_state=ccs_ref,
+        cached_ssm_state=css_ref,
+        restore_slot_ids=r_ids,
+        save_slot_ids=s_ids,
+        use_sigmoid_gate=True,
+    )
+
+    cs_got, ss_got = init_conv.clone(), init_ssm.clone()
+    ccs_got = torch.zeros_like(ccs_ref)
+    css_got = torch.zeros_like(css_ref)
+    go_got = torch.empty_like(go_ref)
+    if batch_size <= 16:
+        qwen35_ops.linear_attn_spec_verify(
+            qkvzba,
+            cs_got,
+            conv_w,
+            a_log,
+            dt_bias,
+            ss_got,
+            norm_w,
+            qsl,
+            pos,
+            slots,
+            qkv_conv_buf=torch.empty((total_rows, 1024), device=device, dtype=torch.bfloat16),
+            raw_out_buf=torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16),
+            gated_out_buf=go_got,
+            num_seqs=batch_size,
+            max_q_len=width,
+            eps=1.0e-6,
+            cached_conv_state=ccs_got,
+            cached_ssm_state=css_got,
+            restore_slot_ids=r_ids,
+            save_slot_ids=s_ids,
+            use_sigmoid_gate=True,
+        )
+    else:
+        ext = qwen35_ops.get_qwen35_cuda_ext()
+        ext.launch_gdn_verify_mtp_vk(
+            qkvzba,
+            cs_got,
+            conv_w,
+            a_log,
+            dt_bias,
+            ss_got,
+            norm_w,
+            qsl,
+            pos,
+            slots,
+            go_got,
+            ccs_got,
+            css_got,
+            r_ids,
+            s_ids,
+            batch_size,
+            1.0e-6,
+            torch.cuda.current_stream(device).cuda_stream,
+            1,
+        )
+
+    torch.testing.assert_close(go_got, go_ref, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(cs_got, cs_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ss_got, ss_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ccs_got, ccs_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(css_got, css_ref, atol=1e-4, rtol=1e-4)
+
+
+def test_linear_attn_spec_verify_tree_wy_and_lazy_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    device = torch.device("cuda", 0)
+    torch.manual_seed(20261209)
+    batch_size, width = 3, 4
+    total_rows = batch_size * width
+    qkvzba = torch.randn((total_rows, 1544), device=device, dtype=torch.bfloat16) * 0.15
+    conv_w = torch.randn((1024, 4), device=device, dtype=torch.bfloat16) * 0.15
+    a_log = torch.log(torch.empty(4, device=device, dtype=torch.float32).uniform_(0.5, 4.0))
+    dt_bias = torch.ones(4, device=device, dtype=torch.bfloat16) * 0.5
+    norm_w = torch.ones(128, device=device, dtype=torch.float32)
+
+    qsl = torch.arange(0, batch_size + 1, device=device, dtype=torch.int32) * width
+    pos = (torch.arange(width, device=device, dtype=torch.int32) + 50).repeat(batch_size)
+    slots = torch.tensor([0] * width + [2] * width + [5] * width, device=device, dtype=torch.int32)
+    init_conv = torch.randn((8, 1024, 3), device=device, dtype=torch.bfloat16) * 0.1
+    init_ssm = torch.randn((8, 4, 128, 128), device=device, dtype=torch.float32) * 0.05
+    r_ids = torch.full((batch_size,), -1, device=device, dtype=torch.int32)
+    s_ids = torch.full((total_rows,), -1, device=device, dtype=torch.int32)
+    for b in range(batch_size):
+        for r in range(width - 1):
+            s_ids[b * width + r] = b * 8 + r
+
+    monkeypatch.setenv("ZSTEP_QWEN_ENABLE_FUSED_GDN", "1")
+    monkeypatch.setenv("ZSTEP_QWEN_GDN_PREFILL_MODE", "recurrent")
+    cs_ref, ss_ref = init_conv.clone(), init_ssm.clone()
+    ccs_ref = torch.zeros((batch_size * 8, 1024, 3), device=device, dtype=torch.bfloat16)
+    css_ref = torch.zeros((batch_size * 8, 4, 128, 128), device=device, dtype=torch.float32)
+    go_ref = torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16)
+    qwen35_ops.linear_attn_prefill_varlen(
+        qkvzba,
+        cs_ref,
+        conv_w,
+        a_log,
+        dt_bias,
+        ss_ref,
+        norm_w,
+        qsl,
+        pos,
+        slots,
+        qkv_conv_buf=torch.empty((total_rows, 1024), device=device, dtype=torch.bfloat16),
+        raw_out_buf=torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16),
+        gated_out_buf=go_ref,
+        num_seqs=batch_size,
+        eps=1.0e-6,
+        cached_conv_state=ccs_ref,
+        cached_ssm_state=css_ref,
+        restore_slot_ids=r_ids,
+        save_slot_ids=s_ids,
+        use_sigmoid_gate=True,
+    )
+
+    cs_tw, ss_tw = init_conv.clone(), init_ssm.clone()
+    go_tw = torch.empty_like(go_ref)
+    commit_out: dict[str, object] = {}
+    qwen35_ops.linear_attn_spec_verify(
+        qkvzba,
+        cs_tw,
+        conv_w,
+        a_log,
+        dt_bias,
+        ss_tw,
+        norm_w,
+        qsl,
+        pos,
+        slots,
+        qkv_conv_buf=torch.empty((total_rows, 1024), device=device, dtype=torch.bfloat16),
+        raw_out_buf=torch.empty((total_rows, 512), device=device, dtype=torch.bfloat16),
+        gated_out_buf=go_tw,
+        num_seqs=batch_size,
+        max_q_len=width,
+        eps=1.0e-6,
+        use_sigmoid_gate=True,
+        use_tree_wy=True,
+        tree_commit_out=commit_out,
+    )
+    paths = np.array([[0, 1, 0, 0], [0, 1, 2, 0], [0, 0, 0, 0]], dtype=np.int32)
+    clens = np.array([2, 3, 1], dtype=np.int32)
+    qwen35_ops.linear_attn_tree_commit(
+        conv_state=cs_tw,
+        ssm_state=ss_tw,
+        batch_commit=commit_out["batch"],
+        accepted_paths=paths,
+        commit_lengths=clens,
+    )
+
+    torch.testing.assert_close(go_tw, go_ref, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(cs_tw[0], ccs_ref[0 * 8 + 1], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ss_tw[0], css_ref[0 * 8 + 1], atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(ss_tw[2], css_ref[1 * 8 + 2], atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(ss_tw[5], css_ref[2 * 8 + 0], atol=1e-3, rtol=1e-3)
+
+
