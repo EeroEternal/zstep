@@ -42,6 +42,7 @@ __all__ = [
     "DeepSeekV41StepRunner",
     "Hy4FlashStepRunner",
     "Qwen35MoeStepRunner",
+    "Qwen4AscendStepRunner",
     "Qwen4ExpSailStepRunner",
     "Qwen4StepRunner",
     "SUPPORTED_MODEL_BACKENDS",
@@ -118,6 +119,10 @@ def __getattr__(name: str):
         from zstep_worker.models.qwen35_moe import Qwen35MoeStepRunner
 
         return Qwen35MoeStepRunner
+    if name == "Qwen4AscendStepRunner":
+        from zstep_worker.models.qwen4_ascend import Qwen4AscendStepRunner
+
+        return Qwen4AscendStepRunner
     if name == "Qwen4ExpSailStepRunner":
         from zstep_worker.models.qwen4_exp_sail import Qwen4ExpSailStepRunner
 

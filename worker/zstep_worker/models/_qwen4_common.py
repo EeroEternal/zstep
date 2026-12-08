@@ -1,0 +1,146 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Backend-neutral Qwen4-35B-A3B runtime sizing & speculative MTP policy helpers."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+
+DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 64
+QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    3,
+    4,
+    6,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+)
+QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    12,
+    16,
+    24,
+    32,
+    48,
+    64,
+)
+
+
+def select_qwen4_decode_bucket(num_seqs: int, max_seqs: int) -> int:
+    """Return smallest decode graph bucket >= `num_seqs` and <= `max_seqs`, or 0."""
+    if num_seqs <= 0:
+        return 0
+    for b in QWEN4_DECODE_GRAPH_BUCKETS:
+        if num_seqs <= b <= max_seqs:
+            return b
+    return 0
+
+
+def select_qwen4_verify_bucket(num_seqs: int, captured_buckets: Mapping[int, object]) -> int:
+    """Return smallest captured verify bucket >= `num_seqs`, or 0."""
+    if num_seqs <= 0 or not captured_buckets:
+        return 0
+    for b in QWEN4_VERIFY_GRAPH_BUCKETS:
+        if num_seqs <= b and b in captured_buckets:
+            return b
+    return 0
+
+
+def select_qwen4_mtp_full_bucket(
+    *,
+    num_active: int,
+    max_m: int,
+    max_last_pos: int,
+    num_draft_tokens: int,
+    max_ctx: int,
+    captured_buckets: Mapping[int, object],
+) -> int:
+    """Return smallest captured single-replay MTP full-graph bucket, or 0 for eager."""
+    if num_active <= 0 or not captured_buckets:
+        return 0
+    if max_m <= 0 or max_m > num_draft_tokens + 1:
+        return 0
+    if max_last_pos + num_draft_tokens >= max_ctx:
+        return 0
+    for b in QWEN4_VERIFY_GRAPH_BUCKETS:
+        if num_active <= b and b in captured_buckets:
+            return b
+    return 0
+
+
+def update_qwen4_mtp_bypass_slots(
+    *,
+    step_slots: Sequence[int],
+    start_positions: Sequence[int],
+    verified_slots: Iterable[int],
+    bypassed_slots: set[int],
+    max_batch_size: int = DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
+) -> set[int]:
+    """Track per-slot MTP bypass state safely so bypassed sequences never corrupt MTP KV."""
+    for slot, spos in zip(step_slots, start_positions, strict=True):
+        if int(spos) == 0:
+            bypassed_slots.discard(int(slot))
+    cap = max(int(max_batch_size), 1)
+    active_count = len(step_slots)
+    if active_count > cap:
+        for slot in step_slots:
+            bypassed_slots.add(int(slot))
+    step_set = {int(s) for s in step_slots}
+    # Keep track of active bypassed slots in this step
+    _ = verified_slots
+    return step_set & bypassed_slots
+
+
+def compute_qwen4_sample_capacity(
+    max_seqs: int,
+    max_step_tokens: int,
+    mtp_k: int,
+) -> int:
+    """Return sampling/logit staging row capacity safe for speculative verify concurrency."""
+    spec_rows = max(int(max_seqs), 1) * (1 + max(int(mtp_k), 0))
+    return min(max(int(max_step_tokens), 1), max(spec_rows, max(int(max_seqs), 1), 128))
+
+
+def compute_qwen4_active_pages(
+    max_pos_or_len: int,
+    extra_tokens: int,
+    max_pages_per_seq: int,
+    *,
+    page_block_tokens: int = 16,
+) -> int:
+    """Compute tight active page-table column prefix needed for H2D staging."""
+    if max_pages_per_seq <= 0:
+        return 0
+    needed = (max(int(max_pos_or_len), 0) + max(int(extra_tokens), 0)) // page_block_tokens + 2
+    return min(int(max_pages_per_seq), max(1, needed))
+
+
+def is_qwen4_verify_graph_eligible(q_lens: Sequence[int], width: int) -> bool:
+    """Return True when every sequence in the batch fits inside a width-`W` verify graph."""
+    if width <= 0 or len(q_lens) == 0:
+        return False
+    return all(1 <= int(ql) <= int(width) for ql in q_lens)
+
+
+def update_qwen4_mtp_bypass_state(
+    active_seqs: int,
+    currently_bypassed: bool,
+    max_batch_size: int = DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
+) -> bool:
+    """KV-safe concurrency bypass state machine with hysteresis."""
+    cap = max(int(max_batch_size), 1)
+    if active_seqs > cap:
+        return True
+    if currently_bypassed and active_seqs <= max(1, (cap * 3) // 4):
+        return False
+    return currently_bypassed
