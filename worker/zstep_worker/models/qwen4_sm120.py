@@ -611,11 +611,16 @@ class Qwen4StepRunner:
         n_lin = max(1, self.num_linear_layers)
         n_qsa = max(1, self.num_qsa_layers)
 
+        self.ssm_state_dtype: torch.dtype = (
+            torch.bfloat16
+            if self.runtime_config.sm120.qwen_gdn_state_dtype == "bf16"
+            else torch.float32
+        )
         self.conv_states: torch.Tensor = torch.zeros(
             (n_lin, total_slots, 1024, 3), dtype=torch.bfloat16, device=self.device
         )
         self.ssm_states: torch.Tensor = torch.zeros(
-            (n_lin, total_slots, 4, 128, 128), dtype=torch.float32, device=self.device
+            (n_lin, total_slots, 4, 128, 128), dtype=self.ssm_state_dtype, device=self.device
         )
         self.ple_tok_hist: torch.Tensor = torch.full(
             (total_slots, 2), self.config.eos_token_id, dtype=torch.int64, device=self.device
@@ -638,7 +643,9 @@ class Qwen4StepRunner:
             else None
         )
         self.cached_ssm_states: torch.Tensor | None = (
-            torch.zeros((n_lin, n_ckpt, 4, 128, 128), dtype=torch.float32, device=self.device)
+            torch.zeros(
+                (n_lin, n_ckpt, 4, 128, 128), dtype=self.ssm_state_dtype, device=self.device
+            )
             if n_ckpt > 0
             else None
         )

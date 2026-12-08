@@ -32,6 +32,10 @@ VALID_QWEN_GDN_PREFILL_MODES: tuple[str, ...] = (
     "triton_wy",
     "recurrent",
 )
+VALID_QWEN_GDN_STATE_DTYPES: tuple[str, ...] = (
+    "fp32",
+    "bf16",
+)
 VALID_NVFP4_ACT_MODES: frozenset[str] = frozenset({"a4", "a8"})
 
 _SM120_POLICY_ENV_MAP: dict[str, str] = {
@@ -55,6 +59,7 @@ _SM120_POLICY_ENV_MAP: dict[str, str] = {
     "qwen_enable_fused_gdn": "ZSTEP_QWEN_ENABLE_FUSED_GDN",
     "qwen_gdn_decode_mode": "ZSTEP_QWEN_GDN_DECODE_MODE",
     "qwen_gdn_prefill_mode": "ZSTEP_QWEN_GDN_PREFILL_MODE",
+    "qwen_gdn_state_dtype": "ZSTEP_QWEN_GDN_STATE_DTYPE",
     "sm120_fp8_fmha_zero_c_qk": "ZSTEP_SM120_FP8_FMHA_ZERO_C_QK",
     "sm120_fp8_fmha_score_recycling": "ZSTEP_SM120_FP8_FMHA_SCORE_RECYCLING",
     "sm120_nvfp4_legacy_preprocess": "ZSTEP_SM120_NVFP4_LEGACY_PREPROCESS",
@@ -109,6 +114,18 @@ def parse_qwen_gdn_prefill_mode(environ: Mapping[str, str] | None = None) -> str
     return mode_cfg
 
 
+def parse_qwen_gdn_state_dtype(environ: Mapping[str, str] | None = None) -> str:
+    """Parse and validate ``ZSTEP_QWEN_GDN_STATE_DTYPE``."""
+    env = os.environ if environ is None else environ
+    dtype_cfg = env.get("ZSTEP_QWEN_GDN_STATE_DTYPE", "fp32").strip().lower() or "fp32"
+    if dtype_cfg not in VALID_QWEN_GDN_STATE_DTYPES:
+        raise ValueError(
+            f"Unsupported ZSTEP_QWEN_GDN_STATE_DTYPE={dtype_cfg!r}; "
+            f"expected one of {VALID_QWEN_GDN_STATE_DTYPES!r}"
+        )
+    return dtype_cfg
+
+
 @dataclass(frozen=True)
 class Sm120RuntimeConfig:
     """Validated SM120 backend runtime policy parsed from ``ZSTEP_*`` / policy JSON."""
@@ -138,6 +155,7 @@ class Sm120RuntimeConfig:
     qwen_enable_fused_gdn: bool = True
     qwen_gdn_decode_mode: str = "auto"
     qwen_gdn_prefill_mode: str = "auto"
+    qwen_gdn_state_dtype: str = "fp32"
     fp8_fmha_zero_c_qk: bool = True
     fp8_fmha_score_recycling: bool = False
     nvfp4_legacy_preprocess: bool = False
@@ -268,6 +286,7 @@ class Sm120RuntimeConfig:
             qwen_enable_fused_gdn=parse_qwen_fused_gdn_enabled(env),
             qwen_gdn_decode_mode=parse_qwen_gdn_decode_mode(env),
             qwen_gdn_prefill_mode=parse_qwen_gdn_prefill_mode(env),
+            qwen_gdn_state_dtype=parse_qwen_gdn_state_dtype(env),
             fp8_fmha_zero_c_qk=_flag(
                 "ZSTEP_SM120_FP8_FMHA_ZERO_C_QK", default=True, environ=env
             ),
