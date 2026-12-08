@@ -27,7 +27,7 @@
 - **Admission Gate (`evolve_lc:2:4:8192:64`, 5 alternating AB/BA full-model pairs, `476 GiB` `TP=8`)**:
   - **`deployment_approved = True`**, **`tokens_match = True`** on all `5 / 5` pairs (proposals including `qkv_fusion_mode="fused_qkv_epilogue"` were automatically fail-stopped on pair 1 by the greedy parity gate).
   - Wall time: `15.534 s` (`16.48 out tok/s`) $\rightarrow$ **`8.713 s` (`29.38 out tok/s`)** — **`1.7830×` speedup** (`99%` bootstrap lower bound **`1.7800× > 1.03`**, `baseline_cv = 0.0014`, `candidate_cv = 0.0006`).
-- **Approved Policy**: `docs/benchmarks/sail_zw810e_dsv41_approved_policy.json` (`ar_algo="ring4_icn"`, `engram_indexer_backend="fused_hggc_ozaki_tc"`, `moe_prefill_backend="dequant_acblas_exact"`, `longctx_graphs=1`).
+- **Approved Policy**: `docs/benchmarks/sail_zw810e_dsv41_approved_policy.json` (`ar_algo="ring4_icn"`, `ar_blocks=64`, `ar_threads=512`, `engram_indexer_backend="fused_hggc_ozaki_tc"`, `moe_prefill_backend="dequant_acblas_exact"`, `longctx_graphs=2` — extending the Gen-5 `longctx_graphs=1` admission tier to `lc_decode_cap=32`; honored consistently across both SAIL runners since `v1.6.1` PR `#202`).
 
 ## End-to-End Measured Results (`8 × PPU-ZW810E`)
 
@@ -69,9 +69,9 @@
 
 ## External Engine Comparison (`vLLM` / `SGLang`) & Companion `Qwen4-35B-A3B` Report
 
-For the head-to-head comparison against PPU official `vLLM` (`vllm_sail 0.34.1`) and `SGLang` (`v0.5.23` / `v0.5.21`) on the same `8 × T-Head PPU-ZW810E` (`TP=8`) platform — including the verified **4-configuration capability boundary on `DeepSeek-V4.1-Flash` (`476 GiB` MXFP4 & incomplete host W8A8-INT8 dir)**, the `zstep` Gen-5 `DSpark K=5` streaming benchmark (`183.0–599.4 tok/s` Output TPS, `4/4` greedy pass), and the **`15/16` wins (`1.09×–1.94×`) over PPU official `vLLM` MTP-3 on `Qwen4-35B-A3B`** — see:
+For the full **`zstep v1.6.1`** (`11ea8c9`, PR `#199` Hybrid-GDN APC + PR `#202` `ar=64×512`) head-to-head 3-way comparison against PPU official `vLLM` (`vllm_sail 0.34.1`) and `SGLang` (`v0.5.23` / `v0.5.21`) on the same `8 × T-Head PPU-ZW810E` (`TP=8`) platform — including the verified **4-configuration capability boundary on `DeepSeek-V4.1-Flash` (`476 GiB` MXFP4 & incomplete host W8A8-INT8 dir)**, the `zstep` Gen-5 `DSpark K=5` streaming benchmark (`183.0–599.4 tok/s` Output TPS, `4/4` greedy pass), the **`19/27` 3-way wins simultaneously over both PPU official `vLLM 0.34.1` and `SGLang v0.5.23` on `Qwen4-35B-A3B`** (`10/10` sweep `c=1..16` `1.16×–2.09×`, `in512_c32` `1,948.9 tok/s`, and `8/8` sweep `8K–120K` `1.13×–1.95×`), and the **Qwen4 Hybrid-GDN APC benchmark (`2.95×–6.03×` TTFT speedup, `0` recompilations)** — see:
 
-- **[24 — `8 × PPU-ZW810E` SAIL `Qwen4-35B-A3B` MTP-3 & `DeepSeek-V4.1-Flash` vs `vLLM`/`SGLang` Benchmark Report](24-ppu-zw810e-sail-qwen4-mtp-highconc-benchmark.md)** (§2–§3 for `Qwen4` vs `vLLM`, §5 for `DeepSeek-V4.1-Flash` vs `vLLM`/`SGLang`)
+- **[24 — `8 × PPU-ZW810E` SAIL `Qwen4-35B-A3B` MTP-3 & `DeepSeek-V4.1-Flash` vs `vLLM`/`SGLang` Benchmark Report](24-ppu-zw810e-sail-qwen4-mtp-highconc-benchmark.md)** (§2–§3 for 27-tier `Qwen4` 3-way vs `vLLM`/`SGLang`, §4.1 for `v1.6.1` Hybrid-GDN APC, §5 for `DeepSeek-V4.1-Flash` vs `vLLM`/`SGLang`)
 - **4-Panel Comparison Chart**: [`docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg`](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.svg)
 - **Sanitized JSON Archive**: [`docs/benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json`](benchmarks/sail_zw810e_qwen4_mtp3_highconc_20261207.json)
 
