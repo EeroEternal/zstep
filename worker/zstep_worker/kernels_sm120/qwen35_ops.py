@@ -28,9 +28,12 @@ before multiplication.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -40,6 +43,7 @@ from zstep_worker.kernels_sm120.primitives import rmsnorm as _prim_rmsnorm
 from zstep_worker.env_config import (
     parse_qwen_fused_gdn_enabled,
     parse_qwen_gdn_decode_mode,
+    parse_qwen_gdn_prefill_mode,
 )
 
 # ---------------------------------------------------------------------------
@@ -59,7 +63,7 @@ def get_qwen35_cuda_ext():
     if _QWEN35_EXT is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _QWEN35_EXT = load_inline(
-            name="zstep_qwen35_ops_sm120_v13_ext",
+            name="zstep_qwen35_ops_sm120_v17_ext",
             cpp_sources=[_MOE_ALIGN_CPP],
             cuda_sources=[_MOE_ALIGN_CUDA],
             functions=[
@@ -69,6 +73,11 @@ def get_qwen35_cuda_ext():
                 "launch_gdn_decode_cluster2_vk",
                 "launch_gdn_decode_split_vk",
                 "launch_gdn_prefill_vk",
+                "launch_gdn_prefill_conv_prep",
+                "launch_gdn_ssm_state_gather",
+                "launch_gdn_ssm_state_scatter",
+                "launch_gdn_rmsnorm_gated",
+                "launch_gdn_verify_mtp_vk",
                 "launch_decode_select_tokens",
                 "launch_decode_publish_tokens",
             ],
@@ -999,6 +1008,261 @@ def linear_attn_decode_step(
     return gated_out_buf
 
 
+@lru_cache(maxsize=1)
+def _flashinfer_gdn_prefill_fn() -> Any:
+    try:
+        from flashinfer.gdn_prefill import chunk_gated_delta_rule
+    except ImportError:
+        return None
+    return chunk_gated_delta_rule
+
+
+@triton.jit
+def _sm120_gdn_chunk_wy_prep_kernel(
+    k_norm_ptr,
+    v_in_ptr,
+    g_log_ptr,
+    beta_ptr,
+    query_start_loc_ptr,
+    g_cum_out_ptr,
+    w_out_ptr,
+    u_out_ptr,
+    a_ws_ptr,
+    CHUNK: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+    k_head = v_head // 2
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * CHUNK
+    if c_start >= q_end:
+        return
+
+    offs_c = tl.arange(0, CHUNK)
+    rows = c_start + offs_c
+    valid = rows < q_end
+    offs_d = tl.arange(0, 128)
+
+    k = tl.load(
+        k_norm_ptr + (rows[:, None] * 2 + k_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v = tl.load(
+        v_in_ptr + (rows[:, None] * 4 + v_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    beta = tl.where(
+        valid,
+        tl.load(beta_ptr + rows * 4 + v_head, mask=valid, other=0.0).to(tl.float32),
+        0.0,
+    )
+    g_step = tl.where(
+        valid,
+        tl.load(g_log_ptr + rows * 4 + v_head, mask=valid, other=0.0).to(tl.float32),
+        0.0,
+    )
+    g_cum = tl.cumsum(g_step, axis=0)
+    tl.store(g_cum_out_ptr + rows * 4 + v_head, g_cum, mask=valid)
+
+    k_bf16 = k.to(tl.bfloat16)
+    kkt = tl.dot(k_bf16, tl.trans(k_bf16))
+    strict_lower = offs_c[:, None] > offs_c[None, :]
+    g_diff = tl.where(strict_lower, g_cum[:, None] - g_cum[None, :], -1.0e20)
+    a_mat = tl.where(strict_lower, beta[:, None] * tl.exp(g_diff) * kkt, 0.0)
+
+    chunk_slot = (c_start // CHUNK) + seq_idx
+    a_base = a_ws_ptr + (chunk_slot * 4 + v_head) * (CHUNK * CHUNK)
+    tl.store(a_base + offs_c[:, None] * CHUNK + offs_c[None, :], a_mat)
+    for i in range(1, CHUNK):
+        row_a = tl.load(a_base + i * CHUNK + offs_c)
+        row_a = tl.where(offs_c < i, row_a, 0.0)
+        sub = tl.load(
+            a_base + offs_c[:, None] * CHUNK + offs_c[None, :],
+            mask=(offs_c[:, None] < i),
+            other=0.0,
+        )
+        new_row = -row_a - tl.sum(row_a[:, None] * sub, axis=0)
+        tl.store(a_base + i * CHUNK + offs_c, tl.where(offs_c < i, new_row, 0.0))
+
+    inv_a = tl.load(a_base + offs_c[:, None] * CHUNK + offs_c[None, :])
+    inv_a = tl.where(offs_c[:, None] == offs_c[None, :], 1.0, inv_a)
+
+    k_scaled = (k * (beta * tl.exp(g_cum))[:, None]).to(tl.bfloat16)
+    v_scaled = (v * beta[:, None]).to(tl.bfloat16)
+    inv_a_bf16 = inv_a.to(tl.bfloat16)
+    w_mat = tl.dot(inv_a_bf16, k_scaled)
+    u_mat = tl.dot(inv_a_bf16, v_scaled)
+
+    tl.store(
+        w_out_ptr + (rows[:, None] * 4 + v_head) * 128 + offs_d[None, :],
+        w_mat.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+    tl.store(
+        u_out_ptr + (rows[:, None] * 4 + v_head) * 128 + offs_d[None, :],
+        u_mat.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+
+
+@triton.jit
+def _sm120_gdn_chunk_recurrence_kernel(
+    q_norm_ptr,
+    k_norm_ptr,
+    g_cum_ptr,
+    w_ptr,
+    u_ptr,
+    ssm_state_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    raw_out_ptr,
+    cached_ssm_state_ptr,
+    restore_slot_ids_ptr,
+    save_slot_ids_ptr,
+    stride_ssm_slot,
+    stride_ssm_head,
+    stride_cached_ssm_slot,
+    stride_cached_ssm_head,
+    num_cached_slots,
+    CHUNK: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    HAS_RESTORE: tl.constexpr,
+    HAS_SAVE: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    hv_tile = tl.program_id(1).to(tl.int64)
+    v_head = hv_tile // (128 // BLOCK_V)
+    v_blk = hv_tile % (128 // BLOCK_V)
+    k_head = v_head // 2
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    offs_k = tl.arange(0, 128)
+    offs_v = v_blk * BLOCK_V + tl.arange(0, BLOCK_V)
+    offs_c = tl.arange(0, CHUNK)
+
+    ssm_ptrs = (
+        ssm_state_ptr
+        + slot * stride_ssm_slot
+        + v_head * stride_ssm_head
+        + offs_v[None, :] * 128
+        + offs_k[:, None]
+    )
+    restore_slot = -1
+    if HAS_RESTORE:
+        restore_slot = tl.load(restore_slot_ids_ptr + seq_idx).to(tl.int32)
+    if HAS_RESTORE and (restore_slot >= 0 and restore_slot < num_cached_slots):
+        r_ptrs = (
+            cached_ssm_state_ptr
+            + restore_slot.to(tl.int64) * stride_cached_ssm_slot
+            + v_head * stride_cached_ssm_head
+            + offs_v[None, :] * 128
+            + offs_k[:, None]
+        )
+        state = tl.load(r_ptrs)
+    elif start_pos == 0:
+        state = tl.zeros([128, BLOCK_V], dtype=tl.float32)
+    else:
+        state = tl.load(ssm_ptrs)
+
+    causal = offs_c[:, None] >= offs_c[None, :]
+    num_chunks = (q_end - q_start + CHUNK - 1) // CHUNK
+    for ci in range(0, num_chunks):
+        c_start = q_start + ci * CHUNK
+        rows = c_start + offs_c
+        valid = rows < q_end
+        last_row = tl.minimum(c_start + CHUNK, q_end) - 1
+
+        q = tl.load(
+            q_norm_ptr + (rows[:, None] * 2 + k_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        k = tl.load(
+            k_norm_ptr + (rows[:, None] * 2 + k_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + (rows[:, None] * 4 + v_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        u = tl.load(
+            u_ptr + (rows[:, None] * 4 + v_head) * 128 + offs_v[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        g_cum = tl.load(g_cum_ptr + rows * 4 + v_head, mask=valid, other=0.0)
+        g_last = tl.load(g_cum_ptr + last_row * 4 + v_head)
+
+        state_bf16 = state.to(tl.bfloat16)
+        v_new = u - tl.dot(w, state_bf16)
+        v_new_bf16 = v_new.to(tl.bfloat16)
+
+        o_inter = tl.dot(q, state_bf16) * tl.exp(g_cum)[:, None]
+        qkt = tl.dot(q, tl.trans(k))
+        g_diff = tl.where(causal, g_cum[:, None] - g_cum[None, :], -1.0e20)
+        attn = tl.where(causal, qkt * tl.exp(g_diff), 0.0).to(tl.bfloat16)
+        o_intra = tl.dot(attn, v_new_bf16)
+
+        tl.store(
+            raw_out_ptr + rows[:, None] * 512 + v_head * 128 + offs_v[None, :],
+            (o_inter + o_intra).to(tl.bfloat16),
+            mask=valid[:, None],
+        )
+
+        k_decay = (
+            k.to(tl.float32) * tl.where(valid, tl.exp(g_last - g_cum), 0.0)[:, None]
+        ).to(tl.bfloat16)
+        state = state * tl.exp(g_last) + tl.dot(tl.trans(k_decay), v_new_bf16)
+        if HAS_SAVE:
+            save_slot = tl.load(save_slot_ids_ptr + last_row).to(tl.int32)
+            if save_slot >= 0 and save_slot < num_cached_slots:
+                s_ptrs = (
+                    cached_ssm_state_ptr
+                    + save_slot.to(tl.int64) * stride_cached_ssm_slot
+                    + v_head * stride_cached_ssm_head
+                    + offs_v[None, :] * 128
+                    + offs_k[:, None]
+                )
+                tl.store(s_ptrs, state)
+
+    tl.store(ssm_ptrs, state)
+
+
+def _get_or_alloc_buf(
+    ws: dict[str, torch.Tensor] | None,
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    if ws is not None:
+        buf = ws.get(key)
+        if buf is not None and buf.dtype == dtype and buf.device == device and buf.numel() >= numel:
+            return buf.view(-1)[:numel].view(shape)
+        buf = torch.empty(shape, dtype=dtype, device=device)
+        ws[key] = buf
+        return buf
+    return torch.empty(shape, dtype=dtype, device=device)
+
+
 def linear_attn_prefill_varlen(
     qkvzba: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1022,8 +1286,17 @@ def linear_attn_prefill_varlen(
     restore_slot_ids: torch.Tensor | None = None,
     save_slot_ids: torch.Tensor | None = None,
     use_sigmoid_gate: bool = False,
+    max_seq_len: int = 0,
+    save_chunk_aligned: bool = False,
+    has_save_slots: bool | None = None,
+    prefill_ws: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Varlen prefill for Qwen3_5 / Qwen4 GatedDeltaNet keeping SSM tiles in registers across tokens."""
+    """Varlen prefill for Qwen3_5 / Qwen4 GatedDeltaNet (SM120).
+
+    Uses fused CUDA prefill conv1d + post-conv prep paired with Chunk-64 WY
+    Tensor-Core prefill (FlashInfer primary, Triton Chunk-64 WY fallback) for
+    long sequences, and fused CUDA recurrent for short / unaligned-save batches.
+    """
     total_rows = qkvzba.shape[0]
     if total_rows == 0 or num_seqs == 0:
         return gated_out_buf
@@ -1031,6 +1304,189 @@ def linear_attn_prefill_varlen(
     if parse_qwen_fused_gdn_enabled():
         ext = get_qwen35_cuda_ext()
         stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+        prefill_mode = parse_qwen_gdn_prefill_mode()
+        eff_max_len = max_seq_len if max_seq_len > 0 else total_rows
+        has_ckpt = cached_ssm_state is not None and save_slot_ids is not None
+        need_save_ckpts = has_ckpt and (has_save_slots is not False)
+        can_use_chunked = (
+            prefill_mode != "recurrent"
+            and (not need_save_ckpts or save_chunk_aligned)
+            and (eff_max_len >= 128 or prefill_mode in ("flashinfer", "triton_wy"))
+        )
+
+        if can_use_chunked:
+            fi_fn = _flashinfer_gdn_prefill_fn() if prefill_mode in ("auto", "flashinfer") else None
+            use_flashinfer = (
+                fi_fn is not None
+                and prefill_mode != "triton_wy"
+                and (
+                    prefill_mode == "flashinfer"
+                    or eff_max_len > 1024
+                    or total_rows >= 2048
+                )
+            )
+            device = qkvzba.device
+
+            q_buf = _get_or_alloc_buf(prefill_ws, "q_norm", (total_rows, 2, 128), dtype=torch.bfloat16, device=device)
+            k_buf = _get_or_alloc_buf(prefill_ws, "k_norm", (total_rows, 2, 128), dtype=torch.bfloat16, device=device)
+            v_buf = _get_or_alloc_buf(prefill_ws, "v_conv", (total_rows, 4, 128), dtype=torch.bfloat16, device=device)
+            g_buf = _get_or_alloc_buf(prefill_ws, "g_buf", (total_rows, 4), dtype=torch.float32, device=device)
+            beta_buf = _get_or_alloc_buf(prefill_ws, "beta_buf", (total_rows, 4), dtype=torch.float32, device=device)
+
+            ext.launch_gdn_prefill_conv_prep(
+                qkvzba,
+                conv_state,
+                conv_weight,
+                a_log,
+                dt_bias,
+                query_start_loc,
+                positions,
+                req_slot_ids,
+                q_buf,
+                k_buf,
+                v_buf,
+                g_buf,
+                beta_buf,
+                cached_conv_state,
+                restore_slot_ids,
+                save_slot_ids if need_save_ckpts else None,
+                num_seqs,
+                eff_max_len,
+                1.0 if use_flashinfer else 0.08838834764831845,
+                1 if use_flashinfer else 0,
+                stream_handle,
+            )
+
+            if use_flashinfer:
+                init_states = _get_or_alloc_buf(
+                    prefill_ws, "fi_init", (num_seqs, 4, 128, 128), dtype=torch.float32, device=device
+                )
+                final_states = _get_or_alloc_buf(
+                    prefill_ws, "fi_final", (num_seqs, 4, 128, 128), dtype=torch.float32, device=device
+                )
+                ext.launch_gdn_ssm_state_gather(
+                    ssm_state,
+                    cached_ssm_state,
+                    restore_slot_ids,
+                    query_start_loc,
+                    positions,
+                    req_slot_ids,
+                    init_states,
+                    num_seqs,
+                    stream_handle,
+                )
+                cu_i64 = query_start_loc[: num_seqs + 1].to(torch.int64)
+                state_ckpts: torch.Tensor | None = None
+                ckpt_cu: torch.Tensor | None = None
+                ckpt_every = 0
+                if need_save_ckpts:
+                    max_ckpts = total_rows // 64
+                    if max_ckpts > 0:
+                        seq_lens = query_start_loc[1 : num_seqs + 1] - query_start_loc[:num_seqs]
+                        ckpt_counts = torch.div(seq_lens, 64, rounding_mode="floor")
+                        ckpt_cu = torch.zeros(num_seqs + 1, dtype=torch.int32, device=device)
+                        torch.cumsum(ckpt_counts, dim=0, out=ckpt_cu[1:])
+                        state_ckpts = _get_or_alloc_buf(
+                            prefill_ws,
+                            "fi_ckpts",
+                            (max_ckpts, 4, 128, 128),
+                            dtype=torch.float32,
+                            device=device,
+                        )
+                        ckpt_every = 64
+
+                raw_view = raw_out_buf[:total_rows].view(total_rows, 4, 128)
+                fi_fn(
+                    q_buf,
+                    k_buf,
+                    v_buf,
+                    g=g_buf,
+                    beta=beta_buf,
+                    scale=0.08838834764831845,
+                    initial_state=init_states,
+                    output_final_state=True,
+                    cu_seqlens=cu_i64,
+                    output=raw_view,
+                    output_state=final_states,
+                    state_checkpoints=state_ckpts,
+                    checkpoint_cu_starts=ckpt_cu if ckpt_every > 0 else None,
+                    checkpoint_every_n_tokens=ckpt_every,
+                )
+                ext.launch_gdn_ssm_state_scatter(
+                    final_states,
+                    ssm_state,
+                    state_ckpts,
+                    ckpt_cu if ckpt_every > 0 else None,
+                    cached_ssm_state if ckpt_every > 0 else None,
+                    save_slot_ids if ckpt_every > 0 else None,
+                    query_start_loc,
+                    req_slot_ids,
+                    ckpt_every,
+                    num_seqs,
+                    stream_handle,
+                )
+            else:
+                max_chunks = triton.cdiv(eff_max_len, 64)
+                max_chunk_slots = triton.cdiv(total_rows, 64) + num_seqs + 1
+                g_cum = _get_or_alloc_buf(prefill_ws, "wy_g_cum", (total_rows, 4), dtype=torch.float32, device=device)
+                w_buf = _get_or_alloc_buf(prefill_ws, "wy_w", (total_rows, 4, 128), dtype=torch.bfloat16, device=device)
+                u_buf = _get_or_alloc_buf(prefill_ws, "wy_u", (total_rows, 4, 128), dtype=torch.bfloat16, device=device)
+                a_ws = _get_or_alloc_buf(
+                    prefill_ws, "wy_a_ws", (max_chunk_slots * 4, 64, 64), dtype=torch.float32, device=device
+                )
+                _sm120_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, 4)](
+                    k_buf,
+                    v_buf,
+                    g_buf,
+                    beta_buf,
+                    query_start_loc,
+                    g_cum,
+                    w_buf,
+                    u_buf,
+                    a_ws,
+                    CHUNK=64,
+                    num_warps=4,
+                )
+                has_restore = cached_ssm_state is not None and restore_slot_ids is not None
+                _sm120_gdn_chunk_recurrence_kernel[(num_seqs, 4 * 4)](
+                    q_buf,
+                    k_buf,
+                    g_cum,
+                    w_buf,
+                    u_buf,
+                    ssm_state,
+                    query_start_loc,
+                    positions,
+                    req_slot_ids,
+                    raw_out_buf,
+                    cached_ssm_state if (has_restore or need_save_ckpts) else ssm_state,
+                    restore_slot_ids if has_restore else req_slot_ids,
+                    save_slot_ids if need_save_ckpts else req_slot_ids,
+                    ssm_state.stride(0),
+                    ssm_state.stride(1),
+                    cached_ssm_state.stride(0) if cached_ssm_state is not None else 0,
+                    cached_ssm_state.stride(1) if cached_ssm_state is not None else 0,
+                    int(cached_ssm_state.shape[0]) if cached_ssm_state is not None else 0,
+                    CHUNK=64,
+                    BLOCK_V=32,
+                    HAS_RESTORE=has_restore,
+                    HAS_SAVE=need_save_ckpts,
+                    num_warps=4,
+                    num_stages=1,
+                )
+
+            ext.launch_gdn_rmsnorm_gated(
+                raw_out_buf,
+                qkvzba,
+                norm_weight,
+                gated_out_buf,
+                total_rows,
+                float(eps),
+                gate_mode,
+                stream_handle,
+            )
+            return gated_out_buf
+
         qk_scratch = (
             qk_norm_buf
             if qk_norm_buf is not None
@@ -1108,6 +1564,357 @@ def linear_attn_prefill_varlen(
         num_warps=4,
     )
     return gated_out_buf
+
+
+def linear_attn_spec_verify(
+    qkvzba: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_state: torch.Tensor,
+    norm_weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    qkv_conv_buf: torch.Tensor,
+    raw_out_buf: torch.Tensor,
+    gated_out_buf: torch.Tensor,
+    num_seqs: int,
+    max_q_len: int,
+    eps: float,
+    qk_norm_buf: torch.Tensor | None = None,
+    cached_conv_state: torch.Tensor | None = None,
+    cached_ssm_state: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
+    use_tree_wy: bool = False,
+    tree_parents: np.ndarray | None = None,
+    tree_commit_out: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """SM120 speculative verification for GatedDeltaNet.
+
+    Dispatches:
+      - Chain MTP (`1 <= max_q_len <= 16`, `not use_tree_wy`): single-launch fused CUDA
+        `launch_gdn_verify_mtp_vk` fusing conv1d + Q/K L2-norm + `[V, K]` recurrence +
+        per-token rollback checkpoints + gated RMSNorm epilogue.
+      - Tree-WY (`use_tree_wy=True` or `tree_parents is not None`): snapshot-free
+        `gdn_tree_wy_verify` (Ozaki 3-way BF16 split + O(log D) algebraic inversion)
+        writing compact `(kn, v, g, beta)` lazy-commit scratch into `tree_commit_out`.
+      - Fallback (`max_q_len > 16` or fused GDN disabled): `linear_attn_prefill_varlen`.
+    """
+    total_rows = qkvzba.shape[0]
+    if total_rows == 0 or num_seqs == 0:
+        return gated_out_buf
+    gate_mode = 1 if use_sigmoid_gate else 0
+
+    if use_tree_wy or tree_parents is not None:
+        from zstep_worker.kernels_sm120.tree_gdn import gdn_tree_wy_verify
+
+        ext = get_qwen35_cuda_ext()
+        stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+        device = qkvzba.device
+        if total_rows != num_seqs * max_q_len:
+            raise ValueError(
+                f"Tree-WY GDN verify requires uniform width per sequence "
+                f"(total_rows={total_rows}, num_seqs={num_seqs}, max_q_len={max_q_len})"
+            )
+        n_nodes = max_q_len
+        # Run conv1d + SiLU on a cloned conv_state so persistent state is only mutated on commit.
+        conv_tmp = conv_state.clone()
+        _causal_conv1d_prefill_varlen_kernel[(num_seqs, 1024 // 32)](
+            qkvzba,
+            conv_tmp,
+            conv_weight,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            qkv_conv_buf,
+            qkvzba.stride(0),
+            conv_tmp.stride(0),
+            BLOCK_C=32,
+            num_warps=2,
+        )
+        seq_starts = query_start_loc[:num_seqs].to(torch.int64)
+        seq_slots = req_slot_ids.index_select(0, seq_starts).to(torch.int32)
+        seq_start_pos = positions.index_select(0, seq_starts).to(torch.int32)
+        h0_indices = torch.where(
+            seq_start_pos == 0,
+            torch.full_like(seq_slots, -1),
+            seq_slots,
+        )
+        if tree_parents is not None:
+            p_arr = np.asarray(tree_parents, dtype=np.int32)
+            if p_arr.ndim == 1:
+                p_arr = np.broadcast_to(p_arr[None, :], (num_seqs, n_nodes)).copy()
+            parents_gpu = torch.from_numpy(p_arr).to(
+                device=device, dtype=torch.int32, non_blocking=True
+            )
+        else:
+            chain = torch.arange(-1, n_nodes - 1, dtype=torch.int32, device=device)
+            parents_gpu = chain.unsqueeze(0).expand(num_seqs, n_nodes).contiguous()
+
+        scratch_rows = torch.arange(num_seqs, dtype=torch.int32, device=device)
+        kn_buf = torch.empty((num_seqs, n_nodes, 2, 128), dtype=torch.float32, device=device)
+        v_buf = torch.empty((num_seqs, n_nodes, 4, 128), dtype=torch.float32, device=device)
+        g_buf = torch.empty((num_seqs, n_nodes, 4), dtype=torch.float32, device=device)
+        beta_buf = torch.empty((num_seqs, n_nodes, 4), dtype=torch.float32, device=device)
+
+        q_view = qkv_conv_buf[:total_rows, :256].view(total_rows, 2, 128).contiguous()
+        k_view = qkv_conv_buf[:total_rows, 256:512].view(total_rows, 2, 128).contiguous()
+        v_view = qkv_conv_buf[:total_rows, 512:1024].view(total_rows, 4, 128).contiguous()
+        b_view = qkvzba[:total_rows, 1536:1540].contiguous()
+        a_view = qkvzba[:total_rows, 1540:1544].contiguous()
+        raw_view = raw_out_buf[:total_rows].view(total_rows, 4, 128)
+
+        gdn_tree_wy_verify(
+            a_log=a_log,
+            a=a_view,
+            dt_bias=dt_bias.float(),
+            q=q_view,
+            k=k_view,
+            v=v_view,
+            b=b_view,
+            ssm_states=ssm_state,
+            cache_indices=h0_indices,
+            parents=parents_gpu,
+            scratch_rows=scratch_rows,
+            kn_buf=kn_buf,
+            v_buf=v_buf,
+            g_buf=g_buf,
+            beta_buf=beta_buf,
+            n_nodes=n_nodes,
+            out=raw_view,
+        )
+        if tree_commit_out is not None:
+            tree_commit_out["batch"] = {
+                "num_seqs": num_seqs,
+                "n_nodes": n_nodes,
+                "seq_slots": seq_slots,
+                "seq_start_pos": seq_start_pos,
+                "scratch_rows": scratch_rows,
+                "kn_buf": kn_buf,
+                "v_buf": v_buf,
+                "g_buf": g_buf,
+                "beta_buf": beta_buf,
+                "qkv_in": qkvzba[:total_rows, :1024].detach().clone(),
+            }
+        ext.launch_gdn_rmsnorm_gated(
+            raw_out_buf,
+            qkvzba,
+            norm_weight,
+            gated_out_buf,
+            total_rows,
+            float(eps),
+            gate_mode,
+            stream_handle,
+        )
+        return gated_out_buf
+
+    if parse_qwen_fused_gdn_enabled() and 1 <= max_q_len <= 16 and num_seqs <= 16:
+        ext = get_qwen35_cuda_ext()
+        stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+        ext.launch_gdn_verify_mtp_vk(
+            qkvzba,
+            conv_state,
+            conv_weight,
+            a_log,
+            dt_bias,
+            ssm_state,
+            norm_weight,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            gated_out_buf,
+            cached_conv_state,
+            cached_ssm_state,
+            restore_slot_ids,
+            save_slot_ids,
+            num_seqs,
+            float(eps),
+            stream_handle,
+            gate_mode,
+        )
+        return gated_out_buf
+
+    return linear_attn_prefill_varlen(
+        qkvzba,
+        conv_state,
+        conv_weight,
+        a_log,
+        dt_bias,
+        ssm_state,
+        norm_weight,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        qkv_conv_buf=qkv_conv_buf,
+        raw_out_buf=raw_out_buf,
+        gated_out_buf=gated_out_buf,
+        num_seqs=num_seqs,
+        eps=eps,
+        qk_norm_buf=qk_norm_buf,
+        cached_conv_state=cached_conv_state,
+        cached_ssm_state=cached_ssm_state,
+        restore_slot_ids=restore_slot_ids,
+        save_slot_ids=save_slot_ids,
+        use_sigmoid_gate=use_sigmoid_gate,
+        max_seq_len=max_q_len,
+    )
+
+
+@triton.jit
+def _sm120_tree_conv_commit_kernel(
+    conv_state_ptr,
+    qkv_in_ptr,
+    seq_slots_ptr,
+    seq_start_pos_ptr,
+    accepted_paths_ptr,
+    commit_lengths_ptr,
+    stride_conv_slot,
+    stride_qkv_row,
+    n_nodes,
+    BLOCK_C: tl.constexpr,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    c_blk = tl.program_id(1).to(tl.int64)
+    c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = c < 1024
+
+    slot = tl.load(seq_slots_ptr + seq_idx).to(tl.int64)
+    start_pos = tl.load(seq_start_pos_ptr + seq_idx).to(tl.int32)
+    n_acc = tl.load(commit_lengths_ptr + seq_idx).to(tl.int32)
+    st_base = conv_state_ptr + slot * stride_conv_slot + c * 3
+
+    if start_pos == 0:
+        prev1 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+        prev2 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+    else:
+        prev1 = tl.load(st_base + 1, mask=mask, other=0.0).to(tl.bfloat16)
+        prev2 = tl.load(st_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
+
+    if n_acc <= 0:
+        if start_pos == 0:
+            z = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+            tl.store(st_base + 0, z, mask=mask)
+            tl.store(st_base + 1, z, mask=mask)
+            tl.store(st_base + 2, z, mask=mask)
+        return
+
+    base_row = seq_idx * n_nodes
+    p_last = tl.load(accepted_paths_ptr + seq_idx * n_nodes + (n_acc - 1)).to(tl.int64)
+    s2 = tl.load(qkv_in_ptr + (base_row + p_last) * stride_qkv_row + c, mask=mask, other=0.0).to(
+        tl.bfloat16
+    )
+    if n_acc >= 2:
+        p_m2 = tl.load(accepted_paths_ptr + seq_idx * n_nodes + (n_acc - 2)).to(tl.int64)
+        s1 = tl.load(qkv_in_ptr + (base_row + p_m2) * stride_qkv_row + c, mask=mask, other=0.0).to(
+            tl.bfloat16
+        )
+    else:
+        s1 = prev2
+    if n_acc >= 3:
+        p_m3 = tl.load(accepted_paths_ptr + seq_idx * n_nodes + (n_acc - 3)).to(tl.int64)
+        s0 = tl.load(qkv_in_ptr + (base_row + p_m3) * stride_qkv_row + c, mask=mask, other=0.0).to(
+            tl.bfloat16
+        )
+    elif n_acc == 2:
+        s0 = prev2
+    else:
+        s0 = prev1
+
+    tl.store(st_base + 0, s0, mask=mask)
+    tl.store(st_base + 1, s1, mask=mask)
+    tl.store(st_base + 2, s2, mask=mask)
+
+
+@triton.jit
+def _sm120_zero_init_ssm_slots_kernel(
+    ssm_state_ptr,
+    seq_slots_ptr,
+    seq_start_pos_ptr,
+    stride_ssm_slot,
+    stride_ssm_head,
+):
+    seq_idx = tl.program_id(0).to(tl.int64)
+    hv = tl.program_id(1).to(tl.int64)
+    v_blk = tl.program_id(2).to(tl.int64)
+    start_pos = tl.load(seq_start_pos_ptr + seq_idx).to(tl.int32)
+    if start_pos != 0:
+        return
+    slot = tl.load(seq_slots_ptr + seq_idx).to(tl.int64)
+    offs_v = v_blk * 16 + tl.arange(0, 16)
+    offs_k = tl.arange(0, 128)
+    ptrs = (
+        ssm_state_ptr
+        + slot * stride_ssm_slot
+        + hv * stride_ssm_head
+        + offs_v[:, None] * 128
+        + offs_k[None, :]
+    )
+    tl.store(ptrs, tl.zeros([16, 128], dtype=tl.float32))
+
+
+def linear_attn_tree_commit(
+    *,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    batch_commit: dict[str, Any],
+    accepted_paths: np.ndarray,
+    commit_lengths: np.ndarray,
+) -> None:
+    """Apply batched snapshot-free lazy commit for verified sequences' accepted paths."""
+    from zstep_worker.kernels_sm120.tree_gdn import gdn_tree_lazy_commit
+
+    device = ssm_state.device
+    num_seqs = int(batch_commit["num_seqs"])
+    n_nodes = int(batch_commit["n_nodes"])
+    seq_slots: torch.Tensor = batch_commit["seq_slots"]
+    seq_start_pos: torch.Tensor = batch_commit["seq_start_pos"]
+
+    _sm120_zero_init_ssm_slots_kernel[(num_seqs, 4, 8)](
+        ssm_state,
+        seq_slots,
+        seq_start_pos,
+        ssm_state.stride(0),
+        ssm_state.stride(1),
+        num_warps=4,
+    )
+
+    paths_gpu = torch.from_numpy(np.asarray(accepted_paths, dtype=np.int32)).to(
+        device=device, non_blocking=True
+    )
+    lens_gpu = torch.from_numpy(np.asarray(commit_lengths, dtype=np.int32)).to(
+        device=device, non_blocking=True
+    )
+    gdn_tree_lazy_commit(
+        ssm_states=ssm_state,
+        cache_indices=seq_slots,
+        scratch_rows=batch_commit["scratch_rows"],
+        accepted_paths=paths_gpu,
+        commit_lengths=lens_gpu,
+        kn_buf=batch_commit["kn_buf"],
+        v_buf=batch_commit["v_buf"],
+        g_buf=batch_commit["g_buf"],
+        beta_buf=batch_commit["beta_buf"],
+        n_nodes=n_nodes,
+    )
+    qkv_in: torch.Tensor = batch_commit["qkv_in"]
+    _sm120_tree_conv_commit_kernel[(num_seqs, 1024 // 128)](
+        conv_state,
+        qkv_in,
+        seq_slots,
+        seq_start_pos,
+        paths_gpu,
+        lens_gpu,
+        conv_state.stride(0),
+        qkv_in.stride(0),
+        n_nodes,
+        BLOCK_C=128,
+        num_warps=4,
+    )
 
 
 # ---------------------------------------------------------------------------

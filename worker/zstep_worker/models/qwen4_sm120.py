@@ -35,6 +35,8 @@ from zstep_worker.kernels_sm120.qwen35_ops import (
     get_qwen35_cuda_ext,
     linear_attn_decode_step,
     linear_attn_prefill_varlen,
+    linear_attn_spec_verify,
+    linear_attn_tree_commit,
     max_moe_tiles_for_rows,
     skinny_linear,
     sparse_moe_tp8_forward,
@@ -831,6 +833,8 @@ class Qwen4StepRunner:
         self.lin_qk_norm_buf: torch.Tensor = torch.empty(
             (mt, 512), dtype=torch.float32, device=self.device
         )
+        self._gdn_prefill_ws: dict[str, torch.Tensor] = {}
+        self._pending_tree_commits: dict[int, dict[str, Any]] = {}
 
         # QSA scratch
         max_blocks_per_seq = max(1, self.max_pages_per_seq * 4)
@@ -1522,6 +1526,10 @@ class Qwen4StepRunner:
         max_q_len: int,
         qsl_gpu: torch.Tensor | None = None,
         sample_all_rows_direct: bool = False,
+        is_spec_verify: bool = False,
+        save_chunk_aligned: bool = False,
+        has_save_slots: bool | None = None,
+        use_tree_wy: bool = False,
     ) -> None:
         eps = self.config.rms_norm_eps
         sm_scale = self.config.head_dim**-0.5
@@ -1620,37 +1628,80 @@ class Qwen4StepRunner:
             if isinstance(lw, Qwen4LinearLayerWeights):
                 qkvzba = self.qkvzba_buf[:total_tokens]
                 skinny_linear(mixed, lw.w_qkvzba, out=qkvzba)
-                gated = linear_attn_prefill_varlen(
-                    qkvzba,
-                    self.conv_states[lw.state_layer_idx],
-                    lw.conv_w,
-                    lw.a_log,
-                    lw.dt_bias,
-                    self.ssm_states[lw.state_layer_idx],
-                    lw.gated_norm_w,
-                    qsl,
-                    self.positions_gpu[:total_tokens],
-                    self.req_slot_ids_gpu[:total_tokens],
-                    qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
-                    raw_out_buf=self.lin_raw_out_buf[:total_tokens],
-                    gated_out_buf=self.lin_gated_out_buf[:total_tokens],
-                    num_seqs=num_seqs,
-                    eps=eps,
-                    qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
-                    cached_conv_state=(
-                        self.cached_conv_states[lw.state_layer_idx]
-                        if self.cached_conv_states is not None
-                        else None
-                    ),
-                    cached_ssm_state=(
-                        self.cached_ssm_states[lw.state_layer_idx]
-                        if self.cached_ssm_states is not None
-                        else None
-                    ),
-                    restore_slot_ids=restore_ids,
-                    save_slot_ids=save_ids,
-                    use_sigmoid_gate=sig_gate,
-                )
+                if is_spec_verify:
+                    tree_out: dict[str, Any] | None = {} if use_tree_wy else None
+                    gated = linear_attn_spec_verify(
+                        qkvzba,
+                        self.conv_states[lw.state_layer_idx],
+                        lw.conv_w,
+                        lw.a_log,
+                        lw.dt_bias,
+                        self.ssm_states[lw.state_layer_idx],
+                        lw.gated_norm_w,
+                        qsl,
+                        self.positions_gpu[:total_tokens],
+                        self.req_slot_ids_gpu[:total_tokens],
+                        qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
+                        raw_out_buf=self.lin_raw_out_buf[:total_tokens],
+                        gated_out_buf=self.lin_gated_out_buf[:total_tokens],
+                        num_seqs=num_seqs,
+                        max_q_len=max_q_len,
+                        eps=eps,
+                        qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
+                        cached_conv_state=(
+                            self.cached_conv_states[lw.state_layer_idx]
+                            if self.cached_conv_states is not None
+                            else None
+                        ),
+                        cached_ssm_state=(
+                            self.cached_ssm_states[lw.state_layer_idx]
+                            if self.cached_ssm_states is not None
+                            else None
+                        ),
+                        restore_slot_ids=restore_ids,
+                        save_slot_ids=save_ids,
+                        use_sigmoid_gate=sig_gate,
+                        use_tree_wy=use_tree_wy,
+                        tree_commit_out=tree_out,
+                    )
+                    if tree_out is not None and "batch" in tree_out:
+                        self._pending_tree_commits[lw.state_layer_idx] = tree_out["batch"]
+                else:
+                    gated = linear_attn_prefill_varlen(
+                        qkvzba,
+                        self.conv_states[lw.state_layer_idx],
+                        lw.conv_w,
+                        lw.a_log,
+                        lw.dt_bias,
+                        self.ssm_states[lw.state_layer_idx],
+                        lw.gated_norm_w,
+                        qsl,
+                        self.positions_gpu[:total_tokens],
+                        self.req_slot_ids_gpu[:total_tokens],
+                        qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
+                        raw_out_buf=self.lin_raw_out_buf[:total_tokens],
+                        gated_out_buf=self.lin_gated_out_buf[:total_tokens],
+                        num_seqs=num_seqs,
+                        eps=eps,
+                        qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
+                        cached_conv_state=(
+                            self.cached_conv_states[lw.state_layer_idx]
+                            if self.cached_conv_states is not None
+                            else None
+                        ),
+                        cached_ssm_state=(
+                            self.cached_ssm_states[lw.state_layer_idx]
+                            if self.cached_ssm_states is not None
+                            else None
+                        ),
+                        restore_slot_ids=restore_ids,
+                        save_slot_ids=save_ids,
+                        use_sigmoid_gate=sig_gate,
+                        max_seq_len=max_q_len,
+                        save_chunk_aligned=save_chunk_aligned,
+                        has_save_slots=has_save_slots,
+                        prefill_ws=self._gdn_prefill_ws,
+                    )
                 torch.matmul(gated, lw.w_out_proj.t(), out=proj_local)
             else:
                 qkv_idx = self.qkv_idx_buf[:total_tokens]
@@ -1905,6 +1956,7 @@ class Qwen4StepRunner:
                             max_q_len=width,
                             qsl_gpu=qsl_b,
                             sample_all_rows_direct=True,
+                            is_spec_verify=True,
                         )
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
@@ -1918,6 +1970,7 @@ class Qwen4StepRunner:
                         max_q_len=width,
                         qsl_gpu=qsl_b,
                         sample_all_rows_direct=True,
+                        is_spec_verify=True,
                     )
                 capture_stream.synchronize()
                 dist.barrier(group=self.exchange_group)
@@ -2116,6 +2169,7 @@ class Qwen4StepRunner:
                 select_decode_bucket(num_seqs, self.verify_buckets[-1])
                 if (
                     header.is_dspark_verify != 0
+                    and not self.runtime_config.sm120.enable_tree_gdn_wy
                     and self.verify_graphs
                     and num_seqs <= self.verify_buckets[-1]
                     and num_sample == total_tokens
@@ -2221,6 +2275,8 @@ class Qwen4StepRunner:
                     and num_sample == total_tokens
                     and total_tokens > num_seqs
                 )
+                has_any_save = False
+                save_chunk_aligned = False
                 if (
                     self.num_cached_recurrent_slots > 0
                     and self.restore_slot_ids_cpu is not None
@@ -2241,6 +2297,7 @@ class Qwen4StepRunner:
                                 save_dest[row] = (
                                     self.num_recurrent_checkpoints + seq_idx * 8 + row - begin
                                 )
+                        has_any_save = True
                     elif self.num_recurrent_checkpoints > 0:
                         restore_np = plan.compressor_slot_ids(num_seqs)
                         np.copyto(self._restore_slot_ids_np[parity][:num_seqs], restore_np)
@@ -2249,6 +2306,12 @@ class Qwen4StepRunner:
                         )
                         save_np = plan.replay_mask(total_tokens).astype(np.int32)
                         save_dest[:] = np.where(save_np == 0xFF, -1, save_np)
+                        save_positions = np.flatnonzero(save_dest >= 0)
+                        has_any_save = bool(save_positions.size > 0)
+                        if has_any_save:
+                            seq_of_save = np.searchsorted(q_start_np, save_positions, side="right") - 1
+                            rel_of_save = save_positions - q_start_np[seq_of_save]
+                            save_chunk_aligned = bool(np.all((rel_of_save + 1) % 64 == 0))
                     else:
                         self._restore_slot_ids_np[parity][:num_seqs].fill(-1)
                         save_dest.fill(-1)
@@ -2260,6 +2323,10 @@ class Qwen4StepRunner:
                     )
 
                 max_q_len = int(q_lens.max()) if num_seqs > 0 else 1
+                use_tree_wy = bool(
+                    is_spec_verify and self.runtime_config.sm120.enable_tree_gdn_wy
+                )
+                self._pending_tree_commits.clear()
                 if self.exec_auditor.enabled:
                     ph = "verify" if is_spec_verify else "prefill"
                     fb_reason = (
@@ -2294,6 +2361,10 @@ class Qwen4StepRunner:
                     num_seqs=num_seqs,
                     num_sample_rows=num_sample,
                     max_q_len=max_q_len,
+                    is_spec_verify=is_spec_verify,
+                    save_chunk_aligned=save_chunk_aligned,
+                    has_save_slots=has_any_save,
+                    use_tree_wy=use_tree_wy,
                 )
                 if is_sampling and num_sample > 0:
                     self._apply_stochastic_sampling(
@@ -2321,6 +2392,52 @@ class Qwen4StepRunner:
         )
 
     def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
+        if self._pending_tree_commits:
+            first_batch = next(iter(self._pending_tree_commits.values()))
+            num_seqs = int(first_batch["num_seqs"])
+            n_nodes = int(first_batch["n_nodes"])
+            accepted_paths = np.zeros((num_seqs, n_nodes), dtype=np.int32)
+            commit_lengths = np.zeros((num_seqs,), dtype=np.int32)
+            for sequence in verified:
+                bi = sequence.batch_index
+                if 0 <= bi < num_seqs:
+                    n_acc = min(len(sequence.accepted_tokens), n_nodes)
+                    commit_lengths[bi] = n_acc
+                    for k in range(n_acc):
+                        accepted_paths[bi, k] = k
+            for layer_idx, batch_commit in self._pending_tree_commits.items():
+                linear_attn_tree_commit(
+                    conv_state=self.conv_states[layer_idx],
+                    ssm_state=self.ssm_states[layer_idx],
+                    batch_commit=batch_commit,
+                    accepted_paths=accepted_paths,
+                    commit_lengths=commit_lengths,
+                )
+            self._pending_tree_commits.clear()
+            for sequence in verified:
+                num_drafts = len(sequence.rows) - 1
+                num_accepted = len(sequence.accepted_tokens)
+                if num_drafts <= 0 or num_accepted > num_drafts:
+                    continue
+                scratch_slot = (
+                    self.num_recurrent_checkpoints
+                    + sequence.batch_index * 8
+                    + num_accepted
+                    - 1
+                )
+                if self.cached_idx_k_tails is not None:
+                    self.idx_k_tails[:, sequence.req_slot].copy_(
+                        self.cached_idx_k_tails[:, scratch_slot]
+                    )
+                if self.cached_ple_tok_hist is not None and self.cached_ple_conv_state is not None:
+                    self.ple_tok_hist[sequence.req_slot].copy_(
+                        self.cached_ple_tok_hist[scratch_slot]
+                    )
+                    self.ple_conv_state[sequence.req_slot].copy_(
+                        self.cached_ple_conv_state[scratch_slot]
+                    )
+            return
+
         if (
             self.cached_conv_states is None
             or self.cached_ssm_states is None

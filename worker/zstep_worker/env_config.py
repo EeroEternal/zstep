@@ -41,9 +41,11 @@ from zstep_worker.sail_config import (
 from zstep_worker.sm120_config import (
     VALID_NVFP4_ACT_MODES as VALID_NVFP4_ACT_MODES,
     VALID_QWEN_GDN_DECODE_MODES as VALID_QWEN_GDN_DECODE_MODES,
+    VALID_QWEN_GDN_PREFILL_MODES as VALID_QWEN_GDN_PREFILL_MODES,
     Sm120RuntimeConfig as Sm120RuntimeConfig,
     parse_qwen_fused_gdn_enabled as parse_qwen_fused_gdn_enabled,
     parse_qwen_gdn_decode_mode as parse_qwen_gdn_decode_mode,
+    parse_qwen_gdn_prefill_mode as parse_qwen_gdn_prefill_mode,
 )
 
 VALID_SPEC_METHODS: frozenset[str] = frozenset({"none", "ngram", "dspark", "mtp", "dfly2", "dfly"})
