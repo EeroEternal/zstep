@@ -454,3 +454,47 @@ def test_sm120_runtime_config_nebula_export_and_runner_dispatch(tmp_path) -> Non
     )
     with pytest.raises(RuntimeError, match="SAIL backend does not support"):
         resolve_step_runner_spec("qwen35_moe", sail_cfg)
+
+
+def test_ascend_runtime_config_roundtrip_all_fields() -> None:
+    """Every AscendRuntimeConfig field must survive WorkerRuntimeConfig.from_env().ascend."""
+    import dataclasses
+
+    from zstep_worker.ascend_config import AscendRuntimeConfig
+
+    non_default_env = {
+        "ZSTEP_BACKEND": "ascend",
+        "ZSTEP_ASCEND_ENABLE_NPUGRAPH": "0",
+        "ZSTEP_ASCEND_HCCL_OP_EXPANSION_MODE": "HOST",
+        "ZSTEP_ASCEND_SPARSE_ATTN_BACKEND": "eager_bf16",
+        "ZSTEP_ASCEND_MOE_BACKEND": "grouped_matmul",
+        "ZSTEP_ASCEND_USE_NZ_WEIGHTS": "0",
+        "ZSTEP_ASCEND_W8A8_ATTN": "1",
+        "ZSTEP_ASCEND_ENABLE_ASCENDC_OPS": "0",
+        "ZSTEP_ASCEND_MIX_MLA": "0",
+        "ZSTEP_ASCEND_MIX_SPARSE_PREFILL": "0",
+        "ZSTEP_ASCEND_INDEXER_TOPK": "0",
+        "ZSTEP_ASCEND_DP_ATTN": "0",
+        "ZSTEP_ASCEND_DP_SIZE": "4",
+        "ZSTEP_ASCEND_MEGA_MOE": "0",
+        "ZSTEP_ASCEND_MEGA_W4A8": "0",
+        "ZSTEP_ASCEND_CUBE_MOE": "1",
+        "ZSTEP_ASCEND_W4A8_MOE": "1",
+        "ZSTEP_ASCEND_EP_SIZE": "8",
+        "ZSTEP_ASCEND_FLASH_HOT_PAGES": "64",
+        "ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS": "1",
+        "ZSTEP_ASCEND_OBSERVE_PATH": "/tmp/obs_test.json",
+        "ZSTEP_ASCEND_GRAPH_TIERS": "512,4096",
+    }
+    defaults = AscendRuntimeConfig()
+    direct = AscendRuntimeConfig.from_env(non_default_env)
+    via_worker = WorkerRuntimeConfig.from_env(non_default_env).ascend
+
+    # Guard against future fields added to AscendRuntimeConfig without updating this test
+    for f in dataclasses.fields(AscendRuntimeConfig):
+        assert getattr(direct, f.name) != getattr(defaults, f.name), (
+            f"AscendRuntimeConfig.{f.name} is still at its default in non_default_env; "
+            "add an override so WorkerRuntimeConfig.ascend forwarding is verified."
+        )
+    assert via_worker == direct
+

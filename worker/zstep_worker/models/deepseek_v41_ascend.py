@@ -795,6 +795,7 @@ class DeepSeekV41AscendStepRunner:
                 f"cubemoe={int(self._cube_moe_enabled)}, "
                 f"mixmla={int(self._mix_mla_enabled)}, "
                 f"mixsparse={int(self._mix_sparse_prefill_enabled)}, "
+                f"idxtopk={int(self._indexer_topk_enabled)}, "
                 f"dram_kv={self.runtime_config.dram_kv_blocks}, "
                 f"flash_hot={self.flash_offload.hot_hbm_pages if self.flash_offload is not None else 0}, "
                 f"npugraph={n_dec + n_ver} [dec={n_dec}, ver={n_ver}], "
@@ -3023,6 +3024,13 @@ class DeepSeekV41AscendStepRunner:
             and _ext_mix.has_mix_sparse_prefill_mla()
             and self.head_dim == 512
         )
+        self._indexer_topk_enabled: bool = (
+            self.ascend_cfg.enable_indexer_topk
+            and _ext_mix is not None
+            and _ext_mix.has_indexer_topk_slots()
+            and _ext_mix.has_indexer_relu_wsum()
+            and self.index_topk <= 512
+        )
         mix_ws_bytes = (
             max(
                 64 * 1024 * 1024,
@@ -3629,19 +3637,35 @@ class DeepSeekV41AscendStepRunner:
             # q_idx/w_idx matmuls, RoPE, k_pages gather, bmm, HCCL all_reduce_f32, topk,
             # and sort while keeping indexer_k_cache fully populated above.
             comp_lens = (pos_i32 + 1) // max(cr, 1)
+            if self._indexer_topk_enabled and self.flash_offload is None:
+                ext_idx = ascend_ops.get_ascend_ops_extension()
+                assert ext_idx is not None
+                ext_idx.indexer_topk_slots_f32(
+                    None,
+                    None,
+                    comp_lens,
+                    self.row_seq_ids_npu[:rows],
+                    self.mla_bt_npu,
+                    self.shared_full_topk_buf[:rows],
+                    n_c=eff_max_c,
+                    lat_pp=lat_pp,
+                    mla_arena_base=self.mla_arena_base[kv_src],
+                    out_col_off=128,
+                    topk=self.index_topk,
+                )
+                return None if idx.is_candidate_source else candidates_mask
             c_offs = self._comp_arange_npu[:eff_max_c]
             valid_pick = c_offs[None, :] < comp_lens[:, None]
-            c_offs_i64 = c_offs.to(torch.int64)
             seq_ids_2d = self.row_seq_ids_npu[:rows, None]
             phys_mla_p = self._remap_mla_pages_npu(
                 ascend_ops.gather_bt_2d(
-                    self.mla_bt_npu, seq_ids_2d, (c_offs_i64 // lat_pp)[None, :]
+                    self.mla_bt_npu, seq_ids_2d, (c_offs // lat_pp)[None, :]
                 )
             )
             mla_slots = (
                 self.mla_arena_base[kv_src]
                 + phys_mla_p * lat_pp
-                + (c_offs_i64 % lat_pp).to(torch.int32)[None, :]
+                + (c_offs % lat_pp)[None, :]
             )
             picked_slots = torch.where(valid_pick & (phys_mla_p > 0), mla_slots, -1)
             self.shared_full_topk_buf[:rows, 128 : 128 + eff_max_c] = picked_slots
@@ -3674,7 +3698,7 @@ class DeepSeekV41AscendStepRunner:
             :, :eff_max_c, :
         ]
 
-        w_scaled_f32 = w_idx.float() * self.index_weight_scale
+        ext_idx = ascend_ops.get_ascend_ops_extension() if self._indexer_topk_enabled else None
         if uniform_width >= 1:
             q_bmm = q_idx.view(
                 num_seqs, uniform_width * self.index_local_heads, self.index_head_dim
@@ -3682,11 +3706,26 @@ class DeepSeekV41AscendStepRunner:
             raw_sc = torch.bmm(q_bmm, k_seq.transpose(1, 2)).view(
                 rows, self.index_local_heads, eff_max_c
             )
-            scores_local = (raw_sc.float().relu_() * w_scaled_f32.unsqueeze(-1)).sum(dim=1)
+            if ext_idx is not None:
+                scores_local = torch.empty(
+                    (rows, eff_max_c), dtype=torch.float32, device=self.device
+                )
+                ext_idx.indexer_relu_wsum_bf16(
+                    raw_sc,
+                    w_idx,
+                    scores_local,
+                    weight_scale=self.index_weight_scale,
+                )
+            else:
+                w_scaled_f32 = w_idx.float() * self.index_weight_scale
+                scores_local = (raw_sc.float().relu_() * w_scaled_f32.unsqueeze(-1)).sum(dim=1)
         else:
             assert qsl_np is not None
             scores_local = torch.zeros(
                 (rows, eff_max_c), dtype=torch.float32, device=self.device
+            )
+            w_scaled_f32 = (
+                None if ext_idx is not None else (w_idx.float() * self.index_weight_scale)
             )
             for s_i in range(num_seqs):
                 s_beg = int(qsl_np[s_i])
@@ -3697,18 +3736,25 @@ class DeepSeekV41AscendStepRunner:
                 raw_sub = torch.matmul(q_sub, k_seq[s_i].t()).view(
                     s_end - s_beg, self.index_local_heads, eff_max_c
                 )
-                scores_local[s_beg:s_end] = (
-                    raw_sub.float().relu_() * w_scaled_f32[s_beg:s_end].unsqueeze(-1)
-                ).sum(dim=1)
+                if ext_idx is not None:
+                    ext_idx.indexer_relu_wsum_bf16(
+                        raw_sub,
+                        w_idx[s_beg:s_end],
+                        scores_local[s_beg:s_end],
+                        weight_scale=self.index_weight_scale,
+                    )
+                else:
+                    assert w_scaled_f32 is not None
+                    scores_local[s_beg:s_end] = (
+                        raw_sub.float().relu_() * w_scaled_f32[s_beg:s_end].unsqueeze(-1)
+                    ).sum(dim=1)
 
         scores_red = torch.empty_like(scores_local)
         self.tp_comm.all_reduce_f32(scores_local, output=scores_red)
 
-        comp_lens = (pos_i32 + 1) // max(cr, 1)
-        c_offs = self._comp_arange_npu[:eff_max_c]
-        reachable = c_offs[None, :] < comp_lens[:, None]
-        scores_masked = torch.where(reachable, scores_red, -1.0e30)
+        comp_lens = (pos_i32 + 1) if cr <= 1 else ((pos_i32 + 1) // cr)
 
+        need_cand_blocks = False
         if idx.is_candidate_source:
             num_blk = (
                 eff_max_c + self.candidate_block_size - 1
@@ -3716,27 +3762,70 @@ class DeepSeekV41AscendStepRunner:
             if num_blk <= self.candidate_topk_blocks:
                 candidates_mask = None
             else:
-                pad_c = (-eff_max_c) % self.candidate_block_size
-                sc_pad = (
-                    F.pad(scores_masked, (0, pad_c), value=-1.0e30)
-                    if pad_c > 0
-                    else scores_masked
+                need_cand_blocks = True
+
+        if ext_idx is not None and self.flash_offload is None and not need_cand_blocks:
+            cand_arg = (
+                candidates_mask
+                if (idx.uses_candidates and candidates_mask is not None)
+                else None
+            )
+            ext_idx.indexer_topk_slots_f32(
+                scores_red,
+                cand_arg,
+                comp_lens,
+                self.row_seq_ids_npu[:rows],
+                self.mla_bt_npu,
+                self.shared_full_topk_buf[:rows],
+                n_c=eff_max_c,
+                lat_pp=lat_pp,
+                mla_arena_base=self.mla_arena_base[kv_src],
+                out_col_off=128,
+                topk=self.index_topk,
+            )
+            return candidates_mask
+
+        c_offs = self._comp_arange_npu[:eff_max_c]
+        reachable = c_offs[None, :] < comp_lens[:, None]
+        scores_masked = torch.where(reachable, scores_red, -1.0e30)
+
+        if need_cand_blocks:
+            pad_c = (-eff_max_c) % self.candidate_block_size
+            sc_pad = (
+                F.pad(scores_masked, (0, pad_c), value=-1.0e30)
+                if pad_c > 0
+                else scores_masked
+            )
+            blk_sc = sc_pad.unflatten(-1, (-1, self.candidate_block_size)).amax(dim=-1)
+            last_blk = ((comp_lens - 1).clamp(min=0)) // self.candidate_block_size
+            b_idx = self._comp_arange_npu[: blk_sc.shape[1]]
+            blk_sc = torch.where(b_idx[None, :] == last_blk[:, None], 1.0e30, blk_sc)
+            top_b = blk_sc.topk(self.candidate_topk_blocks, dim=-1)
+            # Use float32 scatter_ to avoid Ascend 910C AiCPU bool.scatter_ fallback!
+            keep_f32 = torch.zeros_like(blk_sc, dtype=torch.float32).scatter_(
+                -1, top_b.indices, (top_b.values > -1.0e29).to(torch.float32)
+            )
+            candidates_mask = (
+                (keep_f32 > 0.5)
+                .unsqueeze(-1)
+                .expand(-1, -1, self.candidate_block_size)
+                .reshape(rows, -1)[:, :eff_max_c]
+            )
+            if ext_idx is not None and self.flash_offload is None:
+                ext_idx.indexer_topk_slots_f32(
+                    scores_red,
+                    None,
+                    comp_lens,
+                    self.row_seq_ids_npu[:rows],
+                    self.mla_bt_npu,
+                    self.shared_full_topk_buf[:rows],
+                    n_c=eff_max_c,
+                    lat_pp=lat_pp,
+                    mla_arena_base=self.mla_arena_base[kv_src],
+                    out_col_off=128,
+                    topk=self.index_topk,
                 )
-                blk_sc = sc_pad.unflatten(-1, (-1, self.candidate_block_size)).amax(dim=-1)
-                last_blk = ((comp_lens - 1).clamp(min=0)) // self.candidate_block_size
-                b_idx = self._comp_arange_npu[: blk_sc.shape[1]]
-                blk_sc = torch.where(b_idx[None, :] == last_blk[:, None], 1.0e30, blk_sc)
-                top_b = blk_sc.topk(self.candidate_topk_blocks, dim=-1)
-                # Use float32 scatter_ to avoid Ascend 910C AiCPU bool.scatter_ fallback!
-                keep_f32 = torch.zeros_like(blk_sc, dtype=torch.float32).scatter_(
-                    -1, top_b.indices, (top_b.values > -1.0e29).to(torch.float32)
-                )
-                candidates_mask = (
-                    (keep_f32 > 0.5)
-                    .unsqueeze(-1)
-                    .expand(-1, -1, self.candidate_block_size)
-                    .reshape(rows, -1)[:, :eff_max_c]
-                )
+                return candidates_mask
         elif idx.uses_candidates and candidates_mask is not None:
             scores_masked = torch.where(
                 candidates_mask[:, :eff_max_c], scores_masked, -1.0e20
@@ -3746,15 +3835,13 @@ class DeepSeekV41AscendStepRunner:
         top_vals, top_c = scores_masked.topk(k_pick, dim=-1, sorted=False)
         # Sort in float32 to hit Ascend 910C AI Core Sort32 (int64 sort falls back to AiCPU!)
         top_c_f32, perm = top_c.to(torch.float32).sort(dim=-1)
-        top_c_sorted = top_c_f32.to(torch.int64)
+        top_c_i32 = top_c_f32.to(torch.int32)
         top_vals_sorted = top_vals.gather(1, perm)
-        valid_pick = (top_c_sorted < comp_lens[:, None].to(torch.int64)) & (
-            top_vals_sorted > -1.0e19
-        )
+        valid_pick = (top_c_i32 < comp_lens[:, None]) & (top_vals_sorted > -1.0e19)
 
         seq_ids_2d = self.row_seq_ids_npu[:rows, None]
         logical_mla_p = ascend_ops.gather_bt_2d(
-            self.mla_bt_npu, seq_ids_2d, top_c_sorted // lat_pp
+            self.mla_bt_npu, seq_ids_2d, top_c_i32 // lat_pp
         )
         if (
             self.flash_offload is not None
@@ -3791,7 +3878,7 @@ class DeepSeekV41AscendStepRunner:
         mla_slots = (
             self.mla_arena_base[kv_src]
             + phys_mla_p * lat_pp
-            + (top_c_sorted % lat_pp).to(torch.int32)
+            + (top_c_i32 % lat_pp)
         )
         picked_slots = torch.where(valid_pick & (phys_mla_p > 0), mla_slots, -1)
         self.shared_full_topk_buf[:rows, 128 : 128 + k_pick] = picked_slots

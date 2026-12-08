@@ -652,6 +652,38 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,  # stream
             ]
             lib.zstep_launch_mix_sparse_prefill_mla.restype = None
+        if hasattr(lib, "zstep_launch_indexer_relu_wsum_bf16"):
+            lib.zstep_launch_indexer_relu_wsum_bf16.argtypes = [
+                ctypes.c_void_p,  # raw_sc
+                ctypes.c_void_p,  # w_idx
+                ctypes.c_void_p,  # out_scores
+                ctypes.c_int32,   # rows
+                ctypes.c_int32,   # H_loc
+                ctypes.c_int32,   # N_c
+                ctypes.c_float,   # weight_scale
+                ctypes.c_void_p,  # stream
+            ]
+            lib.zstep_launch_indexer_relu_wsum_bf16.restype = None
+        if hasattr(lib, "zstep_launch_indexer_topk_slots_f32"):
+            lib.zstep_launch_indexer_topk_slots_f32.argtypes = [
+                ctypes.c_void_p,  # scores
+                ctypes.c_void_p,  # cand_mask
+                ctypes.c_void_p,  # comp_lens
+                ctypes.c_void_p,  # row_seq_ids
+                ctypes.c_void_p,  # mla_bt
+                ctypes.c_void_p,  # out_topk
+                ctypes.c_int32,   # rows
+                ctypes.c_int32,   # N_c
+                ctypes.c_int32,   # cand_stride
+                ctypes.c_int32,   # bt_width
+                ctypes.c_int32,   # lat_pp
+                ctypes.c_int32,   # mla_arena_base
+                ctypes.c_int32,   # out_stride
+                ctypes.c_int32,   # out_col_off
+                ctypes.c_int32,   # K
+                ctypes.c_void_p,  # stream
+            ]
+            lib.zstep_launch_indexer_topk_slots_f32.restype = None
         if hasattr(lib, "zstep_launch_tp_top1_reduce"):
             lib.zstep_launch_tp_top1_reduce.argtypes = [
                 ctypes.c_void_p,
@@ -751,6 +783,12 @@ class _AscendCOpsBridge:
 
     def has_mix_sparse_prefill_mla(self) -> bool:
         return hasattr(self._lib, "zstep_launch_mix_sparse_prefill_mla")
+
+    def has_indexer_relu_wsum(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_indexer_relu_wsum_bf16")
+
+    def has_indexer_topk_slots(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_indexer_topk_slots_f32")
 
     def has_tp_top1_reduce(self) -> bool:
         return hasattr(self._lib, "zstep_launch_tp_top1_reduce")
@@ -1047,6 +1085,88 @@ class _AscendCOpsBridge:
             self._stream_ptr(q_c.device),
         )
         return out
+
+    def indexer_relu_wsum_bf16(
+        self,
+        raw_sc: torch.Tensor,
+        w_idx: torch.Tensor,
+        out_scores: torch.Tensor,
+        *,
+        weight_scale: float,
+    ) -> torch.Tensor:
+        raw_c = raw_sc if raw_sc.is_contiguous() else raw_sc.contiguous()
+        w_c = w_idx if w_idx.is_contiguous() else w_idx.contiguous()
+        self._lib.zstep_launch_indexer_relu_wsum_bf16(
+            raw_c.data_ptr(),
+            w_c.data_ptr(),
+            out_scores.data_ptr(),
+            int(raw_c.shape[0]),
+            int(raw_c.shape[1]),
+            int(raw_c.shape[2]),
+            float(weight_scale),
+            self._stream_ptr(raw_c.device),
+        )
+        return out_scores
+
+    def indexer_topk_slots_f32(
+        self,
+        scores_f32: torch.Tensor | None,
+        cand_mask: torch.Tensor | None,
+        comp_lens_i32: torch.Tensor,
+        row_seq_ids_i32: torch.Tensor,
+        mla_bt_i32: torch.Tensor,
+        out_topk_i32: torch.Tensor,
+        *,
+        n_c: int,
+        lat_pp: int,
+        mla_arena_base: int,
+        out_col_off: int,
+        topk: int,
+    ) -> torch.Tensor:
+        sc_c = (
+            None
+            if scores_f32 is None
+            else (scores_f32 if scores_f32.is_contiguous() else scores_f32.contiguous())
+        )
+        mk_c = (
+            None
+            if cand_mask is None
+            else (cand_mask if cand_mask.is_contiguous() else cand_mask.contiguous())
+        )
+        cl_c = (
+            comp_lens_i32
+            if comp_lens_i32.is_contiguous() and comp_lens_i32.dtype == torch.int32
+            else comp_lens_i32.to(torch.int32).contiguous()
+        )
+        sid_c = (
+            row_seq_ids_i32
+            if row_seq_ids_i32.is_contiguous() and row_seq_ids_i32.dtype == torch.int32
+            else row_seq_ids_i32.to(torch.int32).contiguous()
+        )
+        bt_c = (
+            mla_bt_i32
+            if mla_bt_i32.is_contiguous() and mla_bt_i32.dtype == torch.int32
+            else mla_bt_i32.to(torch.int32).contiguous()
+        )
+        self._lib.zstep_launch_indexer_topk_slots_f32(
+            sc_c.data_ptr() if sc_c is not None else 0,
+            mk_c.data_ptr() if mk_c is not None else 0,
+            cl_c.data_ptr(),
+            sid_c.data_ptr(),
+            bt_c.data_ptr(),
+            out_topk_i32.data_ptr(),
+            int(out_topk_i32.shape[0]),
+            int(n_c),
+            int(mk_c.shape[1]) if mk_c is not None else 0,
+            int(bt_c.shape[1]),
+            int(lat_pp),
+            int(mla_arena_base),
+            int(out_topk_i32.stride(0)),
+            int(out_col_off),
+            int(topk),
+            self._stream_ptr(out_topk_i32.device),
+        )
+        return out_topk_i32
 
     def bf16_add_top1_pack(
         self,

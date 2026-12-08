@@ -53,6 +53,8 @@
 #include "aclrtlaunch_dsv41_attn_sink_softmax_bf16.h"
 #include "aclrtlaunch_dsv41_mix_seq_shared_mla.h"
 #include "aclrtlaunch_dsv41_mix_sparse_prefill_mla.h"
+#include "aclrtlaunch_dsv41_indexer_relu_wsum_bf16.h"
+#include "aclrtlaunch_dsv41_indexer_topk_slots_f32.h"
 #include "aclrtlaunch_dsv41_tp_top1_reduce.h"
 #include "aclrtlaunch_dsv41_tp_top2_reduce.h"
 #include "aclrtlaunch_dsv41_engram_lookup_dequant.h"
@@ -2309,6 +2311,75 @@ void zstep_launch_qwen4_mix_w8a8_moe(
         max_slots,
         has_shared,
         do_p2p_ar);
+}
+
+void zstep_launch_indexer_relu_wsum_bf16(
+    void* raw_sc,
+    void* w_idx,
+    void* out_scores,
+    int32_t rows,
+    int32_t H_loc,
+    int32_t N_c,
+    float weight_scale,
+    void* stream)
+{
+    if (rows <= 0 || H_loc <= 0 || N_c <= 0) {
+        return;
+    }
+    int64_t n_tiles = (static_cast<int64_t>(N_c) + 4095) / 4096;
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(rows) * n_tiles);
+    ACLRT_LAUNCH_KERNEL(dsv41_indexer_relu_wsum_bf16)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        raw_sc,
+        w_idx,
+        out_scores,
+        rows,
+        H_loc,
+        N_c,
+        weight_scale);
+}
+
+void zstep_launch_indexer_topk_slots_f32(
+    void* scores,
+    void* cand_mask,
+    void* comp_lens,
+    void* row_seq_ids,
+    void* mla_bt,
+    void* out_topk,
+    int32_t rows,
+    int32_t N_c,
+    int32_t cand_stride,
+    int32_t bt_width,
+    int32_t lat_pp,
+    int32_t mla_arena_base,
+    int32_t out_stride,
+    int32_t out_col_off,
+    int32_t K,
+    void* stream)
+{
+    if (rows <= 0 || K <= 0 || lat_pp <= 0) {
+        return;
+    }
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(rows));
+    ACLRT_LAUNCH_KERNEL(dsv41_indexer_topk_slots_f32)(
+        block_dim,
+        reinterpret_cast<aclrtStream>(stream),
+        scores,
+        cand_mask,
+        comp_lens,
+        row_seq_ids,
+        mla_bt,
+        out_topk,
+        rows,
+        N_c,
+        cand_stride,
+        bt_width,
+        lat_pp,
+        mla_arena_base,
+        out_stride,
+        out_col_off,
+        K);
 }
 
 } // extern "C"
