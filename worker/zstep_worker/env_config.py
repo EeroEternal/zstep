@@ -232,7 +232,11 @@ class WorkerRuntimeConfig:
     ascend_sparse_attn_backend: str = "auto"
     ascend_moe_backend: str = "auto"
     ascend_use_nz_weights: bool = True
+    ascend_w8a8_attn: bool | None = None
     ascend_enable_ascendc_ops: bool = True
+    ascend_enable_mix_mla: bool = True
+    ascend_enable_mix_sparse_prefill: bool = True
+    ascend_enable_indexer_topk: bool = True
     ascend_enable_dp_attn: bool = True
     ascend_dp_size: int = 0
     ascend_enable_mega_moe: bool = True
@@ -508,7 +512,11 @@ class WorkerRuntimeConfig:
             ascend_sparse_attn_backend=ascend.sparse_attn_backend,
             ascend_moe_backend=ascend.moe_backend,
             ascend_use_nz_weights=ascend.use_nz_weights,
+            ascend_w8a8_attn=ascend.w8a8_attn,
             ascend_enable_ascendc_ops=ascend.enable_ascendc_ops,
+            ascend_enable_mix_mla=ascend.enable_mix_mla,
+            ascend_enable_mix_sparse_prefill=ascend.enable_mix_sparse_prefill,
+            ascend_enable_indexer_topk=ascend.enable_indexer_topk,
             ascend_enable_dp_attn=ascend.enable_dp_attn,
             ascend_dp_size=ascend.dp_size,
             ascend_enable_mega_moe=ascend.enable_mega_moe,
@@ -595,7 +603,11 @@ class WorkerRuntimeConfig:
             sparse_attn_backend=self.ascend_sparse_attn_backend,
             moe_backend=self.ascend_moe_backend,
             use_nz_weights=self.ascend_use_nz_weights,
+            w8a8_attn=self.ascend_w8a8_attn,
             enable_ascendc_ops=self.ascend_enable_ascendc_ops,
+            enable_mix_mla=self.ascend_enable_mix_mla,
+            enable_mix_sparse_prefill=self.ascend_enable_mix_sparse_prefill,
+            enable_indexer_topk=self.ascend_enable_indexer_topk,
             enable_dp_attn=self.ascend_enable_dp_attn,
             dp_size=self.ascend_dp_size,
             enable_mega_moe=self.ascend_enable_mega_moe,

@@ -86,6 +86,7 @@ class AscendRuntimeConfig:
     enable_ascendc_ops: bool = True
     enable_mix_mla: bool = True
     enable_mix_sparse_prefill: bool = True
+    enable_indexer_topk: bool = True
     enable_dp_attn: bool = True
     dp_size: int = 0
     enable_mega_moe: bool = True
@@ -135,6 +136,7 @@ class AscendRuntimeConfig:
         enable_mix_sparse_prefill = _parse_flag(
             "ZSTEP_ASCEND_MIX_SPARSE_PREFILL", True, environ=env
         )
+        enable_indexer_topk = _parse_flag("ZSTEP_ASCEND_INDEXER_TOPK", True, environ=env)
         enable_dp_attn = _parse_flag("ZSTEP_ASCEND_DP_ATTN", True, environ=env)
         dp_size = _parse_int("ZSTEP_ASCEND_DP_SIZE", 0, environ=env)
         if dp_size not in (0, 1, 2, 4):
@@ -185,6 +187,7 @@ class AscendRuntimeConfig:
             enable_ascendc_ops=enable_ascendc_ops,
             enable_mix_mla=enable_mix_mla,
             enable_mix_sparse_prefill=enable_mix_sparse_prefill,
+            enable_indexer_topk=enable_indexer_topk,
             enable_dp_attn=enable_dp_attn,
             dp_size=dp_size,
             enable_mega_moe=enable_mega_moe,
@@ -209,6 +212,7 @@ class AscendRuntimeConfig:
             f"ascend_c={int(self.enable_ascendc_ops)} "
             f"ascend_mix_mla={int(self.enable_mix_mla)} "
             f"ascend_mix_sparse={int(self.enable_mix_sparse_prefill)} "
+            f"ascend_idx_topk={int(self.enable_indexer_topk)} "
             f"ascend_dp_attn={int(self.enable_dp_attn)} "
             f"ascend_dp={self.dp_size} "
             f"ascend_mega_moe={int(self.enable_mega_moe)} "
