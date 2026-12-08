@@ -28,6 +28,7 @@ from zstep_worker.kernels_ascend.dsv41_ascend_ops import (
 )
 
 _QWEN4_OPS_BRIDGE: Qwen4AscendOps | None = None
+_QWEN4_OPS_AOT_PATH: str = ""
 
 
 def build_qwen4_neox_cos_sin_table(
@@ -172,6 +173,22 @@ class Qwen4AscendOps:
         ]
         lib.zstep_launch_qwen4_ple_dilated_conv1d_add.restype = None
 
+        if hasattr(lib, "zstep_launch_qwen4_ple_dilated_conv1d_add_prefill"):
+            lib.zstep_launch_qwen4_ple_dilated_conv1d_add_prefill.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_qwen4_ple_dilated_conv1d_add_prefill.restype = None
+
         lib.zstep_launch_qwen4_gdn_conv1d.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -189,6 +206,23 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
         ]
         lib.zstep_launch_qwen4_gdn_conv1d.restype = None
+
+        if hasattr(lib, "zstep_launch_qwen4_gdn_conv1d_prefill"):
+            lib.zstep_launch_qwen4_gdn_conv1d_prefill.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_qwen4_gdn_conv1d_prefill.restype = None
 
         lib.zstep_launch_qwen4_gdn_delta_recurrence_gated_norm.argtypes = [
             ctypes.c_void_p,
@@ -587,6 +621,28 @@ class Qwen4AscendOps:
         is_decode: bool,
         save_state: torch.Tensor | None = None,
     ) -> None:
+        num_rows = int(gv.shape[0])
+        if (
+            not is_decode
+            and save_state is None
+            and num_rows >= 32
+            and num_seqs <= 512
+            and hasattr(self._lib, "zstep_launch_qwen4_ple_dilated_conv1d_add_prefill")
+        ):
+            self._lib.zstep_launch_qwen4_ple_dilated_conv1d_add_prefill(
+                gv.data_ptr(),
+                gvn.data_ptr(),
+                conv_w.data_ptr(),
+                conv_state.data_ptr(),
+                hyper.data_ptr(),
+                qsl.data_ptr(),
+                req_slots.data_ptr(),
+                positions.data_ptr(),
+                int(num_seqs),
+                num_rows,
+                self._stream_ptr(gv.device),
+            )
+            return
         self._lib.zstep_launch_qwen4_ple_dilated_conv1d_add(
             gv.data_ptr(),
             gvn.data_ptr(),
@@ -618,6 +674,29 @@ class Qwen4AscendOps:
         is_decode: bool,
         save_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        num_rows = int(qkvzba.shape[0])
+        if (
+            not is_decode
+            and save_states is None
+            and num_rows >= 32
+            and num_seqs <= 512
+            and hasattr(self._lib, "zstep_launch_qwen4_gdn_conv1d_prefill")
+        ):
+            self._lib.zstep_launch_qwen4_gdn_conv1d_prefill(
+                qkvzba.data_ptr(),
+                conv_w.data_ptr(),
+                conv_states.data_ptr(),
+                out.data_ptr(),
+                qsl.data_ptr(),
+                req_slots.data_ptr(),
+                positions.data_ptr(),
+                int(num_seqs),
+                num_rows,
+                int(conv_dim),
+                int(qkvzba.shape[1]),
+                self._stream_ptr(qkvzba.device),
+            )
+            return out
         self._lib.zstep_launch_qwen4_gdn_conv1d(
             qkvzba.data_ptr(),
             conv_w.data_ptr(),
@@ -1140,34 +1219,124 @@ class Qwen4MixMoeWorkspace:
         self.y_local = torch.empty((max_tokens, hidden_size), dtype=torch.bfloat16, device=device)
 
 
-def quant_pack_qwen4_w8a8_nz(w_e_n_k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-output-channel symmetric INT8 quantization + 64 KB direct-L0A zZ fractal packing."""
+def quant_pack_qwen4_w8a8_nz(
+    w_e_n_k: torch.Tensor,
+    *,
+    return_gmm: bool = False,
+    use_nz: bool = True,
+) -> tuple[torch.Tensor, ...]:
+    """Per-output-channel symmetric INT8 quantization + 64 KB direct-L0A zZ fractal packing.
+
+    When `return_gmm=True`, also returns `(w_gmm_i8, sc_bf16)` in `[E, K, N]` FRACTAL_NZ layout
+    for single-launch CANN W8A8 Cube `npu_grouped_matmul` during long prefill (`rows > 256`).
+    """
     from zstep_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
 
     wf = w_e_n_k.float()
     sc = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / 127.0
     q = torch.round(wf / sc).clamp(-127.0, 127.0).to(torch.int8)
-    return pack_cube_w8a8_nz(q), sc.squeeze(-1).contiguous()
+    w_mix_nz = pack_cube_w8a8_nz(q)
+    sc_f32 = sc.squeeze(-1).contiguous()
+    if return_gmm:
+        w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
+        sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
+        return w_mix_nz, sc_f32, w_gmm_i8, sc_bf16
+    return w_mix_nz, sc_f32
 
 
-def get_qwen4_ascend_ops(*, force_rebuild: bool = False) -> Qwen4AscendOps:
+def get_qwen4_ascend_ops(
+    *, force_rebuild: bool = False, aot_ops_lib: str = ""
+) -> Qwen4AscendOps:
     """Return the singleton `Qwen4AscendOps` bound to `libzstep_ascend_ops.so`."""
-    global _QWEN4_OPS_BRIDGE
+    global _QWEN4_OPS_BRIDGE, _QWEN4_OPS_AOT_PATH
     if _QWEN4_OPS_BRIDGE is not None and not force_rebuild:
-        return _QWEN4_OPS_BRIDGE
-    ext = get_ascend_ops_extension(force_rebuild=force_rebuild)
+        if not aot_ops_lib or str(aot_ops_lib) == _QWEN4_OPS_AOT_PATH:
+            return _QWEN4_OPS_BRIDGE
+    ext = get_ascend_ops_extension(force_rebuild=force_rebuild, aot_ops_lib=aot_ops_lib)
     if ext is None:
         raise RuntimeError(
             "Failed to build/load libzstep_ascend_ops.so for Qwen4AscendStepRunner"
         )
-    if not hasattr(ext._lib, "zstep_launch_qwen4_qsa_gather_sparse_kv"):
+    if not aot_ops_lib and not hasattr(ext._lib, "zstep_launch_qwen4_gdn_conv1d_prefill"):
         ext = get_ascend_ops_extension(force_rebuild=True)
         if ext is None or not hasattr(ext._lib, "zstep_launch_qwen4_qsa_gather_sparse_kv"):
             raise RuntimeError(
                 "libzstep_ascend_ops.so is missing Qwen4 symbols even after rebuild"
             )
     _QWEN4_OPS_BRIDGE = Qwen4AscendOps(ext._lib)
+    _QWEN4_OPS_AOT_PATH = str(aot_ops_lib)
     return _QWEN4_OPS_BRIDGE
+
+
+def qwen4_moe_w8a8_grouped_matmul(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    w13_i8: torch.Tensor,
+    w13_sc_bf16: torch.Tensor,
+    w13_sc_f32: torch.Tensor | None,
+    w2_i8: torch.Tensor,
+    w2_sc_bf16: torch.Tensor,
+    zero_row: torch.Tensor,
+    *,
+    num_experts: int,
+    e_lo: int,
+    e_hi: int,
+) -> torch.Tensor:
+    """Single-launch W8A8 Cube MoE for long prefill (`rows > 256`) via CANN grouped matmul."""
+    import torch_npu
+
+    num_tokens = int(x.shape[0])
+    top_k = int(topk_ids.shape[1])
+    x_i8, row_idx, group_list, x_sc = torch_npu.npu_moe_init_routing_v2(
+        x,
+        topk_ids,
+        active_num=num_tokens * top_k,
+        expert_capacity=0,
+        expert_num=num_experts,
+        drop_pad_mode=0,
+        expert_tokens_num_type=0,
+        expert_tokens_num_flag=True,
+        quant_mode=1,
+        active_expert_range=[e_lo, e_hi],
+        row_idx_type=0,
+    )
+    if w13_sc_f32 is not None and hasattr(torch_npu, "npu_grouped_matmul_swiglu_quant"):
+        act_i8, act_sc, _ = torch_npu.npu_grouped_matmul_swiglu_quant(
+            x_i8,
+            w13_i8,
+            group_list,
+            w13_sc_f32,
+            x_sc,
+        )
+    else:
+        gu = torch_npu.npu_grouped_matmul(
+            [x_i8],
+            [w13_i8],
+            scale=[w13_sc_bf16],
+            per_token_scale=[x_sc],
+            group_list=group_list,
+            split_item=3,
+            group_type=0,
+            group_list_type=0,
+            output_dtype=torch.bfloat16,
+        )[0]
+        act = torch_npu.npu_swiglu(gu, dim=-1)
+        act_i8, act_sc = torch_npu.npu_dynamic_quant(act)
+    dn = torch_npu.npu_grouped_matmul(
+        [act_i8],
+        [w2_i8],
+        scale=[w2_sc_bf16],
+        per_token_scale=[act_sc],
+        group_list=group_list,
+        split_item=3,
+        group_type=0,
+        group_list_type=0,
+        output_dtype=torch.bfloat16,
+    )[0]
+    dn_pad = torch.cat([dn, zero_row], dim=0)
+    safe_idx = torch.where(row_idx >= 0, row_idx, dn.shape[0])
+    return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
 
 
 def qwen4_moe_bf16_grouped_matmul(
@@ -1238,17 +1407,45 @@ def qwen4_gdn_chunk_prefill_npu(
     conv_dim: int,
     eps: float = 1.0e-6,
     gate_is_sigmoid: bool = True,
+    actual_seq_lengths_npu: torch.Tensor | None = None,
+    q_l2_buf: torch.Tensor | None = None,
+    k_l2_buf: torch.Tensor | None = None,
+    v_in_buf: torch.Tensor | None = None,
+    beta_buf: torch.Tensor | None = None,
+    g_buf: torch.Tensor | None = None,
+    init_states_buf: torch.Tensor | None = None,
+    out_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector) with Ascend C prep/norm."""
     import torch_npu
 
     total_tokens = int(qkv_conv.shape[0])
     device = qkv_conv.device
-    q_l2 = torch.empty((total_tokens, n_k, 128), dtype=torch.bfloat16, device=device)
-    k_l2 = torch.empty((total_tokens, n_k, 128), dtype=torch.bfloat16, device=device)
-    v_in = torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
-    beta = torch.empty((total_tokens, n_v), dtype=torch.bfloat16, device=device)
-    g = torch.empty((total_tokens, n_v), dtype=torch.float32, device=device)
+    q_l2 = (
+        q_l2_buf[:total_tokens]
+        if q_l2_buf is not None
+        else torch.empty((total_tokens, n_k, 128), dtype=torch.bfloat16, device=device)
+    )
+    k_l2 = (
+        k_l2_buf[:total_tokens]
+        if k_l2_buf is not None
+        else torch.empty((total_tokens, n_k, 128), dtype=torch.bfloat16, device=device)
+    )
+    v_in = (
+        v_in_buf[:total_tokens]
+        if v_in_buf is not None
+        else torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
+    )
+    beta = (
+        beta_buf[:total_tokens]
+        if beta_buf is not None
+        else torch.empty((total_tokens, n_v), dtype=torch.bfloat16, device=device)
+    )
+    g = (
+        g_buf[:total_tokens]
+        if g_buf is not None
+        else torch.empty((total_tokens, n_v), dtype=torch.float32, device=device)
+    )
     ops.gdn_prefill_prep(
         qkv_conv,
         qkvzba,
@@ -1265,18 +1462,25 @@ def qwen4_gdn_chunk_prefill_npu(
     )
     # `ssm_states` is stored native V-major `[S, n_v, Dv=128, Dk=128]`, matching CANN chunk GDN.
     num_seqs = len(req_slots_list)
-    init_states = torch.empty((num_seqs, n_v, 128, 128), dtype=torch.bfloat16, device=device)
-    seq_lens: list[int] = []
-    for s_idx, (slot, ql, spos) in enumerate(
-        zip(req_slots_list, q_lens_list, start_pos_list, strict=True)
-    ):
-        seq_lens.append(int(ql))
-        if int(spos) == 0:
-            init_states[s_idx].zero_()
-        else:
-            init_states[s_idx].copy_(ssm_states[int(slot)].to(torch.bfloat16))
+    init_states = (
+        init_states_buf[:num_seqs]
+        if init_states_buf is not None and init_states_buf.shape[0] >= num_seqs
+        else torch.empty((num_seqs, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+    )
+    if all(int(spos) == 0 for spos in start_pos_list):
+        init_states.zero_()
+    else:
+        for s_idx, (slot, spos) in enumerate(zip(req_slots_list, start_pos_list, strict=True)):
+            if int(spos) == 0:
+                init_states[s_idx].zero_()
+            else:
+                init_states[s_idx].copy_(ssm_states[int(slot)].to(torch.bfloat16))
     # CANN `npu_chunk_gated_delta_rule` takes per-sequence lengths (not cumulative offsets).
-    actual_seq_lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    actual_seq_lengths = (
+        actual_seq_lengths_npu
+        if actual_seq_lengths_npu is not None
+        else torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=device)
+    )
     y_chunk, final_s = torch_npu.npu_chunk_gated_delta_rule(
         q_l2,
         k_l2,
@@ -1289,7 +1493,7 @@ def qwen4_gdn_chunk_prefill_npu(
     )
     for s_idx, slot in enumerate(req_slots_list):
         ssm_states[int(slot)].copy_(final_s[s_idx].to(torch.float32))
-    out = torch.empty_like(y_chunk)
+    out = out_buf[:total_tokens] if out_buf is not None else torch.empty_like(y_chunk)
     ops.gdn_rmsnorm_gated(
         y_chunk,
         qkvzba,
@@ -1362,14 +1566,15 @@ def qwen4_qsa_prefill_sparse_fia(
     num_heads: int,
     sm_scale: float = 0.0625,
     topk_blocks: int = 512,
-    tile_m: int = 32,
+    tile_m: int = 128,
 ) -> torch.Tensor:
-    """Long-context QSA sparse prefill (`max_kv > 2051`) via tile-shared gather + Cube FIA.
+    """Long-context QSA sparse prefill (`max_kv > 2051`) via vectorized tile gather + Cube FIA.
 
-    Groups each sequence into `tile_m=32` token tiles, scores Block-4 compressed keys once per
-    sequence on Cube cores (`torch.matmul`), forces each tile's causal local blocks (`1e20`),
-    sorts the Top-512 block IDs ascending so all local tokens sit contiguously at the end of
-    each gathered KV buffer, and runs CANN Cube FIA (`BSND`, `sparse_mode=3` right-down causal).
+    Groups each sequence into `tile_m=128` token tiles using a single batched tensor mean,
+    scores Block-4 compressed keys once per sequence on Cube cores (`torch.matmul`), forces
+    each tile's causal local blocks (`1e20`), sorts the Top-512 block IDs ascending so all
+    local tokens sit contiguously at the end of each gathered KV buffer, and runs CANN Cube
+    FIA (`BSND`, `sparse_mode=3` right-down causal) in a single batched launch for 4k chunks.
     """
     import torch_npu
 
@@ -1390,13 +1595,34 @@ def qwen4_qsa_prefill_sparse_fia(
         spos = int(spos_raw)
         if ql <= 0:
             continue
-        seq_q_tiles: list[torch.Tensor] = []
+        n_full = ql // tile_m
+        rem = ql - n_full * tile_m
+        if n_full > 0:
+            full_mean = (
+                idx_q[tok_off : tok_off + n_full * tile_m]
+                .view(n_full, tile_m, 4, 128)
+                .float()
+                .mean(dim=1)
+                .to(torch.bfloat16)
+            )
+            if rem > 0:
+                tail_mean = (
+                    idx_q[tok_off + n_full * tile_m : tok_off + ql]
+                    .float()
+                    .mean(dim=0, keepdim=True)
+                    .to(torch.bfloat16)
+                )
+                st_q = torch.cat([full_mean, tail_mean], dim=0)
+            else:
+                st_q = full_mean
+        else:
+            st_q = idx_q[tok_off : tok_off + ql].float().mean(dim=0, keepdim=True).to(torch.bfloat16)
+
         seq_min_pos: list[int] = []
         seq_max_pos: list[int] = []
         for rel in range(0, ql, tile_m):
             cnt = min(tile_m, ql - rel)
             t_beg = tok_off + rel
-            seq_q_tiles.append(idx_q[t_beg : t_beg + cnt].float().mean(dim=0).to(torch.bfloat16))
             min_p = spos + rel
             max_p = min_p + cnt - 1
             vis_max = max_p + 1
@@ -1410,14 +1636,13 @@ def qwen4_qsa_prefill_sparse_fia(
             )
         tok_off += ql
 
-        n_st = len(seq_q_tiles)
+        n_st = len(seq_min_pos)
         seq_max_vis = spos + ql
         seq_pages = max(1, min(max_pages_bt, (seq_max_vis + 15) // 16))
         seq_blks = seq_pages * 4
         bt_seq = block_table[seq_i, :seq_pages].clamp(0, num_pages_cap)
         k_flat = torch.index_select(idx_k_comp_cache, 0, bt_seq).view(seq_blks, 128)
-        st_q = torch.stack(seq_q_tiles, dim=0)  # [n_st, 4, 128]
-        dots = torch.matmul(st_q.view(-1, 128), k_flat.transpose(0, 1))
+        dots = torch.matmul(st_q.reshape(-1, 128), k_flat.transpose(0, 1))
         sc = torch.relu(dots.float()).view(n_st, 4, seq_blks).sum(dim=1)
 
         blk_ids = torch.arange(seq_blks, dtype=torch.int32, device=device).unsqueeze(0)
@@ -1504,12 +1729,15 @@ def choose_qsa_splitk(num_rows: int, max_kv_len: int, aiv_cores: int) -> int:
 
 __all__ = [
     "Qwen4AscendOps",
+    "Qwen4MixMoeWorkspace",
     "build_qwen4_neox_cos_sin_table",
     "cast_weight_nz",
     "choose_qsa_splitk",
     "get_qwen4_ascend_ops",
+    "quant_pack_qwen4_w8a8_nz",
     "qwen4_gdn_chunk_prefill_npu",
     "qwen4_moe_bf16_grouped_matmul",
+    "qwen4_moe_w8a8_grouped_matmul",
     "qwen4_qsa_prefill_dense_fia",
     "qwen4_qsa_prefill_sparse_fia",
 ]

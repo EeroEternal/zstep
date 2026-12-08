@@ -23,6 +23,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from zstep_worker.kernels_ascend.dsv41_ascend_ops import dense_bf16_gemm
 from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
     cast_weight_nz,
     choose_qsa_splitk,
@@ -198,8 +199,8 @@ class Qwen4MtpAscendDrafter:
             self.h_norm_buf[:rows],
             eps=self.eps,
         )
-        fc_emb = torch.matmul(e_norm, self.fc_emb_w_t)
-        fc_hid = torch.matmul(
+        fc_emb = dense_bf16_gemm(e_norm, self.fc_emb_w_t)
+        fc_hid = dense_bf16_gemm(
             h_norm.view(rows * self.cfg.hc_count, self.cfg.hidden_size), self.fc_hid_w_t
         ).view(rows, self.cfg.hc_count, self.cfg.hidden_size)
         hyper = ops.mtp_fuse_streams(fc_emb, fc_hid, self.hyper_buf[:rows].view(rows, self.cfg.hc_count, self.cfg.hidden_size)).view(
@@ -211,7 +212,7 @@ class Qwen4MtpAscendDrafter:
         ax, attn_inj = r._hc_pre_mix(hc_n, lyr.attn_hc)
 
         # 3. QSA forward (own KV + idx_k_comp_cache + idx_k_tails)
-        qkv_idx = torch.matmul(ax, lyr.qsa.w_qkv_idx_t)
+        qkv_idx = dense_bf16_gemm(ax, lyr.qsa.w_qkv_idx_t)
         q_buf = r.q_buf[:rows]
         g_buf = r.gate_buf[:rows]
         iq_buf = r.idx_q_buf[:rows]
@@ -242,7 +243,8 @@ class Qwen4MtpAscendDrafter:
 
         attn_out_heads = r.attn_out_buf[:rows]
         use_fia_prefill = (
-            not is_decode
+            r.has_fia_op
+            and not is_decode
             and not is_longctx
             and cu_q_lens_list is not None
             and kv_lens_list is not None
@@ -266,7 +268,8 @@ class Qwen4MtpAscendDrafter:
                 sm_scale=self.sm_scale,
             )
         elif (
-            is_longctx
+            r.has_fia_op
+            and is_longctx
             and not is_decode
             and q_lens_list is not None
             and start_pos_list is not None
@@ -323,7 +326,9 @@ class Qwen4MtpAscendDrafter:
                 sm_scale=self.sm_scale,
             )
 
-        attn_partial = torch.matmul(attn_out_heads.reshape(rows, r.q_out_local_dim), lyr.qsa.w_o_t)
+        attn_partial = dense_bf16_gemm(
+            attn_out_heads.reshape(rows, r.q_out_local_dim), lyr.qsa.w_o_t
+        )
         attn_out = r.comm.all_reduce_bf16(attn_partial, output=r.ar_out_buf[:rows])
 
         # 4. Inject attn_out + fused MLP HC norm -> MoE -> AllReduce
@@ -421,7 +426,7 @@ class Qwen4MtpAscendDrafter:
                 torch.index_select(
                     mh0, 0, self.batch_last_rows_npu[:_b], out=self.step_multi_h_buf[:_b]
                 )
-                torch.matmul(last_sh, r.lm_head_w_t, out=self.mtp_local_logits_buf[:_b])
+                dense_bf16_gemm(last_sh, r.lm_head_w_t, out=self.mtp_local_logits_buf[:_b])
                 r.comm.top1_argmax(
                     self.mtp_local_logits_buf[:_b],
                     vocab_per_rank=r.vocab_per_rank,
@@ -456,7 +461,7 @@ class Qwen4MtpAscendDrafter:
                             max_kv_len=_max_kv,
                         )
                         self.step_multi_h_buf[:_b].copy_(mh_i)
-                        torch.matmul(sh_i, r.lm_head_w_t, out=self.mtp_local_logits_buf[:_b])
+                        dense_bf16_gemm(sh_i, r.lm_head_w_t, out=self.mtp_local_logits_buf[:_b])
                         r.comm.top1_argmax(
                             self.mtp_local_logits_buf[:_b],
                             vocab_per_rank=r.vocab_per_rank,
@@ -867,7 +872,7 @@ class Qwen4MtpAscendDrafter:
 
         last_sh = torch.cat(last_sh_list, dim=0)
         self.step_multi_h_buf[:n_active].copy_(torch.cat(last_mh_list, dim=0))
-        torch.matmul(last_sh, r.lm_head_w_t, out=self.mtp_local_logits_buf[:n_active])
+        dense_bf16_gemm(last_sh, r.lm_head_w_t, out=self.mtp_local_logits_buf[:n_active])
         r.comm.top1_argmax(
             self.mtp_local_logits_buf[:n_active],
             vocab_per_rank=r.vocab_per_rank,
@@ -939,7 +944,7 @@ class Qwen4MtpAscendDrafter:
                     max_kv_len=step_max_kv,
                 )
                 self.step_multi_h_buf[:n_active].copy_(mh_i)
-                torch.matmul(sh_i, r.lm_head_w_t, out=self.mtp_local_logits_buf[:n_active])
+                dense_bf16_gemm(sh_i, r.lm_head_w_t, out=self.mtp_local_logits_buf[:n_active])
                 r.comm.top1_argmax(
                     self.mtp_local_logits_buf[:n_active],
                     vocab_per_rank=r.vocab_per_rank,

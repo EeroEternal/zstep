@@ -708,3 +708,263 @@ def test_ascend_qwen4_mix_w8a8_moe_parity() -> None:
         rel = (out.float() - ref).norm().item() / (ref.norm().item() + 1e-8)
         assert cos >= 0.998, f"MIX W8A8 MoE cosine too low: {cos:.5f} (e_loc={e_loc}, T={num_t})"
         assert rel <= 0.05, f"MIX W8A8 MoE rel err too high: {rel:.5f} (e_loc={e_loc}, T={num_t})"
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_ascend_qwen4_wave7_parallel_prefill_parity() -> None:
+    """Exact parity for 40-core tiled prefill GDN conv1d, QSA idx_k compress, PLE hist & conv1d."""
+    import torch
+    import torch.nn.functional as F
+
+    from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
+        build_qwen4_neox_cos_sin_table,
+        get_qwen4_ascend_ops,
+    )
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(2026)
+    ops = get_qwen4_ascend_ops()
+
+    # Multi-sequence ragged prefill (> 32 tokens triggers parallel prefill path!):
+    # seq0: 71 tokens starting at pos=0 (includes EOS in PLE!)
+    # seq1: 54 tokens continuing at pos=10 (non-zero initial state & mid-block pos%4=2!)
+    # seq2: 2 tokens continuing at pos=100 (short sequence < 3 & < 9!)
+    l0, l1, l2 = 71, 54, 2
+    T = l0 + l1 + l2
+    qsl = torch.tensor([0, l0, l0 + l1, T], dtype=torch.int32, device=dev)
+    req_slots = torch.tensor([1, 3, 2], dtype=torch.int32, device=dev)
+    pos = torch.cat(
+        [
+            torch.arange(0, l0, dtype=torch.int32),
+            torch.arange(10, 10 + l1, dtype=torch.int32),
+            torch.arange(100, 100 + l2, dtype=torch.int32),
+        ]
+    ).to(dev)
+
+    # 1. Parallel GDN conv1d parity vs exact FP32 reference (both outputs & final conv_states!)
+    conv_dim, proj_dim = 1024, 1568
+    qkvzba = torch.randn(T, proj_dim, dtype=torch.bfloat16, device=dev) * 0.3
+    conv_w = torch.randn(4, conv_dim, dtype=torch.bfloat16, device=dev) * 0.2
+    conv_st = torch.randn(5, 3, conv_dim, dtype=torch.bfloat16, device=dev) * 0.2
+    conv_st_ref = conv_st.clone()
+    out_conv = torch.empty(T, conv_dim, dtype=torch.bfloat16, device=dev)
+    ops.gdn_conv1d(
+        qkvzba, conv_w, conv_st, out_conv, qsl, req_slots, pos,
+        num_seqs=3, conv_dim=conv_dim, is_decode=False,
+    )
+    ref_conv = torch.empty_like(out_conv)
+    for (q0, q1), sl in zip([(0, l0), (l0, l0 + l1), (l0 + l1, T)], [1, 3, 2], strict=True):
+        st = conv_st_ref[sl].clone()
+        for t in range(q0, q1):
+            if int(pos[t].item()) == 0:
+                st.zero_()
+            xc = qkvzba[t, :conv_dim]
+            acc = (
+                st[0].float() * conv_w[0].float()
+                + st[1].float() * conv_w[1].float()
+                + st[2].float() * conv_w[2].float()
+                + xc.float() * conv_w[3].float()
+            )
+            ref_conv[t] = F.silu(acc).to(torch.bfloat16)
+            st = torch.cat([st[1:], xc.unsqueeze(0)], dim=0)
+        conv_st_ref[sl] = st
+    torch.npu.synchronize()
+    assert (out_conv.float() - ref_conv.float()).abs().max().item() <= 1.5e-2
+    assert torch.equal(conv_st.cpu(), conv_st_ref.cpu())
+
+    # 2. Parallel PLE hist_advance + dilated_conv1d_add parity
+    eos_id = 248044
+    tokens = torch.randint(10, 5000, (T,), dtype=torch.int64, device=dev)
+    tokens[17] = eos_id
+    tokens[l0 + 5] = eos_id
+    tok_hist = torch.tensor(
+        [[eos_id, eos_id], [11, 22], [33, 44], [55, 66], [eos_id, eos_id]],
+        dtype=torch.int64,
+        device=dev,
+    )
+    tok_hist_ref = tok_hist.clone()
+    tok_triples = torch.empty((T, 3), dtype=torch.int64, device=dev)
+    layer_mult = torch.tensor([1315423911, 2654435761, 2246822519], dtype=torch.int64, device=dev)
+    vocab_sizes = torch.full((16,), 64, dtype=torch.int64, device=dev)
+    offsets = torch.arange(16, dtype=torch.int64, device=dev) * 64
+    shard = torch.randn(512, 128, dtype=torch.bfloat16, device=dev)
+    out_emb = torch.empty((T, 2048), dtype=torch.bfloat16, device=dev)
+    ops.ple_ngram_lookup(
+        tokens, pos, qsl, req_slots, tok_hist, tok_triples,
+        layer_mult, vocab_sizes, offsets, shard, out_emb,
+        num_seqs=3, num_rows=T, row_start=0, row_end=512, eos_id=eos_id, is_decode=False,
+    )
+    ref_triples = torch.empty((T, 3), dtype=torch.int64)
+    tok_cpu = tokens.cpu().tolist()
+    pos_cpu = pos.cpu().tolist()
+    for (q0, q1), sl in zip([(0, l0), (l0, l0 + l1), (l0 + l1, T)], [1, 3, 2], strict=True):
+        p2, p1 = int(tok_hist_ref[sl, 0].item()), int(tok_hist_ref[sl, 1].item())
+        for t in range(q0, q1):
+            if pos_cpu[t] == 0:
+                p2, p1 = eos_id, eos_id
+            cur = tok_cpu[t]
+            ref_triples[t, 0] = cur
+            ref_triples[t, 1] = p1
+            ref_triples[t, 2] = eos_id if p1 == eos_id else p2
+            p2, p1 = p1, cur
+        tok_hist_ref[sl, 0] = p2
+        tok_hist_ref[sl, 1] = p1
+    torch.npu.synchronize()
+    assert torch.equal(tok_triples.cpu(), ref_triples)
+    assert torch.equal(tok_hist.cpu(), tok_hist_ref.cpu())
+
+    gv = torch.randn(T, 8192, dtype=torch.bfloat16, device=dev) * 0.2
+    gvn = torch.randn(T, 8192, dtype=torch.bfloat16, device=dev) * 0.2
+    ple_w = torch.randn(4, 8192, dtype=torch.bfloat16, device=dev) * 0.2
+    ple_st = torch.randn(5, 9, 8192, dtype=torch.bfloat16, device=dev) * 0.2
+    ple_st_ref = ple_st.clone()
+    hyper = torch.randn(T, 8192, dtype=torch.bfloat16, device=dev) * 0.3
+    hyper_ref = hyper.clone()
+    ops.ple_dilated_conv1d_add(
+        gv, gvn, ple_w, ple_st, hyper, qsl, req_slots, pos,
+        num_seqs=3, is_decode=False,
+    )
+    for (q0, q1), sl in zip([(0, l0), (l0, l0 + l1), (l0 + l1, T)], [1, 3, 2], strict=True):
+        st = ple_st_ref[sl].clone()
+        for t in range(q0, q1):
+            if pos_cpu[t] == 0:
+                st.zero_()
+            acc = (
+                st[0].float() * ple_w[0].float()
+                + st[3].float() * ple_w[1].float()
+                + st[6].float() * ple_w[2].float()
+                + gvn[t].float() * ple_w[3].float()
+            ).to(torch.bfloat16)
+            out_t = (gv[t].float() + F.silu(acc.float()).to(torch.bfloat16).float()).to(
+                torch.bfloat16
+            )
+            hyper_ref[t] = (hyper_ref[t].float() + out_t.float()).to(torch.bfloat16)
+            st = torch.cat([st[1:], gvn[t : t + 1]], dim=0)
+        ple_st_ref[sl] = st
+    torch.npu.synchronize()
+    assert (hyper.float() - hyper_ref.float()).abs().max().item() <= 2e-2
+    assert torch.equal(ple_st.cpu(), ple_st_ref.cpu())
+
+    # 3. Parallel QSA idx_k_compress prefill vs serial (save_idx_k_tails forces serial path!)
+    n_q = 2
+    qkv_idx_dim = n_q * 512 + 256 + 256 + 512 + 128
+    cos_sin = build_qwen4_neox_cos_sin_table(256, device=dev)
+    qkv_idx = torch.randn(T, qkv_idx_dim, dtype=torch.bfloat16, device=dev) * 0.3
+    qw = torch.randn(256, dtype=torch.bfloat16, device=dev) * 0.1
+    kw = torch.randn(256, dtype=torch.bfloat16, device=dev) * 0.1
+    iqw = torch.randn(128, dtype=torch.bfloat16, device=dev) * 0.1
+    ikw = torch.randn(128, dtype=torch.bfloat16, device=dev) * 0.1
+    # Map each sequence to distinct physical pages (pages 0..19)
+    slot_map = torch.cat(
+        [
+            torch.arange(0, l0, dtype=torch.int64),
+            torch.arange(160 + 10, 160 + 10 + l1, dtype=torch.int64),
+            torch.arange(320 + 100, 320 + 100 + l2, dtype=torch.int64),
+        ]
+    ).to(dev)
+    num_pages = 32
+    tails_init = torch.randn(5, 3, 128, dtype=torch.bfloat16, device=dev) * 0.2
+
+    q_par = torch.empty(T, n_q, 256, dtype=torch.bfloat16, device=dev)
+    g_par = torch.empty(T, n_q, 256, dtype=torch.bfloat16, device=dev)
+    iq_par = torch.empty(T, 4, 128, dtype=torch.bfloat16, device=dev)
+    kc_par = torch.zeros(num_pages, 16, 256, dtype=torch.bfloat16, device=dev)
+    vc_par = torch.zeros(num_pages, 16, 256, dtype=torch.bfloat16, device=dev)
+    tails_par = tails_init.clone()
+    comp_par = torch.zeros(num_pages, 4, 128, dtype=torch.bfloat16, device=dev)
+    ops.qsa_prologue(
+        qkv_idx, qw, kw, iqw, ikw, cos_sin, pos, slot_map, qsl, req_slots,
+        q_par, g_par, iq_par, kc_par, vc_par, tails_par, comp_par,
+        num_seqs=3, n_q=n_q, eps=1e-6, is_decode=False,
+    )
+
+    q_ser = torch.empty_like(q_par)
+    g_ser = torch.empty_like(g_par)
+    iq_ser = torch.empty_like(iq_par)
+    kc_ser = torch.zeros_like(kc_par)
+    vc_ser = torch.zeros_like(vc_par)
+    tails_ser = tails_init.clone()
+    comp_ser = torch.zeros_like(comp_par)
+    save_dummy = torch.zeros(3 * 8, 3, 128, dtype=torch.bfloat16, device=dev)
+    ops.qsa_prologue(
+        qkv_idx, qw, kw, iqw, ikw, cos_sin, pos, slot_map, qsl, req_slots,
+        q_ser, g_ser, iq_ser, kc_ser, vc_ser, tails_ser, comp_ser,
+        num_seqs=3, n_q=n_q, eps=1e-6, is_decode=False, save_idx_k_tails=save_dummy,
+    )
+    torch.npu.synchronize()
+    assert (comp_par.float() - comp_ser.float()).abs().max().item() <= 1e-2
+    assert torch.equal(tails_par.cpu(), tails_ser.cpu())
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_ascend_qwen4_w8a8_gmm_and_no_aclnn_gemm_parity() -> None:
+    """Verify hybrid prefill W8A8 grouped_matmul and no_aclnn Ascend C Cube BF16 GEMM."""
+    import torch
+    import torch.nn.functional as F
+
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import (
+        dense_bf16_gemm,
+        set_ascend_no_aclnn_mode,
+    )
+    from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
+        cast_weight_nz,
+        quant_pack_qwen4_w8a8_nz,
+        qwen4_moe_bf16_grouped_matmul,
+        qwen4_moe_w8a8_grouped_matmul,
+    )
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    torch.manual_seed(99)
+
+    # 1. W8A8 grouped_matmul prefill parity vs BF16 grouped_matmul
+    e_loc, h, inter, m = 32, 2048, 512, 320
+    w_gu = torch.randn((e_loc, 2 * inter, h), dtype=torch.bfloat16, device=dev) * 0.03
+    w_dn = torch.randn((e_loc, h, inter), dtype=torch.bfloat16, device=dev) * 0.03
+    _, w13_sc_f32, w13_i8, w13_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+        w_gu, return_gmm=True, use_nz=True
+    )
+    _, _, w2_i8, w2_sc_bf16 = quant_pack_qwen4_w8a8_nz(w_dn, return_gmm=True, use_nz=True)
+    w_gu_bf16 = cast_weight_nz(w_gu.transpose(1, 2).contiguous(), enable=True)
+    w_dn_bf16 = cast_weight_nz(w_dn.transpose(1, 2).contiguous(), enable=True)
+    zero_row = torch.zeros((1, h), dtype=torch.bfloat16, device=dev)
+    x = torch.randn((m, h), dtype=torch.bfloat16, device=dev) * 0.2
+    topk_ids = torch.randint(0, 256, (m, 8), dtype=torch.int32, device=dev)
+    topk_w = F.softmax(torch.randn((m, 8), dtype=torch.float32, device=dev), dim=-1)
+
+    y_bf16 = qwen4_moe_bf16_grouped_matmul(
+        x, topk_ids, topk_w, w_gu_bf16, w_dn_bf16, zero_row, num_experts=256, e_lo=0, e_hi=e_loc
+    )
+    y_w8 = qwen4_moe_w8a8_grouped_matmul(
+        x,
+        topk_ids,
+        topk_w,
+        w13_i8,
+        w13_sc_bf16,
+        w13_sc_f32,
+        w2_i8,
+        w2_sc_bf16,
+        zero_row,
+        num_experts=256,
+        e_lo=0,
+        e_hi=e_loc,
+    )
+    torch.npu.synchronize()
+    cos = F.cosine_similarity(y_bf16.float().flatten(), y_w8.float().flatten(), dim=0).item()
+    assert cos >= 0.999, f"W8A8 GMM cosine too low: {cos:.5f}"
+
+    # 2. ZSTEP_ASCEND_NO_ACLNN=1 dense_bf16_gemm parity on Qwen4 decode/prefill shapes
+    try:
+        for rows_t, k_dim, n_dim in [(1, 8192, 288), (64, 64, 2048), (4, 2048, 4096)]:
+            a = torch.randn((rows_t, k_dim), dtype=torch.bfloat16, device=dev) * 0.2
+            b = torch.randn((k_dim, n_dim), dtype=torch.bfloat16, device=dev) * 0.1
+            set_ascend_no_aclnn_mode(False)
+            ref = dense_bf16_gemm(a, b)
+            set_ascend_no_aclnn_mode(True)
+            out_na = dense_bf16_gemm(a, b)
+            torch.npu.synchronize()
+            c_na = F.cosine_similarity(ref.float().flatten(), out_na.float().flatten(), dim=0).item()
+            assert c_na >= 0.9995, f"no_aclnn GEMM mismatch ({rows_t},{k_dim},{n_dim}): cos={c_na}"
+    finally:
+        set_ascend_no_aclnn_mode(False)
