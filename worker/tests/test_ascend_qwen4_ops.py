@@ -968,3 +968,95 @@ def test_ascend_qwen4_w8a8_gmm_and_no_aclnn_gemm_parity() -> None:
             assert c_na >= 0.9995, f"no_aclnn GEMM mismatch ({rows_t},{k_dim},{n_dim}): cos={c_na}"
     finally:
         set_ascend_no_aclnn_mode(False)
+
+
+def test_qwen38_flash_next_pack_and_chunk256_contract() -> None:
+    """Ratchet: verify KT=128 packing for I=640 and CHUNK=256 in GDN conv1d for conv_dim=1280."""
+    from pathlib import Path
+
+    csrc_dir = (
+        Path(__file__).resolve().parents[1]
+        / "zstep_worker"
+        / "kernels_ascend"
+        / "csrc"
+    )
+    bridge_src = (csrc_dir / "torch_bridge.cpp").read_text(encoding="utf-8")
+    assert "conv_dim / 512" not in bridge_src, (
+        "GDN conv1d launcher must divide by 256 (not 512) so conv_dim=1280 does not drop tail channels"
+    )
+
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
+
+    w13 = torch.randint(-127, 127, (4, 1280, 2560), dtype=torch.int8)
+    w2 = torch.randint(-127, 127, (4, 2560, 640), dtype=torch.int8)
+    p13 = pack_cube_w8a8_nz(w13)
+    p2 = pack_cube_w8a8_nz(w2)
+    assert p13.shape == (4, 5, 10, 4, 4, 8, 16, 32)
+    assert p2.shape == (4, 10, 5, 4, 4, 4, 16, 32)
+    assert p2.shape[2] * p2.shape[5] * 32 == 640
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_qwen38_flash_next_gdn_conv1d_and_mix_moe_npu() -> None:
+    """Differential NPU parity for Qwen3.8-Flash-Next GDN conv1d (C=1280) and MIX W8A8 MoE (H=2560, I=640, K=10)."""
+    import torch
+    import torch.nn.functional as F
+    import torch_npu
+
+    _ = torch_npu
+    from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
+        Qwen4MixMoeWorkspace,
+        get_qwen4_ascend_ops,
+        quant_pack_qwen4_w8a8_nz,
+    )
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ops = get_qwen4_ascend_ops()
+    torch.manual_seed(38)
+
+    # 1. GDN conv1d at conv_dim=1280 (tail channels 1024..1279 must be computed)
+    t_rows, conv_dim, proj_dim = 6, 1280, 2080
+    qkvzba = torch.randn((t_rows, proj_dim), dtype=torch.bfloat16, device=dev) * 0.2
+    conv_w = torch.randn((4, conv_dim), dtype=torch.bfloat16, device=dev) * 0.2
+    st = torch.zeros((2, 3, conv_dim), dtype=torch.bfloat16, device=dev)
+    out = torch.full((t_rows, conv_dim), 99.0, dtype=torch.bfloat16, device=dev)
+    qsl = torch.tensor([0, t_rows], dtype=torch.int32, device=dev)
+    slots = torch.tensor([0], dtype=torch.int32, device=dev)
+    pos = torch.arange(t_rows, dtype=torch.int32, device=dev)
+    ops.gdn_conv1d(
+        qkvzba, conv_w, st, out, qsl, slots, pos, num_seqs=1, conv_dim=conv_dim, is_decode=False
+    )
+    torch.npu.synchronize()
+    assert out[:, 1024:].abs().max().item() < 10.0, "Tail channels 1024..1279 were not written!"
+
+    # 2. MIX W8A8 MoE at H=2560, I=640, E=512, E_loc=64, top_k=10 (T=4 and T=512)
+    h, inter, num_exp, e_loc, top_k = 2560, 640, 512, 64, 10
+    ws = Qwen4MixMoeWorkspace(
+        max_tokens=1024, hidden_size=h, inter_size=inter, max_slots=256, device=dev
+    )
+    w_gu = torch.randn((e_loc, 2 * inter, h), dtype=torch.bfloat16, device=dev) * 0.04
+    w_dn = torch.randn((e_loc, h, inter), dtype=torch.bfloat16, device=dev) * 0.04
+    w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(w_gu)
+    w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(w_dn)
+
+    mx = torch.randn((4, h), dtype=torch.bfloat16, device=dev) * 0.2
+    tid = torch.randint(0, num_exp, (4, top_k), dtype=torch.int32, device=dev)
+    tw = F.softmax(torch.randn((4, top_k), dtype=torch.float32, device=dev), dim=-1)
+    y_mix = torch.empty((4, h), dtype=torch.bfloat16, device=dev)
+    ops.mix_w8a8_moe(
+        mx, tid, tw, w13_nz, w13_sc, w2_nz, w2_sc, ws, y_mix,
+        rank=0, world_size=8, e_lo=0, e_loc=e_loc, top_k=top_k,
+    )
+    torch.npu.synchronize()
+    ref = torch.zeros((4, h), dtype=torch.float32, device=dev)
+    for ti in range(4):
+        for ki in range(top_k):
+            eid = int(tid[ti, ki].item())
+            if eid < e_loc:
+                gu = mx[ti].float() @ w_gu[eid].float().T
+                act = F.silu(gu[:inter]) * gu[inter:]
+                ref[ti] += float(tw[ti, ki].item()) * (act @ w_dn[eid].float().T)
+    cos = F.cosine_similarity(y_mix.float().flatten(), ref.flatten(), dim=0).item()
+    assert cos >= 0.998, f"Qwen3.8-Flash-Next MIX W8A8 MoE cosine too low: {cos:.5f}"

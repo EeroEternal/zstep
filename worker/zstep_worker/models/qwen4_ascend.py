@@ -509,14 +509,23 @@ class Qwen4AscendStepRunner:
             )
             and self.ops.has_mix_w8a8_moe()
             and self.e_per_rank <= 128
-            and self.cfg.hidden_size == 2048
-            and self.cfg.moe_intermediate_size == 512
+            and self.cfg.hidden_size in (2048, 2560)
+            and self.cfg.moe_intermediate_size in (512, 640)
+            and self.cfg.num_experts_per_tok <= 16
         )
         self.use_hybrid_w8a8_gmm_prefill = (
             self.use_mix_w8a8_moe
             and self.has_grouped_matmul
             and self._op_dispatch.dynamic_quant != "torch"
             and self.e_per_rank <= 64
+            and self.cfg.num_experts <= 256
+        )
+        self.use_w8a8_gmm_moe = (
+            not self.use_mix_w8a8_moe
+            and self.ascend_cfg.moe_backend in ("auto", "w8a8_gmm")
+            and self.has_grouped_matmul
+            and hasattr(torch_npu, "npu_dynamic_quant")
+            and not self.no_aclnn
         )
 
         use_file_p2p_boot = self.world_size > 1 and (
@@ -667,7 +676,11 @@ class Qwen4AscendStepRunner:
             moe_label = (
                 "mix_w8a8+gmm"
                 if self.use_hybrid_w8a8_gmm_prefill
-                else ("mix_w8a8" if self.use_mix_w8a8_moe else "bf16_gmm")
+                else (
+                    "mix_w8a8"
+                    if self.use_mix_w8a8_moe
+                    else ("w8a8_gmm" if self.use_w8a8_gmm_moe else "bf16_gmm")
+                )
             )
             print(
                 f"[zstep-qwen4-ascend] ready in {load_s:.1f}s | TP={self.world_size} EP={self.world_size} "
@@ -769,6 +782,26 @@ class Qwen4AscendStepRunner:
                 w13_nz=w13_nz,
                 w13_sc=w13_sc,
                 w2_nz=w2_nz,
+                w2_sc=w2_sc,
+                w13_gmm_i8=w13_gmm_i8,
+                w13_gmm_sc_bf16=w13_gmm_sc_bf16,
+                w2_gmm_i8=w2_gmm_i8,
+                w2_gmm_sc_bf16=w2_gmm_sc_bf16,
+            )
+
+        if self.use_w8a8_gmm_moe:
+            w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                gu_slice.to(dev), gmm_only=True, use_nz=nz
+            )
+            w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                dn_slice.to(dev), gmm_only=True, use_nz=nz
+            )
+            return _MoeWeights(
+                w_router_shared_t=w_router_shared_t,
+                w_shared_down_t=w_shared_down_t,
+                w_experts_gu_t=None,
+                w_experts_down_t=None,
+                w13_sc=w13_sc,
                 w2_sc=w2_sc,
                 w13_gmm_i8=w13_gmm_i8,
                 w13_gmm_sc_bf16=w13_gmm_sc_bf16,
@@ -1011,7 +1044,11 @@ class Qwen4AscendStepRunner:
         dev = self.device
         num_pages = self.num_kv_pages + 1
         state_slots = self.max_seqs + 1
-        save_slots = self.max_seqs * 8 if self.num_spec_tokens > 0 else 1
+        save_slots = (
+            min(self.max_seqs, self.mtp_max_batch_size) * 8
+            if self.num_spec_tokens > 0
+            else 1
+        )
         mt = self.max_step_tokens
         max_b = self.max_seqs
         h = self.cfg.hidden_size
@@ -1233,7 +1270,7 @@ class Qwen4AscendStepRunner:
         self.moe_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.mix_moe_ws: Qwen4MixMoeWorkspace | None = (
             Qwen4MixMoeWorkspace(
-                max_tokens=256,
+                max_tokens=1024 if not self.use_hybrid_w8a8_gmm_prefill else 256,
                 hidden_size=h,
                 inter_size=self.cfg.moe_intermediate_size,
                 max_slots=256,
@@ -1424,6 +1461,39 @@ class Qwen4AscendStepRunner:
                     dst_full[rows:rows_pad].zero_()
                 return comm.reduce_scatter_bf16(dst_full, output=self.sp_rs_buf[:local_rows])
             return comm.all_reduce_bf16(dst_full, output=self.ar_out_buf[:rows])
+
+        if (
+            self.use_w8a8_gmm_moe
+            and moe.w13_gmm_i8 is not None
+            and moe.w13_gmm_sc_bf16 is not None
+            and moe.w13_sc is not None
+            and moe.w2_gmm_i8 is not None
+            and moe.w2_gmm_sc_bf16 is not None
+        ):
+            routed_partial = qwen4_moe_w8a8_grouped_matmul(
+                mx,
+                tid,
+                tw,
+                moe.w13_gmm_i8,
+                moe.w13_gmm_sc_bf16,
+                moe.w13_sc,
+                moe.w2_gmm_i8,
+                moe.w2_gmm_sc_bf16,
+                self.moe_zero_row,
+                num_experts=self.cfg.num_experts,
+                e_lo=self.e_lo,
+                e_hi=self.e_hi,
+            )
+            moe_partial = routed_partial + shared_partial * sg
+            if in_sp:
+                if rows_pad > rows:
+                    self.sp_ag_buf[:rows].copy_(moe_partial)
+                    self.sp_ag_buf[rows:rows_pad].zero_()
+                    return comm.reduce_scatter_bf16(
+                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                    )
+                return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+            return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
         assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
         routed_partial = qwen4_moe_bf16_grouped_matmul(

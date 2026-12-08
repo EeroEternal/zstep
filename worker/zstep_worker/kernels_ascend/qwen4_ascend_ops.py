@@ -70,6 +70,7 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_int32,
+            ctypes.c_int32,
             ctypes.c_float,
             ctypes.c_void_p,
         ]
@@ -92,6 +93,7 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_int32,
             ctypes.c_int32,
+            ctypes.c_int32,
             ctypes.c_void_p,
         ]
         lib.zstep_launch_qwen4_hc_down_act.restype = None
@@ -100,6 +102,7 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
@@ -111,6 +114,7 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_float,
             ctypes.c_void_p,
@@ -137,6 +141,7 @@ class Qwen4AscendOps:
             ctypes.c_int64,
             ctypes.c_int32,
             ctypes.c_int32,
+            ctypes.c_int32,
             ctypes.c_void_p,
         ]
         lib.zstep_launch_qwen4_ple_ngram_lookup.restype = None
@@ -150,6 +155,7 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_float,
             ctypes.c_void_p,
@@ -169,6 +175,7 @@ class Qwen4AscendOps:
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_int32,
+            ctypes.c_int32,
             ctypes.c_void_p,
         ]
         lib.zstep_launch_qwen4_ple_dilated_conv1d_add.restype = None
@@ -183,6 +190,7 @@ class Qwen4AscendOps:
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_void_p,
+                ctypes.c_int32,
                 ctypes.c_int32,
                 ctypes.c_int32,
                 ctypes.c_void_p,
@@ -430,6 +438,7 @@ class Qwen4AscendOps:
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_int32,
+            ctypes.c_int32,
             ctypes.c_void_p,
         ]
         lib.zstep_launch_qwen4_batch_rollback_states.restype = None
@@ -438,6 +447,7 @@ class Qwen4AscendOps:
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_void_p,
+            ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
@@ -466,8 +476,15 @@ class Qwen4AscendOps:
     def grouped_gemma_rmsnorm(
         self, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, *, eps: float = 1.0e-6
     ) -> torch.Tensor:
+        hidden_size = int(x.shape[-1]) // 4 if x.ndim == 2 else int(x.shape[-1])
         self._lib.zstep_launch_qwen4_grouped_gemma_rmsnorm(
-            x.data_ptr(), w.data_ptr(), out.data_ptr(), int(x.shape[0]), float(eps), self._stream_ptr(x.device)
+            x.data_ptr(),
+            w.data_ptr(),
+            out.data_ptr(),
+            int(x.shape[0]),
+            hidden_size,
+            float(eps),
+            self._stream_ptr(x.device),
         )
         return out
 
@@ -497,6 +514,7 @@ class Qwen4AscendOps:
             0 if inj_out is None else inj_out.data_ptr(),
             int(down_inj.shape[0]),
             int(down_inj.shape[1]),
+            int(low_out.shape[-1]),
             self._stream_ptr(down_inj.device),
         )
 
@@ -508,6 +526,7 @@ class Qwen4AscendOps:
             h_norm.data_ptr(),
             mixed_out.data_ptr(),
             int(up.shape[0]),
+            int(mixed_out.shape[-1]),
             self._stream_ptr(up.device),
         )
         return mixed_out
@@ -529,6 +548,7 @@ class Qwen4AscendOps:
             0 if next_w is None else next_w.data_ptr(),
             0 if next_h_norm is None else next_h_norm.data_ptr(),
             int(hyper.shape[0]),
+            int(sub_out.shape[-1]),
             float(eps),
             self._stream_ptr(hyper.device),
         )
@@ -575,6 +595,7 @@ class Qwen4AscendOps:
             int(eos_id),
             1 if is_decode else 0,
             1 if save_tok_hist is not None else 0,
+            int(out_emb.shape[-1]),
             self._stream_ptr(tokens.device),
         )
         return out_emb
@@ -602,6 +623,7 @@ class Qwen4AscendOps:
             gv_out.data_ptr(),
             gvn_out.data_ptr(),
             int(val.shape[0]),
+            int(val.shape[-1]),
             float(eps),
             self._stream_ptr(val.device),
         )
@@ -622,6 +644,7 @@ class Qwen4AscendOps:
         save_state: torch.Tensor | None = None,
     ) -> None:
         num_rows = int(gv.shape[0])
+        hc_hidden = int(conv_state.shape[-1])
         if (
             not is_decode
             and save_state is None
@@ -640,6 +663,7 @@ class Qwen4AscendOps:
                 positions.data_ptr(),
                 int(num_seqs),
                 num_rows,
+                hc_hidden,
                 self._stream_ptr(gv.device),
             )
             return
@@ -654,6 +678,7 @@ class Qwen4AscendOps:
             req_slots.data_ptr(),
             positions.data_ptr(),
             int(num_seqs),
+            hc_hidden,
             1 if is_decode else 0,
             1 if save_state is not None else 0,
             self._stream_ptr(gv.device),
@@ -1075,6 +1100,7 @@ class Qwen4AscendOps:
             int(save_ssm.shape[1]),
             int(ssm_states.shape[2]),
             int(conv_states.shape[3]),
+            int(ple_conv.shape[-1]),
             self._stream_ptr(ssm_states.device),
         )
 
@@ -1086,6 +1112,7 @@ class Qwen4AscendOps:
             fc_hid.data_ptr(),
             out.data_ptr(),
             int(fc_emb.shape[0]),
+            int(fc_emb.shape[-1]),
             self._stream_ptr(fc_emb.device),
         )
         return out
@@ -1174,7 +1201,7 @@ class Qwen4AscendOps:
             out.data_ptr(),
             int(x.shape[0]),
             int(x.shape[1]),
-            int(w2_nz.shape[2]) * 256,
+            int(w2_nz.shape[2]) * int(w2_nz.shape[5]) * 32,
             int(rank),
             int(world_size),
             int(e_lo),
@@ -1208,7 +1235,7 @@ class Qwen4MixMoeWorkspace:
         self.slot_cnt = torch.empty((max_slots,), dtype=torch.int32, device=device)
         self.slot_tok = torch.empty((max_slots, 16), dtype=torch.int32, device=device)
         self.slot_xsc = torch.empty((max_slots, 16), dtype=torch.float32, device=device)
-        self.tok_map = torch.empty((max_tokens, 8), dtype=torch.int32, device=device)
+        self.tok_map = torch.empty((max_tokens, 16), dtype=torch.int32, device=device)
         self.num_act = torch.empty((8,), dtype=torch.int32, device=device)
         self.route_ws = torch.empty((256 + 128 * 512,), dtype=torch.int32, device=device)
         self.a13_zz = torch.empty((max_slots, 16, hidden_size), dtype=torch.int8, device=device)
@@ -1223,20 +1250,26 @@ def quant_pack_qwen4_w8a8_nz(
     w_e_n_k: torch.Tensor,
     *,
     return_gmm: bool = False,
+    gmm_only: bool = False,
     use_nz: bool = True,
 ) -> tuple[torch.Tensor, ...]:
-    """Per-output-channel symmetric INT8 quantization + 64 KB direct-L0A zZ fractal packing.
+    """Per-output-channel symmetric INT8 quantization + optional 64 KB direct-L0A zZ fractal packing.
 
     When `return_gmm=True`, also returns `(w_gmm_i8, sc_bf16)` in `[E, K, N]` FRACTAL_NZ layout
-    for single-launch CANN W8A8 Cube `npu_grouped_matmul` during long prefill (`rows > 256`).
+    for single-launch CANN W8A8 Cube `npu_grouped_matmul`. When `gmm_only=True`, skips MIX zZ
+    packing and returns `(sc_f32, w_gmm_i8, sc_bf16)` directly (supports arbitrary K such as I=640).
     """
     from zstep_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
 
     wf = w_e_n_k.float()
     sc = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / 127.0
     q = torch.round(wf / sc).clamp(-127.0, 127.0).to(torch.int8)
-    w_mix_nz = pack_cube_w8a8_nz(q)
     sc_f32 = sc.squeeze(-1).contiguous()
+    if gmm_only:
+        w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
+        sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()
+        return sc_f32, w_gmm_i8, sc_bf16
+    w_mix_nz = pack_cube_w8a8_nz(q)
     if return_gmm:
         w_gmm_i8 = cast_weight_nz(q.transpose(1, 2).contiguous(), enable=use_nz)
         sc_bf16 = sc_f32.to(torch.bfloat16).contiguous()

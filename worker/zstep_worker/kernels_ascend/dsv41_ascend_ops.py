@@ -5088,17 +5088,22 @@ def dsv41_moe_forward(
 
 
 def pack_cube_w8a8_nz(w_nk_i8: torch.Tensor) -> torch.Tensor:
-    """Repack `[E, N, K]` int8 weights into 64 KB (4x16 KB) L0A zZ tiles for `dsv41_cube_w8a8_gmm`.
+    """Repack `[E, N, K]` int8 weights into L0A zZ tiles for `dsv41_cube_w8a8_gmm` / `qwen4_mix_w8a8_moe`.
 
-    Output layout: `[E, N // 256, K // 256, 4(sub), 4(M1), 8(K1), 16(M0), 32(K0)]` int8
-    (exact same byte size, streamed directly GM -> L0A at 1,157+ GB/s).
+    Uses `KT=256` (`K1=8`, 64 KB tiles) when `K % 256 == 0`, or `KT=128` (`K1=4`, 32 KB tiles)
+    when `K % 128 == 0` (e.g., `I=640`). Output layout:
+    `[E, N // 256, K // KT, 4(sub), 4(M1), KT // 32(K1), 16(M0), 32(K0)]` int8.
     """
     e, n, k = (int(w_nk_i8.shape[0]), int(w_nk_i8.shape[1]), int(w_nk_i8.shape[2]))
-    if n % 256 != 0 or k % 256 != 0:
-        raise ValueError(f"pack_cube_w8a8_nz requires N, K divisible by 256, got ({n}, {k})")
+    if n % 256 != 0 or k % 128 != 0:
+        raise ValueError(
+            f"pack_cube_w8a8_nz requires N % 256 == 0 and K % 128 == 0, got ({n}, {k})"
+        )
+    kt = 256 if (k % 256 == 0) else 128
+    k1 = kt // 32
     return (
         w_nk_i8.contiguous()
-        .view(e, n // 256, 4, 4, 16, k // 256, 8, 32)
+        .view(e, n // 256, 4, 4, 16, k // kt, k1, 32)
         .permute(0, 1, 5, 2, 3, 6, 4, 7)
         .contiguous()
     )
