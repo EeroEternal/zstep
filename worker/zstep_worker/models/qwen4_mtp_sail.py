@@ -812,10 +812,12 @@ class Qwen4MtpSailDrafter:
         query_start_loc: np.ndarray,
         page_table_np: np.ndarray,
         target_multi_hidden: torch.Tensor,
+        apc_restored_seq_indices: set[int] | frozenset[int] | None = None,
     ) -> dict[int, list[int]]:
         """Update MTP KV cache for accepted tokens and draft K future tokens per sequence."""
         runner = self.runner
         by_seq = {seq.batch_index: seq for seq in verified}
+        restored_seqs = apc_restored_seq_indices or ()
         k = self.num_draft_tokens
         max_ctx = min(
             int(runner.max_model_len),
@@ -824,13 +826,17 @@ class Qwen4MtpSailDrafter:
         # Collect active sequences that need draft tokens after handling chunked prefill tails
         step_slots: list[int] = []
         step_start_pos: list[int] = []
+        restored_slots: list[int] = []
         for seq_idx in range(len(query_start_loc) - 1):
             begin = int(query_start_loc[seq_idx])
             end = int(query_start_loc[seq_idx + 1])
             if end <= begin:
                 continue
-            step_slots.append(int(req_slot_ids[begin]))
+            slot_i = int(req_slot_ids[begin])
+            step_slots.append(slot_i)
             step_start_pos.append(int(positions[begin]))
+            if seq_idx in restored_seqs:
+                restored_slots.append(slot_i)
 
         step_bypassed = update_qwen4_mtp_bypass_state(
             step_slots=step_slots,
@@ -838,6 +844,7 @@ class Qwen4MtpSailDrafter:
             verified_slots=(seq.req_slot for seq in verified),
             bypassed_slots=self._bypassed_slots,
             max_batch_size=self.max_batch_size,
+            restored_slots=restored_slots,
         )
         for bypassed_slot in step_bypassed:
             self._pending_chunk_tail.pop(bypassed_slot, None)
@@ -859,8 +866,10 @@ class Qwen4MtpSailDrafter:
                 continue
             pt_row = page_table_np[req_slot]
             start_pos = int(positions[begin])
-            is_continuing_prefill = start_pos > 0 and (
-                sequence is None or len(sequence.rows) == 1
+            is_continuing_prefill = (
+                start_pos > 0
+                and seq_idx not in restored_seqs
+                and (sequence is None or len(sequence.rows) == 1)
             )
 
             # Partial chunked prefill: shift tokens left by 1 against target_multi_hidden

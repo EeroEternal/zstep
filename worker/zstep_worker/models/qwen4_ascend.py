@@ -368,6 +368,12 @@ class Qwen4AscendStepRunner:
             raise ValueError(
                 f"Qwen4AscendStepRunner requires page_block_tokens=16 (got {self.page_block_tokens})"
             )
+        if self.runtime_config.num_recurrent_checkpoints > 0:
+            raise ValueError(
+                "Qwen4AscendStepRunner does not yet support --enable-prefix-caching "
+                f"(num_recurrent_checkpoints={self.runtime_config.num_recurrent_checkpoints}); "
+                "pass --no-enable-prefix-caching"
+            )
         if self.world_size not in (2, 4, 8, 16):
             raise ValueError(
                 f"Qwen4AscendStepRunner requires world_size in (2, 4, 8, 16) (got {self.world_size})"

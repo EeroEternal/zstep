@@ -63,6 +63,7 @@ from zstep_worker.kernels_sail.qwen4_exp_ops import (
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from zstep_worker.models._qwen4_sail_mtp_policy import (
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    are_qwen4_save_slots_chunk_aligned,
     compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
     is_qwen4_verify_graph_eligible,
@@ -268,6 +269,7 @@ class _Qwen4LaunchedStep:
     pos_np: np.ndarray | None = None
     q_start_np: np.ndarray | None = None
     pt_np: np.ndarray | None = None
+    restored_seq_indices: frozenset[int] = frozenset()
 
 
 def _build_rope_cos_sin(
@@ -444,7 +446,19 @@ class Qwen4ExpSailStepRunner:
             self.rotary_dim, self.max_model_len + 64, self.cfg.rope_theta, self.device
         )
 
-        # Initialize speculative state holders before workspace allocation & graph capture
+        # Initialize APC recurrent checkpoint & speculative state holders before allocation
+        self.num_recurrent_checkpoints: int = int(self.runtime_config.num_recurrent_checkpoints)
+        self._apc_conv_states: torch.Tensor | None = None
+        self._apc_ssm_states: torch.Tensor | None = None
+        self._apc_ple_conv_state: torch.Tensor | None = None
+        self._apc_ple_tok_hist: torch.Tensor | None = None
+        self._apc_save_slot_ids_cpu: torch.Tensor | None = None
+        self._apc_save_slot_ids_gpu: torch.Tensor | None = None
+        self._apc_restore_src_cpu: torch.Tensor | None = None
+        self._apc_restore_src_gpu: torch.Tensor | None = None
+        self._apc_restore_dst_cpu: torch.Tensor | None = None
+        self._apc_restore_dst_gpu: torch.Tensor | None = None
+
         self.mtp_drafter: Any = None
         self._verify_conv_scratch: torch.Tensor | None = None
         self._verify_ssm_scratch: torch.Tensor | None = None
@@ -934,6 +948,40 @@ class Qwen4ExpSailStepRunner:
             (state_slots, hc_h, 9), dtype=torch.bfloat16, device=dev
         )
 
+        # APC recurrent checkpoint pools (GDN conv/SSM + PLE conv/token history)
+        if self.num_recurrent_checkpoints > 0:
+            n_apc = self.num_recurrent_checkpoints
+            self._apc_conv_states = torch.zeros(
+                (
+                    self.num_linear_layers,
+                    n_apc,
+                    self.gdn_conv_dim_local,
+                    self.cfg.linear_conv_kernel_dim - 1,
+                ),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            self._apc_ssm_states = torch.zeros(
+                (self.num_linear_layers, n_apc, self.n_v_heads_local, 128, 128),
+                dtype=torch.float32,
+                device=dev,
+            )
+            if self.ple is not None:
+                self._apc_ple_conv_state = torch.zeros(
+                    (n_apc, hc_h, 9), dtype=torch.bfloat16, device=dev
+                )
+                self._apc_ple_tok_hist = torch.full(
+                    (n_apc, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+                )
+            self._apc_save_slot_ids_cpu = torch.full(
+                (max_t,), -1, dtype=torch.int32, pin_memory=True
+            )
+            self._apc_save_slot_ids_gpu = torch.full((max_t,), -1, dtype=torch.int32, device=dev)
+            self._apc_restore_src_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+            self._apc_restore_src_gpu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+            self._apc_restore_dst_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+            self._apc_restore_dst_gpu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+
         # Reusable activation workspaces
         self.hyper_buf = torch.empty((max_t, hc_h), dtype=torch.bfloat16, device=dev)
         self.hc_norm_buf = torch.empty((max_t, hc_h), dtype=torch.bfloat16, device=dev)
@@ -1256,6 +1304,9 @@ class Qwen4ExpSailStepRunner:
         tok_np: np.ndarray,
         *,
         save_slot_ids_gpu: torch.Tensor | None = None,
+        save_slot_ids_np: np.ndarray | None = None,
+        save_ple_conv_state: torch.Tensor | None = None,
+        save_ple_tok_hist: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ple = self.ple
         assert ple is not None
@@ -1278,6 +1329,19 @@ class Qwen4ExpSailStepRunner:
             full = torch.cat([prev_ctx, seq_toks], dim=0)  # [2 + L]
             # Update history with last 2 tokens of full
             self.ple_tok_hist[slot].copy_(full[-2:])
+            if save_ple_tok_hist is not None and save_slot_ids_np is not None:
+                seq_saves = save_slot_ids_np[beg:end]
+                saved_rel = np.flatnonzero(seq_saves >= 0)
+                if len(saved_rel) > 0:
+                    dst_slots = torch.as_tensor(
+                        seq_saves[saved_rel], dtype=torch.int64, device=self.device
+                    )
+                    idx1 = torch.as_tensor(saved_rel + 1, dtype=torch.int64, device=self.device)
+                    idx2 = torch.as_tensor(saved_rel + 2, dtype=torch.int64, device=self.device)
+                    saved_pairs = torch.stack(
+                        [full.index_select(0, idx1), full.index_select(0, idx2)], dim=-1
+                    )
+                    save_ple_tok_hist.index_copy_(0, dst_slots, saved_pairs)
             L = end - beg
             # Compute _shift_right_ignore_eos for shift=1 and shift=2
             full_len = full.shape[0]
@@ -1356,7 +1420,11 @@ class Qwen4ExpSailStepRunner:
             num_active_rows=rows,
             query_start_loc=self.query_start_loc_gpu,
             num_seqs=num_seqs,
-            save_conv_state=self._verify_ple_conv_scratch,
+            save_conv_state=(
+                save_ple_conv_state
+                if save_ple_conv_state is not None
+                else self._verify_ple_conv_scratch
+            ),
             save_slot_ids=save_slot_ids_gpu,
         )
         return hyper + ple_out
@@ -1467,6 +1535,12 @@ class Qwen4ExpSailStepRunner:
         tok_np: np.ndarray | None = None,
         eplb_counts: list[torch.Tensor] | None = None,
         save_slot_ids_gpu: torch.Tensor | None = None,
+        save_slot_ids_np: np.ndarray | None = None,
+        save_conv_states: torch.Tensor | None = None,
+        save_ssm_states: torch.Tensor | None = None,
+        save_ple_conv_state: torch.Tensor | None = None,
+        save_ple_tok_hist: torch.Tensor | None = None,
+        save_chunk_aligned: bool = False,
         capture_multi_hidden: bool = False,
         verify_width: int = 0,
     ) -> torch.Tensor:
@@ -1560,6 +1634,9 @@ class Qwen4ExpSailStepRunner:
                         pos_np,
                         tok_np,
                         save_slot_ids_gpu=save_slot_ids_gpu,
+                        save_slot_ids_np=save_slot_ids_np,
+                        save_ple_conv_state=save_ple_conv_state,
+                        save_ple_tok_hist=save_ple_tok_hist,
                     )
                     if enable_sp_hc:
                         hyper = _enter_sp_hc(hyper)
@@ -1603,6 +1680,16 @@ class Qwen4ExpSailStepRunner:
                         n_v_heads=self.n_v_heads_local,
                     )
                 else:
+                    eff_save_conv = (
+                        save_conv_states
+                        if save_conv_states is not None
+                        else self._verify_conv_scratch
+                    )
+                    eff_save_ssm = (
+                        save_ssm_states
+                        if save_ssm_states is not None
+                        else self._verify_ssm_scratch
+                    )
                     attn_normed = qwen4_linear_attn_prefill_varlen(
                         qkvzba,
                         self.conv_states[layer.state_idx],
@@ -1624,22 +1711,17 @@ class Qwen4ExpSailStepRunner:
                         n_k_heads=self.n_k_heads_local,
                         n_v_heads=self.n_v_heads_local,
                         save_conv_state=(
-                            self._verify_conv_scratch[layer.state_idx]
-                            if (
-                                save_slot_ids_gpu is not None
-                                and self._verify_conv_scratch is not None
-                            )
+                            eff_save_conv[layer.state_idx]
+                            if (save_slot_ids_gpu is not None and eff_save_conv is not None)
                             else None
                         ),
                         save_ssm_state=(
-                            self._verify_ssm_scratch[layer.state_idx]
-                            if (
-                                save_slot_ids_gpu is not None
-                                and self._verify_ssm_scratch is not None
-                            )
+                            eff_save_ssm[layer.state_idx]
+                            if (save_slot_ids_gpu is not None and eff_save_ssm is not None)
                             else None
                         ),
                         save_slot_ids=save_slot_ids_gpu,
+                        save_chunk_aligned=save_chunk_aligned,
                     )
                 if sp_active:
                     sub_partial = torch.mm(
@@ -2138,8 +2220,127 @@ class Qwen4ExpSailStepRunner:
                 vocab_offset=self.rank * self.vocab_per_rank,
                 vocab_size=self.cfg.vocab_size,
             )
+            # Pre-compile APC recurrent checkpoint save & restore kernels so live steps have 0 recompilations
+            if (
+                self.num_recurrent_checkpoints > 0
+                and self._apc_conv_states is not None
+                and self._apc_ssm_states is not None
+                and self._apc_save_slot_ids_gpu is not None
+                and self._apc_restore_src_gpu is not None
+                and self._apc_restore_dst_gpu is not None
+            ):
+                if lin_layer is not None:
+                    n_apc_w = warmup_sizes[0]
+                    self.positions_gpu[:n_apc_w].copy_(
+                        torch.arange(n_apc_w, dtype=torch.int32, device=self.device)
+                    )
+                    self.req_slots_gpu[:n_apc_w].zero_()
+                    self.query_start_loc_gpu[0] = 0
+                    self.query_start_loc_gpu[1] = n_apc_w
+                    self._apc_save_slot_ids_gpu[:n_apc_w].fill_(-1)
+                    self._apc_save_slot_ids_gpu[min(127, n_apc_w - 1)] = 0
+                    qkvzba_w = F.linear(
+                        self.ar_out_buf[:n_apc_w].zero_(), lin_layer.w_qkvzba
+                    )
+                    # Chunk-aligned WY + conv checkpoint save specialization
+                    qwen4_linear_attn_prefill_varlen(
+                        qkvzba_w,
+                        self.conv_states[lin_layer.state_idx],
+                        lin_layer.conv_w,
+                        lin_layer.a_log,
+                        lin_layer.dt_bias,
+                        self.ssm_states[lin_layer.state_idx],
+                        lin_layer.gated_norm_w,
+                        self.query_start_loc_gpu,
+                        self.positions_gpu[:n_apc_w],
+                        self.req_slots_gpu[:n_apc_w],
+                        num_seqs=1,
+                        qkv_conv_buf=self.qkv_conv_buf,
+                        attn_raw_buf=self.lin_raw_buf,
+                        attn_normed_buf=self.lin_normed_buf,
+                        eps=self.cfg.rms_norm_eps,
+                        max_seq_len=n_apc_w,
+                        gdn_wy_ws=self.gdn_wy_ws,
+                        n_k_heads=self.n_k_heads_local,
+                        n_v_heads=self.n_v_heads_local,
+                        save_conv_state=self._apc_conv_states[lin_layer.state_idx],
+                        save_ssm_state=self._apc_ssm_states[lin_layer.state_idx],
+                        save_slot_ids=self._apc_save_slot_ids_gpu[:n_apc_w],
+                        save_chunk_aligned=True,
+                    )
+                    # Unaligned / short-chunk varlen checkpoint save specialization
+                    n_short = min(16, n_apc_w)
+                    self.query_start_loc_gpu[1] = n_short
+                    self._apc_save_slot_ids_gpu[:n_short].fill_(-1)
+                    self._apc_save_slot_ids_gpu[n_short - 1] = 0
+                    qwen4_linear_attn_prefill_varlen(
+                        qkvzba_w[:n_short],
+                        self.conv_states[lin_layer.state_idx],
+                        lin_layer.conv_w,
+                        lin_layer.a_log,
+                        lin_layer.dt_bias,
+                        self.ssm_states[lin_layer.state_idx],
+                        lin_layer.gated_norm_w,
+                        self.query_start_loc_gpu,
+                        self.positions_gpu[:n_short],
+                        self.req_slots_gpu[:n_short],
+                        num_seqs=1,
+                        qkv_conv_buf=self.qkv_conv_buf,
+                        attn_raw_buf=self.lin_raw_buf,
+                        attn_normed_buf=self.lin_normed_buf,
+                        eps=self.cfg.rms_norm_eps,
+                        max_seq_len=n_short,
+                        gdn_wy_ws=self.gdn_wy_ws,
+                        n_k_heads=self.n_k_heads_local,
+                        n_v_heads=self.n_v_heads_local,
+                        save_conv_state=self._apc_conv_states[lin_layer.state_idx],
+                        save_ssm_state=self._apc_ssm_states[lin_layer.state_idx],
+                        save_slot_ids=self._apc_save_slot_ids_gpu[:n_short],
+                        save_chunk_aligned=False,
+                    )
+                if self.ple is not None and self._apc_ple_conv_state is not None:
+                    n_ple_w = min(16, warmup_sizes[0])
+                    self.query_start_loc_gpu[0] = 0
+                    self.query_start_loc_gpu[1] = n_ple_w
+                    self._apc_save_slot_ids_gpu[:n_ple_w].fill_(-1)
+                    self._apc_save_slot_ids_gpu[n_ple_w - 1] = 0
+                    qwen4_ple_dilated_conv(
+                        self.hyper_buf[:n_ple_w].zero_(),
+                        self.hc_norm_buf[:n_ple_w].zero_(),
+                        self.ple_conv_state,
+                        self.ple.conv_w,
+                        self.positions_gpu[:n_ple_w],
+                        self.req_slots_gpu[:n_ple_w],
+                        is_decode=False,
+                        num_active_rows=n_ple_w,
+                        query_start_loc=self.query_start_loc_gpu,
+                        num_seqs=1,
+                        save_conv_state=self._apc_ple_conv_state,
+                        save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w],
+                    )
+                self._apc_restore_src_gpu[0] = 0
+                self._apc_restore_dst_gpu[0] = self.dummy_slot
+                qwen4_batch_rollback_states(
+                    conv_states=self.conv_states,
+                    conv_scratch=self._apc_conv_states,
+                    ssm_states=self.ssm_states,
+                    ssm_scratch=self._apc_ssm_states,
+                    dst_slots=self._apc_restore_dst_gpu,
+                    src_slots=self._apc_restore_src_gpu,
+                    num_rb=1,
+                    ple_conv_state=self.ple_conv_state if self.ple is not None else None,
+                    ple_conv_scratch=self._apc_ple_conv_state if self.ple is not None else None,
+                )
+                self._apc_conv_states.zero_()
+                self._apc_ssm_states.zero_()
+                if self._apc_ple_conv_state is not None:
+                    self._apc_ple_conv_state.zero_()
+                if self._apc_ple_tok_hist is not None:
+                    self._apc_ple_tok_hist.fill_(self.cfg.eos_token_id)
+                self._apc_save_slot_ids_gpu.fill_(-1)
             self.conv_states.zero_()
             self.ssm_states.zero_()
+            self.ple_conv_state.zero_()
             self.idx_k_comp_cache.zero_()
             self.idx_k_raw_tail.zero_()
             self.idx_hist_buf.zero_()
@@ -2692,6 +2893,52 @@ class Qwen4ExpSailStepRunner:
         is_speculative = (
             self.mtp_drafter is not None or int(getattr(header, "is_dspark_verify", 0)) != 0
         )
+        restored_seq_indices: frozenset[int] = frozenset()
+        apc_save_ids_np: np.ndarray | None = None
+        if self.num_recurrent_checkpoints > 0 and not bool(flags & STEP_FLAG_DECODE_ONLY):
+            restore_np = plan.compressor_slot_ids(num_seqs)
+            restored_indices = np.flatnonzero(restore_np >= 0)
+            if len(restored_indices) > 0:
+                restored_seq_indices = frozenset(int(i) for i in restored_indices)
+                assert (
+                    self._apc_conv_states is not None
+                    and self._apc_ssm_states is not None
+                    and self._apc_restore_src_cpu is not None
+                    and self._apc_restore_src_gpu is not None
+                    and self._apc_restore_dst_cpu is not None
+                    and self._apc_restore_dst_gpu is not None
+                )
+                n_rest = len(restored_indices)
+                src_slots_np = restore_np[restored_indices].astype(np.int32, copy=False)
+                dst_slots_np = slot_np[q_start_np[restored_indices]].astype(np.int32, copy=False)
+                self._apc_restore_src_cpu[:n_rest].numpy()[:] = src_slots_np
+                self._apc_restore_dst_cpu[:n_rest].numpy()[:] = dst_slots_np
+                self._apc_restore_src_gpu[:n_rest].copy_(
+                    self._apc_restore_src_cpu[:n_rest], non_blocking=True
+                )
+                self._apc_restore_dst_gpu[:n_rest].copy_(
+                    self._apc_restore_dst_cpu[:n_rest], non_blocking=True
+                )
+                qwen4_batch_rollback_states(
+                    conv_states=self.conv_states,
+                    conv_scratch=self._apc_conv_states,
+                    ssm_states=self.ssm_states,
+                    ssm_scratch=self._apc_ssm_states,
+                    dst_slots=self._apc_restore_dst_gpu,
+                    src_slots=self._apc_restore_src_gpu,
+                    num_rb=n_rest,
+                    ple_conv_state=self.ple_conv_state if self.ple is not None else None,
+                    ple_conv_scratch=self._apc_ple_conv_state if self.ple is not None else None,
+                )
+                if self.ple is not None and self._apc_ple_tok_hist is not None:
+                    src_i64 = self._apc_restore_src_gpu[:n_rest].to(torch.int64)
+                    dst_i64 = self._apc_restore_dst_gpu[:n_rest].to(torch.int64)
+                    self.ple_tok_hist.index_copy_(
+                        0, dst_i64, self._apc_ple_tok_hist.index_select(0, src_i64)
+                    )
+            raw_save = plan.replay_mask(total_tokens)
+            if bool(np.any(raw_save != 0xFF)):
+                apc_save_ids_np = np.where(raw_save == 0xFF, -1, raw_save.astype(np.int32))
         max_decode_seq_len = int(seq_lens_np.max()) if is_decode else 0
         is_longctx = (
             is_decode
@@ -2705,6 +2952,7 @@ class Qwen4ExpSailStepRunner:
             and self.decode_graph_enabled
             and bucket in active_graphs
             and num_sample == num_seqs
+            and apc_save_ids_np is None
         )
 
         if use_decode_graph:
@@ -2991,6 +3239,12 @@ class Qwen4ExpSailStepRunner:
                 )
 
             save_slot_ids_gpu: torch.Tensor | None = None
+            save_slot_ids_np_arg: np.ndarray | None = None
+            save_conv_arg: torch.Tensor | None = None
+            save_ssm_arg: torch.Tensor | None = None
+            save_ple_conv_arg: torch.Tensor | None = None
+            save_ple_hist_arg: torch.Tensor | None = None
+            save_chunk_aligned = False
             if (
                 is_spec_verify
                 and self._verify_save_slot_ids_cpu is not None
@@ -3007,8 +3261,29 @@ class Qwen4ExpSailStepRunner:
                     self._verify_save_slot_ids_cpu[:copy_rows], non_blocking=True
                 )
                 save_slot_ids_gpu = self._verify_save_slot_ids_gpu[:copy_rows]
+                save_conv_arg = self._verify_conv_scratch
+                save_ssm_arg = self._verify_ssm_scratch
+                save_ple_conv_arg = self._verify_ple_conv_scratch
                 if self.ple is not None and self._verify_ple_hist_snap is not None:
                     self._verify_ple_hist_snap.copy_(self.ple_tok_hist[: self.max_seqs])
+            elif (
+                apc_save_ids_np is not None
+                and self._apc_save_slot_ids_cpu is not None
+                and self._apc_save_slot_ids_gpu is not None
+            ):
+                self._apc_save_slot_ids_cpu[:total_tokens].numpy()[:] = apc_save_ids_np
+                self._apc_save_slot_ids_gpu[:total_tokens].copy_(
+                    self._apc_save_slot_ids_cpu[:total_tokens], non_blocking=True
+                )
+                save_slot_ids_gpu = self._apc_save_slot_ids_gpu[:total_tokens]
+                save_slot_ids_np_arg = apc_save_ids_np
+                save_conv_arg = self._apc_conv_states
+                save_ssm_arg = self._apc_ssm_states
+                save_ple_conv_arg = self._apc_ple_conv_state
+                save_ple_hist_arg = self._apc_ple_tok_hist
+                save_chunk_aligned = are_qwen4_save_slots_chunk_aligned(
+                    apc_save_ids_np, q_start_np, chunk_size=64
+                )
 
             if use_verify_graph:
                 active_vg[v_bucket].replay()
@@ -3025,6 +3300,12 @@ class Qwen4ExpSailStepRunner:
                     pos_np=pos_np,
                     tok_np=tok_np,
                     save_slot_ids_gpu=save_slot_ids_gpu,
+                    save_slot_ids_np=save_slot_ids_np_arg,
+                    save_conv_states=save_conv_arg,
+                    save_ssm_states=save_ssm_arg,
+                    save_ple_conv_state=save_ple_conv_arg,
+                    save_ple_tok_hist=save_ple_hist_arg,
+                    save_chunk_aligned=save_chunk_aligned,
                     capture_multi_hidden=(self.mtp_drafter is not None),
                 )
 
@@ -3103,6 +3384,7 @@ class Qwen4ExpSailStepRunner:
             pos_np=pos_np.copy() if is_speculative else None,
             q_start_np=q_start_np.copy() if is_speculative else None,
             pt_np=mtp_pt_copy,
+            restored_seq_indices=restored_seq_indices,
         )
 
     def _rollback_recurrent_states(
@@ -3238,6 +3520,7 @@ class Qwen4ExpSailStepRunner:
                     query_start_loc=step.q_start_np,
                     page_table_np=step.pt_np,
                     target_multi_hidden=self.target_multi_hidden_buf,
+                    apc_restored_seq_indices=step.restored_seq_indices,
                 )
             self.end_events[p].record()
             self.end_events[p].synchronize()

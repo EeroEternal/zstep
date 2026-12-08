@@ -396,9 +396,33 @@ impl ServeArgs {
         ) {
             return Err(format!("unsupported --tokenizer-mode `{tokenizer_mode}`"));
         }
-        let enable_prefix_caching = values
-            .get("--enable-prefix-caching")
-            .is_none_or(|raw| raw == "true");
+        let explicit_enable_apc =
+            values.get("--enable-prefix-caching").map(String::as_str) == Some("true");
+        let is_qwen4 = is_qwen4_exp_dir(&model_dir);
+        let is_ascend_backend = std::env::var("ZSTEP_BACKEND")
+            .ok()
+            .is_some_and(|b| matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu"));
+        let apc_unsupported_reason: Option<&'static str> = if is_hy4 {
+            Some(
+                "--enable-prefix-caching is not supported on hy_v4_flash (decoupled SWA ring + Indexed MLA pools); omit it or pass --no-enable-prefix-caching",
+            )
+        } else if is_qwen4 && is_ascend_backend {
+            Some(
+                "--enable-prefix-caching is not yet supported for Qwen4 on Ascend backend; omit it or pass --no-enable-prefix-caching",
+            )
+        } else {
+            None
+        };
+        if explicit_enable_apc && let Some(reason) = apc_unsupported_reason {
+            return Err(reason.to_owned());
+        }
+        let enable_prefix_caching = if apc_unsupported_reason.is_some() {
+            false
+        } else {
+            values
+                .get("--enable-prefix-caching")
+                .is_none_or(|raw| raw == "true")
+        };
         let apc_gdn_node_tokens: u32 = parse_map_number(
             &values,
             "--apc-gdn-node-tokens",
@@ -675,10 +699,11 @@ impl ServeArgs {
                 ));
             }
             Ok((1, 0))
-        } else if is_qwen4_exp_dir(&self.model_dir) || is_hy4_flash_dir(&self.model_dir) {
-            // Qwen4 and HY-V4-Flash (decoupled 6-page SWA ring + Indexed MLA pools)
-            // auto-disable APC so prefix hits never corrupt recurrent/ring state.
-            Ok((0, 0))
+        } else if is_hy4_flash_dir(&self.model_dir) {
+            Err(
+                "--enable-prefix-caching is not supported on hy_v4_flash (decoupled SWA ring + Indexed MLA pools); omit it or pass --no-enable-prefix-caching"
+                    .to_owned(),
+            )
         } else {
             let gdn_node_tokens = self.apc_gdn_node_tokens;
             if self.page_block_tokens > gdn_node_tokens
