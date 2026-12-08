@@ -65,15 +65,23 @@
 #include "aclrtlaunch_qwen4_hc_up_mix_mean.h"
 #include "aclrtlaunch_qwen4_hc_combine_and_rmsnorm.h"
 #include "aclrtlaunch_qwen4_ple_hist_advance.h"
+#include "aclrtlaunch_qwen4_ple_hist_advance_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_ple_hist_advance_prefill_state.h"
 #include "aclrtlaunch_qwen4_ple_ngram_gather.h"
 #include "aclrtlaunch_qwen4_ple_signed_sqrt_gate_norm.h"
 #include "aclrtlaunch_qwen4_ple_dilated_conv1d_add.h"
+#include "aclrtlaunch_qwen4_ple_dilated_conv1d_add_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_ple_dilated_conv1d_add_prefill_state.h"
 #include "aclrtlaunch_qwen4_gdn_conv1d.h"
+#include "aclrtlaunch_qwen4_gdn_conv1d_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_gdn_conv1d_prefill_state.h"
 #include "aclrtlaunch_qwen4_gdn_delta_recurrence_gated_norm.h"
 #include "aclrtlaunch_qwen4_gdn_prefill_prep.h"
 #include "aclrtlaunch_qwen4_gdn_rmsnorm_gated.h"
 #include "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter.h"
 #include "aclrtlaunch_qwen4_qsa_idx_k_compress.h"
+#include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_fwd.h"
+#include "aclrtlaunch_qwen4_qsa_idx_k_compress_prefill_tail.h"
 #include "aclrtlaunch_qwen4_qsa_idx_score.h"
 #include "aclrtlaunch_qwen4_qsa_gather_sparse_kv.h"
 #include "aclrtlaunch_qwen4_qsa_paged_gqa_fwd.h"
@@ -1848,10 +1856,22 @@ void zstep_launch_qwen4_ple_ngram_lookup(
 {
     if (num_seqs <= 0 || num_rows <= 0) return;
     aclrtStream s = reinterpret_cast<aclrtStream>(stream);
-    ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance)(
-        zstep_clamp_block_dim(num_seqs), s,
-        tokens, positions, qsl, req_slots, tok_hist, save_tok_hist, tok_triples,
-        num_seqs, eos_id, is_decode, has_save);
+    if (!is_decode && !has_save && num_rows >= 32 && num_seqs <= 512) {
+        int32_t n_tiles = (num_rows + 31) / 32;
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_fwd)(
+            zstep_clamp_block_dim(n_tiles), s,
+            tokens, positions, qsl, req_slots, tok_hist, tok_triples,
+            num_seqs, num_rows, eos_id);
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_state)(
+            zstep_clamp_block_dim(num_seqs), s,
+            tokens, positions, qsl, req_slots, tok_hist,
+            num_seqs, eos_id);
+    } else {
+        ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance)(
+            zstep_clamp_block_dim(num_seqs), s,
+            tokens, positions, qsl, req_slots, tok_hist, save_tok_hist, tok_triples,
+            num_seqs, eos_id, is_decode, has_save);
+    }
     ACLRT_LAUNCH_KERNEL(qwen4_ple_ngram_gather)(
         zstep_clamp_block_dim(num_rows), s,
         tok_triples, layer_mult, vocab_sizes, offsets, ngram_shard, out_emb,
@@ -1902,6 +1922,31 @@ void zstep_launch_qwen4_ple_dilated_conv1d_add(
         num_seqs, is_decode, has_save);
 }
 
+void zstep_launch_qwen4_ple_dilated_conv1d_add_prefill(
+    void* gv,
+    void* gvn,
+    void* conv_w,
+    void* conv_state,
+    void* hyper,
+    void* qsl,
+    void* req_slots,
+    void* positions,
+    int32_t num_seqs,
+    int32_t num_rows,
+    void* stream)
+{
+    if (num_seqs <= 0 || num_rows <= 0) return;
+    aclrtStream s = reinterpret_cast<aclrtStream>(stream);
+    int64_t n_tiles = static_cast<int64_t>((num_rows + 3) / 4) * 8;
+    ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_fwd)(
+        zstep_clamp_block_dim(n_tiles), s,
+        gv, gvn, conv_w, conv_state, hyper, qsl, req_slots, positions,
+        num_seqs, num_rows);
+    ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_state)(
+        zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * 8), s,
+        gvn, conv_state, qsl, req_slots, positions, num_seqs);
+}
+
 void zstep_launch_qwen4_gdn_conv1d(
     void* qkvzba,
     void* conv_w,
@@ -1925,6 +1970,34 @@ void zstep_launch_qwen4_gdn_conv1d(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         qkvzba, conv_w, conv_states, save_states, out, qsl, req_slots, positions,
         num_seqs, conv_dim, proj_dim, is_decode, has_save);
+}
+
+void zstep_launch_qwen4_gdn_conv1d_prefill(
+    void* qkvzba,
+    void* conv_w,
+    void* conv_states,
+    void* out,
+    void* qsl,
+    void* req_slots,
+    void* positions,
+    int32_t num_seqs,
+    int32_t num_rows,
+    int32_t conv_dim,
+    int32_t proj_dim,
+    void* stream)
+{
+    if (num_seqs <= 0 || num_rows <= 0 || conv_dim <= 0) return;
+    aclrtStream s = reinterpret_cast<aclrtStream>(stream);
+    int32_t n_chunks = conv_dim / 512;
+    int64_t n_tiles = static_cast<int64_t>((num_rows + 7) / 8) * n_chunks;
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
+        zstep_clamp_block_dim(n_tiles), s,
+        qkvzba, conv_w, conv_states, out, qsl, req_slots, positions,
+        num_seqs, num_rows, conv_dim, proj_dim);
+    ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
+        zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks), s,
+        qkvzba, conv_states, qsl, req_slots, positions,
+        num_seqs, conv_dim, proj_dim);
 }
 
 void zstep_launch_qwen4_gdn_delta_recurrence_gated_norm(
@@ -2039,11 +2112,24 @@ void zstep_launch_qwen4_qsa_prologue(
         qkv_idx, q_norm_w, k_norm_w, idx_q_norm_w, cos_sin, positions, slot_mapping,
         q_out, gate_out, idx_q_out, k_cache, v_cache, num_rows, n_q, qkv_idx_dim, eps);
     int32_t idx_k_col_off = n_q * 512 + 256 + 256 + 512;
-    ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress)(
-        zstep_clamp_block_dim(num_seqs), s,
-        qkv_idx, idx_k_norm_w, cos_sin, positions, slot_mapping, qsl, req_slots,
-        idx_k_tails, save_idx_k_tails, idx_k_comp_cache,
-        num_seqs, qkv_idx_dim, idx_k_col_off, eps, is_decode, has_save);
+    if (!is_decode && !has_save && num_rows >= 32 && num_seqs <= 512) {
+        int32_t n_tiles = (num_rows + 7) / 8;
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_fwd)(
+            zstep_clamp_block_dim(n_tiles), s,
+            qkv_idx, idx_k_norm_w, cos_sin, positions, slot_mapping, qsl, req_slots,
+            idx_k_tails, idx_k_comp_cache,
+            num_seqs, num_rows, qkv_idx_dim, idx_k_col_off, eps);
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_tail)(
+            zstep_clamp_block_dim(num_seqs), s,
+            qkv_idx, positions, slot_mapping, qsl, req_slots, idx_k_tails,
+            num_seqs, qkv_idx_dim, idx_k_col_off);
+    } else {
+        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress)(
+            zstep_clamp_block_dim(num_seqs), s,
+            qkv_idx, idx_k_norm_w, cos_sin, positions, slot_mapping, qsl, req_slots,
+            idx_k_tails, save_idx_k_tails, idx_k_comp_cache,
+            num_seqs, qkv_idx_dim, idx_k_col_off, eps, is_decode, has_save);
+    }
 }
 
 void zstep_launch_qwen4_qsa_idx_score(

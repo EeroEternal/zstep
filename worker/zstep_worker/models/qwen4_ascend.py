@@ -34,7 +34,11 @@ import torch.nn.functional as F
 
 from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.exec_audit import ExecutionPathAuditor
-from zstep_worker.kernels_ascend.dsv41_ascend_ops import get_ascend_ops_extension
+from zstep_worker.kernels_ascend.dsv41_ascend_ops import (
+    dense_bf16_gemm,
+    get_ascend_ops_extension,
+    set_ascend_no_aclnn_mode,
+)
 from zstep_worker.kernels_ascend.hccl_collectives import (
     AscendHcclCollectives,
     init_hccl_group,
@@ -48,6 +52,7 @@ from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
     quant_pack_qwen4_w8a8_nz,
     qwen4_gdn_chunk_prefill_npu,
     qwen4_moe_bf16_grouped_matmul,
+    qwen4_moe_w8a8_grouped_matmul,
     qwen4_qsa_prefill_dense_fia,
     qwen4_qsa_prefill_sparse_fia,
 )
@@ -293,6 +298,10 @@ class _MoeWeights:
     w13_sc: torch.Tensor | None = None
     w2_nz: torch.Tensor | None = None
     w2_sc: torch.Tensor | None = None
+    w13_gmm_i8: torch.Tensor | None = None
+    w13_gmm_sc_bf16: torch.Tensor | None = None
+    w2_gmm_i8: torch.Tensor | None = None
+    w2_gmm_sc_bf16: torch.Tensor | None = None
 
 
 @dataclass
@@ -379,17 +388,30 @@ class Qwen4AscendStepRunner:
                 f"Qwen4AscendStepRunner requires world_size in (2, 4, 8, 16) (got {self.world_size})"
             )
 
+        self.no_aclnn = bool(self.ascend_cfg.no_aclnn)
+        set_ascend_no_aclnn_mode(self.no_aclnn)
+        self.use_nz_weights = bool(self.ascend_cfg.use_nz_weights) and not self.no_aclnn
         torch.npu.set_device(self.rank)
         torch.npu.set_compile_mode(jit_compile=False)
-        torch.npu.config.allow_internal_format = bool(self.ascend_cfg.use_nz_weights)
+        torch.npu.config.allow_internal_format = self.use_nz_weights
         self.device = torch.device("npu", self.rank)
         pin_process_to_device_numa(self.rank)
 
         self.cfg = _Qwen4AscendConfig.from_model_dir(self.model_dir)
         self.eps = float(self.cfg.rms_norm_eps)
         self.sm_scale = 1.0 / math.sqrt(self.cfg.head_dim)
-        self.use_nz_weights = bool(self.ascend_cfg.use_nz_weights)
         self.enable_npugraph = bool(self.ascend_cfg.enable_npugraph)
+        self.has_chunk_gdn = (not self.no_aclnn) and hasattr(
+            torch_npu, "npu_chunk_gated_delta_rule"
+        )
+        self.has_fia_op = (not self.no_aclnn) and hasattr(
+            torch_npu, "npu_fused_infer_attention_score"
+        )
+        self.has_grouped_matmul = (
+            (not self.no_aclnn)
+            and hasattr(torch_npu, "npu_grouped_matmul")
+            and hasattr(torch_npu, "npu_moe_init_routing_v2")
+        )
         self.disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
         self.max_model_len = min(
             int(self.cfg.max_position_embeddings),
@@ -446,26 +468,62 @@ class Qwen4AscendStepRunner:
             world_size=self.world_size,
         )
 
-        # Build Ascend C extension on rank 0 before distributed init barrier
+        # Build/resolve AOT Ascend C extension on rank 0 before distributed init barrier
+        if self.rank == 0:
+            _ = get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            _ = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            from zstep_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
+
+            caps = probe_ascend_capabilities(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib, device_id=self.rank
+            )
+            print(
+                f"[zstep-qwen4-ascend] capabilities {caps.format_summary()} "
+                f"no_aclnn={int(self.no_aclnn)} chunk_gdn={int(self.has_chunk_gdn)} "
+                f"fia={int(self.has_fia_op)} gmm={int(self.has_grouped_matmul)}",
+                flush=True,
+            )
         self.hccl_group = init_hccl_group(
             rank=self.rank,
             world_size=self.world_size,
             dist_init_file=dist_init_file,
             hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
         )
-        if self.rank == 0:
-            _ = get_ascend_ops_extension()
-            _ = get_qwen4_ascend_ops()
         if dist.is_initialized():
             dist.barrier()
-        self.ops = get_qwen4_ascend_ops()
+        self.ops = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
         self.use_mix_w8a8_moe = (
-            self.ascend_cfg.moe_backend in ("auto", "mix_w8a8")
+            (
+                self.ascend_cfg.moe_backend in ("auto", "mix_w8a8")
+                or self.no_aclnn
+                or not self.has_grouped_matmul
+            )
             and self.ops.has_mix_w8a8_moe()
             and self.e_per_rank <= 128
             and self.cfg.hidden_size == 2048
             and self.cfg.moe_intermediate_size == 512
         )
+        self.use_hybrid_w8a8_gmm_prefill = (
+            self.use_mix_w8a8_moe
+            and self.has_grouped_matmul
+            and hasattr(torch_npu, "npu_dynamic_quant")
+            and self.e_per_rank <= 64
+        )
+
+        use_file_p2p_boot = self.world_size > 1 and (
+            self.ascend_cfg.p2p_bootstrap_mode == "file"
+            or (self.ascend_cfg.p2p_bootstrap_mode == "auto" and self.no_aclnn)
+        )
+        p2p_boot = None
+        if use_file_p2p_boot:
+            from zstep_worker.kernels_ascend.aclrt_runtime import FileP2pBootstrap
+
+            p2p_boot = FileP2pBootstrap(
+                Path(f"{dist_init_file}.p2p_ipc"),
+                rank=self.rank,
+                world_size=self.world_size,
+                namespace="world",
+            )
 
         self.comm = AscendHcclCollectives(
             rank=self.rank,
@@ -475,6 +533,7 @@ class Qwen4AscendStepRunner:
             hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
             max_top2_rows=self.sample_capacity,
             enable_mc_p2p=True,
+            p2p_bootstrap=p2p_boot,
         )
 
         t0 = time.perf_counter()
@@ -549,6 +608,7 @@ class Qwen4AscendStepRunner:
         ] = {}
         self.use_fia_decode_graph = bool(
             self.enable_npugraph
+            and self.has_fia_op
             and self.num_qsa_layers > 0
             and hasattr(torch.npu, "ExternalEvent")
             and hasattr(torch.npu, "graph_task_group_begin")
@@ -595,10 +655,15 @@ class Qwen4AscendStepRunner:
             dist.barrier()
         if self.is_result_rank:
             load_s = time.perf_counter() - t0
+            moe_label = (
+                "mix_w8a8+gmm"
+                if self.use_hybrid_w8a8_gmm_prefill
+                else ("mix_w8a8" if self.use_mix_w8a8_moe else "bf16_gmm")
+            )
             print(
                 f"[zstep-qwen4-ascend] ready in {load_s:.1f}s | TP={self.world_size} EP={self.world_size} "
                 f"layers={self.cfg.num_hidden_layers} kv_pages={self.num_kv_pages} "
-                f"moe={'mix_w8a8' if self.use_mix_w8a8_moe else 'bf16_gmm'} "
+                f"moe={moe_label} no_aclnn={int(self.no_aclnn)} "
                 f"fia_dec={int(self.use_fia_decode_graph)} "
                 f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
                 f"verify_buckets={sorted(self.verify_graphs)} lc_tiers={list(self.longctx_tiers)} "
@@ -673,8 +738,20 @@ class Qwen4AscendStepRunner:
             dn_slice = torch.stack(dn_list, dim=0)
 
         if self.use_mix_w8a8_moe:
-            w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
-            w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
+            if self.use_hybrid_w8a8_gmm_prefill:
+                w13_nz, w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                    gu_slice.to(dev), return_gmm=True, use_nz=nz
+                )
+                w2_nz, w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                    dn_slice.to(dev), return_gmm=True, use_nz=nz
+                )
+            else:
+                w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
+                w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
+                w13_gmm_i8 = None
+                w13_gmm_sc_bf16 = None
+                w2_gmm_i8 = None
+                w2_gmm_sc_bf16 = None
             return _MoeWeights(
                 w_router_shared_t=w_router_shared_t,
                 w_shared_down_t=w_shared_down_t,
@@ -684,6 +761,10 @@ class Qwen4AscendStepRunner:
                 w13_sc=w13_sc,
                 w2_nz=w2_nz,
                 w2_sc=w2_sc,
+                w13_gmm_i8=w13_gmm_i8,
+                w13_gmm_sc_bf16=w13_gmm_sc_bf16,
+                w2_gmm_i8=w2_gmm_i8,
+                w2_gmm_sc_bf16=w2_gmm_sc_bf16,
             )
 
         w_experts_gu_t = cast_weight_nz(
@@ -1072,6 +1153,36 @@ class Qwen4AscendStepRunner:
         self.gdn_out_buf = torch.empty(
             (mt, self.n_v_local, self.cfg.linear_value_head_dim), dtype=torch.bfloat16, device=dev
         )
+        self.gdn_prefill_q: torch.Tensor | None = (
+            torch.empty((mt, self.n_k_local, 128), dtype=torch.bfloat16, device=dev)
+            if self.has_chunk_gdn
+            else None
+        )
+        self.gdn_prefill_k: torch.Tensor | None = (
+            torch.empty((mt, self.n_k_local, 128), dtype=torch.bfloat16, device=dev)
+            if self.has_chunk_gdn
+            else None
+        )
+        self.gdn_prefill_v: torch.Tensor | None = (
+            torch.empty((mt, self.n_v_local, 128), dtype=torch.bfloat16, device=dev)
+            if self.has_chunk_gdn
+            else None
+        )
+        self.gdn_prefill_beta: torch.Tensor | None = (
+            torch.empty((mt, self.n_v_local), dtype=torch.bfloat16, device=dev)
+            if self.has_chunk_gdn
+            else None
+        )
+        self.gdn_prefill_g: torch.Tensor | None = (
+            torch.empty((mt, self.n_v_local), dtype=torch.float32, device=dev)
+            if self.has_chunk_gdn
+            else None
+        )
+        self.gdn_prefill_init_s: torch.Tensor | None = (
+            torch.empty((max_b, self.n_v_local, 128, 128), dtype=torch.bfloat16, device=dev)
+            if self.has_chunk_gdn
+            else None
+        )
 
         # QSA workspaces
         self.q_buf = torch.empty((mt, self.n_q_local, self.cfg.head_dim), dtype=torch.bfloat16, device=dev)
@@ -1170,7 +1281,7 @@ class Qwen4AscendStepRunner:
     ) -> torch.Tensor:
         ops = self.ops
         comm = self.comm
-        rs = torch.matmul(mx, moe.w_router_shared_t)
+        rs = dense_bf16_gemm(mx, moe.w_router_shared_t)
         tw = self.moe_topk_w[:rows]
         tid = self.moe_topk_ids[:rows]
         sg = self.moe_shared_gate[:rows]
@@ -1184,7 +1295,7 @@ class Qwen4AscendStepRunner:
             num_experts=self.cfg.num_experts,
             top_k=self.cfg.num_experts_per_tok,
         )
-        shared_partial = torch.matmul(sa, moe.w_shared_down_t)
+        shared_partial = dense_bf16_gemm(sa, moe.w_shared_down_t)
 
         if (
             self.use_mix_w8a8_moe
@@ -1244,7 +1355,40 @@ class Qwen4AscendStepRunner:
                 )
                 return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
-            # Chunked MIX W8A8 MoE for SP-HC or long prefill (rows > 256)
+            # Hybrid prefill fast path: single-launch W8A8 Cube GMM for rows > 256 (2.8x faster than chunked MIX)
+            if (
+                rows > ws.max_tokens
+                and moe.w13_gmm_i8 is not None
+                and moe.w13_gmm_sc_bf16 is not None
+                and moe.w2_gmm_i8 is not None
+                and moe.w2_gmm_sc_bf16 is not None
+            ):
+                routed_partial = qwen4_moe_w8a8_grouped_matmul(
+                    mx,
+                    tid,
+                    tw,
+                    moe.w13_gmm_i8,
+                    moe.w13_gmm_sc_bf16,
+                    moe.w13_sc,
+                    moe.w2_gmm_i8,
+                    moe.w2_gmm_sc_bf16,
+                    self.moe_zero_row,
+                    num_experts=self.cfg.num_experts,
+                    e_lo=self.e_lo,
+                    e_hi=self.e_hi,
+                )
+                moe_partial = routed_partial + shared_partial * sg
+                if in_sp:
+                    if rows_pad > rows:
+                        self.sp_ag_buf[:rows].copy_(moe_partial)
+                        self.sp_ag_buf[rows:rows_pad].zero_()
+                        return comm.reduce_scatter_bf16(
+                            self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                        )
+                    return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+                return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+
+            # Chunked MIX W8A8 MoE fallback (SP-HC with rows <= 256, TP=2, or no_aclnn=True)
             dst_full = self.moe_partial_buf[:rows_pad] if in_sp else self.moe_partial_buf[:rows]
             for t0 in range(0, rows, ws.max_tokens):
                 t1 = min(rows, t0 + ws.max_tokens)
@@ -1299,11 +1443,11 @@ class Qwen4AscendStepRunner:
         self, h_norm: torch.Tensor, hc: _HcWeights
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         rows = int(h_norm.shape[0])
-        down_inj = torch.matmul(h_norm, hc.w_down_t)
+        down_inj = dense_bf16_gemm(h_norm, hc.w_down_t)
         low = self.hc_low_buf[:rows]
         inj = self.hc_inj_buf[:rows] if hc.has_inject else None
         self.ops.hc_down_act(down_inj, low, inj)
-        up = torch.matmul(low, hc.w_up_t)
+        up = dense_bf16_gemm(low, hc.w_up_t)
         mixed = self.ops.hc_up_mix_mean(up, h_norm, self.hc_mixed_buf[:rows])
         return mixed, inj
 
@@ -1342,26 +1486,38 @@ class Qwen4AscendStepRunner:
         ops = self.ops
         comm = self.comm
         use_chunk_gdn = (
-            not is_decode
+            self.has_chunk_gdn
+            and not is_decode
             and not is_verify
             and req_slots_list is not None
             and q_lens_list is not None
             and start_pos_list is not None
             and rows >= 64
         )
+        gdn_seq_lens_npu: torch.Tensor | None = (
+            torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=self.device)
+            if use_chunk_gdn and q_lens_list is not None
+            else None
+        )
         use_fia_prefill = (
-            not is_decode
+            self.has_fia_op
+            and not is_decode
             and not is_verify
             and not is_longctx
             and cu_q_lens_list is not None
             and kv_lens_list is not None
             and rows >= 64
         )
+        # Keep SP-HC strictly for prefill chunks (rows >= 128); disabling SP-HC on decode/verify
+        # unlocks in-kernel 0-launch HCCS P2P AllReduce inside mix_w8a8_moe and cuts collectives
+        # per step from 160 (AG+RS) to 40 (attn P2P AR only) across c=16/32/64 and MTP-3 verify.
         use_sp_hc = (
             self.world_size > 1
             and self.ple is not None
-            and rows >= max(16, self.world_size)
-            and (rows % self.world_size == 0 or (not is_decode and not is_verify))
+            and not is_decode
+            and not is_verify
+            and not self.no_aclnn
+            and rows >= max(128, self.world_size)
         )
         rows_pad = (
             ((rows + self.world_size - 1) // self.world_size) * self.world_size
@@ -1387,6 +1543,7 @@ class Qwen4AscendStepRunner:
         lc_idx_mask: torch.Tensor | None = None
         if (
             is_longctx
+            and not self.no_aclnn
             and (is_decode or (is_verify and fia_sparse_ws is not None))
             and num_seqs > 0
             and rows % num_seqs == 0
@@ -1439,7 +1596,7 @@ class Qwen4AscendStepRunner:
                     save_tok_hist=self.save_ple_tok_hist if is_verify else None,
                 )
                 ple_emb = comm.all_reduce_bf16(ple_emb, output=self.ar_out_buf[:rows])
-                kv_raw = torch.matmul(ple_emb, ple.w_kv_t)
+                kv_raw = dense_bf16_gemm(ple_emb, ple.w_kv_t)
                 key_raw = kv_raw[:, : self.cfg.hc_hidden].contiguous()
                 val_raw = kv_raw[:, self.cfg.hc_hidden :].contiguous()
                 gv = self.ple_gv_buf[:rows]
@@ -1494,7 +1651,7 @@ class Qwen4AscendStepRunner:
                 assert lyr.qsa is not None
                 qsa = lyr.qsa
                 ql = qsa.qsa_idx
-                qkv_idx = torch.matmul(ax, qsa.w_qkv_idx_t)
+                qkv_idx = dense_bf16_gemm(ax, qsa.w_qkv_idx_t)
                 q_b = self.q_buf[:rows]
                 g_b = self.gate_buf[:rows]
                 iq_b = self.idx_q_buf[:rows]
@@ -1645,7 +1802,8 @@ class Qwen4AscendStepRunner:
                         )
                     ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
                 elif (
-                    is_longctx
+                    self.has_fia_op
+                    and is_longctx
                     and not is_decode
                     and not is_verify
                     and q_lens_list is not None
@@ -1786,14 +1944,14 @@ class Qwen4AscendStepRunner:
                             num_splits=num_splits,
                             sm_scale=self.sm_scale,
                         )
-                attn_partial = torch.matmul(
+                attn_partial = dense_bf16_gemm(
                     attn_heads.reshape(rows, self.q_out_local_dim), qsa.w_o_t
                 )
             else:
                 assert lyr.gdn is not None
                 gdn = lyr.gdn
                 gl = gdn.gdn_idx
-                qkvzba = torch.matmul(ax, gdn.w_qkvzba_t)
+                qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t)
                 qkv_conv = ops.gdn_conv1d(
                     qkvzba,
                     gdn.conv_w,
@@ -1829,6 +1987,14 @@ class Qwen4AscendStepRunner:
                         conv_dim=self.gdn_conv_dim,
                         eps=self.eps,
                         gate_is_sigmoid=self.gate_is_sigmoid,
+                        actual_seq_lengths_npu=gdn_seq_lens_npu,
+                        q_l2_buf=self.gdn_prefill_q,
+                        k_l2_buf=self.gdn_prefill_k,
+                        v_in_buf=self.gdn_prefill_v,
+                        beta_buf=self.gdn_prefill_beta,
+                        g_buf=self.gdn_prefill_g,
+                        init_states_buf=self.gdn_prefill_init_s,
+                        out_buf=self.gdn_out_buf,
                     )
                 else:
                     gdn_out = ops.gdn_delta_recurrence_gated_norm(
@@ -1852,7 +2018,7 @@ class Qwen4AscendStepRunner:
                         save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
                     )
                     gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
-                attn_partial = torch.matmul(gdn_out_2d, gdn.w_out_t)
+                attn_partial = dense_bf16_gemm(gdn_out_2d, gdn.w_out_t)
 
             if in_sp:
                 if rows_pad > rows:
@@ -1991,7 +2157,7 @@ class Qwen4AscendStepRunner:
                     fia_decode_tasks=_tasks,
                     fia_decode_kv_len=fia_cap_kv,
                 )
-                torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_b])
+                dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_b])
                 self.comm.top2_argmax(
                     self.local_logits_buf[:_b],
                     vocab_per_rank=self.vocab_per_rank,
@@ -2063,7 +2229,7 @@ class Qwen4AscendStepRunner:
                         fia_sparse_ws=_ws,
                         fia_sparse_tasks=_tasks,
                     )
-                    torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_b])
+                    dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_b])
                     self.comm.top2_argmax(
                         self.local_logits_buf[:_b],
                         vocab_per_rank=self.vocab_per_rank,
@@ -2158,7 +2324,7 @@ class Qwen4AscendStepRunner:
                     fia_verify_cu_q=_cu,
                     fia_verify_kv_len=fia_cap_kv,
                 )
-                torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
+                dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
                 self.comm.top2_argmax(
                     self.local_logits_buf[:_rows],
                     vocab_per_rank=self.vocab_per_rank,
@@ -2241,7 +2407,7 @@ class Qwen4AscendStepRunner:
                         fia_sparse_ws=_ws,
                         fia_sparse_tasks=_tasks,
                     )
-                    torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
+                    dense_bf16_gemm(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
                     self.comm.top2_argmax(
                         self.local_logits_buf[:_rows],
                         vocab_per_rank=self.vocab_per_rank,
@@ -2768,9 +2934,9 @@ class Qwen4AscendStepRunner:
 
                     if num_out <= self.sample_capacity:
                         logits_slice = self.local_logits_buf[:num_out]
-                        torch.matmul(sample_h, self.lm_head_w_t, out=logits_slice)
+                        dense_bf16_gemm(sample_h, self.lm_head_w_t, out=logits_slice)
                     else:
-                        logits_slice = torch.matmul(sample_h, self.lm_head_w_t)
+                        logits_slice = dense_bf16_gemm(sample_h, self.lm_head_w_t)
 
                     if need_stochastic_path:
                         self._apply_stochastic_sampling(
