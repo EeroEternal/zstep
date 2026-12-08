@@ -282,9 +282,9 @@ class DeepSeekV41AscendDSparkDrafter:
         for stage in runner.mtp_layers:
             kv = runner.kv_buf[:n_ctx]
             if stage.wkv_bf16.shape[0] == runner.hidden_size:
-                torch.mm(mx, stage.wkv_bf16, out=kv)
+                ascend_ops.dense_bf16_gemm(mx, stage.wkv_bf16, out=kv)
             else:
-                torch.matmul(mx, stage.wkv_bf16.t(), out=kv)
+                ascend_ops.dense_bf16_gemm(mx, stage.wkv_bf16.t(), out=kv)
             ascend_ops.rmsnorm_bf16(kv, stage.kv_norm_weight, eps=runner.norm_eps, out=kv)
             ascend_ops.apply_rope_inplace(
                 kv.unsqueeze(1),
@@ -542,22 +542,19 @@ class DeepSeekV41AscendDSparkDrafter:
             fused_qr_quant_done = False
             qkv_in: torch.Tensor | None = None
             if stage.wq_kv_i8 is not None and stage.wq_kv_i8_scale is not None:
-                import torch_npu
-
                 if next_stage_qx is not None and next_stage_sx is not None:
                     qkv_qx_m, qkv_sx_m = next_stage_qx, next_stage_sx
                 else:
-                    qkv_qx_m, qkv_sx_m = torch_npu.npu_dynamic_quant(x_norm)
-                qkv_in = torch_npu.npu_quant_matmul(
+                    qkv_qx_m, qkv_sx_m = ascend_ops.dense_dynamic_quant_i8(x_norm)
+                qkv_in = ascend_ops.dense_w8a8_gemm(
                     qkv_qx_m,
                     stage.wq_kv_i8,
                     stage.wq_kv_i8_scale,
-                    pertoken_scale=qkv_sx_m,
-                    output_dtype=torch.bfloat16,
+                    qkv_sx_m,
                 )
             elif stage.wq_kv_t_bf16 is not None:
                 qkv_in = runner.qkv_in_buf[:rows]
-                torch.mm(x_norm, stage.wq_kv_t_bf16, out=qkv_in)
+                ascend_ops.dense_bf16_gemm(x_norm, stage.wq_kv_t_bf16, out=qkv_in)
             next_stage_qx = None
             next_stage_sx = None
             if qkv_in is not None:
@@ -604,26 +601,23 @@ class DeepSeekV41AscendDSparkDrafter:
                 ascend_ops.rmsnorm_bf16(dkv, stage.kv_norm_weight, eps=runner.norm_eps, out=dkv)
 
             if use_wq_b_i8 and stage.wq_b_i8 is not None and stage.wq_b_i8_scale is not None:
-                import torch_npu
-
                 if not fused_qr_quant_done:
-                    qr_i8_in, qr_sc_in = torch_npu.npu_dynamic_quant(qr)
+                    qr_i8_in, qr_sc_in = ascend_ops.dense_dynamic_quant_i8(qr)
                 else:
                     qr_i8_in, qr_sc_in = qr_i8, qr_sc
-                q_out = torch_npu.npu_quant_matmul(
+                q_out = ascend_ops.dense_w8a8_gemm(
                     qr_i8_in,
                     stage.wq_b_i8,
                     stage.wq_b_i8_scale,
-                    pertoken_scale=qr_sc_in,
-                    output_dtype=torch.bfloat16,
+                    qr_sc_in,
                 )
                 q = q_out.view(rows, runner.local_heads, runner.head_dim)
             else:
                 q_flat = runner.q_buf[:rows].view(rows, -1)
                 if stage.wq_b_bf16.shape[0] == runner.q_lora_rank:
-                    torch.mm(qr, stage.wq_b_bf16, out=q_flat)
+                    ascend_ops.dense_bf16_gemm(qr, stage.wq_b_bf16, out=q_flat)
                 else:
-                    torch.matmul(qr, stage.wq_b_bf16.t(), out=q_flat)
+                    ascend_ops.dense_bf16_gemm(qr, stage.wq_b_bf16.t(), out=q_flat)
                 q = q_flat.view(rows, runner.local_heads, runner.head_dim)
             ascend_ops.apply_rope_inplace(
                 q, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=False
@@ -773,7 +767,7 @@ class DeepSeekV41AscendDSparkDrafter:
                                 .reshape(rows, -1)
                                 .contiguous()
                             )
-                            qg_fb, sg_fb = torch_npu.npu_dynamic_quant(o_g_fb)
+                            qg_fb, sg_fb = ascend_ops.dense_dynamic_quant_i8(o_g_fb)
                             attn_o_i8[g_i].copy_(qg_fb)
                             attn_o_sc[g_i].copy_(sg_fb)
             o_lora = runner.o_lora_buf[:rows]
@@ -782,25 +776,21 @@ class DeepSeekV41AscendDSparkDrafter:
                 and attn_o_i8 is not None
                 and attn_o_sc is not None
             ):
-                import torch_npu
-
                 if len(stage.wo_a_i8_groups) == 1:
                     wg_i8, wg_sc = stage.wo_a_i8_groups[0]
-                    o_lora = torch_npu.npu_quant_matmul(
+                    o_lora = ascend_ops.dense_w8a8_gemm(
                         attn_o_i8[0],
                         wg_i8,
                         wg_sc,
-                        pertoken_scale=attn_o_sc[0],
-                        output_dtype=torch.bfloat16,
+                        attn_o_sc[0],
                     )
                 else:
                     grp_outs_i8 = [
-                        torch_npu.npu_quant_matmul(
+                        ascend_ops.dense_w8a8_gemm(
                             attn_o_i8[g_i],
                             wg_i8,
                             wg_sc,
-                            pertoken_scale=attn_o_sc[g_i],
-                            output_dtype=torch.bfloat16,
+                            attn_o_sc[g_i],
                         )
                         for g_i, (wg_i8, wg_sc) in enumerate(stage.wo_a_i8_groups)
                     ]
@@ -815,7 +805,7 @@ class DeepSeekV41AscendDSparkDrafter:
                             rows, -1
                         )
                         g_out = runner._wo_a_grp_bufs[g_i][:rows]
-                        torch.mm(o_g, wg, out=g_out)
+                        ascend_ops.dense_bf16_gemm(o_g, wg, out=g_out)
                         grp_outs.append(g_out)
                     torch.cat(grp_outs, dim=-1, out=o_lora)
                 else:
@@ -823,7 +813,7 @@ class DeepSeekV41AscendDSparkDrafter:
                         o_g = attn_o[:, g_i * heads_per_og : (g_i + 1) * heads_per_og, :].reshape(
                             rows, -1
                         )
-                        torch.mm(
+                        ascend_ops.dense_bf16_gemm(
                             o_g,
                             wg,
                             out=o_lora[
@@ -834,19 +824,21 @@ class DeepSeekV41AscendDSparkDrafter:
                 n_og = stage.wo_a_bf16.shape[0]
                 o_grp = attn_o.view(rows, n_og, -1).transpose(0, 1)
                 o_lora.copy_(
-                    torch.bmm(o_grp, stage.wo_a_bf16).transpose(0, 1).reshape(rows, -1)
+                    ascend_ops.dense_bf16_gemm(o_grp, stage.wo_a_bf16)
+                    .transpose(0, 1)
+                    .reshape(rows, -1)
                 )
             else:
                 o_flat = attn_o.view(rows, -1)
                 if stage.wo_a_bf16.shape[0] == o_flat.shape[1]:
-                    torch.mm(o_flat, stage.wo_a_bf16, out=o_lora)
+                    ascend_ops.dense_bf16_gemm(o_flat, stage.wo_a_bf16, out=o_lora)
                 else:
-                    torch.matmul(o_flat, stage.wo_a_bf16.t(), out=o_lora)
+                    ascend_ops.dense_bf16_gemm(o_flat, stage.wo_a_bf16.t(), out=o_lora)
             attn_local = runner.sub_local_buf[:rows]
             if stage.wo_b_bf16.shape[1] == runner.hidden_size:
-                torch.mm(o_lora, stage.wo_b_bf16, out=attn_local)
+                ascend_ops.dense_bf16_gemm(o_lora, stage.wo_b_bf16, out=attn_local)
             else:
-                torch.matmul(o_lora, stage.wo_b_bf16.t(), out=attn_local)
+                ascend_ops.dense_bf16_gemm(o_lora, stage.wo_b_bf16.t(), out=attn_local)
 
             if use_sp8:
                 assert (
@@ -951,8 +943,6 @@ class DeepSeekV41AscendDSparkDrafter:
                     and stage.shared_w2_i8 is not None
                     and stage.shared_w2_i8_scale is not None
                 ):
-                    import torch_npu
-
                     qa_sh = runner._sh_qa_buf[:m_chunk]
                     sa_sh = runner._sh_sa_buf[:m_chunk]
                     topk_w_s = runner._dspark_sh_topk_w_buf[:m_chunk]
@@ -961,14 +951,13 @@ class DeepSeekV41AscendDSparkDrafter:
                         stage.shared_w13_i8 is not None
                         and stage.shared_w13_i8_scale is not None
                     )
-                    sh_gu = torch_npu.npu_quant_matmul(
+                    sh_gu = ascend_ops.dense_w8a8_gemm(
                         qx_sp,
                         stage.shared_w13_i8,
                         stage.shared_w13_i8_scale,
-                        pertoken_scale=sx_sp,
-                        output_dtype=torch.bfloat16,
+                        sx_sp,
                     )
-                    r_logits = torch.mm(x_norm_sp, stage.gate_weight_f32)
+                    r_logits = ascend_ops.dense_bf16_gemm(x_norm_sp, stage.gate_weight_f32)
                     ext_attn.swiglu_quant_router_topk(
                         sh_gu,
                         qa_sh,
@@ -985,27 +974,26 @@ class DeepSeekV41AscendDSparkDrafter:
                         valid_rows=valid_sp_rows,
                         route_scale=runner.routed_scaling_factor,
                     )
-                    sh_sp = torch_npu.npu_quant_matmul(
+                    sh_sp = ascend_ops.dense_w8a8_gemm(
                         qa_sh,
                         stage.shared_w2_i8,
                         stage.shared_w2_i8_scale,
-                        pertoken_scale=sa_sh,
-                        output_dtype=torch.bfloat16,
+                        sa_sh,
                     )
                     router_done_m = True
                 elif stage.shared_w13_bf16.numel() > 0:
                     sh_gu = (
-                        torch.mm(x_norm_sp, stage.shared_w13_bf16)
+                        ascend_ops.dense_bf16_gemm(x_norm_sp, stage.shared_w13_bf16)
                         if stage.shared_w13_bf16.shape[0] == runner.hidden_size
-                        else torch.matmul(x_norm_sp, stage.shared_w13_bf16.t())
+                        else ascend_ops.dense_bf16_gemm(x_norm_sp, stage.shared_w13_bf16.t())
                     )
                     sh_act = ascend_ops.dsv41_swiglu_limited(
                         sh_gu, swiglu_limit=runner.swiglu_limit
                     )
                     if stage.shared_w2_bf16.shape[1] == runner.hidden_size:
-                        torch.mm(sh_act, stage.shared_w2_bf16, out=sh_sp)
+                        ascend_ops.dense_bf16_gemm(sh_act, stage.shared_w2_bf16, out=sh_sp)
                     else:
-                        torch.matmul(sh_act, stage.shared_w2_bf16.t(), out=sh_sp)
+                        ascend_ops.dense_bf16_gemm(sh_act, stage.shared_w2_bf16.t(), out=sh_sp)
                 else:
                     assert (
                         stage.shared_w13_i8 is not None
@@ -1013,26 +1001,22 @@ class DeepSeekV41AscendDSparkDrafter:
                         and stage.shared_w2_i8 is not None
                         and stage.shared_w2_i8_scale is not None
                     )
-                    import torch_npu
-
-                    qx_sh, sx_sh = torch_npu.npu_dynamic_quant(x_norm_sp)
-                    sh_gu = torch_npu.npu_quant_matmul(
+                    qx_sh, sx_sh = ascend_ops.dense_dynamic_quant_i8(x_norm_sp)
+                    sh_gu = ascend_ops.dense_w8a8_gemm(
                         qx_sh,
                         stage.shared_w13_i8,
                         stage.shared_w13_i8_scale,
-                        pertoken_scale=sx_sh,
-                        output_dtype=torch.bfloat16,
+                        sx_sh,
                     )
                     sh_act = ascend_ops.dsv41_swiglu_limited(
                         sh_gu, swiglu_limit=runner.swiglu_limit
                     )
-                    qa_sh, sa_sh = torch_npu.npu_dynamic_quant(sh_act)
-                    sh_sp = torch_npu.npu_quant_matmul(
+                    qa_sh, sa_sh = ascend_ops.dense_dynamic_quant_i8(sh_act)
+                    sh_sp = ascend_ops.dense_w8a8_gemm(
                         qa_sh,
                         stage.shared_w2_i8,
                         stage.shared_w2_i8_scale,
-                        pertoken_scale=sa_sh,
-                        output_dtype=torch.bfloat16,
+                        sa_sh,
                     )
                 if not router_done_m:
                     topk_w_s, topk_ids_s = ascend_ops.dsv41_router_topk(
@@ -1327,7 +1311,7 @@ class DeepSeekV41AscendDSparkDrafter:
         b_stride = k * self.vpr
         for s_idx in range(k):
             torch.index_select(runner.dspark_markov_embed_bf16, 0, prev_tok, out=m_vec)
-            torch.mm(m_vec, w2_t, out=step_bf16)
+            ascend_ops.dense_bf16_gemm(m_vec, w2_t, out=step_bf16)
             runner.tp_comm.top1_add_argmax(
                 step_bf16,
                 base_bf16,

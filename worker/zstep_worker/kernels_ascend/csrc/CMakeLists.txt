@@ -34,15 +34,19 @@ include(${ASCENDC_CMAKE_DIR}/ascendc.cmake)
 
 ascendc_library(zstep_dsv41_kernels STATIC
     dsv41_ascend_kernels.cpp
+    dsv41_cube_bf16_gemm_kernels.cpp
     dsv41_cube_kernels.cpp
     dsv41_indexer_kernels.cpp
     dsv41_mix_kernels.cpp
     dsv41_mix_mla_kernels.cpp
+    dsv41_mix_w8a8_gemm_kernels.cpp
+    dsv41_standalone_aiv_kernels.cpp
     qwen4_ascend_kernels.cpp
     qwen4_mix_kernels.cpp
 )
 
 add_library(zstep_ascend_ops SHARED
+    aclrt_thin_runtime.cpp
     torch_bridge.cpp
 )
 target_include_directories(zstep_ascend_ops PRIVATE
@@ -58,5 +62,6 @@ target_link_libraries(zstep_ascend_ops PRIVATE
     zstep_dsv41_kernels
     ascendcl
     runtime
+    ${CMAKE_DL_LIBS}
 )
 target_compile_options(zstep_ascend_ops PRIVATE -O3 -fPIC)

@@ -20,6 +20,7 @@ import numpy as np
 VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
 VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16", "mix_w8a8"})
 VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST"})
+VALID_ASCEND_P2P_BOOTSTRAP_MODES = frozenset({"auto", "file", "hccl"})
 
 
 def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
@@ -98,6 +99,9 @@ class AscendRuntimeConfig:
     allow_synthetic_weights: bool = False
     observe_path: str = ""
     graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    no_aclnn: bool = False
+    aot_ops_lib: str = ""
+    p2p_bootstrap_mode: str = "auto"
 
     @classmethod
     def from_env(
@@ -176,6 +180,16 @@ class AscendRuntimeConfig:
             (256, 512, 2048, 4096, 8192, 16384, 32768, 65536),
             environ=env,
         )
+        no_aclnn = _parse_flag("ZSTEP_ASCEND_NO_ACLNN", False, environ=env)
+        aot_ops_lib = env.get("ZSTEP_ASCEND_AOT_OPS_LIB", "").strip()
+        p2p_bootstrap_mode = (
+            env.get("ZSTEP_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
+        )
+        if p2p_bootstrap_mode not in VALID_ASCEND_P2P_BOOTSTRAP_MODES:
+            raise ValueError(
+                f"Unsupported ZSTEP_ASCEND_P2P_BOOTSTRAP={p2p_bootstrap_mode!r}; "
+                f"expected one of {sorted(VALID_ASCEND_P2P_BOOTSTRAP_MODES)}"
+            )
 
         return cls(
             enable_npugraph=enable_npugraph,
@@ -199,6 +213,9 @@ class AscendRuntimeConfig:
             allow_synthetic_weights=allow_synthetic_weights,
             observe_path=observe_path,
             graph_tiers=graph_tiers,
+            no_aclnn=no_aclnn,
+            aot_ops_lib=aot_ops_lib,
+            p2p_bootstrap_mode=p2p_bootstrap_mode,
         )
 
     def format_log_fragment(self) -> str:
@@ -221,7 +238,9 @@ class AscendRuntimeConfig:
             f"ascend_w4a8_moe={int(self.enable_cube_w4a8_moe)} "
             f"ascend_ep={self.ep_size} "
             f"ascend_flash_hot={self.flash_offload_hot_pages} "
-            f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)}"
+            f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)} "
+            f"ascend_no_aclnn={int(self.no_aclnn)} "
+            f"ascend_p2p_boot={self.p2p_bootstrap_mode}"
         )
 
 
