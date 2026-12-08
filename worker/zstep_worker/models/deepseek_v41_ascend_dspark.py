@@ -753,8 +753,6 @@ class DeepSeekV41AscendDSparkDrafter:
                         inverse=True,
                     )
                     if use_wo_a_i8 and attn_o_i8 is not None and attn_o_sc is not None:
-                        import torch_npu
-
                         n_og_fb = attn_o_i8.shape[0]
                         heads_per_og_fb = runner.local_heads // n_og_fb
                         for g_i in range(n_og_fb):
