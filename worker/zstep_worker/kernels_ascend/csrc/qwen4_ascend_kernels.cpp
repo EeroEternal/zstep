@@ -755,12 +755,12 @@ extern "C" __global__ __aicore__ void qwen4_ple_hist_advance(
             prev2 = prev1;
             prev1 = t0;
 
-            if (has_save && save_tok_hist_gm != nullptr && rel < q_len - 1 && rel < 8) {
+            if (has_save && save_tok_hist_gm != nullptr && rel < q_len - 1 && rel < 4) {
                 triBuf.SetValue(0, prev2);
                 triBuf.SetValue(1, prev1);
                 AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID1);
-                AscendC::DataCopyPad(saveG[static_cast<int64_t>(s * 8 + rel) * 2], triBuf, cp2i64);
+                AscendC::DataCopyPad(saveG[static_cast<int64_t>(s * 4 + rel) * 2], triBuf, cp2i64);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID1);
             }
@@ -1447,8 +1447,8 @@ extern "C" __global__ __aicore__ void qwen4_ple_dilated_conv1d_add(
             AscendC::PipeBarrier<PIPE_V>();
             head = (head + 1) % 9;
 
-            if (has_save && save_state_gm != nullptr && rel < q_len - 1 && rel < 8) {
-                int64_t sv_base = static_cast<int64_t>(s * 8 + rel) * 9 * hc_hidden + c_off;
+            if (has_save && save_state_gm != nullptr && rel < q_len - 1 && rel < 4) {
+                int64_t sv_base = static_cast<int64_t>(s * 4 + rel) * 9 * hc_hidden + c_off;
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
                 for (int32_t j = 0; j < 9; ++j) {
@@ -1998,8 +1998,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_conv1d(
             AscendC::PipeBarrier<PIPE_V>();
             head = (head + 1) % 3;
 
-            if (has_save && save_states_gm != nullptr && rel < q_len - 1 && rel < 8) {
-                int64_t sv_base = static_cast<int64_t>(s * 8 + rel) * 3 * conv_dim + c_off;
+            if (has_save && save_states_gm != nullptr && rel < q_len - 1 && rel < 4) {
+                int64_t sv_base = static_cast<int64_t>(s * 4 + rel) * 3 * conv_dim + c_off;
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
                 for (int32_t j = 0; j < 3; ++j) {
@@ -2668,8 +2668,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_gated_norm(
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::DataCopy(outG[(static_cast<int64_t>(t) * n_v + vh) * Q4_GDN_D], outBf16, Q4_GDN_D);
 
-            if (has_save && save_ssm_states_gm != nullptr && rel < q_len - 1 && rel < 8) {
-                int64_t sv_off = (static_cast<int64_t>(s * 8 + rel) * n_v + vh) * (Q4_GDN_D * Q4_GDN_D);
+            if (has_save && save_ssm_states_gm != nullptr && rel < q_len - 1 && rel < 4) {
+                int64_t sv_off = (static_cast<int64_t>(s * 4 + rel) * n_v + vh) * (Q4_GDN_D * Q4_GDN_D);
                 AscendC::DataCopy(saveSsmG[sv_off], S, Q4_GDN_D * Q4_GDN_D);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
@@ -3315,11 +3315,11 @@ extern "C" __global__ __aicore__ void qwen4_qsa_idx_k_compress(
                 }
             }
 
-            if (has_save && save_idx_k_tails_gm != nullptr && rel < q_len - 1 && rel < 8) {
+            if (has_save && save_idx_k_tails_gm != nullptr && rel < q_len - 1 && rel < 4) {
                 AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
                 AscendC::DataCopy(
-                    saveG[static_cast<int64_t>(s * 8 + rel) * 3 * Q4_IDX_D],
+                    saveG[static_cast<int64_t>(s * 4 + rel) * 3 * Q4_IDX_D],
                     tailBf16,
                     3 * Q4_IDX_D);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID1);

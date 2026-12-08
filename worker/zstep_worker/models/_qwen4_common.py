@@ -21,6 +21,10 @@ QWEN4_DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
     32,
     48,
     64,
+    96,
+    128,
+    192,
+    256,
 )
 QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     1,
@@ -33,6 +37,8 @@ QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     32,
     48,
     64,
+    96,
+    128,
 )
 
 
