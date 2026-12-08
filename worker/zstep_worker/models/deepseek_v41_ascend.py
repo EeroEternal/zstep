@@ -793,6 +793,8 @@ class DeepSeekV41AscendStepRunner:
                 f"megamoe={int(self._mega_moe_enabled)}, "
                 f"megaw4a8={int(self._mega_w4a8_enabled)}, "
                 f"cubemoe={int(self._cube_moe_enabled)}, "
+                f"mixmla={int(self._mix_mla_enabled)}, "
+                f"mixsparse={int(self._mix_sparse_prefill_enabled)}, "
                 f"dram_kv={self.runtime_config.dram_kv_blocks}, "
                 f"flash_hot={self.flash_offload.hot_hbm_pages if self.flash_offload is not None else 0}, "
                 f"npugraph={n_dec + n_ver} [dec={n_dec}, ver={n_ver}], "
@@ -3004,6 +3006,37 @@ class DeepSeekV41AscendStepRunner:
         self._mla_gather_kv_buf = torch.empty(
             (gather_cap, self.head_dim), dtype=torch.bfloat16, device=self.device
         )
+        _ext_mix = (
+            ascend_ops.get_ascend_ops_extension()
+            if self.ascend_cfg.enable_ascendc_ops
+            else None
+        )
+        self._mix_mla_enabled: bool = (
+            self.ascend_cfg.enable_mix_mla
+            and _ext_mix is not None
+            and _ext_mix.has_mix_seq_shared_mla()
+            and self.head_dim == 512
+        )
+        self._mix_sparse_prefill_enabled: bool = (
+            self.ascend_cfg.enable_mix_sparse_prefill
+            and _ext_mix is not None
+            and _ext_mix.has_mix_sparse_prefill_mla()
+            and self.head_dim == 512
+        )
+        mix_ws_bytes = (
+            max(
+                64 * 1024 * 1024,
+                ascend_ops.mix_seq_shared_mla_ws_bytes(max(self.max_seqs, 1), 640),
+                ascend_ops.mix_sparse_prefill_mla_ws_bytes(min(self.local_heads, 64), 640),
+            )
+            if (self._mix_mla_enabled or self._mix_sparse_prefill_enabled)
+            else 0
+        )
+        self._mla_mix_ws_buf: torch.Tensor | None = (
+            torch.empty((mix_ws_bytes,), dtype=torch.uint8, device=self.device)
+            if mix_ws_bytes > 0
+            else None
+        )
 
         # Device-resident & host-mirrored decode token / 3-token lookback state
         # (`STEP_FLAG_DEVICE_TOKENS` for depth-1 overlap with Rust master)
@@ -4052,7 +4085,7 @@ class DeepSeekV41AscendStepRunner:
         seq_mla_safe_cache: dict[tuple[int, int], torch.Tensor] = {}
         mixed_cr_cache: dict[tuple[int, int], tuple[bool, int, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
         mixed_mla_safe_cache: dict[tuple[int, int, int], torch.Tensor] = {}
-        prefill_cr_cache: dict[int, tuple[bool, list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
+        prefill_cr_cache: dict[int, tuple[bool, list[tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor]]]] = {}
         zero_i32_scalar = torch.zeros((), dtype=torch.int32, device=self.device)
         minus_one_i32_scalar = torch.full((), -1, dtype=torch.int32, device=self.device)
         zero_i64_scalar = torch.zeros((), dtype=torch.int64, device=self.device)
@@ -4644,7 +4677,16 @@ class DeepSeekV41AscendStepRunner:
                         if reg_idx < len(mixed_buf_slices)
                         else self._mla_gather_kv_buf
                     )
-                    if (
+                    use_mix_m = (
+                        self._mix_mla_enabled
+                        and self._mla_mix_ws_buf is not None
+                        and self.local_heads <= 16
+                        and int(reg_all_valid_m.shape[2]) <= 640
+                    )
+                    if use_mix_m:
+                        kv_seq_m = None
+                        reg_all_slots = None
+                    elif (
                         ext_attn is not None
                         and ext_attn.has_swa_mla_kv_gather()
                         and reg_buf is not None
@@ -4702,6 +4744,11 @@ class DeepSeekV41AscendStepRunner:
                         out_i8=attn_o_i8[:, r_beg:r_end, :] if attn_o_i8 is not None else None,
                         out_sc=attn_o_sc[:, r_beg:r_end] if attn_o_sc is not None else None,
                         heads_per_group=8,
+                        mix_ws_buf=self._mla_mix_ws_buf if use_mix_m else None,
+                        swa_rel_i32=mixed_swa_rel_list[reg_idx] if use_mix_m else None,
+                        mla_slots_i32=reg_mla_safe if use_mix_m else None,
+                        layer_swa_base=layer_swa_base,
+                        use_mix_mla=use_mix_m,
                     )
                     all_mixed_inv = all_mixed_inv and done_m
                 if all_mixed_ok:
@@ -4811,7 +4858,17 @@ class DeepSeekV41AscendStepRunner:
                                 zero_i32_scalar,
                             )
                             seq_mla_safe_cache[mla_key] = seq_mla_safe
-                    if (
+                    use_mix_ss = (
+                        self._mix_mla_enabled
+                        and self._mla_mix_ws_buf is not None
+                        and seq_swa_rel_i32 is not None
+                        and self.local_heads <= 16
+                        and int(seq_all_valid_c.shape[2]) <= 640
+                    )
+                    if use_mix_ss:
+                        kv_seq_ss = None
+                        seq_all_slots = None
+                    elif (
                         ext_attn is not None
                         and ext_attn.has_swa_mla_kv_gather()
                         and seq_swa_rel_i32 is not None
@@ -4862,6 +4919,11 @@ class DeepSeekV41AscendStepRunner:
                         out_i8=attn_o_i8,
                         out_sc=attn_o_sc,
                         heads_per_group=8,
+                        mix_ws_buf=self._mla_mix_ws_buf if use_mix_ss else None,
+                        swa_rel_i32=seq_swa_rel_i32 if use_mix_ss else None,
+                        mla_slots_i32=seq_mla_safe if use_mix_ss else None,
+                        layer_swa_base=layer_swa_base,
+                        use_mix_mla=use_mix_ss,
                     )
                     ran_seq_shared = True
 
@@ -4879,10 +4941,17 @@ class DeepSeekV41AscendStepRunner:
                         pages_l = min(self.bt_width, (max_c_l + lat_pp_l - 1) // lat_pp_l)
                         eff_max_c_l = min(max_c_l, pages_l * lat_pp_l)
                         can_prefill_shared = eff_max_c_l <= self.index_topk
+                    if can_prefill_shared and self._mix_sparse_prefill_enabled and prefill_seq_specs:
+                        pf_max_k = (
+                            max(int(sp[3].shape[1]) for sp in prefill_seq_specs) + eff_max_c_l
+                        )
+                        if pf_max_k > 640:
+                            can_prefill_shared = False
                     pf_entries: list[
                         tuple[
                             int,
                             int,
+                            torch.Tensor,
                             torch.Tensor,
                             torch.Tensor,
                             torch.Tensor | None,
@@ -4902,6 +4971,9 @@ class DeepSeekV41AscendStepRunner:
                             swa_valid_3d_s,
                             q_pos_t,
                         ) in prefill_seq_specs:
+                            swa_rel_2d = torch.where(
+                                swa_valid_2d, swa_base_2d, minus_one_i32_scalar
+                            )
                             if eff_max_c_l > 0:
                                 c_offs_l = self._comp_arange_npu[:eff_max_c_l]
                                 c_i64_l = c_offs_l.to(torch.int64)
@@ -4936,6 +5008,7 @@ class DeepSeekV41AscendStepRunner:
                                     s_end,
                                     swa_base_2d,
                                     swa_valid_2d,
+                                    swa_rel_2d,
                                     seq_phys_mla_2d,
                                     seq_mla_rel,
                                     seq_all_valid_s,
@@ -4954,26 +5027,41 @@ class DeepSeekV41AscendStepRunner:
                         s_end,
                         swa_base_2d,
                         swa_valid_2d,
+                        swa_rel_2d,
                         seq_phys_mla_2d,
                         seq_mla_rel,
                         seq_all_valid_s,
                         attn_mask_s,
                         has_any_s,
                     ) in pf_entries:
-                        seq_swa_safe = torch.where(
-                            swa_valid_2d,
-                            swa_base_2d + layer_swa_base,
-                            torch.zeros_like(swa_base_2d),
-                        )
-                        if seq_phys_mla_2d is not None and seq_mla_rel is not None:
-                            seq_mla_safe = torch.where(
+                        seq_mla_safe = (
+                            torch.where(
                                 seq_phys_mla_2d > 0,
                                 mla_base_l + seq_mla_rel,
-                                torch.zeros_like(seq_mla_rel),
+                                zero_i32_scalar,
                             )
-                            seq_all_slots = torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                            if (seq_phys_mla_2d is not None and seq_mla_rel is not None)
+                            else None
+                        )
+                        use_mix_pf = (
+                            self._mix_mla_enabled
+                            and self._mla_mix_ws_buf is not None
+                            and self.local_heads <= 16
+                            and int(seq_all_valid_s.shape[2]) <= 640
+                        )
+                        if use_mix_pf:
+                            seq_all_slots = None
                         else:
-                            seq_all_slots = seq_swa_safe
+                            seq_swa_safe = torch.where(
+                                swa_valid_2d,
+                                swa_base_2d + layer_swa_base,
+                                zero_i32_scalar,
+                            )
+                            seq_all_slots = (
+                                torch.cat((seq_swa_safe, seq_mla_safe), dim=-1)
+                                if seq_mla_safe is not None
+                                else seq_swa_safe
+                            )
                         _, done_s = ascend_ops.sparse_mla_seq_shared_npu(
                             q[s_beg:s_end],
                             self.kv_arena,
@@ -4998,6 +5086,11 @@ class DeepSeekV41AscendStepRunner:
                             ),
                             out_sc=attn_o_sc[:, s_beg:s_end] if attn_o_sc is not None else None,
                             heads_per_group=8,
+                            mix_ws_buf=self._mla_mix_ws_buf if use_mix_pf else None,
+                            swa_rel_i32=swa_rel_2d if use_mix_pf else None,
+                            mla_slots_i32=seq_mla_safe if use_mix_pf else None,
+                            layer_swa_base=layer_swa_base,
+                            use_mix_mla=use_mix_pf,
                         )
                         all_inv_done = all_inv_done and done_s
                     if prefill_active_end < rows:
@@ -5054,6 +5147,8 @@ class DeepSeekV41AscendStepRunner:
                     out_i8=attn_o_i8,
                     out_sc=attn_o_sc,
                     heads_per_group=8,
+                    mix_ws_buf=self._mla_mix_ws_buf,
+                    use_mix_sparse=self._mix_sparse_prefill_enabled,
                 )
                 if isinstance(res_mla, tuple):
                     inv_rope_done = res_mla[1]
