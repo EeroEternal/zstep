@@ -63,7 +63,7 @@ def get_qwen35_cuda_ext():
     if _QWEN35_EXT is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _QWEN35_EXT = load_inline(
-            name="zstep_qwen35_ops_sm120_v17_ext",
+            name="zstep_qwen35_ops_sm120_v18_ext",
             cpp_sources=[_MOE_ALIGN_CPP],
             cuda_sources=[_MOE_ALIGN_CUDA],
             functions=[
@@ -775,7 +775,7 @@ def _gated_delta_decode_kernel(
     if pos == 0:
         state = tl.zeros([128, BLOCK_V], dtype=tl.float32)
     else:
-        state = tl.load(ssm_ptrs)
+        state = tl.load(ssm_ptrs).to(tl.float32)
 
     state = state * decay
     kv_mem = tl.sum(state * k[:, None], axis=0)
@@ -783,7 +783,7 @@ def _gated_delta_decode_kernel(
     state = state + k[:, None] * delta[None, :]
     out_v = tl.sum(state * q[:, None], axis=0)
 
-    tl.store(ssm_ptrs, state)
+    tl.store(ssm_ptrs, state.to(ssm_state_ptr.dtype.element_ty))
     tl.store(attn_out_ptr + row * 512 + v_head * 128 + offs_v, out_v.to(tl.bfloat16))
 
 
@@ -830,7 +830,7 @@ def _gated_delta_prefill_varlen_kernel(
     if start_pos == 0:
         state = tl.zeros([128, BLOCK_V], dtype=tl.float32)
     else:
-        state = tl.load(ssm_ptrs)
+        state = tl.load(ssm_ptrs).to(tl.float32)
 
     neg_a = -tl.exp(tl.load(a_log_ptr + v_head).to(tl.float32))
     dt_bias = tl.load(dt_bias_ptr + v_head).to(tl.float32)
@@ -857,7 +857,7 @@ def _gated_delta_prefill_varlen_kernel(
         out_v = tl.sum(state * q[:, None], axis=0)
         tl.store(attn_out_ptr + row * 512 + v_head * 128 + offs_v, out_v.to(tl.bfloat16))
 
-    tl.store(ssm_ptrs, state)
+    tl.store(ssm_ptrs, state.to(ssm_state_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -1170,11 +1170,11 @@ def _sm120_gdn_chunk_recurrence_kernel(
             + offs_v[None, :] * 128
             + offs_k[:, None]
         )
-        state = tl.load(r_ptrs)
+        state = tl.load(r_ptrs).to(tl.float32)
     elif start_pos == 0:
         state = tl.zeros([128, BLOCK_V], dtype=tl.float32)
     else:
-        state = tl.load(ssm_ptrs)
+        state = tl.load(ssm_ptrs).to(tl.float32)
 
     causal = offs_c[:, None] >= offs_c[None, :]
     num_chunks = (q_end - q_start + CHUNK - 1) // CHUNK
@@ -1237,9 +1237,9 @@ def _sm120_gdn_chunk_recurrence_kernel(
                     + offs_v[None, :] * 128
                     + offs_k[:, None]
                 )
-                tl.store(s_ptrs, state)
+                tl.store(s_ptrs, state.to(cached_ssm_state_ptr.dtype.element_ty))
 
-    tl.store(ssm_ptrs, state)
+    tl.store(ssm_ptrs, state.to(ssm_state_ptr.dtype.element_ty))
 
 
 def _get_or_alloc_buf(
@@ -1358,11 +1358,12 @@ def linear_attn_prefill_varlen(
             )
 
             if use_flashinfer:
+                state_dtype = ssm_state.dtype
                 init_states = _get_or_alloc_buf(
-                    prefill_ws, "fi_init", (num_seqs, 4, 128, 128), dtype=torch.float32, device=device
+                    prefill_ws, "fi_init", (num_seqs, 4, 128, 128), dtype=state_dtype, device=device
                 )
                 final_states = _get_or_alloc_buf(
-                    prefill_ws, "fi_final", (num_seqs, 4, 128, 128), dtype=torch.float32, device=device
+                    prefill_ws, "fi_final", (num_seqs, 4, 128, 128), dtype=state_dtype, device=device
                 )
                 ext.launch_gdn_ssm_state_gather(
                     ssm_state,
@@ -1390,7 +1391,7 @@ def linear_attn_prefill_varlen(
                             prefill_ws,
                             "fi_ckpts",
                             (max_ckpts, 4, 128, 128),
-                            dtype=torch.float32,
+                            dtype=state_dtype,
                             device=device,
                         )
                         ckpt_every = 64
@@ -1854,7 +1855,7 @@ def _sm120_zero_init_ssm_slots_kernel(
         + offs_v[:, None] * 128
         + offs_k[None, :]
     )
-    tl.store(ptrs, tl.zeros([16, 128], dtype=tl.float32))
+    tl.store(ptrs, tl.zeros([16, 128], dtype=ssm_state_ptr.dtype.element_ty))
 
 
 def linear_attn_tree_commit(
