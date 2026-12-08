@@ -178,6 +178,24 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         verified_evidence="Ascend 910C CANN 9.0 (`torch_npu` + Ascend C + NPUGraph)",
         notes="Standalone torch_npu + Ascend C runner with HCCL AIV collectives and NPUGraph decode.",
     ),
+    BackendCapability(
+        backend="ascend",
+        model_types=("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"),
+        runner_class="Qwen4AscendStepRunner",
+        hardware_target="Huawei Ascend 910C (CANN 9.3, 64GB HBM)",
+        supported_precisions=("bf16",),
+        supported_world_sizes=(2, 4, 8, 16),
+        supported_pp_sizes=(1,),
+        supports_cuda_graph=True,
+        supports_apc=False,
+        supports_spec_methods=("none", "mtp", "ngram"),
+        supports_response_format=True,
+        supports_tool_calling=True,
+        requires_vllm=False,
+        required_page_block_tokens=16,
+        verified_evidence="Ascend 910C CANN 9.3 (`Qwen4-35B-A3B` BF16 + Ascend C + NPUGraph + MTP-3)",
+        notes="Standalone torch_npu + Ascend C runner (4-stream HC + PLE + GDN + QSA + 256-expert MoE + MTP-3); APC auto-disabled.",
+    ),
 )
 
 

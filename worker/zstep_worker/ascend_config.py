@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
-VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16"})
+VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16", "mix_w8a8"})
 VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST"})
 
 

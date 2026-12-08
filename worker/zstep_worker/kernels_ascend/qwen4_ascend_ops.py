@@ -1,0 +1,1515 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Qwen4-35B-A3B (`qwen4_moe`) compute kernels for Huawei Ascend 910C (`torch_npu` + Ascend C).
+
+Shares `libzstep_ascend_ops.so` (pure C ABI, NPUGraph-safe) with `dsv41_ascend_ops.py` and
+provides dedicated Ascend C kernels for:
+- 4-stream Hyper-Connections (GroupedGemmaRMSNorm, down/up mix, fused combine+norm)
+- Per-Layer Embedding (16-head n-gram lookup, signed-sqrt sigmoid gate, dilated k=4 d=3 conv1d)
+- GatedDeltaNet (causal conv1d, UB-resident FP32 128x128 delta recurrence + RMSNorm*sigmoid(z),
+  and CANN `npu_chunk_gated_delta_rule` prefill integration)
+- Qwen Sparse Attention (fused prologue, Block-4 compressed-K, Block-4 ReLU indexer score,
+  paged GQA + Split-K dense & sparse + FIA TND prefill)
+- 256-expert Top-8 MoE (fused router + shared SwiGLU + BF16 FRACTAL_NZ `npu_grouped_matmul`)
+- Fused batch state rollback and MTP helpers
+"""
+
+from __future__ import annotations
+
+import ctypes
+
+import torch
+
+from zstep_worker.kernels_ascend.dsv41_ascend_ops import (
+    cast_weight_nz,
+    get_ascend_ops_extension,
+    get_npu_vector_core_num,
+)
+
+_QWEN4_OPS_BRIDGE: Qwen4AscendOps | None = None
+
+
+def build_qwen4_neox_cos_sin_table(
+    max_pos: int,
+    *,
+    rotary_dim: int = 64,
+    rope_theta: float = 10_000_000.0,
+    device: torch.device,
+) -> torch.Tensor:
+    """Precompute BF16-exact NeoX half-split cos/sin table `[max_pos, rotary_dim]` in FP32.
+
+    Matches HuggingFace Qwen4 1D text mRoPE: `inv_freq = 1 / (theta ** (arange(0, 64, 2) / 64))`,
+    cos/sin rounded to BF16 before rotation and stored as FP32 `[cos(32), sin(32)]` for direct
+    vector loads in Ascend C.
+    """
+    half = rotary_dim // 2
+    inv_freq = 1.0 / (
+        rope_theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32) / float(rotary_dim))
+    )
+    pos = torch.arange(max_pos, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)
+    cos = torch.cos(freqs).to(torch.bfloat16).to(torch.float32)
+    sin = torch.sin(freqs).to(torch.bfloat16).to(torch.float32)
+    table = torch.empty((max_pos, rotary_dim), dtype=torch.float32)
+    table[:, :half] = cos
+    table[:, half:] = sin
+    return table.to(device=device, non_blocking=False).contiguous()
+
+
+class Qwen4AscendOps:
+    """C-ABI bindings to Qwen4 Ascend C kernels in `libzstep_ascend_ops.so`."""
+
+    def __init__(self, lib: ctypes.CDLL) -> None:
+        self._lib = lib
+        self._aiv_cores = get_npu_vector_core_num()
+
+        lib.zstep_launch_qwen4_grouped_gemma_rmsnorm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_grouped_gemma_rmsnorm.restype = None
+
+        lib.zstep_launch_qwen4_ungrouped_gemma_rmsnorm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_ungrouped_gemma_rmsnorm.restype = None
+
+        lib.zstep_launch_qwen4_hc_down_act.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_hc_down_act.restype = None
+
+        lib.zstep_launch_qwen4_hc_up_mix_mean.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_hc_up_mix_mean.restype = None
+
+        lib.zstep_launch_qwen4_hc_combine_and_rmsnorm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_hc_combine_and_rmsnorm.restype = None
+
+        lib.zstep_launch_qwen4_ple_ngram_lookup.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_ple_ngram_lookup.restype = None
+
+        lib.zstep_launch_qwen4_ple_signed_sqrt_gate_norm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_ple_signed_sqrt_gate_norm.restype = None
+
+        lib.zstep_launch_qwen4_ple_dilated_conv1d_add.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_ple_dilated_conv1d_add.restype = None
+
+        lib.zstep_launch_qwen4_gdn_conv1d.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_gdn_conv1d.restype = None
+
+        lib.zstep_launch_qwen4_gdn_delta_recurrence_gated_norm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_gdn_delta_recurrence_gated_norm.restype = None
+
+        lib.zstep_launch_qwen4_gdn_prefill_prep.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_gdn_prefill_prep.restype = None
+
+        lib.zstep_launch_qwen4_gdn_rmsnorm_gated.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_gdn_rmsnorm_gated.restype = None
+
+        lib.zstep_launch_qwen4_qsa_prologue.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_qsa_prologue.restype = None
+
+        lib.zstep_launch_qwen4_qsa_idx_score.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_qsa_idx_score.restype = None
+
+        lib.zstep_launch_qwen4_qsa_gather_sparse_kv.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_qsa_gather_sparse_kv.restype = None
+
+        lib.zstep_launch_qwen4_qsa_paged_gqa_fwd.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_qsa_paged_gqa_fwd.restype = None
+
+        lib.zstep_launch_qwen4_qsa_paged_gqa_splitk.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_qsa_paged_gqa_splitk.restype = None
+
+        lib.zstep_launch_qwen4_qsa_sigmoid_gate_mul.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_qsa_sigmoid_gate_mul.restype = None
+
+        lib.zstep_launch_qwen4_router_softmax_topk8_shared.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_router_softmax_topk8_shared.restype = None
+
+        lib.zstep_launch_qwen4_batch_rollback_states.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_batch_rollback_states.restype = None
+
+        lib.zstep_launch_qwen4_mtp_fuse_streams.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_mtp_fuse_streams.restype = None
+
+        lib.zstep_launch_qwen4_mtp_idx_k_tail_copy.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.zstep_launch_qwen4_mtp_idx_k_tail_copy.restype = None
+
+        if hasattr(lib, "zstep_launch_qwen4_mix_w8a8_moe"):
+            lib.zstep_launch_qwen4_mix_w8a8_moe.argtypes = (
+                [ctypes.c_void_p] * 27 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
+            )
+            lib.zstep_launch_qwen4_mix_w8a8_moe.restype = None
+
+    @staticmethod
+    def _stream_ptr(device: torch.device) -> int:
+        return int(torch.npu.current_stream(device).npu_stream)
+
+    def grouped_gemma_rmsnorm(
+        self, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, *, eps: float = 1.0e-6
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_grouped_gemma_rmsnorm(
+            x.data_ptr(), w.data_ptr(), out.data_ptr(), int(x.shape[0]), float(eps), self._stream_ptr(x.device)
+        )
+        return out
+
+    def ungrouped_gemma_rmsnorm(
+        self, x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, *, eps: float = 1.0e-6
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_ungrouped_gemma_rmsnorm(
+            x.data_ptr(),
+            w.data_ptr(),
+            out.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[-1]),
+            float(eps),
+            self._stream_ptr(x.device),
+        )
+        return out
+
+    def hc_down_act(
+        self,
+        down_inj: torch.Tensor,
+        low_out: torch.Tensor,
+        inj_out: torch.Tensor | None = None,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_hc_down_act(
+            down_inj.data_ptr(),
+            low_out.data_ptr(),
+            0 if inj_out is None else inj_out.data_ptr(),
+            int(down_inj.shape[0]),
+            int(down_inj.shape[1]),
+            self._stream_ptr(down_inj.device),
+        )
+
+    def hc_up_mix_mean(
+        self, up: torch.Tensor, h_norm: torch.Tensor, mixed_out: torch.Tensor
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_hc_up_mix_mean(
+            up.data_ptr(),
+            h_norm.data_ptr(),
+            mixed_out.data_ptr(),
+            int(up.shape[0]),
+            self._stream_ptr(up.device),
+        )
+        return mixed_out
+
+    def hc_combine_and_rmsnorm(
+        self,
+        hyper: torch.Tensor,
+        sub_out: torch.Tensor,
+        inj: torch.Tensor,
+        *,
+        next_w: torch.Tensor | None = None,
+        next_h_norm: torch.Tensor | None = None,
+        eps: float = 1.0e-6,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_hc_combine_and_rmsnorm(
+            hyper.data_ptr(),
+            sub_out.data_ptr(),
+            inj.data_ptr(),
+            0 if next_w is None else next_w.data_ptr(),
+            0 if next_h_norm is None else next_h_norm.data_ptr(),
+            int(hyper.shape[0]),
+            float(eps),
+            self._stream_ptr(hyper.device),
+        )
+
+    def ple_ngram_lookup(
+        self,
+        tokens: torch.Tensor,
+        positions: torch.Tensor,
+        qsl: torch.Tensor,
+        req_slots: torch.Tensor,
+        tok_hist: torch.Tensor,
+        tok_triples: torch.Tensor,
+        layer_mult: torch.Tensor,
+        vocab_sizes: torch.Tensor,
+        offsets: torch.Tensor,
+        ngram_shard: torch.Tensor,
+        out_emb: torch.Tensor,
+        *,
+        num_seqs: int,
+        num_rows: int,
+        row_start: int,
+        row_end: int,
+        eos_id: int,
+        is_decode: bool,
+        save_tok_hist: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_ple_ngram_lookup(
+            tokens.data_ptr(),
+            positions.data_ptr(),
+            qsl.data_ptr(),
+            req_slots.data_ptr(),
+            tok_hist.data_ptr(),
+            0 if save_tok_hist is None else save_tok_hist.data_ptr(),
+            tok_triples.data_ptr(),
+            layer_mult.data_ptr(),
+            vocab_sizes.data_ptr(),
+            offsets.data_ptr(),
+            ngram_shard.data_ptr(),
+            out_emb.data_ptr(),
+            int(num_seqs),
+            int(num_rows),
+            int(row_start),
+            int(row_end),
+            int(eos_id),
+            1 if is_decode else 0,
+            1 if save_tok_hist is not None else 0,
+            self._stream_ptr(tokens.device),
+        )
+        return out_emb
+
+    def ple_signed_sqrt_gate_norm(
+        self,
+        key_raw: torch.Tensor,
+        val: torch.Tensor,
+        hyper: torch.Tensor,
+        norm_key_w: torch.Tensor,
+        norm_query_w: torch.Tensor,
+        norm_conv_w: torch.Tensor,
+        gv_out: torch.Tensor,
+        gvn_out: torch.Tensor,
+        *,
+        eps: float = 1.0e-6,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_ple_signed_sqrt_gate_norm(
+            key_raw.data_ptr(),
+            val.data_ptr(),
+            hyper.data_ptr(),
+            norm_key_w.data_ptr(),
+            norm_query_w.data_ptr(),
+            norm_conv_w.data_ptr(),
+            gv_out.data_ptr(),
+            gvn_out.data_ptr(),
+            int(val.shape[0]),
+            float(eps),
+            self._stream_ptr(val.device),
+        )
+
+    def ple_dilated_conv1d_add(
+        self,
+        gv: torch.Tensor,
+        gvn: torch.Tensor,
+        conv_w: torch.Tensor,
+        conv_state: torch.Tensor,
+        hyper: torch.Tensor,
+        qsl: torch.Tensor,
+        req_slots: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        num_seqs: int,
+        is_decode: bool,
+        save_state: torch.Tensor | None = None,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_ple_dilated_conv1d_add(
+            gv.data_ptr(),
+            gvn.data_ptr(),
+            conv_w.data_ptr(),
+            conv_state.data_ptr(),
+            0 if save_state is None else save_state.data_ptr(),
+            hyper.data_ptr(),
+            qsl.data_ptr(),
+            req_slots.data_ptr(),
+            positions.data_ptr(),
+            int(num_seqs),
+            1 if is_decode else 0,
+            1 if save_state is not None else 0,
+            self._stream_ptr(gv.device),
+        )
+
+    def gdn_conv1d(
+        self,
+        qkvzba: torch.Tensor,
+        conv_w: torch.Tensor,
+        conv_states: torch.Tensor,
+        out: torch.Tensor,
+        qsl: torch.Tensor,
+        req_slots: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        num_seqs: int,
+        conv_dim: int,
+        is_decode: bool,
+        save_states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_gdn_conv1d(
+            qkvzba.data_ptr(),
+            conv_w.data_ptr(),
+            conv_states.data_ptr(),
+            0 if save_states is None else save_states.data_ptr(),
+            out.data_ptr(),
+            qsl.data_ptr(),
+            req_slots.data_ptr(),
+            positions.data_ptr(),
+            int(num_seqs),
+            int(conv_dim),
+            int(qkvzba.shape[1]),
+            1 if is_decode else 0,
+            1 if save_states is not None else 0,
+            self._stream_ptr(qkvzba.device),
+        )
+        return out
+
+    def gdn_delta_recurrence_gated_norm(
+        self,
+        qkv_conv: torch.Tensor,
+        qkvzba: torch.Tensor,
+        ssm_states: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        qsl: torch.Tensor,
+        req_slots: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        num_seqs: int,
+        n_k: int,
+        n_v: int,
+        conv_dim: int,
+        eps: float = 1.0e-6,
+        gate_is_sigmoid: bool = True,
+        is_decode: bool = True,
+        save_ssm_states: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_gdn_delta_recurrence_gated_norm(
+            qkv_conv.data_ptr(),
+            qkvzba.data_ptr(),
+            ssm_states.data_ptr(),
+            0 if save_ssm_states is None else save_ssm_states.data_ptr(),
+            a_log.data_ptr(),
+            dt_bias.data_ptr(),
+            norm_w.data_ptr(),
+            out.data_ptr(),
+            qsl.data_ptr(),
+            req_slots.data_ptr(),
+            positions.data_ptr(),
+            int(num_seqs),
+            int(n_k),
+            int(n_v),
+            int(conv_dim),
+            int(qkvzba.shape[1]),
+            float(eps),
+            1 if gate_is_sigmoid else 0,
+            1 if is_decode else 0,
+            1 if save_ssm_states is not None else 0,
+            self._stream_ptr(qkv_conv.device),
+        )
+        return out
+
+    def gdn_prefill_prep(
+        self,
+        qkv_conv: torch.Tensor,
+        qkvzba: torch.Tensor,
+        a_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        q_out: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+        beta_out: torch.Tensor,
+        g_out: torch.Tensor,
+        *,
+        n_k: int,
+        n_v: int,
+        conv_dim: int,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_gdn_prefill_prep(
+            qkv_conv.data_ptr(),
+            qkvzba.data_ptr(),
+            a_log.data_ptr(),
+            dt_bias.data_ptr(),
+            q_out.data_ptr(),
+            k_out.data_ptr(),
+            v_out.data_ptr(),
+            beta_out.data_ptr(),
+            g_out.data_ptr(),
+            int(qkv_conv.shape[0]),
+            int(n_k),
+            int(n_v),
+            int(conv_dim),
+            int(qkvzba.shape[1]),
+            self._stream_ptr(qkv_conv.device),
+        )
+
+    def gdn_rmsnorm_gated(
+        self,
+        y: torch.Tensor,
+        qkvzba: torch.Tensor,
+        norm_w: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        n_v: int,
+        conv_dim: int,
+        eps: float = 1.0e-6,
+        gate_is_sigmoid: bool = True,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_gdn_rmsnorm_gated(
+            y.data_ptr(),
+            qkvzba.data_ptr(),
+            norm_w.data_ptr(),
+            out.data_ptr(),
+            int(y.shape[0]),
+            int(n_v),
+            int(conv_dim),
+            int(qkvzba.shape[1]),
+            float(eps),
+            1 if gate_is_sigmoid else 0,
+            self._stream_ptr(y.device),
+        )
+        return out
+
+    def qsa_prologue(
+        self,
+        qkv_idx: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        idx_q_norm_w: torch.Tensor,
+        idx_k_norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        qsl: torch.Tensor,
+        req_slots: torch.Tensor,
+        q_out: torch.Tensor,
+        gate_out: torch.Tensor,
+        idx_q_out: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        idx_k_tails: torch.Tensor,
+        idx_k_comp_cache: torch.Tensor,
+        *,
+        num_seqs: int,
+        n_q: int,
+        eps: float = 1.0e-6,
+        is_decode: bool = True,
+        save_idx_k_tails: torch.Tensor | None = None,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_qsa_prologue(
+            qkv_idx.data_ptr(),
+            q_norm_w.data_ptr(),
+            k_norm_w.data_ptr(),
+            idx_q_norm_w.data_ptr(),
+            idx_k_norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            positions.data_ptr(),
+            slot_mapping.data_ptr(),
+            qsl.data_ptr(),
+            req_slots.data_ptr(),
+            q_out.data_ptr(),
+            gate_out.data_ptr(),
+            idx_q_out.data_ptr(),
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            idx_k_tails.data_ptr(),
+            0 if save_idx_k_tails is None else save_idx_k_tails.data_ptr(),
+            idx_k_comp_cache.data_ptr(),
+            int(num_seqs),
+            int(qkv_idx.shape[0]),
+            int(n_q),
+            int(qkv_idx.shape[1]),
+            float(eps),
+            1 if is_decode else 0,
+            1 if save_idx_k_tails is not None else 0,
+            self._stream_ptr(qkv_idx.device),
+        )
+
+    def qsa_idx_score(
+        self,
+        idx_q: torch.Tensor,
+        idx_k_comp: torch.Tensor,
+        block_table: torch.Tensor,
+        positions: torch.Tensor,
+        tok_to_seq: torch.Tensor,
+        scores_out: torch.Tensor,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_qsa_idx_score(
+            idx_q.data_ptr(),
+            idx_k_comp.data_ptr(),
+            block_table.data_ptr(),
+            positions.data_ptr(),
+            tok_to_seq.data_ptr(),
+            scores_out.data_ptr(),
+            int(idx_q.shape[0]),
+            int(block_table.shape[1]),
+            int(scores_out.shape[1]),
+            self._stream_ptr(idx_q.device),
+        )
+        return scores_out
+
+    def qsa_gather_sparse_kv(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        positions: torch.Tensor,
+        tok_to_seq: torch.Tensor,
+        sparse_blks: torch.Tensor,
+        k_out: torch.Tensor,
+        v_out: torch.Tensor,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_qsa_gather_sparse_kv(
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            block_table.data_ptr(),
+            positions.data_ptr(),
+            tok_to_seq.data_ptr(),
+            sparse_blks.data_ptr(),
+            k_out.data_ptr(),
+            v_out.data_ptr(),
+            int(sparse_blks.shape[0]),
+            int(block_table.shape[1]),
+            int(sparse_blks.shape[1]),
+            int(k_out.shape[1]),
+            self._stream_ptr(k_cache.device),
+        )
+
+    def qsa_paged_gqa_gated(
+        self,
+        q: torch.Tensor,
+        gate: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        block_table: torch.Tensor,
+        positions: torch.Tensor,
+        tok_to_seq: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        sparse_blks: torch.Tensor | None = None,
+        part_o: torch.Tensor | None = None,
+        part_m: torch.Tensor | None = None,
+        part_l: torch.Tensor | None = None,
+        num_splits: int = 1,
+        sm_scale: float = 0.0625,
+    ) -> torch.Tensor:
+        num_rows = int(q.shape[0])
+        hq = int(q.shape[1])
+        max_pages = int(block_table.shape[1])
+        max_sb = 0 if sparse_blks is None else int(sparse_blks.shape[1])
+        sb_ptr = 0 if sparse_blks is None else sparse_blks.data_ptr()
+        if (
+            num_splits > 1
+            and part_o is not None
+            and part_m is not None
+            and part_l is not None
+            and num_rows * num_splits <= self._aiv_cores
+        ):
+            self._lib.zstep_launch_qwen4_qsa_paged_gqa_splitk(
+                q.data_ptr(),
+                gate.data_ptr(),
+                k_cache.data_ptr(),
+                v_cache.data_ptr(),
+                block_table.data_ptr(),
+                positions.data_ptr(),
+                tok_to_seq.data_ptr(),
+                sb_ptr,
+                part_o.data_ptr(),
+                part_m.data_ptr(),
+                part_l.data_ptr(),
+                out.data_ptr(),
+                num_rows,
+                hq,
+                max_pages,
+                max_sb,
+                int(num_splits),
+                float(sm_scale),
+                self._stream_ptr(q.device),
+            )
+            return out
+        self._lib.zstep_launch_qwen4_qsa_paged_gqa_fwd(
+            q.data_ptr(),
+            gate.data_ptr(),
+            k_cache.data_ptr(),
+            v_cache.data_ptr(),
+            block_table.data_ptr(),
+            positions.data_ptr(),
+            tok_to_seq.data_ptr(),
+            sb_ptr,
+            out.data_ptr(),
+            num_rows,
+            hq,
+            max_pages,
+            max_sb,
+            float(sm_scale),
+            self._stream_ptr(q.device),
+        )
+        return out
+
+    def qsa_sigmoid_gate_mul(
+        self, attn_out: torch.Tensor, gate: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_qsa_sigmoid_gate_mul(
+            attn_out.data_ptr(),
+            gate.data_ptr(),
+            out.data_ptr(),
+            int(attn_out.numel()),
+            self._stream_ptr(attn_out.device),
+        )
+        return out
+
+    def router_softmax_topk8_shared(
+        self,
+        router_shared: torch.Tensor,
+        topk_w: torch.Tensor,
+        topk_ids: torch.Tensor,
+        shared_gate: torch.Tensor,
+        shared_act: torch.Tensor,
+        *,
+        num_experts: int = 256,
+        top_k: int = 8,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_router_softmax_topk8_shared(
+            router_shared.data_ptr(),
+            topk_w.data_ptr(),
+            topk_ids.data_ptr(),
+            shared_gate.data_ptr(),
+            shared_act.data_ptr(),
+            int(router_shared.shape[0]),
+            int(num_experts),
+            int(top_k),
+            int(shared_act.shape[1]),
+            int(router_shared.shape[1]),
+            self._stream_ptr(router_shared.device),
+        )
+
+    def batch_rollback_states(
+        self,
+        ssm_states: torch.Tensor,
+        save_ssm: torch.Tensor,
+        conv_states: torch.Tensor,
+        save_conv: torch.Tensor,
+        idx_k_tails: torch.Tensor,
+        save_idx_k: torch.Tensor,
+        ple_conv: torch.Tensor,
+        save_ple_conv: torch.Tensor,
+        ple_hist: torch.Tensor,
+        save_ple_hist: torch.Tensor,
+        dst_slots: torch.Tensor,
+        src_slots: torch.Tensor,
+        *,
+        num_rb: int,
+    ) -> None:
+        if num_rb <= 0:
+            return
+        self._lib.zstep_launch_qwen4_batch_rollback_states(
+            ssm_states.data_ptr(),
+            save_ssm.data_ptr(),
+            conv_states.data_ptr(),
+            save_conv.data_ptr(),
+            idx_k_tails.data_ptr(),
+            save_idx_k.data_ptr(),
+            ple_conv.data_ptr(),
+            save_ple_conv.data_ptr(),
+            ple_hist.data_ptr(),
+            save_ple_hist.data_ptr(),
+            dst_slots.data_ptr(),
+            src_slots.data_ptr(),
+            int(num_rb),
+            int(ssm_states.shape[0]),
+            int(idx_k_tails.shape[0]),
+            int(ssm_states.shape[1]),
+            int(save_ssm.shape[1]),
+            int(ssm_states.shape[2]),
+            int(conv_states.shape[3]),
+            self._stream_ptr(ssm_states.device),
+        )
+
+    def mtp_fuse_streams(
+        self, fc_emb: torch.Tensor, fc_hid: torch.Tensor, out: torch.Tensor
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_qwen4_mtp_fuse_streams(
+            fc_emb.data_ptr(),
+            fc_hid.data_ptr(),
+            out.data_ptr(),
+            int(fc_emb.shape[0]),
+            self._stream_ptr(fc_emb.device),
+        )
+        return out
+
+    def mtp_idx_k_tail_copy(
+        self,
+        tails: torch.Tensor,
+        saved: torch.Tensor,
+        req_slots: torch.Tensor,
+        *,
+        num_seqs: int,
+        restore: bool,
+    ) -> None:
+        self._lib.zstep_launch_qwen4_mtp_idx_k_tail_copy(
+            tails.data_ptr(),
+            saved.data_ptr(),
+            req_slots.data_ptr(),
+            int(num_seqs),
+            1 if restore else 0,
+            self._stream_ptr(tails.device),
+        )
+
+    def has_mix_w8a8_moe(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_qwen4_mix_w8a8_moe")
+
+    def mix_w8a8_moe(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        w13_nz: torch.Tensor,
+        w13_sc: torch.Tensor,
+        w2_nz: torch.Tensor,
+        w2_sc: torch.Tensor,
+        ws: Qwen4MixMoeWorkspace,
+        out: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int = 8,
+        shared_partial: torch.Tensor | None = None,
+        shared_gate: torch.Tensor | None = None,
+        peer_ptrs: torch.Tensor | None = None,
+        epoch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        has_shared = 1 if (shared_partial is not None and shared_gate is not None) else 0
+        do_p2p = (
+            1
+            if (
+                peer_ptrs is not None
+                and epoch is not None
+                and world_size > 1
+                and world_size * int(x.numel()) * 2 <= 8 * 1024 * 1024
+            )
+            else 0
+        )
+        self._lib.zstep_launch_qwen4_mix_w8a8_moe(
+            x.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            shared_partial.data_ptr() if has_shared and shared_partial is not None else 0,
+            shared_gate.data_ptr() if has_shared and shared_gate is not None else 0,
+            w13_nz.data_ptr(),
+            w13_sc.data_ptr(),
+            w2_nz.data_ptr(),
+            w2_sc.data_ptr(),
+            peer_ptrs.data_ptr() if do_p2p and peer_ptrs is not None else 0,
+            epoch.data_ptr() if do_p2p and epoch is not None else 0,
+            ws.x_i8.data_ptr(),
+            ws.x_sc.data_ptr(),
+            ws.slot_eid.data_ptr(),
+            ws.slot_cnt.data_ptr(),
+            ws.slot_tok.data_ptr(),
+            ws.slot_xsc.data_ptr(),
+            ws.tok_map.data_ptr(),
+            ws.num_act.data_ptr(),
+            ws.route_ws.data_ptr(),
+            ws.a13_zz.data_ptr(),
+            ws.c13_i32.data_ptr(),
+            ws.a2_zz.data_ptr(),
+            ws.a2_sc.data_ptr(),
+            ws.c2_i32.data_ptr(),
+            ws.y_local.data_ptr(),
+            out.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[1]),
+            int(w2_nz.shape[2]) * 256,
+            int(rank),
+            int(world_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(ws.max_slots),
+            has_shared,
+            do_p2p,
+            self._stream_ptr(x.device),
+        )
+        return out
+
+
+class Qwen4MixMoeWorkspace:
+    """Pre-allocated static NPU workspace for `qwen4_mix_w8a8_moe` (reused across all layers)."""
+
+    def __init__(
+        self,
+        *,
+        max_tokens: int = 256,
+        hidden_size: int = 2048,
+        inter_size: int = 512,
+        max_slots: int = 256,
+        device: torch.device,
+    ) -> None:
+        self.max_tokens = int(max_tokens)
+        self.max_slots = int(max_slots)
+        self.x_i8 = torch.empty((max_tokens, hidden_size), dtype=torch.int8, device=device)
+        self.x_sc = torch.empty((max_tokens,), dtype=torch.float32, device=device)
+        self.slot_eid = torch.empty((2 * max_slots,), dtype=torch.int32, device=device)
+        self.slot_cnt = torch.empty((max_slots,), dtype=torch.int32, device=device)
+        self.slot_tok = torch.empty((max_slots, 16), dtype=torch.int32, device=device)
+        self.slot_xsc = torch.empty((max_slots, 16), dtype=torch.float32, device=device)
+        self.tok_map = torch.empty((max_tokens, 8), dtype=torch.int32, device=device)
+        self.num_act = torch.empty((8,), dtype=torch.int32, device=device)
+        self.route_ws = torch.empty((256 + 128 * 512,), dtype=torch.int32, device=device)
+        self.a13_zz = torch.empty((max_slots, 16, hidden_size), dtype=torch.int8, device=device)
+        self.c13_i32 = torch.empty((max_slots, 2 * inter_size, 16), dtype=torch.int32, device=device)
+        self.a2_zz = torch.empty((max_slots, 16, inter_size), dtype=torch.int8, device=device)
+        self.a2_sc = torch.empty((max_slots, 16), dtype=torch.float32, device=device)
+        self.c2_i32 = torch.empty((max_slots, hidden_size, 16), dtype=torch.int32, device=device)
+        self.y_local = torch.empty((max_tokens, hidden_size), dtype=torch.bfloat16, device=device)
+
+
+def quant_pack_qwen4_w8a8_nz(w_e_n_k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-output-channel symmetric INT8 quantization + 64 KB direct-L0A zZ fractal packing."""
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
+
+    wf = w_e_n_k.float()
+    sc = wf.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-8) / 127.0
+    q = torch.round(wf / sc).clamp(-127.0, 127.0).to(torch.int8)
+    return pack_cube_w8a8_nz(q), sc.squeeze(-1).contiguous()
+
+
+def get_qwen4_ascend_ops(*, force_rebuild: bool = False) -> Qwen4AscendOps:
+    """Return the singleton `Qwen4AscendOps` bound to `libzstep_ascend_ops.so`."""
+    global _QWEN4_OPS_BRIDGE
+    if _QWEN4_OPS_BRIDGE is not None and not force_rebuild:
+        return _QWEN4_OPS_BRIDGE
+    ext = get_ascend_ops_extension(force_rebuild=force_rebuild)
+    if ext is None:
+        raise RuntimeError(
+            "Failed to build/load libzstep_ascend_ops.so for Qwen4AscendStepRunner"
+        )
+    if not hasattr(ext._lib, "zstep_launch_qwen4_qsa_gather_sparse_kv"):
+        ext = get_ascend_ops_extension(force_rebuild=True)
+        if ext is None or not hasattr(ext._lib, "zstep_launch_qwen4_qsa_gather_sparse_kv"):
+            raise RuntimeError(
+                "libzstep_ascend_ops.so is missing Qwen4 symbols even after rebuild"
+            )
+    _QWEN4_OPS_BRIDGE = Qwen4AscendOps(ext._lib)
+    return _QWEN4_OPS_BRIDGE
+
+
+def qwen4_moe_bf16_grouped_matmul(
+    x: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_w: torch.Tensor,
+    w_gate_up: torch.Tensor,
+    w_down: torch.Tensor,
+    zero_row: torch.Tensor,
+    *,
+    num_experts: int,
+    e_lo: int,
+    e_hi: int,
+) -> torch.Tensor:
+    """Zero-AllToAll EP BF16 MoE using CANN `npu_moe_init_routing_v2` + `npu_grouped_matmul`."""
+    import torch_npu
+
+    num_tokens = int(x.shape[0])
+    top_k = int(topk_ids.shape[1])
+    exp_x, row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+        x,
+        topk_ids,
+        active_num=num_tokens * top_k,
+        expert_num=num_experts,
+        drop_pad_mode=0,
+        expert_tokens_num_type=0,
+        expert_tokens_num_flag=True,
+        quant_mode=-1,
+        active_expert_range=[e_lo, e_hi],
+        row_idx_type=0,
+    )
+    gu = torch_npu.npu_grouped_matmul(
+        [exp_x],
+        [w_gate_up],
+        group_list=group_list,
+        split_item=3,
+        group_type=0,
+        group_list_type=0,
+    )[0]
+    act = torch_npu.npu_swiglu(gu, dim=-1)
+    dn = torch_npu.npu_grouped_matmul(
+        [act],
+        [w_down],
+        group_list=group_list,
+        split_item=3,
+        group_type=0,
+        group_list_type=0,
+    )[0]
+    dn_pad = torch.cat([dn, zero_row], dim=0)
+    safe_idx = torch.where(row_idx >= 0, row_idx, dn.shape[0])
+    return torch_npu.npu_moe_token_unpermute(dn_pad, safe_idx, probs=topk_w.to(torch.bfloat16))
+
+
+def qwen4_gdn_chunk_prefill_npu(
+    ops: Qwen4AscendOps,
+    qkv_conv: torch.Tensor,
+    qkvzba: torch.Tensor,
+    ssm_states: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    norm_w: torch.Tensor,
+    req_slots_list: list[int],
+    q_lens_list: list[int],
+    start_pos_list: list[int],
+    *,
+    n_k: int,
+    n_v: int,
+    conv_dim: int,
+    eps: float = 1.0e-6,
+    gate_is_sigmoid: bool = True,
+) -> torch.Tensor:
+    """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector) with Ascend C prep/norm."""
+    import torch_npu
+
+    total_tokens = int(qkv_conv.shape[0])
+    device = qkv_conv.device
+    q_l2 = torch.empty((total_tokens, n_k, 128), dtype=torch.bfloat16, device=device)
+    k_l2 = torch.empty((total_tokens, n_k, 128), dtype=torch.bfloat16, device=device)
+    v_in = torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
+    beta = torch.empty((total_tokens, n_v), dtype=torch.bfloat16, device=device)
+    g = torch.empty((total_tokens, n_v), dtype=torch.float32, device=device)
+    ops.gdn_prefill_prep(
+        qkv_conv,
+        qkvzba,
+        a_log,
+        dt_bias,
+        q_l2,
+        k_l2,
+        v_in,
+        beta,
+        g,
+        n_k=n_k,
+        n_v=n_v,
+        conv_dim=conv_dim,
+    )
+    # `ssm_states` is stored native V-major `[S, n_v, Dv=128, Dk=128]`, matching CANN chunk GDN.
+    num_seqs = len(req_slots_list)
+    init_states = torch.empty((num_seqs, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+    seq_lens: list[int] = []
+    for s_idx, (slot, ql, spos) in enumerate(
+        zip(req_slots_list, q_lens_list, start_pos_list, strict=True)
+    ):
+        seq_lens.append(int(ql))
+        if int(spos) == 0:
+            init_states[s_idx].zero_()
+        else:
+            init_states[s_idx].copy_(ssm_states[int(slot)].to(torch.bfloat16))
+    # CANN `npu_chunk_gated_delta_rule` takes per-sequence lengths (not cumulative offsets).
+    actual_seq_lengths = torch.tensor(seq_lens, dtype=torch.int32, device=device)
+    y_chunk, final_s = torch_npu.npu_chunk_gated_delta_rule(
+        q_l2,
+        k_l2,
+        v_in,
+        beta=beta,
+        initial_state=init_states,
+        actual_seq_lengths=actual_seq_lengths,
+        scale=128.0**-0.5,
+        g=g,
+    )
+    for s_idx, slot in enumerate(req_slots_list):
+        ssm_states[int(slot)].copy_(final_s[s_idx].to(torch.float32))
+    out = torch.empty_like(y_chunk)
+    ops.gdn_rmsnorm_gated(
+        y_chunk,
+        qkvzba,
+        norm_w,
+        out,
+        n_v=n_v,
+        conv_dim=conv_dim,
+        eps=eps,
+        gate_is_sigmoid=gate_is_sigmoid,
+    )
+    return out.view(total_tokens, n_v * 128)
+
+
+def qwen4_qsa_prefill_dense_fia(
+    ops: Qwen4AscendOps,
+    q: torch.Tensor,
+    gate: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    cu_q_lens: list[int],
+    kv_lens: list[int],
+    atten_mask: torch.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int = 1,
+    block_size: int = 16,
+    sm_scale: float = 0.0625,
+) -> torch.Tensor:
+    """Dense QSA prefill (`max_kv <= 2051`) via CANN FIA TND on Cube cores + Ascend C gate."""
+    import torch_npu
+
+    k_3d = k_cache.view(k_cache.shape[0], block_size, num_kv_heads * 256)
+    v_3d = v_cache.view(v_cache.shape[0], block_size, num_kv_heads * 256)
+    attn_out, _ = torch_npu.npu_fused_infer_attention_score(
+        q,
+        k_3d,
+        v_3d,
+        num_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        input_layout="TND",
+        scale=sm_scale,
+        block_table=block_table,
+        block_size=block_size,
+        actual_seq_lengths=cu_q_lens,
+        actual_seq_lengths_kv=kv_lens,
+        atten_mask=atten_mask,
+        sparse_mode=3,
+    )
+    out = torch.empty_like(attn_out)
+    ops.qsa_sigmoid_gate_mul(attn_out, gate, out)
+    return out
+
+
+def qwen4_qsa_prefill_sparse_fia(
+    ops: Qwen4AscendOps,
+    q: torch.Tensor,
+    gate: torch.Tensor,
+    idx_q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    q_lens_list: list[int],
+    start_pos_list: list[int],
+    atten_mask: torch.Tensor,
+    sparse_k_buf: torch.Tensor,
+    sparse_v_buf: torch.Tensor,
+    *,
+    num_heads: int,
+    sm_scale: float = 0.0625,
+    topk_blocks: int = 512,
+    tile_m: int = 32,
+) -> torch.Tensor:
+    """Long-context QSA sparse prefill (`max_kv > 2051`) via tile-shared gather + Cube FIA.
+
+    Groups each sequence into `tile_m=32` token tiles, scores Block-4 compressed keys once per
+    sequence on Cube cores (`torch.matmul`), forces each tile's causal local blocks (`1e20`),
+    sorts the Top-512 block IDs ascending so all local tokens sit contiguously at the end of
+    each gathered KV buffer, and runs CANN Cube FIA (`BSND`, `sparse_mode=3` right-down causal).
+    """
+    import torch_npu
+
+    device = q.device
+    num_pages_cap = int(idx_k_comp_cache.shape[0]) - 1
+    max_pages_bt = int(block_table.shape[1])
+    budget_toks = topk_blocks * 4
+
+    tile_topk_parts: list[torch.Tensor] = []
+    tile_max_pos_list: list[int] = []
+    tile_seq_list: list[int] = []
+    tile_spans: list[tuple[int, int]] = []
+    tile_kv_lens: list[int] = []
+
+    tok_off = 0
+    for seq_i, (ql_raw, spos_raw) in enumerate(zip(q_lens_list, start_pos_list, strict=True)):
+        ql = int(ql_raw)
+        spos = int(spos_raw)
+        if ql <= 0:
+            continue
+        seq_q_tiles: list[torch.Tensor] = []
+        seq_min_pos: list[int] = []
+        seq_max_pos: list[int] = []
+        for rel in range(0, ql, tile_m):
+            cnt = min(tile_m, ql - rel)
+            t_beg = tok_off + rel
+            seq_q_tiles.append(idx_q[t_beg : t_beg + cnt].float().mean(dim=0).to(torch.bfloat16))
+            min_p = spos + rel
+            max_p = min_p + cnt - 1
+            vis_max = max_p + 1
+            seq_min_pos.append(min_p)
+            seq_max_pos.append(max_p)
+            tile_max_pos_list.append(max_p)
+            tile_seq_list.append(seq_i)
+            tile_spans.append((t_beg, cnt))
+            tile_kv_lens.append(
+                budget_toks + (vis_max & 3) if vis_max >= budget_toks + 4 else max(1, vis_max)
+            )
+        tok_off += ql
+
+        n_st = len(seq_q_tiles)
+        seq_max_vis = spos + ql
+        seq_pages = max(1, min(max_pages_bt, (seq_max_vis + 15) // 16))
+        seq_blks = seq_pages * 4
+        bt_seq = block_table[seq_i, :seq_pages].clamp(0, num_pages_cap)
+        k_flat = torch.index_select(idx_k_comp_cache, 0, bt_seq).view(seq_blks, 128)
+        st_q = torch.stack(seq_q_tiles, dim=0)  # [n_st, 4, 128]
+        dots = torch.matmul(st_q.view(-1, 128), k_flat.transpose(0, 1))
+        sc = torch.relu(dots.float()).view(n_st, 4, seq_blks).sum(dim=1)
+
+        blk_ids = torch.arange(seq_blks, dtype=torch.int32, device=device).unsqueeze(0)
+        min_pos_t = torch.tensor(seq_min_pos, dtype=torch.int32, device=device).unsqueeze(1)
+        vis_blks_t = (torch.tensor(seq_max_pos, dtype=torch.int32, device=device) + 1).unsqueeze(1) >> 2
+        sc = torch.where(blk_ids >= vis_blks_t, torch.full_like(sc, -1.0e30), sc)
+        local_mask = (blk_ids * 4 + 3 >= min_pos_t) & (blk_ids < vis_blks_t)
+        sc = torch.where(local_mask, torch.full_like(sc, 1.0e20), sc)
+
+        k_sel = min(topk_blocks, seq_blks)
+        _, topk_s = torch.topk(sc, k=k_sel, dim=-1, largest=True, sorted=False)
+        topk_s, _ = torch.sort(topk_s.to(torch.int32), dim=-1)
+        if k_sel < topk_blocks:
+            pad = torch.zeros((n_st, topk_blocks - k_sel), dtype=torch.int32, device=device)
+            topk_s = torch.cat([topk_s, pad], dim=1)
+        tile_topk_parts.append(topk_s)
+
+    num_tiles = len(tile_spans)
+    tile_topk = torch.cat(tile_topk_parts, dim=0).contiguous()
+    tile_max_pos = torch.tensor(tile_max_pos_list, dtype=torch.int32, device=device)
+    tile_seq = torch.tensor(tile_seq_list, dtype=torch.int32, device=device)
+
+    out = torch.empty_like(q)
+    max_batch = int(sparse_k_buf.shape[0])
+    for t0 in range(0, num_tiles, max_batch):
+        t1 = min(num_tiles, t0 + max_batch)
+        b_c = t1 - t0
+        k_sp = sparse_k_buf[:b_c]
+        v_sp = sparse_v_buf[:b_c]
+        ops.qsa_gather_sparse_kv(
+            k_cache,
+            v_cache,
+            block_table,
+            tile_max_pos[t0:t1],
+            tile_seq[t0:t1],
+            tile_topk[t0:t1],
+            k_sp,
+            v_sp,
+        )
+        spans_c = tile_spans[t0:t1]
+        q_lens_c = [cnt for _, cnt in spans_c]
+        kv_lens_c = tile_kv_lens[t0:t1]
+        all_full = all(cnt == tile_m for cnt in q_lens_c)
+        if all_full:
+            r_beg = spans_c[0][0]
+            r_end = spans_c[-1][0] + tile_m
+            q_4d = q[r_beg:r_end].view(b_c, tile_m, num_heads, 256)
+        else:
+            max_cnt = max(q_lens_c)
+            q_4d = torch.zeros((b_c, max_cnt, num_heads, 256), dtype=q.dtype, device=device)
+            for j, (tb, cnt) in enumerate(spans_c):
+                q_4d[j, :cnt].copy_(q[tb : tb + cnt])
+        attn_c, _ = torch_npu.npu_fused_infer_attention_score(
+            q_4d,
+            k_sp,
+            v_sp,
+            num_heads=num_heads,
+            num_key_value_heads=1,
+            input_layout="BSND",
+            scale=sm_scale,
+            actual_seq_lengths=q_lens_c,
+            actual_seq_lengths_kv=kv_lens_c,
+            atten_mask=atten_mask,
+            sparse_mode=3,
+        )
+        if all_full:
+            out[r_beg:r_end].copy_(attn_c.view(-1, num_heads, 256))
+        else:
+            for j, (tb, cnt) in enumerate(spans_c):
+                out[tb : tb + cnt].copy_(attn_c[j, :cnt])
+
+    ops.qsa_sigmoid_gate_mul(out, gate, out)
+    return out
+
+
+def choose_qsa_splitk(num_rows: int, max_kv_len: int, aiv_cores: int) -> int:
+    """Choose Split-K factor for `qsa_paged_gqa_gated` to saturate AIV cores on low batch."""
+    if num_rows <= 0 or num_rows > 16 or max_kv_len <= 128:
+        return 1
+    max_by_cores = max(1, aiv_cores // num_rows)
+    max_by_pages = max(1, ((max_kv_len + 15) // 16) // 2)
+    return min(max_by_cores, max_by_pages, 16)
+
+
+__all__ = [
+    "Qwen4AscendOps",
+    "build_qwen4_neox_cos_sin_table",
+    "cast_weight_nz",
+    "choose_qsa_splitk",
+    "get_qwen4_ascend_ops",
+    "qwen4_gdn_chunk_prefill_npu",
+    "qwen4_moe_bf16_grouped_matmul",
+    "qwen4_qsa_prefill_dense_fia",
+    "qwen4_qsa_prefill_sparse_fia",
+]

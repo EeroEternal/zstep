@@ -1,0 +1,2955 @@
+# Copyright (c) 2026 zstep Contributors
+# SPDX-License-Identifier: MIT
+
+"""Native Huawei Ascend 910C (`torch_npu` + Ascend C + HCCS P2P + NPUGraph) runner
+for Qwen4-35B-A3B (`qwen4_moe` / `qwen4_moe_text` / `qwen4_exp` / `qwen4_exp_text`).
+
+Architecture & runtime highlights:
+- 40 layers (`10 x [3 x GatedDeltaNet + 1 x Qwen Sparse Attention]`) + 4-stream Hyper-Connections
+  + Layer-1 Per-Layer Embedding (16-head sharded n-gram + dilated k=4 d=3 conv1d) + 256-expert
+  Top-8 MoE with sigmoid-gated shared expert + 1-layer QSA+MoE MTP-3 drafter.
+- Custom Ascend C (`__aicore__`) kernels for HC combine+norm fusion, PLE lookup/gate/conv,
+  UB-resident FP32 128x128 GDN recurrence + gated RMSNorm, QSA prologue + Block-4 indexer +
+  Split-K paged GQA (dense & sparse), fused router/shared SwiGLU, and single-launch rollback.
+- Full NPUGraph capture for decode buckets, ragged/uniform verify buckets, and single-replay
+  batched MTP-3 drafting; Sequence-Parallel HC (`SP-HC`) with 32-core HCCS P2P on prefill.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+import gc
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+from safetensors import safe_open
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from zstep_worker.env_config import WorkerRuntimeConfig
+from zstep_worker.exec_audit import ExecutionPathAuditor
+from zstep_worker.kernels_ascend.dsv41_ascend_ops import get_ascend_ops_extension
+from zstep_worker.kernels_ascend.hccl_collectives import (
+    AscendHcclCollectives,
+    init_hccl_group,
+)
+from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
+    Qwen4MixMoeWorkspace,
+    build_qwen4_neox_cos_sin_table,
+    cast_weight_nz,
+    choose_qsa_splitk,
+    get_qwen4_ascend_ops,
+    quant_pack_qwen4_w8a8_nz,
+    qwen4_gdn_chunk_prefill_npu,
+    qwen4_moe_bf16_grouped_matmul,
+    qwen4_qsa_prefill_dense_fia,
+    qwen4_qsa_prefill_sparse_fia,
+)
+from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
+from zstep_worker.models._qwen4_common import (
+    DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
+    QWEN4_DECODE_GRAPH_BUCKETS,
+    QWEN4_VERIFY_GRAPH_BUCKETS,
+    compute_qwen4_active_pages,
+    compute_qwen4_sample_capacity,
+    is_qwen4_verify_graph_eligible,
+    select_qwen4_decode_bucket,
+    select_qwen4_verify_bucket,
+)
+from zstep_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
+from zstep_worker.numa_pin import pin_process_to_device_numa
+from zstep_worker.sampler import SlotPenaltyState
+from zstep_worker.shm_bridge import (
+    STEP_FLAG_DECODE_ONLY,
+    STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_PENALTY,
+    STEP_FLAG_SAMPLING,
+    SeqResult,
+    ShmBridge,
+    StepHeader,
+    StepPlanView,
+)
+from zstep_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
+
+
+def _pad_rows_align(t: torch.Tensor, align: int = 32) -> torch.Tensor:
+    """Zero-pad row dimension to a multiple of `align` for 16/32-aligned Cube FRACTAL_NZ matmuls."""
+    rem = int(t.shape[0]) % align
+    if rem == 0:
+        return t
+    pad = torch.zeros((align - rem, int(t.shape[1])), dtype=t.dtype, device=t.device)
+    return torch.cat([t, pad], dim=0).contiguous()
+
+
+@dataclass(frozen=True)
+class _Qwen4AscendConfig:
+    hidden_size: int
+    hc_count: int
+    hc_lowrank: int
+    num_hidden_layers: int
+    vocab_size: int
+    rms_norm_eps: float
+    eos_token_id: int
+    max_position_embeddings: int
+    layer_types: tuple[str, ...]
+    ple_layer_idx: int
+    ple_embed_dim: int
+    ple_conv_kernel_size: int
+    split_ngram_parts: int
+    linear_num_key_heads: int
+    linear_key_head_dim: int
+    linear_num_value_heads: int
+    linear_value_head_dim: int
+    linear_conv_kernel_dim: int
+    output_gate_type: str
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    rope_theta: float
+    partial_rotary_factor: float
+    indexer_n_heads: int
+    indexer_kv_heads: int
+    indexer_head_dim: int
+    indexer_budget: int
+    indexer_compress_ratio: int
+    num_experts: int
+    num_experts_per_tok: int
+    moe_intermediate_size: int
+    shared_expert_intermediate_size: int
+    mtp_num_hidden_layers: int
+
+    @property
+    def hc_hidden(self) -> int:
+        return self.hc_count * self.hidden_size
+
+    @property
+    def rotary_dim(self) -> int:
+        return int(round(self.head_dim * self.partial_rotary_factor))
+
+    @classmethod
+    def from_model_dir(cls, model_dir: Path) -> _Qwen4AscendConfig:
+        raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+        tc = raw.get("text_config", raw)
+        num_layers = int(tc.get("num_hidden_layers", 40))
+        default_types = [
+            "full_attention" if (i + 1) % 4 == 0 else "linear_attention" for i in range(num_layers)
+        ]
+        layer_types = tuple(str(x) for x in tc.get("layer_types", default_types))
+        ple_ids = tc.get("ple_layer_ids") or [2]
+        ple_idx = int(ple_ids[0]) - 1 if ple_ids else -1
+        eos_raw = tc.get("eos_token_id", raw.get("eos_token_id", 248044))
+        eos_id = int(eos_raw[0]) if isinstance(eos_raw, list) else int(eos_raw)
+        rope_params = tc.get("rope_parameters") or tc.get("rope_scaling") or {}
+        rope_theta = float(rope_params.get("rope_theta", tc.get("rope_theta", 10_000_000.0)))
+        prf = float(
+            rope_params.get("partial_rotary_factor", tc.get("partial_rotary_factor", 0.25))
+        )
+        return cls(
+            hidden_size=int(tc.get("hidden_size", 2048)),
+            hc_count=int(tc.get("hc_count", 4)),
+            hc_lowrank=int(tc.get("hc_lowrank", 256)),
+            num_hidden_layers=num_layers,
+            vocab_size=int(tc.get("vocab_size", 248320)),
+            rms_norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
+            eos_token_id=eos_id,
+            max_position_embeddings=int(tc.get("max_position_embeddings", 262144)),
+            layer_types=layer_types,
+            ple_layer_idx=ple_idx,
+            ple_embed_dim=int(tc.get("ple_embed_dim", 2048)),
+            ple_conv_kernel_size=int(tc.get("ple_conv_kernel_size", 4)),
+            split_ngram_parts=int(tc.get("split_ngram_parts", 128)),
+            linear_num_key_heads=int(tc.get("linear_num_key_heads", 16)),
+            linear_key_head_dim=int(tc.get("linear_key_head_dim", 128)),
+            linear_num_value_heads=int(tc.get("linear_num_value_heads", 32)),
+            linear_value_head_dim=int(tc.get("linear_value_head_dim", 128)),
+            linear_conv_kernel_dim=int(tc.get("linear_conv_kernel_dim", 4)),
+            output_gate_type=str(tc.get("output_gate_type", "sigmoid")).lower(),
+            num_attention_heads=int(tc.get("num_attention_heads", 16)),
+            num_key_value_heads=int(tc.get("num_key_value_heads", 2)),
+            head_dim=int(tc.get("head_dim", 256)),
+            rope_theta=rope_theta,
+            partial_rotary_factor=prf,
+            indexer_n_heads=int(tc.get("indexer_n_heads", 4)),
+            indexer_kv_heads=int(tc.get("indexer_kv_heads", 1)),
+            indexer_head_dim=int(tc.get("indexer_head_dim", 128)),
+            indexer_budget=int(tc.get("indexer_budget", 2048)),
+            indexer_compress_ratio=int(tc.get("indexer_compress_ratio", 4)),
+            num_experts=int(tc.get("num_experts", 256)),
+            num_experts_per_tok=int(tc.get("num_experts_per_tok", 8)),
+            moe_intermediate_size=int(tc.get("moe_intermediate_size", 512)),
+            shared_expert_intermediate_size=int(
+                tc.get("shared_expert_intermediate_size", 512)
+            ),
+            mtp_num_hidden_layers=int(tc.get("mtp_num_hidden_layers", 1)),
+        )
+
+
+class _SafetensorReader:
+    """Lazy multi-shard or single-file safetensors tensor reader."""
+
+    def __init__(self, model_dir: Path) -> None:
+        self.model_dir = model_dir
+        idx_path = model_dir / "model.safetensors.index.json"
+        self._handles: dict[str, Any] = {}
+        if idx_path.is_file():
+            raw = json.loads(idx_path.read_text(encoding="utf-8"))
+            self.weight_map: dict[str, str] = dict(raw["weight_map"])
+        else:
+            single = model_dir / "model.safetensors"
+            if not single.is_file():
+                raise FileNotFoundError(
+                    f"Neither model.safetensors.index.json nor model.safetensors found in {model_dir}"
+                )
+            with safe_open(str(single), framework="pt", device="cpu") as f:
+                self.weight_map = {k: "model.safetensors" for k in f.keys()}
+
+    def has(self, key: str) -> bool:
+        return key in self.weight_map
+
+    def _open(self, fname: str) -> Any:
+        h = self._handles.get(fname)
+        if h is None:
+            h = safe_open(str(self.model_dir / fname), framework="pt", device="cpu")
+            self._handles[fname] = h
+        return h
+
+    def get_cpu(self, key: str) -> torch.Tensor:
+        return self._open(self.weight_map[key]).get_tensor(key)
+
+    def get_slice(self, key: str) -> Any:
+        return self._open(self.weight_map[key]).get_slice(key)
+
+    def get(
+        self, key: str, device: torch.device, *, dtype: torch.dtype | None = torch.bfloat16
+    ) -> torch.Tensor:
+        t = self.get_cpu(key)
+        if dtype is not None and t.dtype != dtype:
+            t = t.to(dtype)
+        return t.to(device=device, non_blocking=False).contiguous()
+
+    def close(self) -> None:
+        self._handles.clear()
+
+
+@dataclass
+class _HcWeights:
+    norm_w: torch.Tensor
+    w_down_t: torch.Tensor
+    w_up_t: torch.Tensor
+    has_inject: bool
+
+
+@dataclass
+class _PleWeights:
+    ngram_shard: torch.Tensor
+    row_start: int
+    row_end: int
+    layer_mult: torch.Tensor
+    vocab_sizes: torch.Tensor
+    offsets: torch.Tensor
+    w_kv_t: torch.Tensor
+    norm_key_w: torch.Tensor
+    norm_query_w: torch.Tensor
+    norm_conv_w: torch.Tensor
+    conv_w: torch.Tensor
+
+
+@dataclass
+class _GdnWeights:
+    gdn_idx: int
+    w_qkvzba_t: torch.Tensor
+    conv_w: torch.Tensor
+    a_log: torch.Tensor
+    dt_bias: torch.Tensor
+    norm_w: torch.Tensor
+    w_out_t: torch.Tensor
+
+
+@dataclass
+class _QsaWeights:
+    qsa_idx: int
+    w_qkv_idx_t: torch.Tensor
+    q_norm_w: torch.Tensor
+    k_norm_w: torch.Tensor
+    idx_q_norm_w: torch.Tensor
+    idx_k_norm_w: torch.Tensor
+    w_o_t: torch.Tensor
+
+
+@dataclass
+class _MoeWeights:
+    w_router_shared_t: torch.Tensor
+    w_shared_down_t: torch.Tensor
+    w_experts_gu_t: torch.Tensor | None
+    w_experts_down_t: torch.Tensor | None
+    w13_nz: torch.Tensor | None = None
+    w13_sc: torch.Tensor | None = None
+    w2_nz: torch.Tensor | None = None
+    w2_sc: torch.Tensor | None = None
+
+
+@dataclass
+class _Qwen4LayerWeights:
+    layer_idx: int
+    is_qsa: bool
+    attn_hc: _HcWeights
+    mlp_hc: _HcWeights
+    gdn: _GdnWeights | None
+    qsa: _QsaWeights | None
+    moe: _MoeWeights
+
+
+@dataclass
+class _Qwen4AscendLaunchedStep:
+    parity: int
+    num_out: int
+    sample_slots_out: list[int]
+    is_speculative: bool
+    tok_np: np.ndarray | None
+    pos_np: np.ndarray | None
+    slot_np: np.ndarray | None
+    q_start_np: np.ndarray | None
+    sample_rows_np: np.ndarray | None
+    pt_np: np.ndarray | None
+
+
+class Qwen4AscendStepRunner:
+    """Standalone Ascend 910C (`torch_npu` + Ascend C + NPUGraph) runner for Qwen4-35B-A3B."""
+
+    backend_name: str = "ascend"
+
+    def __init__(
+        self,
+        *,
+        model_dir: Path,
+        rank: int,
+        bridge: ShmBridge,
+        dist_init_file: str,
+        allreduce_name: str,
+        allreduce_blocks: int,
+        allreduce_threads: int,
+        num_kv_pages: int,
+        runtime_config: WorkerRuntimeConfig | None = None,
+    ) -> None:
+        del allreduce_name, allreduce_blocks, allreduce_threads
+        import torch_npu
+
+        self.model_dir = Path(model_dir)
+        self.rank = int(rank)
+        self.bridge = bridge
+        self.runtime_config = (
+            runtime_config if runtime_config is not None else WorkerRuntimeConfig.from_env()
+        )
+        self.ascend_cfg = self.runtime_config.ascend
+        self.geometry = (
+            bridge.superblock.geometry if hasattr(bridge, "superblock") else bridge.config
+        )
+        self.world_size = int(self.geometry.world_size)
+        self.pp_size = 1
+        self.is_first_pp = True
+        self.is_result_rank = self.rank == 0
+        self.max_seqs = int(self.geometry.max_seqs)
+        self.max_step_tokens = int(self.geometry.max_step_tokens)
+        self.max_pages_per_seq = int(self.geometry.max_pages_per_seq)
+        self.page_block_tokens = int(self.geometry.page_block_tokens)
+        self.num_kv_pages = int(num_kv_pages)
+        self.dummy_kv_page = self.num_kv_pages
+        self.dummy_slot = self.max_seqs
+        self._closed = False
+
+        if self.page_block_tokens != 16:
+            raise ValueError(
+                f"Qwen4AscendStepRunner requires page_block_tokens=16 (got {self.page_block_tokens})"
+            )
+        if self.world_size not in (2, 4, 8, 16):
+            raise ValueError(
+                f"Qwen4AscendStepRunner requires world_size in (2, 4, 8, 16) (got {self.world_size})"
+            )
+
+        torch.npu.set_device(self.rank)
+        torch.npu.set_compile_mode(jit_compile=False)
+        torch.npu.config.allow_internal_format = bool(self.ascend_cfg.use_nz_weights)
+        self.device = torch.device("npu", self.rank)
+        pin_process_to_device_numa(self.rank)
+
+        self.cfg = _Qwen4AscendConfig.from_model_dir(self.model_dir)
+        self.eps = float(self.cfg.rms_norm_eps)
+        self.sm_scale = 1.0 / math.sqrt(self.cfg.head_dim)
+        self.use_nz_weights = bool(self.ascend_cfg.use_nz_weights)
+        self.enable_npugraph = bool(self.ascend_cfg.enable_npugraph)
+        self.disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
+        self.max_model_len = min(
+            int(self.cfg.max_position_embeddings),
+            int(self.max_pages_per_seq * self.page_block_tokens),
+        )
+        self.topk_blocks = self.cfg.indexer_budget // self.cfg.indexer_compress_ratio
+        self.max_idx_blocks = max(
+            self.topk_blocks,
+            (self.max_pages_per_seq * self.page_block_tokens) // self.cfg.indexer_compress_ratio,
+        )
+
+        # TP / Zero-AllToAll EP geometry
+        self.n_q_local = self.cfg.num_attention_heads // self.world_size
+        self.q_out_local_dim = self.n_q_local * self.cfg.head_dim
+        self.kv_group = max(1, self.world_size // self.cfg.num_key_value_heads)
+        self.kv_head_idx = (self.rank // self.kv_group) % self.cfg.num_key_value_heads
+        self.n_k_local = self.cfg.linear_num_key_heads // self.world_size
+        self.n_v_local = self.cfg.linear_num_value_heads // self.world_size
+        self.gdn_conv_dim = (2 * self.n_k_local + self.n_v_local) * self.cfg.linear_key_head_dim
+        self.gdn_proj_dim = (
+            self.gdn_conv_dim
+            + self.n_v_local * self.cfg.linear_value_head_dim
+            + 2 * self.n_v_local
+        )
+        self.qkv_idx_dim = (
+            self.n_q_local * 2 * self.cfg.head_dim
+            + 2 * self.cfg.head_dim
+            + (self.cfg.indexer_n_heads + self.cfg.indexer_kv_heads) * self.cfg.indexer_head_dim
+        )
+        self.sh_inter_local = self.cfg.shared_expert_intermediate_size // self.world_size
+        self.e_per_rank = self.cfg.num_experts // self.world_size
+        self.e_lo = self.rank * self.e_per_rank
+        self.e_hi = self.e_lo + self.e_per_rank
+        self.vocab_per_rank = self.cfg.vocab_size // self.world_size
+        self.gate_is_sigmoid = self.cfg.output_gate_type != "silu"
+
+        # Speculative decoding (MTP) policy
+        self.spec_method = str(self.runtime_config.spec_method)
+        cfg_spec_k = int(self.runtime_config.num_spec_tokens)
+        self.num_spec_tokens = (
+            cfg_spec_k if cfg_spec_k > 0 else int(getattr(self.geometry, "num_spec_tokens", 0))
+        )
+        cfg_mtp_cap = int(self.runtime_config.qwen4_mtp_max_batch_size)
+        self.mtp_max_batch_size = (
+            cfg_mtp_cap if cfg_mtp_cap > 0 else DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE
+        )
+        self.sample_capacity = compute_qwen4_sample_capacity(
+            self.max_seqs, self.max_step_tokens, self.num_spec_tokens
+        )
+
+        self.exec_auditor = ExecutionPathAuditor(
+            out_path=self.runtime_config.exec_audit_path,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        # Build Ascend C extension on rank 0 before distributed init barrier
+        self.hccl_group = init_hccl_group(
+            rank=self.rank,
+            world_size=self.world_size,
+            dist_init_file=dist_init_file,
+            hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
+        )
+        if self.rank == 0:
+            _ = get_ascend_ops_extension()
+            _ = get_qwen4_ascend_ops()
+        if dist.is_initialized():
+            dist.barrier()
+        self.ops = get_qwen4_ascend_ops()
+        self.use_mix_w8a8_moe = (
+            self.ascend_cfg.moe_backend in ("auto", "mix_w8a8")
+            and self.ops.has_mix_w8a8_moe()
+            and self.e_per_rank <= 128
+            and self.cfg.hidden_size == 2048
+            and self.cfg.moe_intermediate_size == 512
+        )
+
+        self.comm = AscendHcclCollectives(
+            rank=self.rank,
+            world_size=self.world_size,
+            device=self.device,
+            hccl_group=self.hccl_group,
+            hccl_op_expansion_mode=self.ascend_cfg.hccl_op_expansion_mode,
+            max_top2_rows=self.sample_capacity,
+            enable_mc_p2p=True,
+        )
+
+        t0 = time.perf_counter()
+        self._reader = _SafetensorReader(self.model_dir)
+        self._pfx = (
+            "model.language_model."
+            if self._reader.has("model.language_model.embed_tokens.weight")
+            else "model."
+        )
+        self._load_backbone_weights()
+        self._alloc_caches_and_buffers()
+
+        # Optional native 1-layer MTP-3 drafter
+        self.mtp_drafter: Qwen4MtpAscendDrafter | None = None
+        if (
+            self.spec_method == "mtp"
+            and self.num_spec_tokens > 0
+            and self.cfg.mtp_num_hidden_layers > 0
+            and self._reader.has("mtp.pre_fc_norm_embedding.weight")
+        ):
+            self.mtp_drafter = Qwen4MtpAscendDrafter(self)
+
+        self._reader.close()
+        gc.collect()
+        torch.npu.empty_cache()
+
+        # Pre-allocate double-buffered events + MTP telemetry counters
+        self.start_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+        self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+        self.mtp_done_event = torch.npu.Event(enable_timing=False)
+        self._penalty_state: SlotPenaltyState | None = None
+        self._mtp_verify_steps = 0
+        self._mtp_verify_seq_steps = 0
+        self._mtp_accepted_tokens = 0
+        self._mtp_total_us = 0
+
+        # Capture NPUGraphs (short-ctx + tiered long-ctx decode/verify + single-replay MTP-3)
+        self.graph_pool = torch.npu.graph_pool_handle()
+        self.fia_update_stream = torch.npu.Stream()
+        self.fia_lse_empty = torch.empty((0,), dtype=torch.float32, device=self.device)
+        self._fia_prev_done = torch.npu.Event(enable_timing=False)
+        self._fia_has_prev = False
+        self.decode_fia_ws: dict[int, torch.Tensor] = {}
+        self.decode_fia_tasks: dict[
+            int,
+            list[
+                tuple[
+                    Any,
+                    Any,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]
+            ],
+        ] = {}
+        self.verify_fia_ws: torch.Tensor | None = None
+        self.verify_fia_tasks: dict[
+            int,
+            list[
+                tuple[
+                    Any,
+                    Any,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]
+            ],
+        ] = {}
+        self.use_fia_decode_graph = bool(
+            self.enable_npugraph
+            and self.num_qsa_layers > 0
+            and hasattr(torch.npu, "ExternalEvent")
+            and hasattr(torch.npu, "graph_task_group_begin")
+            and hasattr(torch_npu, "_npu_fused_infer_attention_score_get_max_workspace")
+        )
+        self._fia_decode_max_kv = (
+            min(self.max_model_len, self.cfg.indexer_budget + 3)
+            if not self.disable_sparse_indexer
+            else min(self.max_model_len, 32768)
+        )
+        self.decode_graphs: dict[int, torch.npu.NPUGraph] = {}
+        self.verify_graphs: dict[int, torch.npu.NPUGraph] = {}
+        self.longctx_tiers: tuple[int, ...] = (
+            tuple(
+                sorted(
+                    {
+                        min(t, self.max_model_len)
+                        for t in (8192, 32768)
+                        if min(t, self.max_model_len) > self.cfg.indexer_budget + 3
+                    }
+                )
+            )
+            if (not self.disable_sparse_indexer and self.max_model_len > self.cfg.indexer_budget + 3)
+            else ()
+        )
+        self.longctx_decode_graphs: dict[tuple[int, int], torch.npu.NPUGraph] = {}
+        self.longctx_decode_fia_ws: dict[int, torch.Tensor] = {}
+        self.longctx_decode_fia_tasks: dict[
+            tuple[int, int],
+            list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        ] = {}
+        self.longctx_verify_graphs: dict[tuple[int, int], torch.npu.NPUGraph] = {}
+        self.longctx_verify_fia_tasks: dict[
+            tuple[int, int],
+            list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        ] = {}
+        if self.enable_npugraph:
+            self._capture_decode_graphs()
+            if self.mtp_drafter is not None:
+                self._capture_verify_graphs()
+                self.mtp_drafter.capture_graphs()
+
+        if dist.is_initialized():
+            dist.barrier()
+        if self.is_result_rank:
+            load_s = time.perf_counter() - t0
+            print(
+                f"[zstep-qwen4-ascend] ready in {load_s:.1f}s | TP={self.world_size} EP={self.world_size} "
+                f"layers={self.cfg.num_hidden_layers} kv_pages={self.num_kv_pages} "
+                f"moe={'mix_w8a8' if self.use_mix_w8a8_moe else 'bf16_gmm'} "
+                f"fia_dec={int(self.use_fia_decode_graph)} "
+                f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
+                f"verify_buckets={sorted(self.verify_graphs)} lc_tiers={list(self.longctx_tiers)} "
+                f"mtp_k={self.num_spec_tokens if self.mtp_drafter is not None else 0} "
+                f"({self.ascend_cfg.format_log_fragment()})",
+                flush=True,
+            )
+        _ = torch_npu
+
+    def _load_hc_weights(self, prefix: str, *, has_inject: bool) -> _HcWeights:
+        rd = self._reader
+        dev = self.device
+        nz = self.use_nz_weights
+        norm_w = rd.get(f"{prefix}hc_norm.weight", dev)
+        w_down = rd.get(f"{prefix}input_mix_weight_down.weight", dev)
+        if has_inject:
+            w_inj = rd.get(f"{prefix}block_inject_weight.weight", dev)
+            w_down = _pad_rows_align(torch.cat([w_down, w_inj], dim=0), 32)
+        w_down_t = cast_weight_nz(w_down.transpose(0, 1).contiguous(), enable=nz)
+        w_up_t = cast_weight_nz(
+            rd.get(f"{prefix}input_mix_weight_up.weight", dev).transpose(0, 1).contiguous(),
+            enable=nz,
+        )
+        return _HcWeights(
+            norm_w=norm_w, w_down_t=w_down_t, w_up_t=w_up_t, has_inject=has_inject
+        )
+
+    def _load_moe_weights(self, prefix: str) -> _MoeWeights:
+        rd = self._reader
+        dev = self.device
+        nz = self.use_nz_weights
+        r = self.rank
+        sh_lo = r * self.sh_inter_local
+        sh_hi = sh_lo + self.sh_inter_local
+
+        w_gate = rd.get_cpu(f"{prefix}gate.weight").to(torch.bfloat16)
+        w_sgate = rd.get_cpu(f"{prefix}shared_expert_gate.weight").to(torch.bfloat16)
+        w_sh_g = rd.get_cpu(f"{prefix}shared_expert.gate_proj.weight")[sh_lo:sh_hi].to(
+            torch.bfloat16
+        )
+        w_sh_u = rd.get_cpu(f"{prefix}shared_expert.up_proj.weight")[sh_lo:sh_hi].to(
+            torch.bfloat16
+        )
+        w_rs = _pad_rows_align(
+            torch.cat([w_gate, w_sgate, w_sh_g, w_sh_u], dim=0), 32
+        ).to(dev).contiguous()
+        w_router_shared_t = cast_weight_nz(w_rs.transpose(0, 1).contiguous(), enable=nz)
+
+        w_sh_dn = (
+            rd.get_cpu(f"{prefix}shared_expert.down_proj.weight")[:, sh_lo:sh_hi]
+            .to(torch.bfloat16)
+            .to(dev)
+            .contiguous()
+        )
+        w_shared_down_t = cast_weight_nz(w_sh_dn.transpose(0, 1).contiguous(), enable=nz)
+
+        fused_gu_key = f"{prefix}experts.gate_up_proj"
+        fused_dn_key = f"{prefix}experts.down_proj"
+        if rd.has(fused_gu_key):
+            gu_slice = rd.get_slice(fused_gu_key)[self.e_lo : self.e_hi].to(torch.bfloat16)
+            dn_slice = rd.get_slice(fused_dn_key)[self.e_lo : self.e_hi].to(torch.bfloat16)
+        else:
+            gu_list: list[torch.Tensor] = []
+            dn_list: list[torch.Tensor] = []
+            for e in range(self.e_lo, self.e_hi):
+                eg = rd.get_cpu(f"{prefix}experts.{e}.gate_proj.weight").to(torch.bfloat16)
+                eu = rd.get_cpu(f"{prefix}experts.{e}.up_proj.weight").to(torch.bfloat16)
+                ed = rd.get_cpu(f"{prefix}experts.{e}.down_proj.weight").to(torch.bfloat16)
+                gu_list.append(torch.cat([eg, eu], dim=0))
+                dn_list.append(ed)
+            gu_slice = torch.stack(gu_list, dim=0)
+            dn_slice = torch.stack(dn_list, dim=0)
+
+        if self.use_mix_w8a8_moe:
+            w13_nz, w13_sc = quant_pack_qwen4_w8a8_nz(gu_slice.to(dev))
+            w2_nz, w2_sc = quant_pack_qwen4_w8a8_nz(dn_slice.to(dev))
+            return _MoeWeights(
+                w_router_shared_t=w_router_shared_t,
+                w_shared_down_t=w_shared_down_t,
+                w_experts_gu_t=None,
+                w_experts_down_t=None,
+                w13_nz=w13_nz,
+                w13_sc=w13_sc,
+                w2_nz=w2_nz,
+                w2_sc=w2_sc,
+            )
+
+        w_experts_gu_t = cast_weight_nz(
+            gu_slice.transpose(1, 2).contiguous().to(dev), enable=nz
+        )
+        w_experts_down_t = cast_weight_nz(
+            dn_slice.transpose(1, 2).contiguous().to(dev), enable=nz
+        )
+        return _MoeWeights(
+            w_router_shared_t=w_router_shared_t,
+            w_shared_down_t=w_shared_down_t,
+            w_experts_gu_t=w_experts_gu_t,
+            w_experts_down_t=w_experts_down_t,
+        )
+
+    def _load_qsa_weights(self, prefix: str, *, qsa_idx: int) -> _QsaWeights:
+        rd = self._reader
+        dev = self.device
+        nz = self.use_nz_weights
+        q_lo = self.rank * self.n_q_local * 2 * self.cfg.head_dim
+        q_hi = q_lo + self.n_q_local * 2 * self.cfg.head_dim
+        kv_lo = self.kv_head_idx * self.cfg.head_dim
+        kv_hi = kv_lo + self.cfg.head_dim
+        o_lo = self.rank * self.q_out_local_dim
+        o_hi = o_lo + self.q_out_local_dim
+
+        wq = rd.get_cpu(f"{prefix}q_proj.weight")[q_lo:q_hi].to(torch.bfloat16)
+        wk = rd.get_cpu(f"{prefix}k_proj.weight")[kv_lo:kv_hi].to(torch.bfloat16)
+        wv = rd.get_cpu(f"{prefix}v_proj.weight")[kv_lo:kv_hi].to(torch.bfloat16)
+        w_idx = rd.get_cpu(f"{prefix}indexer.index_qk_proj.weight").to(torch.bfloat16)
+        w_qkv_idx = torch.cat([wq, wk, wv, w_idx], dim=0).to(dev).contiguous()
+        w_qkv_idx_t = cast_weight_nz(w_qkv_idx.transpose(0, 1).contiguous(), enable=nz)
+
+        wo = rd.get_cpu(f"{prefix}o_proj.weight")[:, o_lo:o_hi].to(torch.bfloat16).to(dev).contiguous()
+        w_o_t = cast_weight_nz(wo.transpose(0, 1).contiguous(), enable=nz)
+
+        return _QsaWeights(
+            qsa_idx=qsa_idx,
+            w_qkv_idx_t=w_qkv_idx_t,
+            q_norm_w=rd.get(f"{prefix}q_norm.weight", dev),
+            k_norm_w=rd.get(f"{prefix}k_norm.weight", dev),
+            idx_q_norm_w=rd.get(f"{prefix}indexer.q_layernorm.weight", dev),
+            idx_k_norm_w=rd.get(f"{prefix}indexer.k_layernorm.weight", dev),
+            w_o_t=w_o_t,
+        )
+
+    def _load_qsa_moe_layer(self, prefix: str, *, qsa_idx: int) -> _Qwen4LayerWeights:
+        return _Qwen4LayerWeights(
+            layer_idx=0,
+            is_qsa=True,
+            attn_hc=self._load_hc_weights(f"{prefix}attn_hyper_connection.", has_inject=True),
+            mlp_hc=self._load_hc_weights(f"{prefix}mlp_hyper_connection.", has_inject=True),
+            gdn=None,
+            qsa=self._load_qsa_weights(f"{prefix}self_attn.", qsa_idx=qsa_idx),
+            moe=self._load_moe_weights(f"{prefix}mlp."),
+        )
+
+    def _load_gdn_weights(self, prefix: str, *, gdn_idx: int) -> _GdnWeights:
+        rd = self._reader
+        dev = self.device
+        nz = self.use_nz_weights
+        dk = self.cfg.linear_key_head_dim
+        dv = self.cfg.linear_value_head_dim
+        k_tot = self.cfg.linear_num_key_heads * dk
+        q_lo = self.rank * self.n_k_local * dk
+        q_hi = q_lo + self.n_k_local * dk
+        v_lo = self.rank * self.n_v_local * dv
+        v_hi = v_lo + self.n_v_local * dv
+        vh_lo = self.rank * self.n_v_local
+        vh_hi = vh_lo + self.n_v_local
+
+        w_qkv_full = rd.get_cpu(f"{prefix}in_proj_qkv.weight").to(torch.bfloat16)
+        wq = w_qkv_full[q_lo:q_hi]
+        wk = w_qkv_full[k_tot + q_lo : k_tot + q_hi]
+        wv = w_qkv_full[2 * k_tot + v_lo : 2 * k_tot + v_hi]
+        wz = rd.get_cpu(f"{prefix}in_proj_z.weight")[v_lo:v_hi].to(torch.bfloat16)
+        wb = rd.get_cpu(f"{prefix}in_proj_b.weight")[vh_lo:vh_hi].to(torch.bfloat16)
+        wa = rd.get_cpu(f"{prefix}in_proj_a.weight")[vh_lo:vh_hi].to(torch.bfloat16)
+        w_qkvzba = _pad_rows_align(
+            torch.cat([wq, wk, wv, wz, wb, wa], dim=0), 32
+        ).to(dev).contiguous()
+        w_qkvzba_t = cast_weight_nz(w_qkvzba.transpose(0, 1).contiguous(), enable=nz)
+
+        cw_full = rd.get_cpu(f"{prefix}conv1d.weight").squeeze(1).to(torch.bfloat16)
+        cw = torch.cat(
+            [
+                cw_full[q_lo:q_hi],
+                cw_full[k_tot + q_lo : k_tot + q_hi],
+                cw_full[2 * k_tot + v_lo : 2 * k_tot + v_hi],
+            ],
+            dim=0,
+        )
+        # Transpose to [4, conv_dim] for 100% contiguous DMA loads in Ascend C!
+        conv_w = cw.transpose(0, 1).contiguous().to(dev)
+
+        a_log = rd.get_cpu(f"{prefix}A_log")[vh_lo:vh_hi].to(torch.float32).to(dev).contiguous()
+        dt_bias = rd.get_cpu(f"{prefix}dt_bias")[vh_lo:vh_hi].to(torch.float32).to(dev).contiguous()
+        norm_w = rd.get_cpu(f"{prefix}norm.weight").to(torch.float32).to(dev).contiguous()
+        w_out = (
+            rd.get_cpu(f"{prefix}out_proj.weight")[:, v_lo:v_hi]
+            .to(torch.bfloat16)
+            .to(dev)
+            .contiguous()
+        )
+        w_out_t = cast_weight_nz(w_out.transpose(0, 1).contiguous(), enable=nz)
+
+        return _GdnWeights(
+            gdn_idx=gdn_idx,
+            w_qkvzba_t=w_qkvzba_t,
+            conv_w=conv_w,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            norm_w=norm_w,
+            w_out_t=w_out_t,
+        )
+
+    def _load_ple_weights(self, prefix: str) -> _PleWeights:
+        rd = self._reader
+        dev = self.device
+        nz = self.use_nz_weights
+        parts = self.cfg.split_ngram_parts
+        per_rank = parts // self.world_size
+        s_beg = self.rank * per_rank
+        s_end = parts if self.rank == self.world_size - 1 else s_beg + per_rank
+
+        row_cursor = 0
+        row_start = 0
+        shard_tensors: list[torch.Tensor] = []
+        for s_idx in range(parts):
+            key = f"{prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
+            sl = rd.get_slice(key)
+            n_rows = int(sl.get_shape()[0])
+            if s_idx == s_beg:
+                row_start = row_cursor
+            if s_beg <= s_idx < s_end:
+                shard_tensors.append(rd.get_cpu(key).to(torch.bfloat16))
+            row_cursor += n_rows
+        ngram_shard = torch.cat(shard_tensors, dim=0).to(dev).contiguous()
+        row_end = row_start + int(ngram_shard.shape[0])
+
+        layer_mult = (
+            rd.get_cpu(f"{prefix}ple_embedding.layer_multipliers")
+            .to(torch.int64)
+            .to(dev)
+            .contiguous()
+        )
+        vocab_sizes = (
+            rd.get_cpu(f"{prefix}ple_embedding.ngram_heads_vocab_sizes")
+            .to(torch.int64)
+            .to(dev)
+            .contiguous()
+        )
+        offsets = (
+            rd.get_cpu(f"{prefix}ple_embedding.ngram_heads_offsets")
+            .to(torch.int64)
+            .to(dev)
+            .contiguous()
+        )
+        wk = rd.get_cpu(f"{prefix}key_proj.weight").to(torch.bfloat16)
+        wv = rd.get_cpu(f"{prefix}value_proj.weight").to(torch.bfloat16)
+        w_kv_t = cast_weight_nz(
+            torch.cat([wk, wv], dim=0).transpose(0, 1).contiguous().to(dev), enable=nz
+        )
+        conv_w = (
+            rd.get_cpu(f"{prefix}conv1d.weight")
+            .squeeze(1)
+            .to(torch.bfloat16)
+            .transpose(0, 1)
+            .contiguous()
+            .to(dev)
+        )
+        return _PleWeights(
+            ngram_shard=ngram_shard,
+            row_start=row_start,
+            row_end=row_end,
+            layer_mult=layer_mult,
+            vocab_sizes=vocab_sizes,
+            offsets=offsets,
+            w_kv_t=w_kv_t,
+            norm_key_w=rd.get(f"{prefix}norm_key.weight", dev),
+            norm_query_w=rd.get(f"{prefix}norm_query.weight", dev),
+            norm_conv_w=rd.get(f"{prefix}norm_conv.weight", dev),
+            conv_w=conv_w,
+        )
+
+    def _load_backbone_weights(self) -> None:
+        rd = self._reader
+        pfx = self._pfx
+        dev = self.device
+        nz = self.use_nz_weights
+
+        self.embed_w = rd.get(f"{pfx}embed_tokens.weight", dev)
+        lm_key = "lm_head.weight" if rd.has("lm_head.weight") else f"{pfx}lm_head.weight"
+        v_lo = self.rank * self.vocab_per_rank
+        v_hi = v_lo + self.vocab_per_rank
+        lm_slice = rd.get_slice(lm_key)[v_lo:v_hi].to(torch.bfloat16).to(dev).contiguous()
+        self.lm_head_w_t = cast_weight_nz(lm_slice.transpose(0, 1).contiguous(), enable=nz)
+        self.final_hc = self._load_hc_weights(f"{pfx}hyper_connection_mixer.", has_inject=False)
+
+        self.ple: _PleWeights | None = None
+        self.layers: list[_Qwen4LayerWeights] = []
+        gdn_count = 0
+        qsa_count = 0
+        for i in range(self.cfg.num_hidden_layers):
+            lp = f"{pfx}layers.{i}."
+            if i == self.cfg.ple_layer_idx and rd.has(f"{lp}ple.key_proj.weight"):
+                self.ple = self._load_ple_weights(f"{lp}ple.")
+            attn_hc = self._load_hc_weights(f"{lp}attn_hyper_connection.", has_inject=True)
+            mlp_hc = self._load_hc_weights(f"{lp}mlp_hyper_connection.", has_inject=True)
+            is_qsa = self.cfg.layer_types[i] == "full_attention"
+            if is_qsa:
+                qsa_w = self._load_qsa_weights(f"{lp}self_attn.", qsa_idx=qsa_count)
+                gdn_w = None
+                qsa_count += 1
+            else:
+                gdn_w = self._load_gdn_weights(f"{lp}linear_attn.", gdn_idx=gdn_count)
+                qsa_w = None
+                gdn_count += 1
+            moe_w = self._load_moe_weights(f"{lp}mlp.")
+            self.layers.append(
+                _Qwen4LayerWeights(
+                    layer_idx=i,
+                    is_qsa=is_qsa,
+                    attn_hc=attn_hc,
+                    mlp_hc=mlp_hc,
+                    gdn=gdn_w,
+                    qsa=qsa_w,
+                    moe=moe_w,
+                )
+            )
+        self.num_gdn_layers = gdn_count
+        self.num_qsa_layers = qsa_count
+
+    def _alloc_caches_and_buffers(self) -> None:
+        dev = self.device
+        num_pages = self.num_kv_pages + 1
+        state_slots = self.max_seqs + 1
+        save_slots = self.max_seqs * 8 if self.num_spec_tokens > 0 else 1
+        mt = self.max_step_tokens
+        max_b = self.max_seqs
+        h = self.cfg.hidden_size
+        hc_h = self.cfg.hc_hidden
+
+        # Precomputed BF16-exact NeoX partial RoPE table
+        self.cos_sin_table = build_qwen4_neox_cos_sin_table(
+            self.max_model_len + 64,
+            rotary_dim=self.cfg.rotary_dim,
+            rope_theta=self.cfg.rope_theta,
+            device=dev,
+        )
+        self.fia_causal_mask = torch.triu(
+            torch.ones((2048, 2048), dtype=torch.bool, device=dev), diagonal=1
+        )
+
+        # QSA KV + compressed-K caches
+        self.k_caches = torch.zeros(
+            (self.num_qsa_layers, num_pages, self.page_block_tokens, self.cfg.head_dim),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.v_caches = torch.zeros(
+            (self.num_qsa_layers, num_pages, self.page_block_tokens, self.cfg.head_dim),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.idx_k_comp_caches = torch.zeros(
+            (
+                self.num_qsa_layers,
+                num_pages,
+                self.page_block_tokens // self.cfg.indexer_compress_ratio,
+                self.cfg.indexer_head_dim,
+            ),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.idx_k_tails = torch.zeros(
+            (
+                self.num_qsa_layers,
+                state_slots,
+                self.cfg.indexer_compress_ratio - 1,
+                self.cfg.indexer_head_dim,
+            ),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.save_idx_k_tails = torch.zeros(
+            (
+                self.num_qsa_layers,
+                save_slots,
+                self.cfg.indexer_compress_ratio - 1,
+                self.cfg.indexer_head_dim,
+            ),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+
+        # GDN recurrent states (conv_states [L, S, 3, C] BF16, ssm_states [L, S, n_v, 128, 128] FP32)
+        self.gdn_conv_states = torch.zeros(
+            (self.num_gdn_layers, state_slots, 3, self.gdn_conv_dim),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.save_gdn_conv_states = torch.zeros(
+            (self.num_gdn_layers, save_slots, 3, self.gdn_conv_dim),
+            dtype=torch.bfloat16,
+            device=dev,
+        )
+        self.gdn_ssm_states = torch.zeros(
+            (self.num_gdn_layers, state_slots, self.n_v_local, 128, 128),
+            dtype=torch.float32,
+            device=dev,
+        )
+        self.save_gdn_ssm_states = torch.zeros(
+            (self.num_gdn_layers, save_slots, self.n_v_local, 128, 128),
+            dtype=torch.float32,
+            device=dev,
+        )
+
+        # PLE recurrent states
+        self.ple_conv_state = torch.zeros(
+            (state_slots, 9, hc_h), dtype=torch.bfloat16, device=dev
+        )
+        self.save_ple_conv_state = torch.zeros(
+            (save_slots, 9, hc_h), dtype=torch.bfloat16, device=dev
+        )
+        self.ple_tok_hist = torch.full(
+            (state_slots, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+        )
+        self.save_ple_tok_hist = torch.full(
+            (save_slots, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+        )
+
+        # Staging buffers (pinned host + NPU)
+        self.token_ids_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
+        self.positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        self.req_slots_cpu = torch.full((max_b,), self.dummy_slot, dtype=torch.int32, pin_memory=True)
+        self.slots_i64_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
+        self.slot_mapping_cpu = torch.full((mt,), -1, dtype=torch.int64, pin_memory=True)
+        self.qsl_cpu = torch.zeros(max_b + 1, dtype=torch.int32, pin_memory=True)
+        self.tok_to_seq_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        self.sample_rows_cpu = torch.zeros(self.sample_capacity, dtype=torch.int64, pin_memory=True)
+        self.block_table_cpu = torch.full(
+            (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, pin_memory=True
+        )
+        self.rb_dst_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+        self.rb_src_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+
+        self.token_ids_npu = torch.zeros(mt, dtype=torch.int64, device=dev)
+        self.positions_npu = torch.zeros(mt, dtype=torch.int32, device=dev)
+        self.req_slots_npu = torch.full((max_b,), self.dummy_slot, dtype=torch.int32, device=dev)
+        self.slots_i64_npu = torch.zeros(mt, dtype=torch.int64, device=dev)
+        self.slot_mapping_npu = torch.full((mt,), -1, dtype=torch.int64, device=dev)
+        self.qsl_npu = torch.zeros(max_b + 1, dtype=torch.int32, device=dev)
+        self.tok_to_seq_npu = torch.zeros(mt, dtype=torch.int32, device=dev)
+        # Immutable identity metadata for decode NPUGraphs (never overwritten by prefill/verify!)
+        self.decode_qsl_npu = torch.arange(max_b + 1, dtype=torch.int32, device=dev)
+        self.decode_tok_to_seq_npu = torch.arange(max_b, dtype=torch.int32, device=dev)
+        self.sample_rows_npu = torch.zeros(self.sample_capacity, dtype=torch.int64, device=dev)
+        self.block_table_npu = torch.full(
+            (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, device=dev
+        )
+        self.rb_dst_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+        self.rb_src_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+        self.slot_last_tok_npu = torch.zeros(state_slots, dtype=torch.int64, device=dev)
+
+        # Forward activation workspaces (reused across layers & NPUGraph captures)
+        mt_pad = ((mt + self.world_size - 1) // self.world_size) * self.world_size
+        self.hyper_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+        self.hc_norm_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+        self.hc_low_buf = torch.empty((mt_pad, self.cfg.hc_lowrank), dtype=torch.bfloat16, device=dev)
+        self.hc_inj_buf = torch.empty((mt_pad, self.cfg.hc_count), dtype=torch.bfloat16, device=dev)
+        self.hc_mixed_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        self.ar_out_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        self.sp_ag_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        self.sp_rs_buf = torch.empty((mt_pad // self.world_size, h), dtype=torch.bfloat16, device=dev)
+        self.target_multi_hidden_buf = torch.empty((mt_pad, hc_h), dtype=torch.bfloat16, device=dev)
+
+        # PLE workspaces
+        self.ple_triples_buf = torch.empty((mt, 3), dtype=torch.int64, device=dev)
+        self.ple_emb_buf = torch.empty((mt, h), dtype=torch.bfloat16, device=dev)
+        self.ple_gv_buf = torch.empty((mt, hc_h), dtype=torch.bfloat16, device=dev)
+        self.ple_gvn_buf = torch.empty((mt, hc_h), dtype=torch.bfloat16, device=dev)
+
+        # GDN workspaces
+        self.gdn_conv_out_buf = torch.empty((mt, self.gdn_conv_dim), dtype=torch.bfloat16, device=dev)
+        self.gdn_out_buf = torch.empty(
+            (mt, self.n_v_local, self.cfg.linear_value_head_dim), dtype=torch.bfloat16, device=dev
+        )
+
+        # QSA workspaces
+        self.q_buf = torch.empty((mt, self.n_q_local, self.cfg.head_dim), dtype=torch.bfloat16, device=dev)
+        self.gate_buf = torch.empty((mt, self.n_q_local, self.cfg.head_dim), dtype=torch.bfloat16, device=dev)
+        self.idx_q_buf = torch.empty(
+            (mt, self.cfg.indexer_n_heads, self.cfg.indexer_head_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.attn_out_buf = torch.empty(
+            (mt, self.n_q_local, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.gqa_part_o = torch.empty(
+            (16, 16, self.n_q_local, self.cfg.head_dim), dtype=torch.float32, device=dev
+        )
+        self.gqa_part_m = torch.empty((16, 16, self.n_q_local), dtype=torch.float32, device=dev)
+        self.gqa_part_l = torch.empty((16, 16, self.n_q_local), dtype=torch.float32, device=dev)
+        self.idx_scores_buf = torch.empty(
+            (min(mt, 256), min(self.max_idx_blocks, 32768)), dtype=torch.float32, device=dev
+        )
+        self.idx_blk_arange = torch.arange(
+            min(self.max_idx_blocks, 32768), dtype=torch.int32, device=dev
+        )
+        self.sparse_kv_stride = self.topk_blocks * self.cfg.indexer_compress_ratio + (
+            self.cfg.indexer_compress_ratio - 1
+        )
+        lc_max_rows = min(max(max_b, self.sample_capacity), 32)
+        self.sparse_k_buf = torch.empty(
+            (lc_max_rows, self.sparse_kv_stride, 1, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.sparse_v_buf = torch.empty(
+            (lc_max_rows, self.sparse_kv_stride, 1, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
+        )
+
+        # MoE workspaces
+        self.moe_topk_w = torch.empty((mt, self.cfg.num_experts_per_tok), dtype=torch.float32, device=dev)
+        self.moe_topk_ids = torch.empty((mt, self.cfg.num_experts_per_tok), dtype=torch.int32, device=dev)
+        self.moe_shared_gate = torch.empty((mt, 1), dtype=torch.bfloat16, device=dev)
+        self.moe_shared_act = torch.empty((mt, self.sh_inter_local), dtype=torch.bfloat16, device=dev)
+        self.moe_zero_row = torch.zeros((1, h), dtype=torch.bfloat16, device=dev)
+        self.moe_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
+        self.mix_moe_ws: Qwen4MixMoeWorkspace | None = (
+            Qwen4MixMoeWorkspace(
+                max_tokens=256,
+                hidden_size=h,
+                inter_size=self.cfg.moe_intermediate_size,
+                max_slots=256,
+                device=dev,
+            )
+            if self.use_mix_w8a8_moe
+            else None
+        )
+
+        # Logits, top-2 output & stochastic sampling staging buffers
+        sc = self.sample_capacity
+        self.local_logits_buf = torch.empty((sc, self.vocab_per_rank), dtype=torch.bfloat16, device=dev)
+        self.out_tokens_npu = torch.zeros((sc, 2), dtype=torch.int32, device=dev)
+        self.out_logprobs_npu = torch.zeros((sc, 2), dtype=torch.int32, device=dev)
+        self.out_tokens_cpu = torch.zeros((2, sc, 2), dtype=torch.int32, pin_memory=True)
+        self.out_logprobs_cpu = torch.zeros((2, sc, 2), dtype=torch.int32, pin_memory=True)
+        self._out_tokens_np = [self.out_tokens_cpu[0].numpy(), self.out_tokens_cpu[1].numpy()]
+        self._out_logprobs_np = [self.out_logprobs_cpu[0].numpy(), self.out_logprobs_cpu[1].numpy()]
+
+        self._samp_temp_cpu = torch.zeros(sc, dtype=torch.float32, pin_memory=True)
+        self._samp_top_p_cpu = torch.ones(sc, dtype=torch.float32, pin_memory=True)
+        self._samp_top_k_cpu = torch.zeros(sc, dtype=torch.int32, pin_memory=True)
+        self._samp_seed_cpu = torch.zeros(sc, dtype=torch.int64, pin_memory=True)
+        self._samp_slots_cpu = torch.zeros(sc, dtype=torch.int64, pin_memory=True)
+        self._samp_pres_cpu = torch.zeros(sc, dtype=torch.float32, pin_memory=True)
+        self._samp_freq_cpu = torch.zeros(sc, dtype=torch.float32, pin_memory=True)
+        self._samp_reset_cpu = torch.zeros(sc, dtype=torch.uint8, pin_memory=True)
+        self._samp_temp_np = self._samp_temp_cpu.numpy()
+        self._samp_top_p_np = self._samp_top_p_cpu.numpy()
+        self._samp_top_k_np = self._samp_top_k_cpu.numpy()
+        self._samp_seed_np = self._samp_seed_cpu.numpy()
+        self._samp_slots_np = self._samp_slots_cpu.numpy()
+        self._samp_pres_np = self._samp_pres_cpu.numpy()
+        self._samp_freq_np = self._samp_freq_cpu.numpy()
+        self._samp_reset_np = self._samp_reset_cpu.numpy()
+        self._samp_temp_npu = torch.zeros(sc, dtype=torch.float32, device=dev)
+        self._samp_top_p_npu = torch.ones(sc, dtype=torch.float32, device=dev)
+        self._samp_top_k_npu = torch.zeros(sc, dtype=torch.int32, device=dev)
+        self._samp_seed_npu = torch.zeros(sc, dtype=torch.int64, device=dev)
+        self._samp_slots_npu = torch.zeros(sc, dtype=torch.int64, device=dev)
+        self._samp_pres_npu = torch.zeros(sc, dtype=torch.float32, device=dev)
+        self._samp_freq_npu = torch.zeros(sc, dtype=torch.float32, device=dev)
+        self._samp_reset_npu = torch.zeros(sc, dtype=torch.uint8, device=dev)
+
+    def _run_moe_sublayer(
+        self,
+        mx: torch.Tensor,
+        moe: _MoeWeights,
+        *,
+        rows: int,
+        in_sp: bool,
+        rows_pad: int,
+        local_rows: int,
+    ) -> torch.Tensor:
+        ops = self.ops
+        comm = self.comm
+        rs = torch.matmul(mx, moe.w_router_shared_t)
+        tw = self.moe_topk_w[:rows]
+        tid = self.moe_topk_ids[:rows]
+        sg = self.moe_shared_gate[:rows]
+        sa = self.moe_shared_act[:rows]
+        ops.router_softmax_topk8_shared(
+            rs,
+            tw,
+            tid,
+            sg,
+            sa,
+            num_experts=self.cfg.num_experts,
+            top_k=self.cfg.num_experts_per_tok,
+        )
+        shared_partial = torch.matmul(sa, moe.w_shared_down_t)
+
+        if (
+            self.use_mix_w8a8_moe
+            and self.mix_moe_ws is not None
+            and moe.w13_nz is not None
+            and moe.w13_sc is not None
+            and moe.w2_nz is not None
+            and moe.w2_sc is not None
+        ):
+            ws = self.mix_moe_ws
+            if not in_sp and rows <= ws.max_tokens:
+                can_p2p = (
+                    self.world_size > 1
+                    and comm._p2p_enabled
+                    and comm._p2p_peer_ptrs is not None
+                    and comm._p2p_epoch is not None
+                    and self.world_size * rows * self.cfg.hidden_size * 2 <= 8 * 1024 * 1024
+                )
+                if can_p2p:
+                    return ops.mix_w8a8_moe(
+                        mx,
+                        tid,
+                        tw,
+                        moe.w13_nz,
+                        moe.w13_sc,
+                        moe.w2_nz,
+                        moe.w2_sc,
+                        ws,
+                        self.ar_out_buf[:rows],
+                        rank=self.rank,
+                        world_size=self.world_size,
+                        e_lo=self.e_lo,
+                        e_loc=self.e_per_rank,
+                        top_k=self.cfg.num_experts_per_tok,
+                        shared_partial=shared_partial,
+                        shared_gate=sg,
+                        peer_ptrs=comm._p2p_peer_ptrs,
+                        epoch=comm._p2p_epoch,
+                    )
+                moe_partial = ops.mix_w8a8_moe(
+                    mx,
+                    tid,
+                    tw,
+                    moe.w13_nz,
+                    moe.w13_sc,
+                    moe.w2_nz,
+                    moe.w2_sc,
+                    ws,
+                    self.moe_partial_buf[:rows],
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    e_lo=self.e_lo,
+                    e_loc=self.e_per_rank,
+                    top_k=self.cfg.num_experts_per_tok,
+                    shared_partial=shared_partial,
+                    shared_gate=sg,
+                )
+                return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+
+            # Chunked MIX W8A8 MoE for SP-HC or long prefill (rows > 256)
+            dst_full = self.moe_partial_buf[:rows_pad] if in_sp else self.moe_partial_buf[:rows]
+            for t0 in range(0, rows, ws.max_tokens):
+                t1 = min(rows, t0 + ws.max_tokens)
+                ops.mix_w8a8_moe(
+                    mx[t0:t1],
+                    tid[t0:t1],
+                    tw[t0:t1],
+                    moe.w13_nz,
+                    moe.w13_sc,
+                    moe.w2_nz,
+                    moe.w2_sc,
+                    ws,
+                    dst_full[t0:t1],
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    e_lo=self.e_lo,
+                    e_loc=self.e_per_rank,
+                    top_k=self.cfg.num_experts_per_tok,
+                    shared_partial=shared_partial[t0:t1],
+                    shared_gate=sg[t0:t1],
+                )
+            if in_sp:
+                if rows_pad > rows:
+                    dst_full[rows:rows_pad].zero_()
+                return comm.reduce_scatter_bf16(dst_full, output=self.sp_rs_buf[:local_rows])
+            return comm.all_reduce_bf16(dst_full, output=self.ar_out_buf[:rows])
+
+        assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
+        routed_partial = qwen4_moe_bf16_grouped_matmul(
+            mx,
+            tid,
+            tw,
+            moe.w_experts_gu_t,
+            moe.w_experts_down_t,
+            self.moe_zero_row,
+            num_experts=self.cfg.num_experts,
+            e_lo=self.e_lo,
+            e_hi=self.e_hi,
+        )
+        moe_partial = routed_partial + shared_partial * sg
+        if in_sp:
+            if rows_pad > rows:
+                self.sp_ag_buf[:rows].copy_(moe_partial)
+                self.sp_ag_buf[rows:rows_pad].zero_()
+                return comm.reduce_scatter_bf16(
+                    self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                )
+            return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+        return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
+
+    def _hc_pre_mix(
+        self, h_norm: torch.Tensor, hc: _HcWeights
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        rows = int(h_norm.shape[0])
+        down_inj = torch.matmul(h_norm, hc.w_down_t)
+        low = self.hc_low_buf[:rows]
+        inj = self.hc_inj_buf[:rows] if hc.has_inject else None
+        self.ops.hc_down_act(down_inj, low, inj)
+        up = torch.matmul(low, hc.w_up_t)
+        mixed = self.ops.hc_up_mix_mean(up, h_norm, self.hc_mixed_buf[:rows])
+        return mixed, inj
+
+    def _forward_backbone(
+        self,
+        *,
+        tokens_npu: torch.Tensor,
+        positions_npu: torch.Tensor,
+        req_slots_npu: torch.Tensor,
+        slot_mapping_npu: torch.Tensor,
+        block_table_npu: torch.Tensor,
+        qsl_npu: torch.Tensor,
+        tok_to_seq_npu: torch.Tensor,
+        rows: int,
+        num_seqs: int,
+        is_decode: bool,
+        is_verify: bool,
+        is_longctx: bool,
+        max_kv_len: int,
+        capture_multi_hidden: bool,
+        req_slots_list: list[int] | None = None,
+        q_lens_list: list[int] | None = None,
+        start_pos_list: list[int] | None = None,
+        cu_q_lens_list: list[int] | None = None,
+        kv_lens_list: list[int] | None = None,
+        fia_decode_ws: torch.Tensor | None = None,
+        fia_decode_tasks: list[Any] | None = None,
+        fia_decode_kv_len: int = 0,
+        fia_verify_ws: torch.Tensor | None = None,
+        fia_verify_tasks: list[Any] | None = None,
+        fia_verify_cu_q: list[int] | None = None,
+        fia_verify_kv_len: int = 0,
+        fia_sparse_ws: torch.Tensor | None = None,
+        fia_sparse_tasks: list[Any] | None = None,
+    ) -> torch.Tensor:
+        ops = self.ops
+        comm = self.comm
+        use_chunk_gdn = (
+            not is_decode
+            and not is_verify
+            and req_slots_list is not None
+            and q_lens_list is not None
+            and start_pos_list is not None
+            and rows >= 64
+        )
+        use_fia_prefill = (
+            not is_decode
+            and not is_verify
+            and not is_longctx
+            and cu_q_lens_list is not None
+            and kv_lens_list is not None
+            and rows >= 64
+        )
+        use_sp_hc = (
+            self.world_size > 1
+            and self.ple is not None
+            and rows >= max(16, self.world_size)
+            and (rows % self.world_size == 0 or (not is_decode and not is_verify))
+        )
+        rows_pad = (
+            ((rows + self.world_size - 1) // self.world_size) * self.world_size
+            if use_sp_hc
+            else rows
+        )
+        local_rows = rows_pad // self.world_size if use_sp_hc else rows
+        r_beg = self.rank * local_rows
+        r_end = r_beg + local_rows
+
+        # 1. Embed + widen 4x into hyper_buf[:rows_pad]
+        emb = F.embedding(tokens_npu, self.embed_w)
+        hyper_full = self.hyper_buf[:rows_pad]
+        hyper_full[:rows].copy_(
+            emb.unsqueeze(1).expand(-1, self.cfg.hc_count, -1).reshape(rows, self.cfg.hc_hidden)
+        )
+        if rows_pad > rows:
+            hyper_full[rows:rows_pad].zero_()
+
+        # Precompute sequence-grouped Cube indexer gather indices + causal block mask ONCE per step
+        lc_cube_max_blks = 0
+        lc_bt_flat: torch.Tensor | None = None
+        lc_idx_mask: torch.Tensor | None = None
+        if (
+            is_longctx
+            and (is_decode or (is_verify and fia_sparse_ws is not None))
+            and num_seqs > 0
+            and rows % num_seqs == 0
+        ):
+            _mb = max(self.topk_blocks, min(self.max_idx_blocks, max_kv_len // 4))
+            _bp = _mb // 4
+            if (
+                _mb % 4 == 0
+                and _mb <= self.idx_blk_arange.shape[0]
+                and _bp <= block_table_npu.shape[1]
+            ):
+                lc_cube_max_blks = _mb
+                lc_bt_flat = (
+                    block_table_npu[:num_seqs, :_bp]
+                    .reshape(-1)
+                    .clamp(0, self.dummy_kv_page)
+                )
+                _vis_blks = torch.clamp(positions_npu + 1, min=0) >> 2
+                lc_idx_mask = self.idx_blk_arange[:_mb].unsqueeze(0) >= _vis_blks.unsqueeze(1)
+
+        # Initial GroupedGemmaRMSNorm for Layer 0 attn_hc
+        hyper_cur = hyper_full[:rows]
+        hc_n = ops.grouped_gemma_rmsnorm(
+            hyper_cur, self.layers[0].attn_hc.norm_w, self.hc_norm_buf[:rows], eps=self.eps
+        )
+        in_sp = False
+
+        for i, lyr in enumerate(self.layers):
+            # Layer 1 PLE runs before Layer 1 attn_hc norm (Layer 0 MLP left hyper un-normed!)
+            if i == self.cfg.ple_layer_idx and self.ple is not None:
+                ple = self.ple
+                ple_emb = ops.ple_ngram_lookup(
+                    tokens_npu,
+                    positions_npu,
+                    qsl_npu,
+                    req_slots_npu,
+                    self.ple_tok_hist,
+                    self.ple_triples_buf[:rows],
+                    ple.layer_mult,
+                    ple.vocab_sizes,
+                    ple.offsets,
+                    ple.ngram_shard,
+                    self.ple_emb_buf[:rows],
+                    num_seqs=num_seqs,
+                    num_rows=rows,
+                    row_start=ple.row_start,
+                    row_end=ple.row_end,
+                    eos_id=self.cfg.eos_token_id,
+                    is_decode=is_decode,
+                    save_tok_hist=self.save_ple_tok_hist if is_verify else None,
+                )
+                ple_emb = comm.all_reduce_bf16(ple_emb, output=self.ar_out_buf[:rows])
+                kv_raw = torch.matmul(ple_emb, ple.w_kv_t)
+                key_raw = kv_raw[:, : self.cfg.hc_hidden].contiguous()
+                val_raw = kv_raw[:, self.cfg.hc_hidden :].contiguous()
+                gv = self.ple_gv_buf[:rows]
+                gvn = self.ple_gvn_buf[:rows]
+                ops.ple_signed_sqrt_gate_norm(
+                    key_raw,
+                    val_raw,
+                    hyper_cur,
+                    ple.norm_key_w,
+                    ple.norm_query_w,
+                    ple.norm_conv_w,
+                    gv,
+                    gvn,
+                    eps=self.eps,
+                )
+                ops.ple_dilated_conv1d_add(
+                    gv,
+                    gvn,
+                    ple.conv_w,
+                    self.ple_conv_state,
+                    hyper_cur,
+                    qsl_npu,
+                    req_slots_npu,
+                    positions_npu,
+                    num_seqs=num_seqs,
+                    is_decode=is_decode,
+                    save_state=self.save_ple_conv_state if is_verify else None,
+                )
+                if use_sp_hc:
+                    if rows_pad > rows:
+                        hyper_full[rows:rows_pad].zero_()
+                    hyper_cur = hyper_full[r_beg:r_end]
+                    in_sp = True
+                    hc_n = ops.grouped_gemma_rmsnorm(
+                        hyper_cur, lyr.attn_hc.norm_w, self.hc_norm_buf[:local_rows], eps=self.eps
+                    )
+                else:
+                    hc_n = ops.grouped_gemma_rmsnorm(
+                        hyper_cur, lyr.attn_hc.norm_w, self.hc_norm_buf[:rows], eps=self.eps
+                    )
+
+            # ---- Attention / GDN Sublayer ----
+            ax_local, attn_inj = self._hc_pre_mix(hc_n, lyr.attn_hc)
+            assert attn_inj is not None
+            if in_sp:
+                ax_full = comm.all_gather_bf16(ax_local, output=self.sp_ag_buf[:rows_pad])
+                ax = ax_full[:rows]
+            else:
+                ax = ax_local
+
+            if lyr.is_qsa:
+                assert lyr.qsa is not None
+                qsa = lyr.qsa
+                ql = qsa.qsa_idx
+                qkv_idx = torch.matmul(ax, qsa.w_qkv_idx_t)
+                q_b = self.q_buf[:rows]
+                g_b = self.gate_buf[:rows]
+                iq_b = self.idx_q_buf[:rows]
+                ops.qsa_prologue(
+                    qkv_idx,
+                    qsa.q_norm_w,
+                    qsa.k_norm_w,
+                    qsa.idx_q_norm_w,
+                    qsa.idx_k_norm_w,
+                    self.cos_sin_table,
+                    positions_npu,
+                    slot_mapping_npu,
+                    qsl_npu,
+                    req_slots_npu,
+                    q_b,
+                    g_b,
+                    iq_b,
+                    self.k_caches[ql],
+                    self.v_caches[ql],
+                    self.idx_k_tails[ql],
+                    self.idx_k_comp_caches[ql],
+                    num_seqs=num_seqs,
+                    n_q=self.n_q_local,
+                    eps=self.eps,
+                    is_decode=is_decode,
+                    save_idx_k_tails=self.save_idx_k_tails[ql] if is_verify else None,
+                )
+                attn_heads = self.attn_out_buf[:rows]
+                if use_fia_prefill:
+                    assert cu_q_lens_list is not None and kv_lens_list is not None
+                    attn_heads = qwen4_qsa_prefill_dense_fia(
+                        ops,
+                        q_b,
+                        g_b,
+                        self.k_caches[ql],
+                        self.v_caches[ql],
+                        block_table_npu,
+                        cu_q_lens_list,
+                        kv_lens_list,
+                        self.fia_causal_mask,
+                        num_heads=self.n_q_local,
+                        num_kv_heads=1,
+                        block_size=self.page_block_tokens,
+                        sm_scale=self.sm_scale,
+                    )
+                elif fia_decode_ws is not None:
+                    k_3d = self.k_caches[ql].view(
+                        self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                    )
+                    v_3d = self.v_caches[ql].view(
+                        self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                    )
+                    q_4d = q_b.unsqueeze(1)
+                    out_4d = attn_heads.unsqueeze(1)
+                    kv_cap = [fia_decode_kv_len] * rows
+                    if fia_decode_tasks is not None:
+                        cs = torch.npu.current_stream()
+                        ev = torch.npu.ExternalEvent()
+                        ev.wait(cs)
+                        ev.reset(cs)
+                        torch.npu.graph_task_group_begin(cs)
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_4d,
+                            k_3d,
+                            v_3d,
+                            num_heads=self.n_q_local,
+                            num_key_value_heads=1,
+                            input_layout="BSND",
+                            scale=self.sm_scale,
+                            block_table=block_table_npu,
+                            block_size=self.page_block_tokens,
+                            actual_seq_lengths_kv=kv_cap,
+                            workspace=fia_decode_ws,
+                            out=[out_4d, self.fia_lse_empty],
+                        )
+                        handle = torch.npu.graph_task_group_end(cs)
+                        fia_decode_tasks.append(
+                            (handle, ev, q_4d, k_3d, v_3d, block_table_npu, out_4d)
+                        )
+                    else:
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_4d,
+                            k_3d,
+                            v_3d,
+                            num_heads=self.n_q_local,
+                            num_key_value_heads=1,
+                            input_layout="BSND",
+                            scale=self.sm_scale,
+                            block_table=block_table_npu,
+                            block_size=self.page_block_tokens,
+                            actual_seq_lengths_kv=kv_cap,
+                            workspace=fia_decode_ws,
+                            out=[out_4d, self.fia_lse_empty],
+                        )
+                    ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
+                elif fia_verify_ws is not None and fia_verify_cu_q is not None:
+                    k_3d = self.k_caches[ql].view(
+                        self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                    )
+                    v_3d = self.v_caches[ql].view(
+                        self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                    )
+                    kv_cap = [fia_verify_kv_len] * num_seqs
+                    if fia_verify_tasks is not None:
+                        cs = torch.npu.current_stream()
+                        ev = torch.npu.ExternalEvent()
+                        ev.wait(cs)
+                        ev.reset(cs)
+                        torch.npu.graph_task_group_begin(cs)
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_b,
+                            k_3d,
+                            v_3d,
+                            num_heads=self.n_q_local,
+                            num_key_value_heads=1,
+                            input_layout="TND",
+                            scale=self.sm_scale,
+                            block_table=block_table_npu,
+                            block_size=self.page_block_tokens,
+                            actual_seq_lengths=fia_verify_cu_q,
+                            actual_seq_lengths_kv=kv_cap,
+                            atten_mask=self.fia_causal_mask,
+                            sparse_mode=3,
+                            workspace=fia_verify_ws,
+                            out=[attn_heads, self.fia_lse_empty],
+                        )
+                        handle = torch.npu.graph_task_group_end(cs)
+                        fia_verify_tasks.append(
+                            (handle, ev, q_b, k_3d, v_3d, block_table_npu, attn_heads)
+                        )
+                    else:
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_b,
+                            k_3d,
+                            v_3d,
+                            num_heads=self.n_q_local,
+                            num_key_value_heads=1,
+                            input_layout="TND",
+                            scale=self.sm_scale,
+                            block_table=block_table_npu,
+                            block_size=self.page_block_tokens,
+                            actual_seq_lengths=fia_verify_cu_q,
+                            actual_seq_lengths_kv=kv_cap,
+                            atten_mask=self.fia_causal_mask,
+                            sparse_mode=3,
+                            workspace=fia_verify_ws,
+                            out=[attn_heads, self.fia_lse_empty],
+                        )
+                    ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
+                elif (
+                    is_longctx
+                    and not is_decode
+                    and not is_verify
+                    and q_lens_list is not None
+                    and start_pos_list is not None
+                    and rows >= 64
+                ):
+                    attn_heads = qwen4_qsa_prefill_sparse_fia(
+                        ops,
+                        q_b,
+                        g_b,
+                        iq_b,
+                        self.k_caches[ql],
+                        self.v_caches[ql],
+                        self.idx_k_comp_caches[ql],
+                        block_table_npu,
+                        q_lens_list,
+                        start_pos_list,
+                        self.fia_causal_mask,
+                        self.sparse_k_buf,
+                        self.sparse_v_buf,
+                        num_heads=self.n_q_local,
+                        sm_scale=self.sm_scale,
+                        topk_blocks=self.topk_blocks,
+                    )
+                else:
+                    sparse_blks: torch.Tensor | None = None
+                    if is_longctx:
+                        if lc_bt_flat is not None and lc_idx_mask is not None:
+                            k_flat = torch.index_select(
+                                self.idx_k_comp_caches[ql], 0, lc_bt_flat
+                            ).view(num_seqs, lc_cube_max_blks, self.cfg.indexer_head_dim)
+                            iq_grp = iq_b.view(
+                                num_seqs,
+                                (rows // num_seqs) * self.cfg.indexer_n_heads,
+                                self.cfg.indexer_head_dim,
+                            )
+                            dots = torch.bmm(iq_grp, k_flat.transpose(1, 2))
+                            sc_buf = (
+                                torch.relu(dots.float())
+                                .view(rows, self.cfg.indexer_n_heads, lc_cube_max_blks)
+                                .sum(dim=1)
+                            )
+                            sc_buf.masked_fill_(lc_idx_mask, -1.0e30)
+                            _, topk_b = torch.topk(
+                                sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
+                            )
+                            sparse_blks = topk_b.to(torch.int32)
+                        else:
+                            max_blks = max(
+                                self.topk_blocks, min(self.max_idx_blocks, max_kv_len // 4)
+                            )
+                            if (
+                                rows <= self.idx_scores_buf.shape[0]
+                                and max_blks <= self.idx_scores_buf.shape[1]
+                            ):
+                                sc_buf = self.idx_scores_buf[:rows, :max_blks]
+                            else:
+                                sc_buf = torch.empty(
+                                    (rows, max_blks), dtype=torch.float32, device=self.device
+                                )
+                            ops.qsa_idx_score(
+                                iq_b,
+                                self.idx_k_comp_caches[ql],
+                                block_table_npu,
+                                positions_npu,
+                                tok_to_seq_npu,
+                                sc_buf,
+                            )
+                            _, topk_b = torch.topk(
+                                sc_buf, k=self.topk_blocks, dim=-1, largest=True, sorted=False
+                            )
+                            sparse_blks = topk_b.to(torch.int32)
+                    if fia_sparse_ws is not None and sparse_blks is not None and rows <= self.sparse_k_buf.shape[0]:
+                        k_sp = self.sparse_k_buf[:rows]
+                        v_sp = self.sparse_v_buf[:rows]
+                        ops.qsa_gather_sparse_kv(
+                            self.k_caches[ql],
+                            self.v_caches[ql],
+                            block_table_npu,
+                            positions_npu,
+                            tok_to_seq_npu,
+                            sparse_blks,
+                            k_sp,
+                            v_sp,
+                        )
+                        q_4d = q_b.unsqueeze(1)
+                        out_4d = attn_heads.unsqueeze(1)
+                        kv_cap = [self.sparse_kv_stride] * rows
+                        if fia_sparse_tasks is not None:
+                            cs = torch.npu.current_stream()
+                            ev = torch.npu.ExternalEvent()
+                            ev.wait(cs)
+                            ev.reset(cs)
+                            torch.npu.graph_task_group_begin(cs)
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_4d,
+                                k_sp,
+                                v_sp,
+                                num_heads=self.n_q_local,
+                                num_key_value_heads=1,
+                                input_layout="BSND",
+                                scale=self.sm_scale,
+                                actual_seq_lengths_kv=kv_cap,
+                                workspace=fia_sparse_ws,
+                                out=[out_4d, self.fia_lse_empty],
+                            )
+                            handle = torch.npu.graph_task_group_end(cs)
+                            fia_sparse_tasks.append((handle, ev, q_4d, k_sp, v_sp, out_4d))
+                        else:
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_4d,
+                                k_sp,
+                                v_sp,
+                                num_heads=self.n_q_local,
+                                num_key_value_heads=1,
+                                input_layout="BSND",
+                                scale=self.sm_scale,
+                                actual_seq_lengths_kv=kv_cap,
+                                workspace=fia_sparse_ws,
+                                out=[out_4d, self.fia_lse_empty],
+                            )
+                        ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
+                    else:
+                        num_splits = choose_qsa_splitk(rows, max_kv_len, ops._aiv_cores)
+                        ops.qsa_paged_gqa_gated(
+                            q_b,
+                            g_b,
+                            self.k_caches[ql],
+                            self.v_caches[ql],
+                            block_table_npu,
+                            positions_npu,
+                            tok_to_seq_npu,
+                            attn_heads,
+                            sparse_blks=sparse_blks,
+                            part_o=self.gqa_part_o,
+                            part_m=self.gqa_part_m,
+                            part_l=self.gqa_part_l,
+                            num_splits=num_splits,
+                            sm_scale=self.sm_scale,
+                        )
+                attn_partial = torch.matmul(
+                    attn_heads.reshape(rows, self.q_out_local_dim), qsa.w_o_t
+                )
+            else:
+                assert lyr.gdn is not None
+                gdn = lyr.gdn
+                gl = gdn.gdn_idx
+                qkvzba = torch.matmul(ax, gdn.w_qkvzba_t)
+                qkv_conv = ops.gdn_conv1d(
+                    qkvzba,
+                    gdn.conv_w,
+                    self.gdn_conv_states[gl],
+                    self.gdn_conv_out_buf[:rows],
+                    qsl_npu,
+                    req_slots_npu,
+                    positions_npu,
+                    num_seqs=num_seqs,
+                    conv_dim=self.gdn_conv_dim,
+                    is_decode=is_decode,
+                    save_states=self.save_gdn_conv_states[gl] if is_verify else None,
+                )
+                if use_chunk_gdn:
+                    assert (
+                        req_slots_list is not None
+                        and q_lens_list is not None
+                        and start_pos_list is not None
+                    )
+                    gdn_out_2d = qwen4_gdn_chunk_prefill_npu(
+                        ops,
+                        qkv_conv,
+                        qkvzba,
+                        self.gdn_ssm_states[gl],
+                        gdn.a_log,
+                        gdn.dt_bias,
+                        gdn.norm_w,
+                        req_slots_list,
+                        q_lens_list,
+                        start_pos_list,
+                        n_k=self.n_k_local,
+                        n_v=self.n_v_local,
+                        conv_dim=self.gdn_conv_dim,
+                        eps=self.eps,
+                        gate_is_sigmoid=self.gate_is_sigmoid,
+                    )
+                else:
+                    gdn_out = ops.gdn_delta_recurrence_gated_norm(
+                        qkv_conv,
+                        qkvzba,
+                        self.gdn_ssm_states[gl],
+                        gdn.a_log,
+                        gdn.dt_bias,
+                        gdn.norm_w,
+                        self.gdn_out_buf[:rows],
+                        qsl_npu,
+                        req_slots_npu,
+                        positions_npu,
+                        num_seqs=num_seqs,
+                        n_k=self.n_k_local,
+                        n_v=self.n_v_local,
+                        conv_dim=self.gdn_conv_dim,
+                        eps=self.eps,
+                        gate_is_sigmoid=self.gate_is_sigmoid,
+                        is_decode=is_decode,
+                        save_ssm_states=self.save_gdn_ssm_states[gl] if is_verify else None,
+                    )
+                    gdn_out_2d = gdn_out.view(rows, self.n_v_local * self.cfg.linear_value_head_dim)
+                attn_partial = torch.matmul(gdn_out_2d, gdn.w_out_t)
+
+            if in_sp:
+                if rows_pad > rows:
+                    self.sp_ag_buf[:rows].copy_(attn_partial)
+                    self.sp_ag_buf[rows:rows_pad].zero_()
+                    attn_sub = comm.reduce_scatter_bf16(
+                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                    )
+                else:
+                    attn_sub = comm.reduce_scatter_bf16(
+                        attn_partial, output=self.sp_rs_buf[:local_rows]
+                    )
+            else:
+                attn_sub = comm.all_reduce_bf16(attn_partial, output=self.ar_out_buf[:rows])
+
+            # Fused Attn HC combine + MLP HC norm
+            ops.hc_combine_and_rmsnorm(
+                hyper_cur,
+                attn_sub,
+                attn_inj,
+                next_w=lyr.mlp_hc.norm_w,
+                next_h_norm=hc_n,
+                eps=self.eps,
+            )
+
+            # ---- MoE Sublayer ----
+            mx_local, mlp_inj = self._hc_pre_mix(hc_n, lyr.mlp_hc)
+            assert mlp_inj is not None
+            if in_sp:
+                mx_full = comm.all_gather_bf16(mx_local, output=self.sp_ag_buf[:rows_pad])
+                mx = mx_full[:rows]
+            else:
+                mx = mx_local
+
+            moe_sub = self._run_moe_sublayer(
+                mx,
+                lyr.moe,
+                rows=rows,
+                in_sp=in_sp,
+                rows_pad=rows_pad,
+                local_rows=local_rows,
+            )
+
+            # Fused MLP HC combine + next layer's Attn HC norm (or final_hc norm on last layer).
+            # Leave un-normed after Layer (ple_layer_idx - 1) because PLE mutates hyper first!
+            if i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
+                ops.hc_combine_and_rmsnorm(hyper_cur, moe_sub, mlp_inj, next_w=None, eps=self.eps)
+            elif i + 1 < self.cfg.num_hidden_layers:
+                ops.hc_combine_and_rmsnorm(
+                    hyper_cur,
+                    moe_sub,
+                    mlp_inj,
+                    next_w=self.layers[i + 1].attn_hc.norm_w,
+                    next_h_norm=hc_n,
+                    eps=self.eps,
+                )
+            else:
+                ops.hc_combine_and_rmsnorm(
+                    hyper_cur,
+                    moe_sub,
+                    mlp_inj,
+                    next_w=self.final_hc.norm_w,
+                    next_h_norm=hc_n,
+                    eps=self.eps,
+                )
+
+        # Capture post-Layer-39 4-stream hyper BEFORE final_hc collapse for MTP!
+        if capture_multi_hidden:
+            if in_sp:
+                comm.all_gather_bf16(hyper_cur, output=self.target_multi_hidden_buf[:rows_pad])
+            else:
+                self.target_multi_hidden_buf[:rows].copy_(hyper_cur)
+
+        # Final HC collapse (`has_inject=False`) -> [rows, 2048]
+        final_local, _ = self._hc_pre_mix(hc_n, self.final_hc)
+        if in_sp:
+            return comm.all_gather_bf16(final_local, output=self.sp_ag_buf[:rows_pad])[:rows]
+        return final_local
+
+    def _capture_decode_graphs(self) -> None:
+        import torch_npu
+
+        buckets = [b for b in QWEN4_DECODE_GRAPH_BUCKETS if b <= self.max_seqs]
+        capture_mh = self.mtp_drafter is not None
+        fia_cap_kv = min(16, self._fia_decode_max_kv)
+        for b in buckets:
+            self.token_ids_npu[:b].zero_()
+            self.positions_npu[:b].fill_(1)
+            self.req_slots_npu[:b].fill_(self.dummy_slot)
+            self.slot_mapping_npu[:b].fill_(-1)
+            self.block_table_npu[:b].fill_(self.dummy_kv_page)
+
+            ws_b: torch.Tensor | None = None
+            if self.use_fia_decode_graph:
+                k0_3d = self.k_caches[0].view(
+                    self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                )
+                v0_3d = self.v_caches[0].view(
+                    self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                )
+                ws_b = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                    self.q_buf[:b].unsqueeze(1),
+                    k0_3d,
+                    v0_3d,
+                    num_heads=self.n_q_local,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=self.sm_scale,
+                    block_table=self.block_table_npu[:b],
+                    block_size=self.page_block_tokens,
+                    actual_seq_lengths_kv=[self._fia_decode_max_kv] * b,
+                )
+                self.decode_fia_ws[b] = ws_b
+
+            def _run(
+                _b: int = b,
+                _ws: torch.Tensor | None = ws_b,
+                _tasks: list[Any] | None = None,
+            ) -> None:
+                h_out = self._forward_backbone(
+                    tokens_npu=self.token_ids_npu[:_b],
+                    positions_npu=self.positions_npu[:_b],
+                    req_slots_npu=self.req_slots_npu[:_b],
+                    slot_mapping_npu=self.slot_mapping_npu[:_b],
+                    block_table_npu=self.block_table_npu[:_b],
+                    qsl_npu=self.decode_qsl_npu[: _b + 1],
+                    tok_to_seq_npu=self.decode_tok_to_seq_npu[:_b],
+                    rows=_b,
+                    num_seqs=_b,
+                    is_decode=True,
+                    is_verify=False,
+                    is_longctx=False,
+                    max_kv_len=2048,
+                    capture_multi_hidden=capture_mh,
+                    fia_decode_ws=_ws,
+                    fia_decode_tasks=_tasks,
+                    fia_decode_kv_len=fia_cap_kv,
+                )
+                torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_b])
+                self.comm.top2_argmax(
+                    self.local_logits_buf[:_b],
+                    vocab_per_rank=self.vocab_per_rank,
+                    out_tokens=self.out_tokens_npu[:_b],
+                    out_logprobs=self.out_logprobs_npu[:_b],
+                )
+
+            for _ in range(2):
+                _run(_tasks=None)
+            torch.npu.synchronize()
+            tasks_b: list[Any] | None = [] if ws_b is not None else None
+            g = torch.npu.NPUGraph()
+            with torch.npu.graph(g, pool=self.graph_pool):
+                _run(_tasks=tasks_b)
+            self.decode_graphs[b] = g
+            if tasks_b:
+                self.decode_fia_tasks[b] = tasks_b
+
+        # Capture tiered long-context decode NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
+        lc_buckets = [
+            b
+            for b in (1, 2, 4, 8, 16, 32)
+            if b <= self.max_seqs and b <= self.sparse_k_buf.shape[0]
+        ]
+        for b in lc_buckets:
+            if self.use_fia_decode_graph and b not in self.longctx_decode_fia_ws:
+                self.longctx_decode_fia_ws[b] = (
+                    torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                        self.q_buf[:b].unsqueeze(1),
+                        self.sparse_k_buf[:b],
+                        self.sparse_v_buf[:b],
+                        num_heads=self.n_q_local,
+                        num_key_value_heads=1,
+                        input_layout="BSND",
+                        scale=self.sm_scale,
+                        actual_seq_lengths_kv=[self.sparse_kv_stride] * b,
+                    )
+                )
+        for tier in self.longctx_tiers:
+            for b in lc_buckets:
+                self.token_ids_npu[:b].zero_()
+                self.positions_npu[:b].fill_(self.cfg.indexer_budget + 8)
+                self.req_slots_npu[:b].fill_(self.dummy_slot)
+                self.slot_mapping_npu[:b].fill_(-1)
+                self.block_table_npu[:b].fill_(self.dummy_kv_page)
+                ws_lc = self.longctx_decode_fia_ws.get(b)
+
+                def _run_lc(
+                    _b: int = b,
+                    _tier: int = tier,
+                    _ws: torch.Tensor | None = ws_lc,
+                    _tasks: list[Any] | None = None,
+                ) -> None:
+                    h_out = self._forward_backbone(
+                        tokens_npu=self.token_ids_npu[:_b],
+                        positions_npu=self.positions_npu[:_b],
+                        req_slots_npu=self.req_slots_npu[:_b],
+                        slot_mapping_npu=self.slot_mapping_npu[:_b],
+                        block_table_npu=self.block_table_npu[:_b],
+                        qsl_npu=self.decode_qsl_npu[: _b + 1],
+                        tok_to_seq_npu=self.decode_tok_to_seq_npu[:_b],
+                        rows=_b,
+                        num_seqs=_b,
+                        is_decode=True,
+                        is_verify=False,
+                        is_longctx=True,
+                        max_kv_len=_tier,
+                        capture_multi_hidden=capture_mh,
+                        fia_sparse_ws=_ws,
+                        fia_sparse_tasks=_tasks,
+                    )
+                    torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_b])
+                    self.comm.top2_argmax(
+                        self.local_logits_buf[:_b],
+                        vocab_per_rank=self.vocab_per_rank,
+                        out_tokens=self.out_tokens_npu[:_b],
+                        out_logprobs=self.out_logprobs_npu[:_b],
+                    )
+
+                for _ in range(2):
+                    _run_lc(_tasks=None)
+                torch.npu.synchronize()
+                lc_tasks: list[Any] | None = [] if ws_lc is not None else None
+                g_lc = torch.npu.NPUGraph()
+                with torch.npu.graph(g_lc, pool=self.graph_pool):
+                    _run_lc(_tasks=lc_tasks)
+                self.longctx_decode_graphs[(tier, b)] = g_lc
+                if lc_tasks:
+                    self.longctx_decode_fia_tasks[(tier, b)] = lc_tasks
+        self._zero_dummy_states()
+
+    def _capture_verify_graphs(self) -> None:
+        import torch_npu
+
+        width = self.num_spec_tokens + 1
+        max_b = min(self.max_seqs, self.mtp_max_batch_size)
+        buckets = [b for b in QWEN4_VERIFY_GRAPH_BUCKETS if b <= max_b and b * width <= self.sample_capacity]
+        fia_cap_kv = min(16, self._fia_decode_max_kv)
+        ws_v: torch.Tensor | None = None
+        if self.use_fia_decode_graph and buckets:
+            b_hi = max(buckets)
+            r_hi = b_hi * width
+            k0_3d = self.k_caches[0].view(
+                self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+            )
+            v0_3d = self.v_caches[0].view(
+                self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+            )
+            ws_v = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                self.q_buf[:r_hi],
+                k0_3d,
+                v0_3d,
+                num_heads=self.n_q_local,
+                num_key_value_heads=1,
+                input_layout="TND",
+                scale=self.sm_scale,
+                block_table=self.block_table_npu[:b_hi],
+                block_size=self.page_block_tokens,
+                actual_seq_lengths=[width * (j + 1) for j in range(b_hi)],
+                actual_seq_lengths_kv=[self._fia_decode_max_kv] * b_hi,
+                atten_mask=self.fia_causal_mask,
+                sparse_mode=3,
+            )
+            self.verify_fia_ws = ws_v
+
+        for b in buckets:
+            rows = b * width
+            self.token_ids_npu[:rows].zero_()
+            self.positions_npu[:rows].fill_(1)
+            self.req_slots_npu[:b].fill_(self.dummy_slot)
+            self.slot_mapping_npu[:rows].fill_(-1)
+            self.block_table_npu[:b].fill_(self.dummy_kv_page)
+            self.qsl_npu[: b + 1].copy_(
+                torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
+            )
+            self.tok_to_seq_npu[:rows].copy_(
+                torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+            )
+            cu_cap_b = [width * (j + 1) for j in range(b)]
+
+            def _run(
+                _b: int = b,
+                _rows: int = rows,
+                _cu: list[int] = cu_cap_b,
+                _tasks: list[Any] | None = None,
+            ) -> None:
+                h_out = self._forward_backbone(
+                    tokens_npu=self.token_ids_npu[:_rows],
+                    positions_npu=self.positions_npu[:_rows],
+                    req_slots_npu=self.req_slots_npu[:_b],
+                    slot_mapping_npu=self.slot_mapping_npu[:_rows],
+                    block_table_npu=self.block_table_npu[:_b],
+                    qsl_npu=self.qsl_npu[: _b + 1],
+                    tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
+                    rows=_rows,
+                    num_seqs=_b,
+                    is_decode=False,
+                    is_verify=True,
+                    is_longctx=False,
+                    max_kv_len=2048,
+                    capture_multi_hidden=True,
+                    fia_verify_ws=ws_v,
+                    fia_verify_tasks=_tasks,
+                    fia_verify_cu_q=_cu,
+                    fia_verify_kv_len=fia_cap_kv,
+                )
+                torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
+                self.comm.top2_argmax(
+                    self.local_logits_buf[:_rows],
+                    vocab_per_rank=self.vocab_per_rank,
+                    out_tokens=self.out_tokens_npu[:_rows],
+                    out_logprobs=self.out_logprobs_npu[:_rows],
+                )
+
+            for _ in range(2):
+                _run(_tasks=None)
+            torch.npu.synchronize()
+            tasks_b: list[Any] | None = [] if ws_v is not None else None
+            g = torch.npu.NPUGraph()
+            with torch.npu.graph(g, pool=self.graph_pool):
+                _run(_tasks=tasks_b)
+            self.verify_graphs[b] = g
+            if tasks_b:
+                self.verify_fia_tasks[b] = tasks_b
+
+        # Capture tiered long-context verify NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
+        lc_vbuckets = [
+            b
+            for b in (1, 2, 4, 8)
+            if b <= max_b
+            and b * width <= self.sample_capacity
+            and b * width <= self.sparse_k_buf.shape[0]
+        ]
+        for b in lc_vbuckets:
+            rows = b * width
+            if self.use_fia_decode_graph and rows not in self.longctx_decode_fia_ws:
+                self.longctx_decode_fia_ws[rows] = (
+                    torch_npu._npu_fused_infer_attention_score_get_max_workspace(
+                        self.q_buf[:rows].unsqueeze(1),
+                        self.sparse_k_buf[:rows],
+                        self.sparse_v_buf[:rows],
+                        num_heads=self.n_q_local,
+                        num_key_value_heads=1,
+                        input_layout="BSND",
+                        scale=self.sm_scale,
+                        actual_seq_lengths_kv=[self.sparse_kv_stride] * rows,
+                    )
+                )
+        for tier in self.longctx_tiers:
+            for b in lc_vbuckets:
+                rows = b * width
+                self.token_ids_npu[:rows].zero_()
+                self.positions_npu[:rows].fill_(self.cfg.indexer_budget + 8)
+                self.req_slots_npu[:b].fill_(self.dummy_slot)
+                self.slot_mapping_npu[:rows].fill_(-1)
+                self.block_table_npu[:b].fill_(self.dummy_kv_page)
+                self.qsl_npu[: b + 1].copy_(
+                    torch.arange(0, rows + 1, width, dtype=torch.int32, device=self.device)
+                )
+                self.tok_to_seq_npu[:rows].copy_(
+                    torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
+                )
+                ws_vlc = self.longctx_decode_fia_ws.get(rows)
+
+                def _run_vlc(
+                    _b: int = b,
+                    _rows: int = rows,
+                    _tier: int = tier,
+                    _ws: torch.Tensor | None = ws_vlc,
+                    _tasks: list[Any] | None = None,
+                ) -> None:
+                    h_out = self._forward_backbone(
+                        tokens_npu=self.token_ids_npu[:_rows],
+                        positions_npu=self.positions_npu[:_rows],
+                        req_slots_npu=self.req_slots_npu[:_b],
+                        slot_mapping_npu=self.slot_mapping_npu[:_rows],
+                        block_table_npu=self.block_table_npu[:_b],
+                        qsl_npu=self.qsl_npu[: _b + 1],
+                        tok_to_seq_npu=self.tok_to_seq_npu[:_rows],
+                        rows=_rows,
+                        num_seqs=_b,
+                        is_decode=False,
+                        is_verify=True,
+                        is_longctx=True,
+                        max_kv_len=_tier,
+                        capture_multi_hidden=True,
+                        fia_sparse_ws=_ws,
+                        fia_sparse_tasks=_tasks,
+                    )
+                    torch.matmul(h_out, self.lm_head_w_t, out=self.local_logits_buf[:_rows])
+                    self.comm.top2_argmax(
+                        self.local_logits_buf[:_rows],
+                        vocab_per_rank=self.vocab_per_rank,
+                        out_tokens=self.out_tokens_npu[:_rows],
+                        out_logprobs=self.out_logprobs_npu[:_rows],
+                    )
+
+                for _ in range(2):
+                    _run_vlc(_tasks=None)
+                torch.npu.synchronize()
+                vlc_tasks: list[Any] | None = [] if ws_vlc is not None else None
+                g_vlc = torch.npu.NPUGraph()
+                with torch.npu.graph(g_vlc, pool=self.graph_pool):
+                    _run_vlc(_tasks=vlc_tasks)
+                self.longctx_verify_graphs[(tier, b)] = g_vlc
+                if vlc_tasks:
+                    self.longctx_verify_fia_tasks[(tier, b)] = vlc_tasks
+        self._zero_dummy_states()
+
+    def _update_sparse_fia_tasks(
+        self,
+        tasks: list[tuple[Any, Any, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        ws: torch.Tensor,
+        kv_lens: list[int],
+    ) -> None:
+        us = self.fia_update_stream
+        with torch.npu.stream(us):
+            if self._fia_has_prev:
+                us.wait_event(self._fia_prev_done)
+            for handle, ev, q_4d, k_sp, v_sp, out_4d in tasks:
+                torch.npu.graph_task_update_begin(us, handle)
+                torch.ops.npu.npu_fused_infer_attention_score.out(
+                    q_4d,
+                    k_sp,
+                    v_sp,
+                    num_heads=self.n_q_local,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=self.sm_scale,
+                    actual_seq_lengths_kv=kv_lens,
+                    workspace=ws,
+                    out=[out_4d, self.fia_lse_empty],
+                )
+                torch.npu.graph_task_update_end(us)
+                ev.record(us)
+        self._fia_prev_done.record()
+        self._fia_has_prev = True
+
+    def _zero_dummy_states(self) -> None:
+        self.gdn_ssm_states[:, self.dummy_slot].zero_()
+        self.gdn_conv_states[:, self.dummy_slot].zero_()
+        self.idx_k_tails[:, self.dummy_slot].zero_()
+        self.ple_conv_state[self.dummy_slot].zero_()
+        self.ple_tok_hist[self.dummy_slot].fill_(self.cfg.eos_token_id)
+        self.k_caches[:, self.dummy_kv_page].zero_()
+        self.v_caches[:, self.dummy_kv_page].zero_()
+        self.idx_k_comp_caches[:, self.dummy_kv_page].zero_()
+        torch.npu.synchronize()
+
+    def _apply_stochastic_sampling(
+        self,
+        plan: StepPlanView,
+        logits: torch.Tensor,
+        count: int,
+        *,
+        use_penalty: bool,
+        use_logit_mask: bool,
+        sample_slots_np: np.ndarray,
+    ) -> None:
+        if use_penalty and self._penalty_state is None:
+            self._penalty_state = SlotPenaltyState(
+                self.max_seqs, self.cfg.vocab_size, self.device
+            )
+        stage_and_sample_stochastic_logits(
+            plan=plan,
+            logits=logits,
+            count=count,
+            vocab_size=self.cfg.vocab_size,
+            world_size=self.world_size,
+            tp_group=self.hccl_group,
+            temp_np=self._samp_temp_np,
+            top_p_np=self._samp_top_p_np,
+            top_k_np=self._samp_top_k_np,
+            seed_np=self._samp_seed_np,
+            temp_cpu=self._samp_temp_cpu,
+            top_p_cpu=self._samp_top_p_cpu,
+            top_k_cpu=self._samp_top_k_cpu,
+            seed_cpu=self._samp_seed_cpu,
+            temp_gpu=self._samp_temp_npu,
+            top_p_gpu=self._samp_top_p_npu,
+            top_k_gpu=self._samp_top_k_npu,
+            seed_gpu=self._samp_seed_npu,
+            out_tokens_gpu=self.out_tokens_npu,
+            out_logprobs_gpu=self.out_logprobs_npu,
+            use_penalty=use_penalty,
+            penalty_state=self._penalty_state,
+            sample_slots_np=sample_slots_np,
+            slots_stage_np=self._samp_slots_np,
+            pres_stage_np=self._samp_pres_np,
+            freq_stage_np=self._samp_freq_np,
+            reset_stage_np=self._samp_reset_np,
+            slots_cpu=self._samp_slots_cpu,
+            pres_cpu=self._samp_pres_cpu,
+            freq_cpu=self._samp_freq_cpu,
+            reset_cpu=self._samp_reset_cpu,
+            slots_gpu=self._samp_slots_npu,
+            pres_gpu=self._samp_pres_npu,
+            freq_gpu=self._samp_freq_npu,
+            reset_gpu=self._samp_reset_npu,
+            use_logit_mask=use_logit_mask,
+        )
+
+    @torch.inference_mode()
+    def launch(
+        self, plan: StepPlanView, header: StepHeader
+    ) -> _Qwen4AscendLaunchedStep | None:
+        total_tokens = int(header.num_encoder_tokens)
+        num_seqs = int(header.num_seqs)
+        num_sample = int(header.num_sample_rows)
+        if total_tokens == 0 or num_seqs == 0:
+            return None
+
+        parity = int(header.step_id) & 1
+        self.start_events[parity].record()
+
+        flags = int(header.flags)
+        is_decode = bool(flags & STEP_FLAG_DECODE_ONLY) and total_tokens == num_seqs
+        use_dev_tok = bool(flags & STEP_FLAG_DEVICE_TOKENS) and is_decode
+        is_sampling = bool(flags & STEP_FLAG_SAMPLING)
+        is_penalty = bool(flags & STEP_FLAG_PENALTY)
+        is_logit_mask = bool(flags & STEP_FLAG_LOGIT_MASK)
+        need_stochastic_path = is_sampling or is_penalty or is_logit_mask
+
+        tok_np = plan.token_ids(total_tokens)
+        pos_np = plan.positions(total_tokens)
+        slot_np = plan.req_slot_ids(total_tokens)
+        q_start_np = plan.query_start_loc(num_seqs + 1)
+        seq_lens_np = plan.seq_lens(num_seqs)
+        sample_rows_np = plan.sample_row_indices(num_sample)
+        max_slot_end = min(self.max_seqs, int(slot_np.max()) + 1)
+        pt_np = plan.global_kv_page_table(max_slot_end)[:, : self.max_pages_per_seq]
+
+        is_speculative = (
+            int(getattr(header, "is_dspark_verify", 0)) != 0
+            or (self.mtp_drafter is not None and num_sample == 0)
+        )
+        max_kv_len = int(seq_lens_np.max()) if num_seqs > 0 else 1
+        is_longctx = (not self.disable_sparse_indexer) and (
+            max_kv_len > self.cfg.indexer_budget + 3
+        )
+        lc_tier = (
+            next((t for t in self.longctx_tiers if max_kv_len <= t), 0) if is_longctx else 0
+        )
+        bucket = select_qwen4_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
+        decode_graph: torch.npu.NPUGraph | None = None
+        if is_decode and self.enable_npugraph and num_sample == num_seqs:
+            if not is_longctx:
+                if (not self.use_fia_decode_graph) or (max_kv_len <= self._fia_decode_max_kv):
+                    decode_graph = self.decode_graphs.get(bucket)
+            elif lc_tier > 0:
+                lc_b = next(
+                    (
+                        b
+                        for b in (1, 2, 4, 8, 16, 32)
+                        if b >= num_seqs and (lc_tier, b) in self.longctx_decode_graphs
+                    ),
+                    0,
+                )
+                if lc_b > 0:
+                    bucket = lc_b
+                    decode_graph = self.longctx_decode_graphs[(lc_tier, lc_b)]
+        use_decode_graph = decode_graph is not None
+
+        if use_decode_graph:
+            self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
+            self.slots_i64_npu[:num_seqs].copy_(self.slots_i64_cpu[:num_seqs], non_blocking=True)
+
+            if not use_dev_tok:
+                t_c = self.token_ids_cpu[:bucket].numpy()
+                t_c[:num_seqs] = tok_np
+                if bucket > num_seqs:
+                    t_c[num_seqs:bucket] = 0
+                self.token_ids_npu[:bucket].copy_(self.token_ids_cpu[:bucket], non_blocking=True)
+            else:
+                torch.index_select(
+                    self.slot_last_tok_npu,
+                    0,
+                    self.slots_i64_npu[:num_seqs],
+                    out=self.token_ids_npu[:num_seqs],
+                )
+                if bucket > num_seqs:
+                    self.token_ids_npu[num_seqs:bucket].zero_()
+
+            p_c = self.positions_cpu[:bucket].numpy()
+            p_c[:num_seqs] = pos_np
+            if bucket > num_seqs:
+                p_c[num_seqs:bucket] = 1
+            self.positions_npu[:bucket].copy_(self.positions_cpu[:bucket], non_blocking=True)
+
+            rs_c = self.req_slots_cpu[:bucket].numpy()
+            rs_c[:num_seqs] = slot_np
+            if bucket > num_seqs:
+                rs_c[num_seqs:bucket] = self.dummy_slot
+            self.req_slots_npu[:bucket].copy_(self.req_slots_cpu[:bucket], non_blocking=True)
+
+            active_pages = compute_qwen4_active_pages(
+                max_kv_len, 0, self.max_pages_per_seq, page_block_tokens=self.page_block_tokens
+            )
+            bt_c = self.block_table_cpu[:bucket, :active_pages].numpy()
+            bt_c[:num_seqs] = pt_np[slot_np, :active_pages]
+            if bucket > num_seqs:
+                bt_c[num_seqs:bucket] = self.dummy_kv_page
+            self.block_table_npu[:bucket, :active_pages].copy_(
+                self.block_table_cpu[:bucket, :active_pages], non_blocking=True
+            )
+
+            pos_i64 = pos_np.astype(np.int64)
+            p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
+            phys_p = pt_np[slot_np, p_col].astype(np.int64)
+            sm_c = self.slot_mapping_cpu[:bucket].numpy()
+            sm_c[:num_seqs] = phys_p * self.page_block_tokens + (pos_i64 % self.page_block_tokens)
+            if bucket > num_seqs:
+                sm_c[num_seqs:bucket] = -1
+            self.slot_mapping_npu[:bucket].copy_(
+                self.slot_mapping_cpu[:bucket], non_blocking=True
+            )
+
+            assert decode_graph is not None
+            fia_tasks = None if is_longctx else self.decode_fia_tasks.get(bucket)
+            lc_fia_tasks = (
+                self.longctx_decode_fia_tasks.get((lc_tier, bucket)) if is_longctx else None
+            )
+            decode_graph.replay()
+            if fia_tasks:
+                kv_lens_b = [max(1, int(pos_np[i]) + 1) for i in range(num_seqs)] + [1] * (
+                    bucket - num_seqs
+                )
+                ws_b = self.decode_fia_ws[bucket]
+                us = self.fia_update_stream
+                with torch.npu.stream(us):
+                    if self._fia_has_prev:
+                        us.wait_event(self._fia_prev_done)
+                    for handle, ev, q_4d, k_3d, v_3d, bt_view, out_4d in fia_tasks:
+                        torch.npu.graph_task_update_begin(us, handle)
+                        torch.ops.npu.npu_fused_infer_attention_score.out(
+                            q_4d,
+                            k_3d,
+                            v_3d,
+                            num_heads=self.n_q_local,
+                            num_key_value_heads=1,
+                            input_layout="BSND",
+                            scale=self.sm_scale,
+                            block_table=bt_view,
+                            block_size=self.page_block_tokens,
+                            actual_seq_lengths_kv=kv_lens_b,
+                            workspace=ws_b,
+                            out=[out_4d, self.fia_lse_empty],
+                        )
+                        torch.npu.graph_task_update_end(us)
+                        ev.record(us)
+                self._fia_prev_done.record()
+                self._fia_has_prev = True
+            elif lc_fia_tasks:
+                budget_toks = self.topk_blocks * self.cfg.indexer_compress_ratio
+                kv_lens_b = [
+                    (
+                        budget_toks + ((int(pos_np[i]) + 1) & 3)
+                        if (int(pos_np[i]) + 1) >= budget_toks + 4
+                        else max(1, int(pos_np[i]) + 1)
+                    )
+                    for i in range(num_seqs)
+                ] + [1] * (bucket - num_seqs)
+                self._update_sparse_fia_tasks(
+                    lc_fia_tasks, self.longctx_decode_fia_ws[bucket], kv_lens_b
+                )
+            if need_stochastic_path:
+                self._apply_stochastic_sampling(
+                    plan,
+                    self.local_logits_buf[:num_seqs],
+                    num_seqs,
+                    use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
+                    sample_slots_np=slot_np,
+                )
+            if self.exec_auditor.enabled:
+                self.exec_auditor.record_graph_step(
+                    phase="decode", num_tokens=num_seqs, bucket=bucket, used_graph=True
+                )
+
+            self.slot_last_tok_npu.index_copy_(
+                0,
+                self.slots_i64_npu[:num_seqs],
+                self.out_tokens_npu[:num_seqs, 0].to(torch.int64),
+            )
+            if self.is_result_rank or is_speculative:
+                self.out_tokens_cpu[parity, :num_seqs].copy_(
+                    self.out_tokens_npu[:num_seqs], non_blocking=True
+                )
+                self.out_logprobs_cpu[parity, :num_seqs].copy_(
+                    self.out_logprobs_npu[:num_seqs], non_blocking=True
+                )
+            sample_slots_out = [int(slot_np[i]) for i in range(num_seqs)]
+            num_out = num_seqs
+        else:
+            seq_slots_np = slot_np[q_start_np[:num_seqs]]
+            q_lens = np.diff(q_start_np)
+            is_spec_verify = (
+                is_speculative
+                and not is_decode
+                and num_sample == total_tokens
+                and total_tokens > num_seqs
+            )
+            width = self.num_spec_tokens + 1
+            verify_graph: torch.npu.NPUGraph | None = None
+            v_bucket = 0
+            if (
+                is_spec_verify
+                and not need_stochastic_path
+                and is_qwen4_verify_graph_eligible(q_lens, width)
+            ):
+                if not is_longctx:
+                    if (not self.use_fia_decode_graph) or (max_kv_len <= self._fia_decode_max_kv):
+                        v_bucket = select_qwen4_verify_bucket(num_seqs, self.verify_graphs)
+                        if v_bucket > 0:
+                            verify_graph = self.verify_graphs[v_bucket]
+                elif lc_tier > 0 and all(int(q) == width for q in q_lens[:-1]):
+                    lc_vb = next(
+                        (
+                            b
+                            for b in (1, 2, 4, 8)
+                            if b >= num_seqs and (lc_tier, b) in self.longctx_verify_graphs
+                        ),
+                        0,
+                    )
+                    if lc_vb > 0:
+                        v_bucket = lc_vb
+                        verify_graph = self.longctx_verify_graphs[(lc_tier, lc_vb)]
+            use_verify_graph = verify_graph is not None
+            copy_seqs = v_bucket if use_verify_graph else num_seqs
+            copy_rows = v_bucket * width if use_verify_graph else total_tokens
+
+            # Stage tokens, positions, req_slots, qsl, tok_to_seq, block_table, slot_mapping
+            t_c = self.token_ids_cpu[:copy_rows].numpy()
+            t_c[:total_tokens] = tok_np
+            if copy_rows > total_tokens:
+                t_c[total_tokens:copy_rows] = 0
+            self.token_ids_npu[:copy_rows].copy_(self.token_ids_cpu[:copy_rows], non_blocking=True)
+
+            p_c = self.positions_cpu[:copy_rows].numpy()
+            p_c[:total_tokens] = pos_np
+            if copy_rows > total_tokens:
+                p_c[total_tokens:copy_rows] = 1
+            self.positions_npu[:copy_rows].copy_(self.positions_cpu[:copy_rows], non_blocking=True)
+
+            rs_c = self.req_slots_cpu[:copy_seqs].numpy()
+            rs_c[:num_seqs] = seq_slots_np
+            if copy_seqs > num_seqs:
+                rs_c[num_seqs:copy_seqs] = self.dummy_slot
+            self.req_slots_npu[:copy_seqs].copy_(self.req_slots_cpu[:copy_seqs], non_blocking=True)
+
+            qsl_c = self.qsl_cpu[: copy_seqs + 1].numpy()
+            qsl_c[: num_seqs + 1] = q_start_np
+            if copy_seqs > num_seqs:
+                qsl_c[num_seqs + 1 : copy_seqs + 1] = total_tokens
+            self.qsl_npu[: copy_seqs + 1].copy_(
+                self.qsl_cpu[: copy_seqs + 1], non_blocking=True
+            )
+
+            tts_c = self.tok_to_seq_cpu[:copy_rows].numpy()
+            tts_c[:total_tokens] = np.repeat(np.arange(num_seqs, dtype=np.int32), q_lens)
+            if copy_rows > total_tokens:
+                tts_c[total_tokens:copy_rows] = copy_seqs - 1
+            self.tok_to_seq_npu[:copy_rows].copy_(
+                self.tok_to_seq_cpu[:copy_rows], non_blocking=True
+            )
+
+            active_pages = compute_qwen4_active_pages(
+                max_kv_len, 0, self.max_pages_per_seq, page_block_tokens=self.page_block_tokens
+            )
+            bt_c = self.block_table_cpu[:copy_seqs, :active_pages].numpy()
+            bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
+            if copy_seqs > num_seqs:
+                bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
+            self.block_table_npu[:copy_seqs, :active_pages].copy_(
+                self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
+            )
+
+            pos_i64 = pos_np.astype(np.int64)
+            p_col = np.clip(pos_i64 // self.page_block_tokens, 0, self.max_pages_per_seq - 1)
+            phys_p = pt_np[slot_np, p_col].astype(np.int64)
+            sm_c = self.slot_mapping_cpu[:copy_rows].numpy()
+            sm_c[:total_tokens] = phys_p * self.page_block_tokens + (
+                pos_i64 % self.page_block_tokens
+            )
+            if copy_rows > total_tokens:
+                sm_c[total_tokens:copy_rows] = -1
+            self.slot_mapping_npu[:copy_rows].copy_(
+                self.slot_mapping_cpu[:copy_rows], non_blocking=True
+            )
+
+            if use_verify_graph:
+                assert verify_graph is not None
+                vfia_tasks = None if is_longctx else self.verify_fia_tasks.get(v_bucket)
+                vlc_fia_tasks = (
+                    self.longctx_verify_fia_tasks.get((lc_tier, v_bucket)) if is_longctx else None
+                )
+                verify_graph.replay()
+                if vfia_tasks and self.verify_fia_ws is not None:
+                    cu_fia = [int(q_start_np[i + 1]) for i in range(num_seqs)] + [
+                        total_tokens + (j + 1) for j in range(v_bucket - num_seqs)
+                    ]
+                    kv_fia = [
+                        max(1, int(pos_np[int(q_start_np[i + 1]) - 1]) + 1)
+                        for i in range(num_seqs)
+                    ] + [1] * (v_bucket - num_seqs)
+                    ws_v = self.verify_fia_ws
+                    us = self.fia_update_stream
+                    with torch.npu.stream(us):
+                        if self._fia_has_prev:
+                            us.wait_event(self._fia_prev_done)
+                        for handle, ev, q_v, k_3d, v_3d, bt_view, out_v in vfia_tasks:
+                            torch.npu.graph_task_update_begin(us, handle)
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_v,
+                                k_3d,
+                                v_3d,
+                                num_heads=self.n_q_local,
+                                num_key_value_heads=1,
+                                input_layout="TND",
+                                scale=self.sm_scale,
+                                block_table=bt_view,
+                                block_size=self.page_block_tokens,
+                                actual_seq_lengths=cu_fia,
+                                actual_seq_lengths_kv=kv_fia,
+                                atten_mask=self.fia_causal_mask,
+                                sparse_mode=3,
+                                workspace=ws_v,
+                                out=[out_v, self.fia_lse_empty],
+                            )
+                            torch.npu.graph_task_update_end(us)
+                            ev.record(us)
+                    self._fia_prev_done.record()
+                    self._fia_has_prev = True
+                elif vlc_fia_tasks:
+                    budget_toks = self.topk_blocks * self.cfg.indexer_compress_ratio
+                    kv_lens_v = [
+                        (
+                            budget_toks + ((int(pos_np[r]) + 1) & 3)
+                            if (int(pos_np[r]) + 1) >= budget_toks + 4
+                            else max(1, int(pos_np[r]) + 1)
+                        )
+                        for r in range(total_tokens)
+                    ] + [1] * (copy_rows - total_tokens)
+                    self._update_sparse_fia_tasks(
+                        vlc_fia_tasks, self.longctx_decode_fia_ws[copy_rows], kv_lens_v
+                    )
+                if self.exec_auditor.enabled:
+                    self.exec_auditor.record_graph_step(
+                        phase="verify", num_tokens=total_tokens, bucket=v_bucket, used_graph=True
+                    )
+                num_out = total_tokens
+                sample_slots_out = [int(slot_np[i]) for i in range(total_tokens)]
+                if self.is_result_rank or is_speculative:
+                    self.out_tokens_cpu[parity, :num_out].copy_(
+                        self.out_tokens_npu[:num_out], non_blocking=True
+                    )
+                    self.out_logprobs_cpu[parity, :num_out].copy_(
+                        self.out_logprobs_npu[:num_out], non_blocking=True
+                    )
+            else:
+                if self.exec_auditor.enabled:
+                    self.exec_auditor.record_graph_step(
+                        phase="decode" if is_decode else "prefill",
+                        num_tokens=total_tokens,
+                        bucket=0,
+                        used_graph=False,
+                    )
+                req_slots_list = [int(x) for x in seq_slots_np]
+                q_lens_list = [int(x) for x in q_lens]
+                start_pos_list = [int(pos_np[int(q_start_np[i])]) for i in range(num_seqs)]
+                cu_q_lens_list = [int(x) for x in q_start_np[1:]]
+                kv_lens_list = [int(x) for x in seq_lens_np]
+
+                h_out = self._forward_backbone(
+                    tokens_npu=self.token_ids_npu[:total_tokens],
+                    positions_npu=self.positions_npu[:total_tokens],
+                    req_slots_npu=self.req_slots_npu[:num_seqs],
+                    slot_mapping_npu=self.slot_mapping_npu[:total_tokens],
+                    block_table_npu=self.block_table_npu[:num_seqs],
+                    qsl_npu=self.qsl_npu[: num_seqs + 1],
+                    tok_to_seq_npu=self.tok_to_seq_npu[:total_tokens],
+                    rows=total_tokens,
+                    num_seqs=num_seqs,
+                    is_decode=is_decode,
+                    is_verify=is_spec_verify,
+                    is_longctx=is_longctx,
+                    max_kv_len=max_kv_len,
+                    capture_multi_hidden=(self.mtp_drafter is not None),
+                    req_slots_list=req_slots_list,
+                    q_lens_list=q_lens_list,
+                    start_pos_list=start_pos_list,
+                    cu_q_lens_list=cu_q_lens_list,
+                    kv_lens_list=kv_lens_list,
+                )
+
+                num_out = num_sample
+                sample_slots_out = []
+                if num_out > 0:
+                    if num_out == total_tokens and bool(
+                        np.array_equal(
+                            sample_rows_np, np.arange(total_tokens, dtype=sample_rows_np.dtype)
+                        )
+                    ):
+                        sample_h = h_out
+                        sample_slots_arr = slot_np
+                    else:
+                        self.sample_rows_cpu[:num_out].numpy()[:] = sample_rows_np.astype(np.int64)
+                        self.sample_rows_npu[:num_out].copy_(
+                            self.sample_rows_cpu[:num_out], non_blocking=True
+                        )
+                        sample_h = torch.index_select(h_out, 0, self.sample_rows_npu[:num_out])
+                        sample_slots_arr = slot_np[sample_rows_np]
+                    sample_slots_out = [int(x) for x in sample_slots_arr]
+
+                    if num_out <= self.sample_capacity:
+                        logits_slice = self.local_logits_buf[:num_out]
+                        torch.matmul(sample_h, self.lm_head_w_t, out=logits_slice)
+                    else:
+                        logits_slice = torch.matmul(sample_h, self.lm_head_w_t)
+
+                    if need_stochastic_path:
+                        self._apply_stochastic_sampling(
+                            plan,
+                            logits_slice,
+                            num_out,
+                            use_penalty=is_penalty,
+                            use_logit_mask=is_logit_mask,
+                            sample_slots_np=sample_slots_arr,
+                        )
+                    else:
+                        self.comm.top2_argmax(
+                            logits_slice,
+                            vocab_per_rank=self.vocab_per_rank,
+                            out_tokens=self.out_tokens_npu[:num_out],
+                            out_logprobs=self.out_logprobs_npu[:num_out],
+                        )
+
+                    if not is_spec_verify:
+                        self.slots_i64_cpu[:num_out].numpy()[:] = sample_slots_arr.astype(np.int64)
+                        self.slots_i64_npu[:num_out].copy_(
+                            self.slots_i64_cpu[:num_out], non_blocking=True
+                        )
+                        self.slot_last_tok_npu.index_copy_(
+                            0,
+                            self.slots_i64_npu[:num_out],
+                            self.out_tokens_npu[:num_out, 0].to(torch.int64),
+                        )
+
+                    if self.is_result_rank or is_speculative:
+                        self.out_tokens_cpu[parity, :num_out].copy_(
+                            self.out_tokens_npu[:num_out], non_blocking=True
+                        )
+                        self.out_logprobs_cpu[parity, :num_out].copy_(
+                            self.out_logprobs_npu[:num_out], non_blocking=True
+                        )
+
+        self.end_events[parity].record()
+        return _Qwen4AscendLaunchedStep(
+            parity=parity,
+            num_out=num_out,
+            sample_slots_out=sample_slots_out,
+            is_speculative=is_speculative,
+            tok_np=tok_np.copy() if is_speculative else None,
+            pos_np=pos_np.copy() if is_speculative else None,
+            slot_np=slot_np.copy() if is_speculative else None,
+            q_start_np=q_start_np.copy() if is_speculative else None,
+            sample_rows_np=sample_rows_np.copy() if is_speculative else None,
+            pt_np=pt_np.copy() if is_speculative else None,
+        )
+
+    def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
+        dst_list: list[int] = []
+        src_list: list[int] = []
+        for seq in verified:
+            q_len = len(seq.rows)
+            n_acc = len(seq.accepted_tokens)
+            if q_len > 1 and 1 <= n_acc < q_len:
+                dst_list.append(int(seq.req_slot))
+                src_list.append(int(seq.batch_index) * 8 + (n_acc - 1))
+        num_rb = len(dst_list)
+        if num_rb == 0:
+            return
+        self.rb_dst_cpu[:num_rb].numpy()[:] = dst_list
+        self.rb_src_cpu[:num_rb].numpy()[:] = src_list
+        self.rb_dst_npu[:num_rb].copy_(self.rb_dst_cpu[:num_rb], non_blocking=True)
+        self.rb_src_npu[:num_rb].copy_(self.rb_src_cpu[:num_rb], non_blocking=True)
+        self.ops.batch_rollback_states(
+            self.gdn_ssm_states,
+            self.save_gdn_ssm_states,
+            self.gdn_conv_states,
+            self.save_gdn_conv_states,
+            self.idx_k_tails,
+            self.save_idx_k_tails,
+            self.ple_conv_state,
+            self.save_ple_conv_state,
+            self.ple_tok_hist,
+            self.save_ple_tok_hist,
+            self.rb_dst_npu,
+            self.rb_src_npu,
+            num_rb=num_rb,
+        )
+
+    @torch.inference_mode()
+    def finish(
+        self, step: _Qwen4AscendLaunchedStep | None
+    ) -> tuple[list[SeqResult], int]:
+        if step is None:
+            return [], 1
+        p = step.parity
+        self.end_events[p].synchronize()
+
+        if step.is_speculative:
+            assert (
+                step.tok_np is not None
+                and step.sample_rows_np is not None
+                and step.q_start_np is not None
+                and step.slot_np is not None
+                and step.pos_np is not None
+                and step.pt_np is not None
+            )
+            toks_np = self._out_tokens_np[p]
+            lps_np = self._out_logprobs_np[p]
+            verified = verify_batch(
+                predictions=toks_np[: step.num_out, 0],
+                logprob_bits=lps_np[: step.num_out, 0],
+                token_ids=step.tok_np,
+                sample_rows=step.sample_rows_np,
+                query_start_loc=step.q_start_np,
+                req_slot_ids=step.slot_np,
+            )
+            self._rollback_recurrent_states(verified)
+            drafts: dict[int, list[int]] = {}
+            if self.mtp_drafter is not None:
+                drafts = self.mtp_drafter.draft(
+                    verified,
+                    token_ids=step.tok_np,
+                    positions=step.pos_np,
+                    req_slot_ids=step.slot_np,
+                    query_start_loc=step.q_start_np,
+                    page_table_np=step.pt_np,
+                    target_multi_hidden=self.target_multi_hidden_buf,
+                )
+            self.end_events[p].record()
+            self.end_events[p].synchronize()
+            outputs = seq_results(verified, drafts) if self.is_result_rank else []
+            npu_exec_us = max(
+                1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+            )
+            if self.is_result_rank and verified:
+                verify_seqs = [s for s in verified if len(s.rows) > 1]
+                if verify_seqs:
+                    self._mtp_verify_steps += 1
+                    self._mtp_verify_seq_steps += len(verify_seqs)
+                    self._mtp_accepted_tokens += sum(len(s.accepted_tokens) for s in verify_seqs)
+                    self._mtp_total_us += npu_exec_us
+            return outputs, npu_exec_us
+
+        outputs: list[SeqResult] = []
+        if self.is_result_rank and step.num_out > 0:
+            toks_np = self._out_tokens_np[p]
+            lps_np = self._out_logprobs_np[p]
+            for i in range(step.num_out):
+                outputs.append(
+                    SeqResult(
+                        req_slot=step.sample_slots_out[i],
+                        accepted_token=int(toks_np[i, 0]),
+                        accepted_logprob_bits=int(lps_np[i, 0]) & 0xFFFF_FFFF,
+                        runner_up_token=int(toks_np[i, 1]),
+                        runner_up_logprob_bits=int(lps_np[i, 1]) & 0xFFFF_FFFF,
+                    )
+                )
+        npu_exec_us = max(
+            1, int(self.start_events[p].elapsed_time(self.end_events[p]) * 1000.0)
+        )
+        return outputs, npu_exec_us
+
+    def execute(self, plan: StepPlanView, header: StepHeader) -> tuple[list[SeqResult], int]:
+        return self.finish(self.launch(plan, header))
+
+    def signal_abort(self) -> None:
+        return None
+
+    def close(self, *, abort: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not abort:
+            if self.is_result_rank and self._mtp_verify_steps > 0:
+                mean_acc = self._mtp_accepted_tokens / float(max(1, self._mtp_verify_seq_steps))
+                eff_tpot_ms = (self._mtp_total_us / 1000.0) / max(1, self._mtp_accepted_tokens)
+                eff_tps = (
+                    self._mtp_accepted_tokens / (self._mtp_total_us / 1e6)
+                    if self._mtp_total_us > 0
+                    else 0.0
+                )
+                print(
+                    f"[MTP] summary: verify_steps={self._mtp_verify_steps}, "
+                    f"accepted_tokens={self._mtp_accepted_tokens}, "
+                    f"mean_accept={mean_acc:.2f}/{self.num_spec_tokens + 1}, "
+                    f"eff_tpot={eff_tpot_ms:.2f}ms ({eff_tps:.1f} tok/s)",
+                    flush=True,
+                )
+            self.exec_auditor.flush_json()
+        self.comm.close(abort=abort)
+        if dist.is_initialized():
+            with contextlib.suppress(Exception):
+                dist.destroy_process_group()
