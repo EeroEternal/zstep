@@ -12,7 +12,8 @@
 #
 # Usage:
 #   ./scripts/build_ascend_aot.sh [--soc Ascend910_9392] [--cann /usr/local/Ascend/cann]
-#                                 [--build-dir PATH] [--install-prebuilt] [--clean]
+#                                 [--cann-major 9|8|none] [--build-dir PATH]
+#                                 [--install-prebuilt] [--clean]
 
 set -euo pipefail
 
@@ -22,6 +23,7 @@ PREBUILT_DIR="${REPO_ROOT}/worker/zstep_worker/kernels_ascend/prebuilt"
 
 SOC_VERSION="${SOC_VERSION:-Ascend910_9392}"
 CANN_ROOT="${ASCEND_HOME_PATH:-}"
+CANN_MAJOR_OVERRIDE="${CANN_MAJOR:-}"
 BUILD_DIR=""
 INSTALL_PREBUILT=0
 CLEAN=0
@@ -36,6 +38,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --cann)
             CANN_ROOT="$2"
+            shift 2
+            ;;
+        --cann-major)
+            CANN_MAJOR_OVERRIDE="$2"
             shift 2
             ;;
         --build-dir)
@@ -93,8 +99,49 @@ fi
 
 mkdir -p "${BUILD_DIR}"
 
+detect_cann_version() {
+    local root="$1"
+    local resolved
+    resolved="$(readlink -f "${root}" 2>/dev/null || echo "${root}")"
+    local rel cfg val
+    for rel in \
+        version.cfg \
+        aarch64-linux/ascend_toolkit_install.info \
+        aarch64-linux/ascend_cann_install.info \
+        runtime/version.info; do
+        cfg="${resolved}/${rel}"
+        if [[ -f "${cfg}" ]]; then
+            val="$(grep -iE '^(version|runtime_running_version)=' "${cfg}" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '[]\r ' || true)"
+            if [[ -n "${val}" ]]; then
+                echo "${val}"
+                return 0
+            fi
+        fi
+    done
+    if [[ "${resolved}" =~ [Cc][Aa][Nn][Nn][-_]?([0-9]+\.[0-9]+([.0-9A-Za-z_-]*)?) ]]; then
+        echo "${BASH_REMATCH[1]}"
+        return 0
+    fi
+    return 0
+}
+
+CANN_VERSION="$(detect_cann_version "${CANN_ROOT}")"
+CANN_MAJOR=""
+if [[ "${CANN_MAJOR_OVERRIDE}" == "none" ]]; then
+    CANN_MAJOR=""
+elif [[ -n "${CANN_MAJOR_OVERRIDE}" ]]; then
+    if [[ ! "${CANN_MAJOR_OVERRIDE}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --cann-major must be a positive integer or 'none' (got '${CANN_MAJOR_OVERRIDE}')" >&2
+        exit 2
+    fi
+    CANN_MAJOR="${CANN_MAJOR_OVERRIDE}"
+elif [[ "${CANN_VERSION}" =~ ([0-9]+)\.[0-9]+ ]]; then
+    CANN_MAJOR="${BASH_REMATCH[1]}"
+fi
+
 echo "[zstep-aot] SOC_VERSION=${SOC_VERSION}"
 echo "[zstep-aot] CANN_ROOT=${CANN_ROOT}"
+echo "[zstep-aot] CANN_VERSION=${CANN_VERSION:-unknown} CANN_MAJOR=${CANN_MAJOR:-none}"
 echo "[zstep-aot] BUILD_DIR=${BUILD_DIR}"
 
 cmake -B "${BUILD_DIR}" -S "${CSRC_DIR}" \
@@ -127,8 +174,12 @@ fi
 
 if [[ "${INSTALL_PREBUILT}" -eq 1 ]]; then
     mkdir -p "${PREBUILT_DIR}"
-    SAFE_SOC="$(echo "${SOC_VERSION}" | tr -c 'A-Za-z0-9_.-' '_')"
-    OUT_SO="${PREBUILT_DIR}/libzstep_ascend_ops_${SAFE_SOC}.so"
+    SAFE_SOC="$(printf '%s' "${SOC_VERSION}" | tr -c 'A-Za-z0-9_.-' '_')"
+    if [[ -n "${CANN_MAJOR}" ]]; then
+        OUT_SO="${PREBUILT_DIR}/libzstep_ascend_ops_${SAFE_SOC}_cann${CANN_MAJOR}.so"
+    else
+        OUT_SO="${PREBUILT_DIR}/libzstep_ascend_ops_${SAFE_SOC}.so"
+    fi
     cp -f "${SO_PATH}" "${OUT_SO}"
     echo "[zstep-aot] Installed prebuilt artifact -> ${OUT_SO}"
 fi

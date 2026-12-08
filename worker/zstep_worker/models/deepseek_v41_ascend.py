@@ -288,6 +288,9 @@ class DeepSeekV41AscendStepRunner:
         ascend_ops.set_ascend_no_aclnn_mode(self.ascend_cfg.no_aclnn)
         if self.ascend_cfg.enable_ascendc_ops and self.rank == 0:
             ascend_ops.get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            self._op_dispatch = ascend_ops.get_ascend_op_dispatch(
+                refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+            )
             from zstep_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
 
             caps = probe_ascend_capabilities(
@@ -295,7 +298,7 @@ class DeepSeekV41AscendStepRunner:
             )
             print(
                 f"DeepSeekV41AscendStepRunner: capabilities {caps.format_summary()} "
-                f"no_aclnn={int(self.ascend_cfg.no_aclnn)}",
+                f"dispatch({self._op_dispatch.format_summary()})",
                 flush=True,
             )
 
@@ -330,6 +333,9 @@ class DeepSeekV41AscendStepRunner:
             self.dp_group = None
         if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
             ascend_ops.get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+        self._op_dispatch = ascend_ops.get_ascend_op_dispatch(
+            refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+        )
 
         # Parse DeepSeek-V4.1 config.json
         raw_cfg = json.loads((self.model_dir / "config.json").read_text(encoding="utf-8"))

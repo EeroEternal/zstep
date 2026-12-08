@@ -15,6 +15,7 @@ import ctypes
 import os
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -26,8 +27,13 @@ from zstep_worker.kernels_ascend.aclrt_runtime import (
     align_hbm_bytes,
     bf16_from_f32,
     f32_from_bf16,
+    parse_cann_major_version,
     probe_ascend_capabilities,
     resolve_aot_ops_library,
+)
+from zstep_worker.kernels_ascend.op_dispatch import (
+    _op_supports_kwarg,
+    probe_ascend_op_dispatch,
 )
 
 
@@ -94,6 +100,237 @@ def test_resolve_aot_ops_library_explicit_and_missing(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         resolve_aot_ops_library(explicit_path=str(tmp_path / "does_not_exist.so"))
+
+
+def test_parse_cann_major_version() -> None:
+    assert parse_cann_major_version("9.1.0") == "9"
+    assert parse_cann_major_version("9.3.0-beta.1") == "9"
+    assert parse_cann_major_version("8.2.RC1") == "8"
+    assert parse_cann_major_version("CANN-8.0.0") == "8"
+    assert parse_cann_major_version("cann9") == "9"
+    assert parse_cann_major_version("10.0.1") == "10"
+    assert parse_cann_major_version("") == ""
+    assert parse_cann_major_version("unknown") == ""
+
+
+def test_resolve_aot_ops_library_cann_major_priority(tmp_path: Path) -> None:
+    prebuilt = tmp_path / "prebuilt"
+    prebuilt.mkdir()
+
+    def _touch(name: str) -> Path:
+        p = prebuilt / name
+        p.write_bytes(b"\x7fELF")
+        return p
+
+    # Empty prebuilt dir resolves to None
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.3.0-beta.1",
+            prebuilt_dir=prebuilt,
+        )
+        is None
+    )
+
+    generic = _touch("libzstep_ascend_ops.so")
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.3.0-beta.1",
+            prebuilt_dir=prebuilt,
+        )
+        == generic
+    )
+
+    dav_generic = _touch("libzstep_ascend_ops_dav2201.so")
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.3.0-beta.1",
+            prebuilt_dir=prebuilt,
+        )
+        == dav_generic
+    )
+
+    soc_generic = _touch("libzstep_ascend_ops_Ascend910_9392.so")
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.3.0-beta.1",
+            prebuilt_dir=prebuilt,
+        )
+        == soc_generic
+    )
+
+    cann9_generic = _touch("libzstep_ascend_ops_cann9.so")
+    cann8_soc = _touch("libzstep_ascend_ops_Ascend910_9392_cann8.so")
+    # CANN 9 host must prefer cann9 over unversioned soc and must NEVER pick cann8!
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.3.0-beta.1",
+            prebuilt_dir=prebuilt,
+        )
+        == cann9_generic
+    )
+    # CANN 8 host picks exact soc+cann8 artifact
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="8.2.RC1",
+            prebuilt_dir=prebuilt,
+        )
+        == cann8_soc
+    )
+
+    dav_cann9 = _touch("libzstep_ascend_ops_dav2201_cann9.so")
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.1.0",
+            prebuilt_dir=prebuilt,
+        )
+        == dav_cann9
+    )
+
+    soc_cann9 = _touch("libzstep_ascend_ops_Ascend910_9392_cann9.so")
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="9.1.0",
+            prebuilt_dir=prebuilt,
+        )
+        == soc_cann9
+    )
+    # CANN 8 host still resolves to cann8 even with soc_cann9 present
+    assert (
+        resolve_aot_ops_library(
+            soc_version="Ascend910_9392",
+            cann_version="8.0.0",
+            prebuilt_dir=prebuilt,
+        )
+        == cann8_soc
+    )
+
+
+def _make_fake_aot_ext() -> SimpleNamespace:
+    return SimpleNamespace(
+        has_rmsnorm_bf16=lambda: True,
+        has_swiglu_limited_bf16=lambda: True,
+        has_dynamic_quant_i8=lambda: True,
+        has_cube_bf16_gemm=lambda: True,
+        has_mix_w8a8_gemm=lambda: True,
+    )
+
+
+def test_op_dispatch_table_tiered_cann_profiles_and_schema_probe() -> None:
+    aot = _make_fake_aot_ext()
+
+    # Fake PyTorch OpOverloadPacket exposing `.default._schema.arguments` (like real torch_npu C++ ops)
+    class _FakeOpPacket:
+        def __init__(self, arg_names: tuple[str, ...]) -> None:
+            self.default = SimpleNamespace(
+                _schema=SimpleNamespace(arguments=[SimpleNamespace(name=n) for n in arg_names])
+            )
+
+        def __call__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    qmm_v5 = _FakeOpPacket(("x1", "x2", "scale", "pertoken_scale", "output_dtype"))
+    qmm_legacy = _FakeOpPacket(("x1", "x2", "scale", "output_dtype"))
+    fia_v2 = _FakeOpPacket(("query", "key", "value", "sparse_mode"))
+    fia_legacy = _FakeOpPacket(("query", "key", "value"))
+
+    assert _op_supports_kwarg(qmm_v5, "pertoken_scale") is True
+    assert _op_supports_kwarg(qmm_legacy, "pertoken_scale") is False
+    assert _op_supports_kwarg(fia_v2, "sparse_mode") is True
+    assert _op_supports_kwarg(fia_legacy, "sparse_mode") is False
+
+    # Tier A: CANN 9.3+ full torch_npu + cann_ops_transformer -> zero-regression aclnn dispatch
+    full_tn = SimpleNamespace(
+        npu_rms_norm=lambda x, w, epsilon=1e-6: (x, None),
+        npu_clipped_swiglu=lambda x, dim=-1, alpha=1.0, limit=10.0, bias=0.0, interleaved=False: x,
+        npu_dynamic_quant=lambda x: (x, x),
+        npu_quant_matmul=qmm_v5,
+        npu_rotary_mul=lambda x, c, s, rotary_mode="interleave": x,
+        npu_format_cast=lambda w, fmt: w,
+        npu_grouped_matmul=lambda *a, **kw: a,
+        npu_moe_init_routing_v2=lambda *a, **kw: a,
+        npu_grouped_matmul_swiglu_quant=lambda *a, **kw: a,
+        npu_fused_infer_attention_score=fia_v2,
+        npu_chunk_gated_delta_rule=lambda *a, **kw: a,
+    )
+    tier_a = probe_ascend_op_dispatch(
+        no_aclnn=False, torch_npu_mod=full_tn, aot_ext=aot, has_cann_mega_moe=True
+    )
+    assert tier_a.rmsnorm == "aclnn"
+    assert tier_a.swiglu_limited == "aclnn"
+    assert tier_a.dynamic_quant == "aclnn"
+    assert tier_a.dense_bf16_gemm == "aclnn"
+    assert tier_a.dense_w8a8_gemm == "aclnn"
+    assert tier_a.rope_large == "aclnn"
+    assert tier_a.nz_format_cast is True
+    assert tier_a.mega_moe is True
+    assert tier_a.grouped_matmul is True
+    assert tier_a.grouped_matmul_swiglu_quant is True
+    assert tier_a.fia_attn is True
+    assert tier_a.fia_sparse_mode is True
+    assert tier_a.chunk_gdn is True
+    summary_a = tier_a.format_summary()
+    assert "rmsnorm=aclnn" in summary_a and "w8a8_gemm=aclnn" in summary_a
+
+    # Tier B: Older CANN 8.x / 9.1 (zero env config!) -> per-op automatic fallback to AOT Ascend C
+    legacy_tn = SimpleNamespace(
+        npu_rms_norm=lambda x, w, epsilon=1e-6: (x, None),
+        npu_quant_matmul=qmm_legacy,  # missing pertoken_scale!
+        npu_rotary_mul=lambda x, c, s: x,  # missing rotary_mode!
+        npu_fused_infer_attention_score=fia_legacy,  # missing sparse_mode!
+    )
+    tier_b = probe_ascend_op_dispatch(
+        no_aclnn=False, torch_npu_mod=legacy_tn, aot_ext=aot, has_cann_mega_moe=False
+    )
+    assert tier_b.rmsnorm == "aclnn"  # still uses fast vendor op where supported
+    assert tier_b.swiglu_limited == "ascendc"  # auto fallback (npu_clipped_swiglu missing)
+    assert tier_b.dynamic_quant == "ascendc"  # auto fallback (npu_dynamic_quant missing)
+    assert tier_b.dense_bf16_gemm == "aclnn"  # torch.mm still works
+    assert tier_b.dense_w8a8_gemm == "ascendc"  # auto fallback (pertoken_scale missing)
+    assert tier_b.rope_large == "ascendc"  # auto fallback (rotary_mode missing)
+    assert tier_b.nz_format_cast is False
+    assert tier_b.mega_moe is False
+    assert tier_b.grouped_matmul is False
+    assert tier_b.fia_attn is True
+    assert tier_b.fia_sparse_mode is False
+    assert tier_b.chunk_gdn is False
+
+    # Forced ZSTEP_ASCEND_NO_ACLNN=1 -> forces self-contained Ascend C across all covered ops
+    forced = probe_ascend_op_dispatch(
+        no_aclnn=True, torch_npu_mod=full_tn, aot_ext=aot, has_cann_mega_moe=True
+    )
+    assert forced.no_aclnn_forced is True
+    assert forced.rmsnorm == "ascendc"
+    assert forced.swiglu_limited == "ascendc"
+    assert forced.dynamic_quant == "ascendc"
+    assert forced.dense_bf16_gemm == "ascendc"
+    assert forced.dense_w8a8_gemm == "ascendc"
+    assert forced.rope_large == "ascendc"
+    assert forced.nz_format_cast is False
+    assert forced.mega_moe is False
+    assert forced.grouped_matmul is False
+    assert forced.fia_attn is False
+    assert forced.fia_sparse_mode is False
+    assert forced.chunk_gdn is False
+
+    # Tier C: Zero torch_npu + AOT available -> full standalone Ascend C
+    tier_c = probe_ascend_op_dispatch(
+        no_aclnn=False, torch_npu_mod=None, aot_ext=aot, has_cann_mega_moe=False
+    )
+    assert tier_c.has_torch_npu is False
+    assert tier_c.rmsnorm == "ascendc"
+    assert tier_c.swiglu_limited == "ascendc"
+    assert tier_c.dynamic_quant == "ascendc"
+    assert tier_c.dense_bf16_gemm == "ascendc"
+    assert tier_c.dense_w8a8_gemm == "ascendc"
+    assert tier_c.rope_large == "ascendc"
 
 
 def test_capabilities_format_summary() -> None:
@@ -420,3 +657,38 @@ def test_thin_runtime_coexists_with_torch_npu_in_same_process() -> None:
     torch.npu.set_device(0)
     t = torch.ones(16, dtype=torch.bfloat16, device="npu:0")
     assert float(t.sum().item()) == 16.0
+
+
+def test_live_op_dispatch_probe_and_no_aclnn_toggle_on_npu() -> None:
+    """Verify real `torch_npu` C++ schema probing + `set_ascend_no_aclnn_mode` cache refresh."""
+    if os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD", "").strip() == "0":
+        pytest.skip("torch_npu autoload explicitly disabled for zero-torch_npu run")
+    caps, _ = _get_live_aot_so_or_skip()
+    if not caps.has_torch_npu:
+        pytest.skip("torch_npu not installed in this environment")
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    prev = ops.is_ascend_no_aclnn_mode()
+    try:
+        ops.set_ascend_no_aclnn_mode(False)
+        d0 = ops.get_ascend_op_dispatch(refresh=True)
+        assert d0.has_aot_ext is True
+        assert d0.has_torch_npu is True
+        assert d0.rmsnorm in ("aclnn", "ascendc")
+        assert d0.dense_w8a8_gemm in ("aclnn", "ascendc")
+        assert d0.dense_bf16_gemm == "aclnn"
+
+        ops.set_ascend_no_aclnn_mode(True)
+        d1 = ops.get_ascend_op_dispatch()
+        assert d1.no_aclnn_forced is True
+        assert d1.rmsnorm == "ascendc"
+        assert d1.swiglu_limited == "ascendc"
+        assert d1.dynamic_quant == "ascendc"
+        assert d1.dense_bf16_gemm == "ascendc"
+        assert d1.dense_w8a8_gemm == "ascendc"
+        assert d1.rope_large == "ascendc"
+        assert d1.nz_format_cast is False
+        assert d1.mega_moe is False
+    finally:
+        ops.set_ascend_no_aclnn_mode(prev)

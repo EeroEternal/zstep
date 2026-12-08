@@ -36,9 +36,11 @@ from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_ascend.dsv41_ascend_ops import (
     dense_bf16_gemm,
+    get_ascend_op_dispatch,
     get_ascend_ops_extension,
     set_ascend_no_aclnn_mode,
 )
+from zstep_worker.kernels_ascend.op_dispatch import probe_ascend_op_dispatch
 from zstep_worker.kernels_ascend.hccl_collectives import (
     AscendHcclCollectives,
     init_hccl_group,
@@ -390,7 +392,14 @@ class Qwen4AscendStepRunner:
 
         self.no_aclnn = bool(self.ascend_cfg.no_aclnn)
         set_ascend_no_aclnn_mode(self.no_aclnn)
-        self.use_nz_weights = bool(self.ascend_cfg.use_nz_weights) and not self.no_aclnn
+        self._op_dispatch = probe_ascend_op_dispatch(
+            no_aclnn=self.no_aclnn,
+            torch_npu_mod=torch_npu,
+            aot_ext=None,
+        )
+        self.use_nz_weights = (
+            bool(self.ascend_cfg.use_nz_weights) and self._op_dispatch.nz_format_cast
+        )
         torch.npu.set_device(self.rank)
         torch.npu.set_compile_mode(jit_compile=False)
         torch.npu.config.allow_internal_format = self.use_nz_weights
@@ -401,17 +410,9 @@ class Qwen4AscendStepRunner:
         self.eps = float(self.cfg.rms_norm_eps)
         self.sm_scale = 1.0 / math.sqrt(self.cfg.head_dim)
         self.enable_npugraph = bool(self.ascend_cfg.enable_npugraph)
-        self.has_chunk_gdn = (not self.no_aclnn) and hasattr(
-            torch_npu, "npu_chunk_gated_delta_rule"
-        )
-        self.has_fia_op = (not self.no_aclnn) and hasattr(
-            torch_npu, "npu_fused_infer_attention_score"
-        )
-        self.has_grouped_matmul = (
-            (not self.no_aclnn)
-            and hasattr(torch_npu, "npu_grouped_matmul")
-            and hasattr(torch_npu, "npu_moe_init_routing_v2")
-        )
+        self.has_chunk_gdn = self._op_dispatch.chunk_gdn
+        self.has_fia_op = self._op_dispatch.fia_attn
+        self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
         self.max_model_len = min(
             int(self.cfg.max_position_embeddings),
@@ -472,6 +473,9 @@ class Qwen4AscendStepRunner:
         if self.rank == 0:
             _ = get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
             _ = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            self._op_dispatch = get_ascend_op_dispatch(
+                refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+            )
             from zstep_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
 
             caps = probe_ascend_capabilities(
@@ -479,8 +483,7 @@ class Qwen4AscendStepRunner:
             )
             print(
                 f"[zstep-qwen4-ascend] capabilities {caps.format_summary()} "
-                f"no_aclnn={int(self.no_aclnn)} chunk_gdn={int(self.has_chunk_gdn)} "
-                f"fia={int(self.has_fia_op)} gmm={int(self.has_grouped_matmul)}",
+                f"dispatch({self._op_dispatch.format_summary()})",
                 flush=True,
             )
         self.hccl_group = init_hccl_group(
@@ -492,6 +495,12 @@ class Qwen4AscendStepRunner:
         if dist.is_initialized():
             dist.barrier()
         self.ops = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+        self._op_dispatch = get_ascend_op_dispatch(
+            refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+        )
+        self.has_chunk_gdn = self._op_dispatch.chunk_gdn
+        self.has_fia_op = self._op_dispatch.fia_attn
+        self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.use_mix_w8a8_moe = (
             (
                 self.ascend_cfg.moe_backend in ("auto", "mix_w8a8")
@@ -506,7 +515,7 @@ class Qwen4AscendStepRunner:
         self.use_hybrid_w8a8_gmm_prefill = (
             self.use_mix_w8a8_moe
             and self.has_grouped_matmul
-            and hasattr(torch_npu, "npu_dynamic_quant")
+            and self._op_dispatch.dynamic_quant != "torch"
             and self.e_per_rank <= 64
         )
 

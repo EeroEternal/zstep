@@ -30,18 +30,41 @@ _ASCEND_EXT_TRIED: bool = False
 _ASCEND_EXT_ERROR: str = ""
 _ASCEND_EXT_PATH: str = ""
 _ASCEND_NO_ACLNN: bool = False
+_ASCEND_OP_DISPATCH: Any | None = None
 _W8A8_GEMM_WS_CACHE: dict[torch.device, torch.Tensor] = {}
 
 
 def set_ascend_no_aclnn_mode(enabled: bool) -> None:
     """Configure whether Ascend hot-path helpers bypass `aclnn`/`torch_npu` via Ascend C."""
-    global _ASCEND_NO_ACLNN
-    _ASCEND_NO_ACLNN = bool(enabled)
+    global _ASCEND_NO_ACLNN, _ASCEND_OP_DISPATCH
+    val = bool(enabled)
+    if _ASCEND_NO_ACLNN != val:
+        _ASCEND_NO_ACLNN = val
+        _ASCEND_OP_DISPATCH = None
 
 
 def is_ascend_no_aclnn_mode() -> bool:
     """Return True when zero-`aclnn` standalone Ascend C dispatch mode is active."""
     return _ASCEND_NO_ACLNN
+
+
+def get_ascend_op_dispatch(
+    *,
+    refresh: bool = False,
+    aot_ops_lib: str = "",
+) -> Any:
+    """Return the cached per-operator Ascend capability dispatch table (probed once)."""
+    global _ASCEND_OP_DISPATCH
+    if _ASCEND_OP_DISPATCH is not None and not refresh and not aot_ops_lib:
+        return _ASCEND_OP_DISPATCH
+    from zstep_worker.kernels_ascend.op_dispatch import probe_ascend_op_dispatch
+
+    ext = get_ascend_ops_extension(aot_ops_lib=aot_ops_lib)
+    _ASCEND_OP_DISPATCH = probe_ascend_op_dispatch(
+        no_aclnn=_ASCEND_NO_ACLNN,
+        aot_ext=ext,
+    )
+    return _ASCEND_OP_DISPATCH
 
 
 class _AscendCOpsBridge:
@@ -2853,7 +2876,7 @@ def get_ascend_ops_extension(
     Does not require `torch_npu` to load a pre-compiled AOT binary; compatible with both
     `torch.Tensor` (`torch_npu`) and standalone `NpuBuffer` (`aclrt_runtime`).
     """
-    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_ERROR, _ASCEND_EXT_PATH
+    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_ERROR, _ASCEND_EXT_PATH, _ASCEND_OP_DISPATCH
     if _ASCEND_EXT is not None and not force_rebuild:
         if not aot_ops_lib or str(aot_ops_lib) == _ASCEND_EXT_PATH:
             return _ASCEND_EXT
@@ -2861,7 +2884,10 @@ def get_ascend_ops_extension(
         return None
     _ASCEND_EXT_TRIED = True
 
-    from zstep_worker.kernels_ascend.aclrt_runtime import resolve_aot_ops_library
+    from zstep_worker.kernels_ascend.aclrt_runtime import (
+        detect_cann_version,
+        resolve_aot_ops_library,
+    )
 
     csrc_dir = Path(__file__).resolve().parent / "csrc"
     build_dir = csrc_dir / "build"
@@ -2872,6 +2898,7 @@ def get_ascend_ops_extension(
             so_path = resolve_aot_ops_library(
                 explicit_path=aot_ops_lib,
                 soc_version=_detect_soc_version(),
+                cann_version=detect_cann_version(),
             )
         if so_path is None:
             if aot_ops_lib:
@@ -2900,6 +2927,7 @@ def get_ascend_ops_extension(
         _ASCEND_EXT = _AscendCOpsBridge(so_path)
         _ASCEND_EXT_PATH = str(so_path)
         _ASCEND_EXT_ERROR = ""
+        _ASCEND_OP_DISPATCH = None
         return _ASCEND_EXT
     except Exception as exc:
         _ASCEND_EXT_ERROR = f"{type(exc).__name__}: {exc}"
@@ -2917,7 +2945,9 @@ def last_ascendc_error() -> str:
 
 def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor:
     """Optionally cast 2D/3D BF16 linear weights to Ascend FRACTAL_NZ (format=29)."""
-    if not enable or _ASCEND_NO_ACLNN or weight.device.type != "npu":
+    if not enable or weight.device.type != "npu":
+        return weight
+    if not get_ascend_op_dispatch().nz_format_cast:
         return weight
     with suppress(Exception):
         import torch_npu
@@ -2945,7 +2975,11 @@ def dense_bf16_gemm(
     no_aclnn: bool | None = None,
 ) -> torch.Tensor:
     """Dense BF16 GEMM (`[M, K] @ [K, N]` or `[B, M, K] @ [B, K, N]`) with zero-`aclnn` Ascend C path."""
-    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    use_standalone = (
+        (get_ascend_op_dispatch().dense_bf16_gemm == "ascendc")
+        if no_aclnn is None
+        else bool(no_aclnn)
+    )
     if (
         use_standalone
         and a.device.type == "npu"
@@ -3028,8 +3062,9 @@ def dense_dynamic_quant_i8(
     scale_out: torch.Tensor | None = None,
     no_aclnn: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-row dynamic INT8 activation quantization with zero-`aclnn` Ascend C path."""
-    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    """Per-row dynamic INT8 activation quantization with per-op Ascend C fallback."""
+    dispatch = get_ascend_op_dispatch()
+    use_standalone = (dispatch.dynamic_quant == "ascendc") if no_aclnn is None else bool(no_aclnn)
     if use_standalone and x.device.type == "npu" and x.dtype == torch.bfloat16:
         ext = get_ascend_ops_extension()
         if ext is not None and ext.has_dynamic_quant_i8():
@@ -3048,7 +3083,9 @@ def dense_dynamic_quant_i8(
             ext.dynamic_quant_i8(x_c, qx, sc)
             return qx, sc
 
-    if x.device.type == "npu":
+    if x.device.type == "npu" and (
+        dispatch.dynamic_quant == "aclnn" or (no_aclnn is False and dispatch.has_torch_npu)
+    ):
         import torch_npu
 
         qx, sc = torch_npu.npu_dynamic_quant(x)
@@ -3064,6 +3101,12 @@ def dense_dynamic_quant_i8(
     amax = xf.abs().amax(dim=-1).clamp_min(1.0e-8)
     sc = amax / 127.0
     qx = torch.round(xf / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    if qx_out is not None:
+        qx_out.copy_(qx)
+        qx = qx_out
+    if scale_out is not None:
+        scale_out.copy_(sc)
+        sc = scale_out
     return qx, sc
 
 
@@ -3076,8 +3119,9 @@ def dense_w8a8_gemm(
     out: torch.Tensor | None = None,
     no_aclnn: bool | None = None,
 ) -> torch.Tensor:
-    """Dense W8A8 INT8 GEMM (`[M, K] @ [K, N]` -> BF16) with zero-`aclnn` MIX Ascend C path."""
-    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    """Dense W8A8 INT8 GEMM (`[M, K] @ [K, N]` -> BF16) with per-op MIX Ascend C fallback."""
+    dispatch = get_ascend_op_dispatch()
+    use_standalone = (dispatch.dense_w8a8_gemm == "ascendc") if no_aclnn is None else bool(no_aclnn)
     if use_standalone and x_i8.device.type == "npu":
         ext = get_ascend_ops_extension()
         if ext is not None and ext.has_mix_w8a8_gemm():
@@ -3120,7 +3164,9 @@ def dense_w8a8_gemm(
                 return out
             return c
 
-    if x_i8.device.type == "npu":
+    if x_i8.device.type == "npu" and (
+        dispatch.dense_w8a8_gemm == "aclnn" or (no_aclnn is False and dispatch.has_torch_npu)
+    ):
         import torch_npu
 
         res = torch_npu.npu_quant_matmul(
@@ -3225,8 +3271,9 @@ def rmsnorm_bf16(
     out: torch.Tensor | None = None,
     no_aclnn: bool | None = None,
 ) -> torch.Tensor:
-    """Exact RMSNorm in BF16 (Ascend C standalone when `no_aclnn` active, else `npu_rms_norm`)."""
-    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    """Exact RMSNorm in BF16 (per-op auto fallback to Ascend C when `npu_rms_norm` absent or `no_aclnn`)."""
+    dispatch = get_ascend_op_dispatch()
+    use_standalone = (dispatch.rmsnorm == "ascendc") if no_aclnn is None else bool(no_aclnn)
     if x.device.type == "npu":
         if use_standalone and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
             ext = get_ascend_ops_extension()
@@ -3243,14 +3290,15 @@ def rmsnorm_bf16(
                     out.copy_(dst)
                     return out
                 return dst
-        with suppress(Exception):
-            import torch_npu
+        if dispatch.rmsnorm == "aclnn" or (no_aclnn is False and dispatch.has_torch_npu):
+            with suppress(Exception):
+                import torch_npu
 
-            y, _ = torch_npu.npu_rms_norm(x, weight, epsilon=eps)
-            if out is not None:
-                out.copy_(y)
-                return out
-            return y
+                y, _ = torch_npu.npu_rms_norm(x, weight, epsilon=eps)
+                if out is not None:
+                    out.copy_(y)
+                    return out
+                return y
     xf = x.float()
     rrms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
     y = (xf * rrms).to(x.dtype) * weight
@@ -3299,7 +3347,7 @@ def apply_rope_inplace(
     `npu_rotary_mul` Slice+RoPE+ViewCopy overhead) and `npu_rotary_mul` for larger prefills.
     """
     if (
-        not _ASCEND_NO_ACLNN
+        get_ascend_op_dispatch().rope_large == "aclnn"
         and x.shape[0] >= 1024
         and rope_dim == 64
         and x.device.type == "npu"
@@ -3635,11 +3683,7 @@ def mhc_post_pre_rmsnorm(
                     sub2_out=sub2_out,
                 )
                 if qx_out is not None and sx_out is not None and not use_q and normed_out is not None:
-                    import torch_npu
-
-                    q_tmp, s_tmp = torch_npu.npu_dynamic_quant(normed_out)
-                    qx_out.copy_(q_tmp)
-                    sx_out.copy_(s_tmp)
+                    dense_dynamic_quant_i8(normed_out, qx_out=qx_out, scale_out=sx_out)
                 return h_out, normed_out
     eff_norm_out = (
         normed_out
@@ -4639,7 +4683,8 @@ def dsv41_swiglu_limited(
     no_aclnn: bool | None = None,
 ) -> torch.Tensor:
     """SwiGLU with DeepSeek-V4.1 clamping (`gate <= limit`, `-limit <= up <= limit`)."""
-    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    dispatch = get_ascend_op_dispatch()
+    use_standalone = (dispatch.swiglu_limited == "ascendc") if no_aclnn is None else bool(no_aclnn)
     if gate_up.device.type == "npu":
         if use_standalone and gate_up.dtype == torch.bfloat16:
             ext = get_ascend_ops_extension()
@@ -4648,7 +4693,9 @@ def dsv41_swiglu_limited(
                 out_shape = (*gu_c.shape[:-1], int(gu_c.shape[-1]) // 2)
                 out = torch.empty(out_shape, dtype=torch.bfloat16, device=gu_c.device)
                 return ext.swiglu_limited_bf16(gu_c, out, limit=float(swiglu_limit))
-        if swiglu_limit > 0.0:
+        if swiglu_limit > 0.0 and (
+            dispatch.swiglu_limited == "aclnn" or (no_aclnn is False and dispatch.has_torch_npu)
+        ):
             import torch_npu
 
             if hasattr(torch_npu, "npu_clipped_swiglu"):
