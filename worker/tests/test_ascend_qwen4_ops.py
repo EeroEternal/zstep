@@ -974,18 +974,6 @@ def test_qwen38_flash_next_pack_and_chunk256_contract() -> None:
     """Ratchet: verify KT=128 packing for I=640 and CHUNK=256 in GDN conv1d for conv_dim=1280."""
     from pathlib import Path
 
-    import torch
-
-    from zstep_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
-
-    w13 = torch.randint(-127, 127, (4, 1280, 2560), dtype=torch.int8)
-    w2 = torch.randint(-127, 127, (4, 2560, 640), dtype=torch.int8)
-    p13 = pack_cube_w8a8_nz(w13)
-    p2 = pack_cube_w8a8_nz(w2)
-    assert p13.shape == (4, 5, 10, 4, 4, 8, 16, 32)
-    assert p2.shape == (4, 10, 5, 4, 4, 4, 16, 32)
-    assert p2.shape[2] * p2.shape[5] * 32 == 640
-
     csrc_dir = (
         Path(__file__).resolve().parents[1]
         / "zstep_worker"
@@ -996,6 +984,17 @@ def test_qwen38_flash_next_pack_and_chunk256_contract() -> None:
     assert "conv_dim / 512" not in bridge_src, (
         "GDN conv1d launcher must divide by 256 (not 512) so conv_dim=1280 does not drop tail channels"
     )
+
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import pack_cube_w8a8_nz
+
+    w13 = torch.randint(-127, 127, (4, 1280, 2560), dtype=torch.int8)
+    w2 = torch.randint(-127, 127, (4, 2560, 640), dtype=torch.int8)
+    p13 = pack_cube_w8a8_nz(w13)
+    p2 = pack_cube_w8a8_nz(w2)
+    assert p13.shape == (4, 5, 10, 4, 4, 8, 16, 32)
+    assert p2.shape == (4, 10, 5, 4, 4, 4, 16, 32)
+    assert p2.shape[2] * p2.shape[5] * 32 == 640
 
 
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
