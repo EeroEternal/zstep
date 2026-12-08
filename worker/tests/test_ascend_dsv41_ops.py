@@ -2852,3 +2852,103 @@ def test_ascend_mix_sparse_prefill_mla_parity_on_npu() -> None:
             assert out_mix.abs().max().item() == 0.0
         err = (out_ref.float() - out_mix.float()).abs().max().item()
         assert err < 2.5e-2, f"mix_sparse_prefill {(s, h, k, mask_mode, do_rope)} err={err}"
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_multi_iter_event_drain_stress_on_npu() -> None:
+    """Stress multi-iteration UB reuse (`rows=256 > 48 AIV` & `num_splits=24`) on NPU."""
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None
+
+    torch.manual_seed(20261208)
+    rows = 256
+    hidden = 5120
+    sub_out = (torch.randn((rows, hidden), dtype=torch.float32, device=dev) * 0.5).to(
+        torch.bfloat16
+    )
+    h_in = (torch.randn((rows, 4, hidden), dtype=torch.float32, device=dev) * 0.5).to(
+        torch.bfloat16
+    )
+    post_mix = torch.rand((rows, 4), dtype=torch.float32, device=dev)
+    comb_mix = torch.softmax(torch.randn((rows, 4, 4), dtype=torch.float32, device=dev), dim=-1)
+    pre_mix = torch.rand((rows, 4), dtype=torch.float32, device=dev)
+    norm_w = (torch.randn((hidden,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(
+        torch.bfloat16
+    )
+
+    # Exact FP32 reference for mhc_post_add & mhc_pre_rmsnorm
+    h_ref = (
+        torch.einsum("rsj,rjd->rsd", comb_mix, h_in.float())
+        + post_mix[:, :, None] * sub_out.float()[:, None, :]
+    ).to(torch.bfloat16)
+    mix_ref = (pre_mix[:, :, None] * h_in.float()).sum(dim=1)
+    rrms_ref = torch.rsqrt((mix_ref * mix_ref).mean(dim=-1, keepdim=True) + 1.0e-20)
+    pre_ref = (mix_ref * rrms_ref * norm_w.float()[None, :]).to(torch.bfloat16)
+    rstd_ref = torch.rsqrt((h_in.float() ** 2).mean(dim=(1, 2)) + 1.0e-20)
+
+    h_out = torch.empty_like(h_in)
+    pre_out = torch.empty_like(sub_out)
+    rstd_out = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+
+    # Sinkhorn bf16_rstd (256 rows -> >5 iters/core)
+    proj_bf16 = (torch.randn((rows, 32), dtype=torch.float32, device=dev) * 0.5).to(torch.bfloat16)
+    rstd_in = torch.zeros((rows, 8), dtype=torch.float32, device=dev)
+    rstd_in[:, 0] = rstd_ref
+    hc_scale = torch.tensor([0.05, 0.04, 0.03], dtype=torch.float32, device=dev)
+    hc_base = torch.randn((24,), dtype=torch.float32, device=dev) * 0.2
+    proj_scaled = proj_bf16[:, :24].float() * rstd_ref[:, None]
+    s_pre_ref = torch.sigmoid(proj_scaled[:, :4] * hc_scale[0] + hc_base[:4])
+    s_post_ref = 2.0 * torch.sigmoid(proj_scaled[:, 4:8] * hc_scale[1] + hc_base[4:8])
+    comb_raw = (proj_scaled[:, 8:24] * hc_scale[2] + hc_base[8:24]).reshape(rows, 4, 4)
+    s_comb_ref = torch.exp(comb_raw - comb_raw.amax(dim=(-2, -1), keepdim=True))
+    for _ in range(20):
+        s_comb_ref = s_comb_ref / (s_comb_ref.sum(dim=-1, keepdim=True) + 1.0e-6)
+        s_comb_ref = s_comb_ref / (s_comb_ref.sum(dim=-2, keepdim=True) + 1.0e-6)
+    s_pre = torch.empty((rows, 4), dtype=torch.float32, device=dev)
+    s_post = torch.empty((rows, 4), dtype=torch.float32, device=dev)
+    s_comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=dev)
+
+    # Split-K reduce stress (num_splits=24 multi-iter Axpy loop on tmpFp32)
+    q = (torch.randn((2, 8, 512), dtype=torch.float32, device=dev) * 0.2).to(torch.bfloat16)
+    kv_arena = (torch.randn((1024, 1, 512), dtype=torch.float32, device=dev) * 0.2).to(
+        torch.bfloat16
+    )
+    sink = torch.randn((8,), dtype=torch.float32, device=dev) * 0.5
+    topk = torch.randint(0, 1024, (2, 512), dtype=torch.int32, device=dev)
+    sm_scale = 512.0**-0.5
+    mla_ref = torch.empty_like(q)
+    ext.sparse_mla_fwd(q, kv_arena, sink, topk, mla_ref, sm_scale)
+    num_splits = 24
+    part_o = torch.empty((2 * num_splits, 8, 512), dtype=torch.float32, device=dev)
+    part_m = torch.empty((2 * num_splits, 8), dtype=torch.float32, device=dev)
+    part_l = torch.empty((2 * num_splits, 8), dtype=torch.float32, device=dev)
+    mla_splitk = torch.empty_like(q)
+
+    for it in range(12):
+        h_out.zero_()
+        pre_out.zero_()
+        rstd_out.zero_()
+        mla_splitk.zero_()
+        ext.mhc_post_add(sub_out, h_in, post_mix, comb_mix, h_out)
+        ext.mhc_pre_rmsnorm(h_in, pre_mix, norm_w, pre_out, 1.0e-20, rstd_out)
+        ext.mhc_sinkhorn_bf16_rstd(proj_bf16, rstd_in, hc_scale, hc_base, s_pre, s_post, s_comb)
+        ext.sparse_mla_splitk(
+            q, kv_arena, sink, topk, part_o, part_m, part_l, mla_splitk, num_splits, sm_scale
+        )
+        torch.npu.synchronize(dev)
+        assert (h_out.float() - h_ref.float()).abs().max().item() < 2.5e-2, f"post_add iter={it}"
+        assert (pre_out.float() - pre_ref.float()).abs().max().item() < 2.5e-2, f"pre_norm iter={it}"
+        assert (rstd_out[:, 0] - rstd_ref).abs().max().item() < 1e-4, f"rstd iter={it}"
+        assert (s_pre - s_pre_ref).abs().max().item() < 1e-4, f"sinkhorn pre iter={it}"
+        assert (s_post - s_post_ref).abs().max().item() < 1e-4, f"sinkhorn post iter={it}"
+        assert (s_comb - s_comb_ref).abs().max().item() < 1e-4, f"sinkhorn comb iter={it}"
+        assert (mla_splitk.float() - mla_ref.float()).abs().max().item() < 2e-2, (
+            f"splitk_reduce iter={it}"
+        )
+

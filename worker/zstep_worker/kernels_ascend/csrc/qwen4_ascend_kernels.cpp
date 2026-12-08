@@ -234,6 +234,7 @@ extern "C" __global__ __aicore__ void qwen4_grouped_gemma_rmsnorm(
     int32_t num_rows,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * Q4_HC_STREAMS;
@@ -301,6 +302,7 @@ extern "C" __global__ __aicore__ void qwen4_ungrouped_gemma_rmsnorm(
     int32_t D,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -362,6 +364,7 @@ extern "C" __global__ __aicore__ void qwen4_hc_down_act(
     int32_t num_rows,
     int32_t stride)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -443,6 +446,7 @@ extern "C" __global__ __aicore__ void qwen4_hc_up_mix_mean(
     GM_ADDR mixed_out_gm,
     int32_t num_rows)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t CHUNK = 256;
     constexpr int32_t N_CHUNKS = Q4_H / CHUNK;       // 8
     constexpr int32_t VEC_N = Q4_HC_STREAMS * CHUNK; // 1024
@@ -526,6 +530,7 @@ extern "C" __global__ __aicore__ void qwen4_hc_combine_and_rmsnorm(
     int32_t num_rows,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * Q4_HC_STREAMS;
@@ -615,6 +620,8 @@ extern "C" __global__ __aicore__ void qwen4_hc_combine_and_rmsnorm(
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         }
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
     }
@@ -638,6 +645,7 @@ extern "C" __global__ __aicore__ void qwen4_ple_hist_advance(
     int32_t is_decode,
     int32_t has_save)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_seqs) return;
@@ -744,6 +752,8 @@ extern "C" __global__ __aicore__ void qwen4_ple_hist_advance(
         AscendC::DataCopyPad(histG[static_cast<int64_t>(slot) * 2], triBuf, cp2i64);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
     }
 }
 
@@ -762,6 +772,7 @@ extern "C" __global__ __aicore__ void qwen4_ple_ngram_gather(
     int64_t row_start,
     int64_t row_end)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -866,6 +877,7 @@ extern "C" __global__ __aicore__ void qwen4_ple_signed_sqrt_gate_norm(
     int32_t num_rows,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * Q4_HC_STREAMS;
@@ -1017,6 +1029,7 @@ extern "C" __global__ __aicore__ void qwen4_ple_dilated_conv1d_add(
     int32_t is_decode,
     int32_t has_save)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     // Split 8192 channels into 8 chunks of 1024 contiguous channels -> 8*B tasks!
     constexpr int32_t CHUNK = 1024;
     constexpr int32_t N_CHUNKS = Q4_HC_HIDDEN / CHUNK;  // 8
@@ -1079,6 +1092,8 @@ extern "C" __global__ __aicore__ void qwen4_ple_dilated_conv1d_add(
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::Cast(wFp32, wBf16, AscendC::RoundMode::CAST_NONE, 4 * CHUNK);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             AscendC::PipeBarrier<PIPE_V>();
             loaded_ck = ck;
         }
@@ -1249,6 +1264,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_conv1d(
     int32_t is_decode,
     int32_t has_save)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t CHUNK = 512;
     int32_t n_chunks = conv_dim / CHUNK;
     int32_t bid = AscendC::GetBlockIdx();
@@ -1308,6 +1324,8 @@ extern "C" __global__ __aicore__ void qwen4_gdn_conv1d(
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::Cast(wFp32, wBf16, AscendC::RoundMode::CAST_NONE, 4 * CHUNK);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             AscendC::PipeBarrier<PIPE_V>();
             loaded_ck = ck;
         }
@@ -1457,6 +1475,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_delta_recurrence_gated_norm(
     int32_t is_decode,
     int32_t has_save)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_seqs * n_v;
@@ -1777,6 +1796,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_prefill_prep(
     int32_t conv_dim,
     int32_t proj_dim)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -1945,6 +1965,7 @@ extern "C" __global__ __aicore__ void qwen4_gdn_rmsnorm_gated(
     float eps,
     int32_t gate_is_sigmoid)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * n_v;
@@ -2052,6 +2073,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_qkv_norm_rope_scatter(
     int32_t qkv_idx_dim,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -2242,6 +2264,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_idx_k_compress(
     int32_t is_decode,
     int32_t has_save)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_seqs) return;
@@ -2418,6 +2441,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_idx_score(
     int32_t max_pages,
     int32_t max_blks)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     // Tile 64 blocks (= 16 KV pages) per work item with DaVinci src1RepStride=0 broadcast!
     // Zero V_S stalls on full 64-block tiles, 24 vector instructions for all 64 blocks x 4 heads.
     constexpr int32_t BLK_TILE = 64;
@@ -2478,6 +2502,8 @@ extern "C" __global__ __aicore__ void qwen4_qsa_idx_score(
             cur_seq = i32Buf.GetValue(8);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
             AscendC::Cast(qFp32, qBf16, AscendC::RoundMode::CAST_NONE, 4 * Q4_IDX_D);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
             AscendC::PipeBarrier<PIPE_V>();
             loaded_r = r;
         }
@@ -2587,6 +2613,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_gather_sparse_kv(
     int32_t max_sparse_blks,
     int32_t out_kv_stride)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t BLK_CHUNK = 32;  // 32 Block-4 blocks = 128 KV tokens per task
     constexpr int32_t BT_CACHE_CAP = 2048;
     int32_t n_chunks = (max_sparse_blks + BLK_CHUNK - 1) / BLK_CHUNK;  // 16 for 512
@@ -2802,6 +2829,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_fwd(
     int32_t max_sparse_blks,
     float sm_scale)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -3039,6 +3067,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk(
     int32_t num_splits,
     float sm_scale)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t r = bid / num_splits;
     int32_t sp = bid % num_splits;
@@ -3256,6 +3285,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk_reduce(
     int32_t Hq,
     int32_t num_splits)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * Hq;
@@ -3371,6 +3401,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_sigmoid_gate_mul(
     GM_ADDR out_gm,
     int32_t total_elems)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t TILE = 2048;
     int32_t n_tiles = (total_elems + TILE - 1) / TILE;
     int32_t bid = AscendC::GetBlockIdx();
@@ -3437,6 +3468,7 @@ extern "C" __global__ __aicore__ void qwen4_router_softmax_topk8_shared(
     int32_t sh_inter,
     int32_t row_stride)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -3588,6 +3620,7 @@ extern "C" __global__ __aicore__ void qwen4_batch_rollback_states(
     int32_t n_v,
     int32_t conv_dim)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     // Work items:
     //   [0 .. num_rb*n_gdn_layers - 1]: GDN ssm + conv for (rb, layer)
     //   [num_rb*n_gdn_layers .. +num_rb - 1]: QSA idx_k_tails (all 10 layers) + PLE conv + PLE hist for rb
@@ -3726,6 +3759,7 @@ extern "C" __global__ __aicore__ void qwen4_mtp_fuse_streams(
     GM_ADDR out_gm,
     int32_t num_rows)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t total = num_rows * Q4_HC_STREAMS;
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
@@ -3776,6 +3810,7 @@ extern "C" __global__ __aicore__ void qwen4_mtp_idx_k_tail_copy(
     int32_t num_seqs,
     int32_t restore_mode)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_seqs) return;
