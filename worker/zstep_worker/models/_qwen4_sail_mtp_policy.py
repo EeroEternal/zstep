@@ -124,6 +124,37 @@ def resolve_qwen4_mtp_max_batch_size(
     return min(hard_cap, default_max_batch)
 
 
+def are_qwen4_save_slots_chunk_aligned(
+    save_slot_ids: Iterable[int],
+    query_start_loc: Iterable[int],
+    *,
+    chunk_size: int = 64,
+) -> bool:
+    """Return True iff every non-negative checkpoint save row sits at a WY chunk end.
+
+    The fast Chunked WY GDN recurrence and tiled conv1d checkpoint saver emit saved
+    states at `last_row = min(q_start + (ci + 1) * chunk_size, q_end) - 1`. Checking
+    that every `save_slot >= 0` lands on `(row - q_start + 1) % chunk_size == 0` or
+    `row == q_end - 1` guarantees bit-exact equivalence with the scalar varlen path
+    without sacrificing Chunked WY prefill speed.
+    """
+    if chunk_size <= 0:
+        return False
+    saves = tuple(int(s) for s in save_slot_ids)
+    qsl = tuple(int(q) for q in query_start_loc)
+    if len(qsl) < 2:
+        return True
+    for seq_idx in range(len(qsl) - 1):
+        beg = qsl[seq_idx]
+        end = min(qsl[seq_idx + 1], len(saves))
+        for row in range(beg, end):
+            if saves[row] >= 0:
+                rel_len = row - beg + 1
+                if (rel_len % chunk_size != 0) and (row != end - 1):
+                    return False
+    return True
+
+
 def update_qwen4_mtp_bypass_state(
     *,
     step_slots: Iterable[int],
@@ -131,19 +162,22 @@ def update_qwen4_mtp_bypass_state(
     verified_slots: Iterable[int],
     bypassed_slots: set[int],
     max_batch_size: int,
+    restored_slots: Iterable[int] = (),
 ) -> set[int]:
     """Update per-slot MTP bypass state and return slots bypassed for this step.
 
-    Fresh sequences starting at position 0 clear any prior bypass mark on their
-    reused `req_slot`. When verified concurrency exceeds `max_batch_size`, all
-    slots in the step are marked bypassed so the batch transitions cleanly to
-    CUDA-Graphed non-speculative decode without introducing partial MTP KV gaps.
-    Once concurrency drops back within `max_batch_size`, already-bypassed slots
-    finish on non-speculative decode while newly arrived sequences resume MTP.
+    Fresh sequences starting at position 0 (or admitted via an APC prefix restore)
+    clear any prior bypass mark on their reused `req_slot`. When verified concurrency
+    exceeds `max_batch_size`, all slots in the step are marked bypassed so the batch
+    transitions cleanly to CUDA-Graphed non-speculative decode without introducing
+    partial MTP KV gaps. Once concurrency drops back within `max_batch_size`,
+    already-bypassed slots finish on non-speculative decode while newly arrived
+    sequences resume MTP.
     """
     all_step_slots = tuple(step_slots)
+    restored_set = set(restored_slots)
     for slot, start_pos in zip(all_step_slots, start_positions, strict=True):
-        if start_pos == 0:
+        if start_pos == 0 or slot in restored_set:
             bypassed_slots.discard(slot)
 
     active_verified = tuple(verified_slots)

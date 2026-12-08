@@ -1058,6 +1058,75 @@ def _qwen4_gdn_chunk_wy_prep_kernel(
 
 
 @triton.jit
+def _qwen4_causal_conv1d_save_checkpoints_kernel(
+    qkvzba_ptr,
+    conv_state_ptr,
+    save_conv_state_ptr,
+    save_slot_ids_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    stride_in_row,
+    stride_state_slot,
+    CONV_DIM: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Save exact 3-tap conv1d states at chunk-aligned APC checkpoint rows before state update."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    t_blk = tl.program_id(1).to(tl.int64)
+    c_blk = tl.program_id(2).to(tl.int64)
+    c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = c < CONV_DIM
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    t_start = q_start + t_blk * BLOCK_T
+    if t_start >= q_end:
+        return
+
+    last_row = tl.minimum(t_start + BLOCK_T, q_end) - 1
+    save_slot = tl.load(save_slot_ids_ptr + last_row).to(tl.int64)
+    if save_slot < 0:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    state_base = conv_state_ptr + slot * stride_state_slot + c * 3
+    rel = last_row - q_start
+
+    s2 = tl.load(qkvzba_ptr + last_row * stride_in_row + c, mask=mask, other=0.0).to(tl.bfloat16)
+    if rel >= 1:
+        s1 = tl.load(qkvzba_ptr + (last_row - 1) * stride_in_row + c, mask=mask, other=0.0).to(
+            tl.bfloat16
+        )
+    elif start_pos > 0:
+        s1 = tl.load(state_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
+    else:
+        s1 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+
+    if rel >= 2:
+        s0 = tl.load(qkvzba_ptr + (last_row - 2) * stride_in_row + c, mask=mask, other=0.0).to(
+            tl.bfloat16
+        )
+    elif rel == 1:
+        if start_pos > 0:
+            s0 = tl.load(state_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
+        else:
+            s0 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+    else:
+        if start_pos > 0:
+            s0 = tl.load(state_base + 1, mask=mask, other=0.0).to(tl.bfloat16)
+        else:
+            s0 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+
+    save_base = save_conv_state_ptr + save_slot * stride_state_slot + c * 3
+    tl.store(save_base + 0, s0, mask=mask)
+    tl.store(save_base + 1, s1, mask=mask)
+    tl.store(save_base + 2, s2, mask=mask)
+
+
+@triton.jit
 def _qwen4_gdn_chunk_recurrence_kernel(
     q_norm_ptr,
     k_norm_ptr,
@@ -1069,11 +1138,14 @@ def _qwen4_gdn_chunk_recurrence_kernel(
     positions_ptr,
     req_slot_ids_ptr,
     attn_out_ptr,
+    save_ssm_state_ptr,
+    save_slot_ids_ptr,
     stride_ssm_slot,
     stride_ssm_head,
     CHUNK: tl.constexpr,
     BLOCK_V: tl.constexpr,
     N_V_HEADS: tl.constexpr = 6,
+    HAS_SAVE_STATES: tl.constexpr = False,
 ):
     V_DIM: tl.constexpr = N_V_HEADS * 128
     seq_idx = tl.program_id(0).to(tl.int64)
@@ -1155,6 +1227,17 @@ def _qwen4_gdn_chunk_recurrence_kernel(
             k.to(tl.float32) * tl.where(valid, tl.exp(g_last - g_cum), 0.0)[:, None]
         ).to(tl.bfloat16)
         state = state * tl.exp(g_last) + tl.dot(tl.trans(k_decay), v_new_bf16)
+        if HAS_SAVE_STATES:
+            save_slot = tl.load(save_slot_ids_ptr + last_row).to(tl.int64)
+            if save_slot >= 0:
+                save_ptrs = (
+                    save_ssm_state_ptr
+                    + save_slot * stride_ssm_slot
+                    + v_head * stride_ssm_head
+                    + offs_v[None, :] * 128
+                    + offs_k[:, None]
+                )
+                tl.store(save_ptrs, state)
 
     tl.store(ssm_ptrs, state)
 
@@ -1183,6 +1266,7 @@ def qwen4_linear_attn_prefill_varlen(
     save_conv_state: torch.Tensor | None = None,
     save_ssm_state: torch.Tensor | None = None,
     save_slot_ids: torch.Tensor | None = None,
+    save_chunk_aligned: bool = False,
 ) -> torch.Tensor:
     rows = qkvzba.shape[0]
     eff_max_len = max_seq_len if max_seq_len > 0 else rows
@@ -1190,10 +1274,10 @@ def qwen4_linear_attn_prefill_varlen(
     conv_dim = (n_k_heads * 2 + n_v_heads) * 128
     conv_blks = conv_dim // 128
     has_save = save_slot_ids is not None and save_conv_state is not None and save_ssm_state is not None
-    if eff_max_len >= 64 and not has_save:
-        _qwen4_causal_conv1d_prefill_tiled_kernel[
-            (num_seqs, triton.cdiv(eff_max_len, 64), conv_blks)
-        ](
+    use_fast_chunked = eff_max_len >= 64 and (not has_save or save_chunk_aligned)
+    if use_fast_chunked:
+        max_chunks = triton.cdiv(eff_max_len, 64)
+        _qwen4_causal_conv1d_prefill_tiled_kernel[(num_seqs, max_chunks, conv_blks)](
             qkvzba,
             conv_state,
             conv_w,
@@ -1208,6 +1292,22 @@ def qwen4_linear_attn_prefill_varlen(
             BLOCK_C=128,
             num_warps=4,
         )
+        if has_save:
+            _qwen4_causal_conv1d_save_checkpoints_kernel[(num_seqs, max_chunks, conv_blks)](
+                qkvzba,
+                conv_state,
+                save_conv_state,
+                save_slot_ids,
+                query_start_loc,
+                positions,
+                req_slot_ids,
+                qkvzba.stride(0),
+                conv_state.stride(0),
+                CONV_DIM=conv_dim,
+                BLOCK_T=64,
+                BLOCK_C=128,
+                num_warps=4,
+            )
         _qwen4_causal_conv1d_state_update_kernel[(num_seqs, conv_blks)](
             qkvzba,
             conv_state,
@@ -1238,7 +1338,7 @@ def qwen4_linear_attn_prefill_varlen(
             HAS_SAVE_STATES=has_save,
             num_warps=4,
         )
-    if gdn_wy_ws is not None and eff_max_len >= 64 and not has_save:
+    if gdn_wy_ws is not None and use_fast_chunked:
         max_chunks = triton.cdiv(eff_max_len, 64)
         _qwen4_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, n_v_heads)](
             qkv_conv_buf,
@@ -1269,11 +1369,14 @@ def qwen4_linear_attn_prefill_varlen(
             positions,
             req_slot_ids,
             attn_raw_buf,
+            save_ssm_state if has_save else ssm_state,
+            save_slot_ids if has_save else req_slot_ids,
             ssm_state.stride(0),
             ssm_state.stride(1),
             CHUNK=64,
             BLOCK_V=32,
             N_V_HEADS=n_v_heads,
+            HAS_SAVE_STATES=has_save,
             num_warps=4,
         )
     else:

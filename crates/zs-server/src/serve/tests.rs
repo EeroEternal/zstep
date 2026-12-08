@@ -335,6 +335,68 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         .is_err(),
         "ZSTEP_SWA_KV_PAGES > 0 with --dram-kv-blocks > 0 must fail loudly"
     );
+
+    // Issue #196: Qwen4 enables real hybrid-GDN APC (8 pages/node, 255 recurrent checkpoints)
+    // and never silently accepts `--enable-prefix-caching` only to turn it off.
+    let qwen4_dir =
+        TempModelDir(std::env::temp_dir().join(format!("zstep_qwen4_apc_{}", std::process::id())));
+    std::fs::create_dir_all(&qwen4_dir.0).expect("qwen4 temp dir");
+    std::fs::write(
+        qwen4_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_moe"}"#,
+    )
+    .expect("write qwen4 config");
+    let qwen4_path = qwen4_dir.0.to_str().expect("utf8 path");
+    let qwen4_apc =
+        parse(&["--model-dir", qwen4_path, "--enable-prefix-caching"]).expect("qwen4 apc ok");
+    assert!(qwen4_apc.enable_prefix_caching);
+    assert_eq!(
+        qwen4_apc.resolved_apc_geometry().expect("qwen4 apc"),
+        (8, 255)
+    );
+    assert_eq!(
+        qwen4_apc
+            .engine_config(None)
+            .launch
+            .num_recurrent_checkpoints,
+        255
+    );
+    let qwen4_no_apc =
+        parse(&["--model-dir", qwen4_path, "--no-enable-prefix-caching"]).expect("qwen4 no-apc");
+    assert!(!qwen4_no_apc.enable_prefix_caching);
+    assert_eq!(
+        qwen4_no_apc.resolved_apc_geometry().expect("qwen4 no-apc"),
+        (0, 0)
+    );
+    assert_eq!(
+        qwen4_no_apc
+            .engine_config(None)
+            .launch
+            .num_recurrent_checkpoints,
+        0
+    );
+
+    // Unsupported APC model (`hy_v4_flash`): omitted flag resolves honestly to false,
+    // while explicit `--enable-prefix-caching` fails fast instead of silently disabling.
+    let hy4_dir =
+        TempModelDir(std::env::temp_dir().join(format!("zstep_hy4_apc_{}", std::process::id())));
+    std::fs::create_dir_all(&hy4_dir.0).expect("hy4 temp dir");
+    std::fs::write(
+        hy4_dir.0.join("config.json"),
+        r#"{"model_type":"hy_v4_flash"}"#,
+    )
+    .expect("write hy4 config");
+    let hy4_path = hy4_dir.0.to_str().expect("utf8 path");
+    let hy4_default = parse(&["--model-dir", hy4_path]).expect("hy4 default ok");
+    assert!(!hy4_default.enable_prefix_caching);
+    assert_eq!(
+        hy4_default.resolved_apc_geometry().expect("hy4 default"),
+        (0, 0)
+    );
+    assert!(
+        parse(&["--model-dir", hy4_path, "--enable-prefix-caching"]).is_err(),
+        "explicit --enable-prefix-caching on hy_v4_flash must fail loudly"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

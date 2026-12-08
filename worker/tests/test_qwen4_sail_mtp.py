@@ -16,6 +16,7 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_MTP_TAIL_BUCKETS,
     QWEN4_VERIFY_GRAPH_BUCKETS,
+    are_qwen4_save_slots_chunk_aligned,
     compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
     is_qwen4_verify_graph_eligible,
@@ -365,3 +366,46 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
     assert "self.block_table_gpu[:b, :pt_cols].copy_(" in mtp_src
     assert "and (verify_width == 0)" in sail_src
     assert "output=self.target_multi_hidden_buf[:rows_pad]" in sail_src
+    # Ratchet: Issue #196 Qwen4 SAIL APC recurrent checkpoint save/restore stays wired
+    assert "self.num_recurrent_checkpoints" in sail_src
+    assert "plan.compressor_slot_ids(num_seqs)" in sail_src
+    assert "are_qwen4_save_slots_chunk_aligned(" in sail_src
+    assert "apc_restored_seq_indices=step.restored_seq_indices" in sail_src
+    assert "apc_restored_seq_indices:" in mtp_src
+
+
+def test_qwen4_apc_chunk_alignment_and_restored_bypass_reset() -> None:
+    # 1. Pure 128-token APC checkpoints in a 256-token prefill -> chunk-aligned (64)
+    saves_256 = [-1] * 256
+    saves_256[127] = 0
+    saves_256[255] = 1
+    assert are_qwen4_save_slots_chunk_aligned(saves_256, [0, 256], chunk_size=64)
+
+    # 2. Mixed batch: seq 0 decode (1 tok, no save) + seq 1 prefill (150 tok, save at 127)
+    saves_mixed = [-1] * 151
+    saves_mixed[1 + 127] = 3
+    assert are_qwen4_save_slots_chunk_aligned(saves_mixed, [0, 1, 151], chunk_size=64)
+
+    # 3. Unaligned mid-chunk save (e.g. row 50 in a 150-token prefill) -> False (falls back to varlen)
+    saves_unaligned = [-1] * 150
+    saves_unaligned[50] = 2
+    assert not are_qwen4_save_slots_chunk_aligned(saves_unaligned, [0, 150], chunk_size=64)
+
+    # 4. Save on the exact final row of a sequence -> aligned with last_row of final chunk
+    saves_tail = [-1] * 100
+    saves_tail[99] = 4
+    assert are_qwen4_save_slots_chunk_aligned(saves_tail, [0, 100], chunk_size=64)
+
+    # 5. Fresh APC-restored sequence (start_pos=8192 > 0) clears stale bypass mark on reused slot
+    bypassed = {3, 7}
+    out = update_qwen4_mtp_bypass_state(
+        step_slots=[3, 7],
+        start_positions=[8192, 40],
+        verified_slots=[3, 7],
+        bypassed_slots=bypassed,
+        max_batch_size=64,
+        restored_slots=[3],
+    )
+    assert out == {7}
+    assert 3 not in bypassed
+    assert 7 in bypassed
