@@ -26,7 +26,7 @@ BUILD_DIR=""
 INSTALL_PREBUILT=0
 CLEAN=0
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 16)}"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo python3)}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
