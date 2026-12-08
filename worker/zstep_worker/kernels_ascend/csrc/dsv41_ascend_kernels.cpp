@@ -2913,6 +2913,7 @@ extern "C" __global__ __aicore__ void dsv41_comp_cr2_pool_norm_rope_scatter(
     int64_t mla_arena_base,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     constexpr int32_t D = 512;
     constexpr int32_t MAX_STRIDE = 1024;
     const bool vec_gate = (sc_dim == D);
@@ -3015,13 +3016,16 @@ extern "C" __global__ __aicore__ void dsv41_comp_cr2_pool_norm_rope_scatter(
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
                 AscendC::DataCopy(stateG[st_base], curFp32, 2 * D);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
             if (rel_p > 0 && r > 0) {
                 AscendC::DataCopy(prevBf16, cBothG[static_cast<int64_t>(r - 1) * stride], stride);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
                 AscendC::Cast(prevFp32, prevBf16, AscendC::RoundMode::CAST_NONE, stride);
+                AscendC::PipeBarrier<PIPE_V>();
             } else {
                 int64_t st_base = (c_slot * 8 + ring_i) * (2 * D);
                 AscendC::DataCopy(prevFp32, stateG[st_base], 2 * D);
@@ -3060,7 +3064,9 @@ extern "C" __global__ __aicore__ void dsv41_comp_cr2_pool_norm_rope_scatter(
                 AscendC::DataCopy(stateG[st_base], curFp32, D);
                 AscendC::DataCopy(stateG[st_base + D], scBuf, 8);
                 AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
             }
             float prev_sc = 0.0f;
             if (rel_p > 0 && r > 0) {

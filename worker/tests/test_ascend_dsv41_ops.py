@@ -2624,8 +2624,20 @@ def test_ascend_comp_cr2_vec_gate_512_parity_on_npu() -> None:
 
 
 def test_ascend_mix_mla_ws_bytes_cpu() -> None:
-    """MIX MLA workspace calculators are 512B-aligned and cover 24-AIC 910C <= 64 MiB."""
+    """MIX MLA workspace calculators are 512B-aligned and AscendRuntimeConfig centralizes env flags."""
+    from zstep_worker.ascend_config import AscendRuntimeConfig
     from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    cfg_default = AscendRuntimeConfig.from_env({})
+    assert cfg_default.enable_mix_mla is True
+    assert cfg_default.enable_mix_sparse_prefill is True
+    assert "ascend_mix_mla=1" in cfg_default.format_log_fragment()
+    assert "ascend_mix_sparse=1" in cfg_default.format_log_fragment()
+    cfg_off = AscendRuntimeConfig.from_env(
+        {"ZSTEP_ASCEND_MIX_MLA": "0", "ZSTEP_ASCEND_MIX_SPARSE_PREFILL": "false"}
+    )
+    assert cfg_off.enable_mix_mla is False
+    assert cfg_off.enable_mix_sparse_prefill is False
 
     for b in (1, 16, 32, 64):
         for k in (1, 64, 128, 383, 640):

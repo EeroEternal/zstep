@@ -19,7 +19,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import gc
 import json
-import os
 from pathlib import Path
 import time
 from typing import Any
@@ -3013,15 +3012,13 @@ class DeepSeekV41AscendStepRunner:
             else None
         )
         self._mix_mla_enabled: bool = (
-            os.environ.get("ZSTEP_ASCEND_MIX_MLA", "1").strip().lower()
-            not in ("0", "false", "no")
+            self.ascend_cfg.enable_mix_mla
             and _ext_mix is not None
             and _ext_mix.has_mix_seq_shared_mla()
             and self.head_dim == 512
         )
         self._mix_sparse_prefill_enabled: bool = (
-            os.environ.get("ZSTEP_ASCEND_MIX_SPARSE_PREFILL", "1").strip().lower()
-            not in ("0", "false", "no")
+            self.ascend_cfg.enable_mix_sparse_prefill
             and _ext_mix is not None
             and _ext_mix.has_mix_sparse_prefill_mla()
             and self.head_dim == 512
