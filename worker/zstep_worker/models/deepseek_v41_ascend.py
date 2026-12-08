@@ -1192,8 +1192,11 @@ class DeepSeekV41AscendStepRunner:
                         cwgate = _get_tensor(f"{p}.attn.compressor.wgate.weight").to(
                             torch.bfloat16
                         ).to(self.device)
+                        wboth_cat = torch.cat((cwkv.t(), cwgate.t()), dim=1)
+                        if cwgate.shape[0] == 1:
+                            wboth_cat = F.pad(wboth_cat, (0, 15))
                         wboth_t = ascend_ops.cast_weight_nz(
-                            F.pad(torch.cat((cwkv.t(), cwgate.t()), dim=1), (0, 15)).contiguous(),
+                            wboth_cat.contiguous(),
                             enable=nz,
                         )
                     else:
@@ -3315,11 +3318,16 @@ class DeepSeekV41AscendStepRunner:
                     else None
                 )
                 fused_cr2_done = False
+                sc_dim_w = (
+                    int(comp.wgate_weight.shape[0]) if comp.wgate_weight is not None else 1
+                )
+                expected_wboth_cols = 1024 if sc_dim_w == self.head_dim else 528
                 if (
                     ext_comp is not None
                     and comp_cr2_ctx is not None
                     and comp.wboth_bf16_t is not None
-                    and comp.wboth_bf16_t.shape[1] == 528
+                    and sc_dim_w in (1, self.head_dim)
+                    and comp.wboth_bf16_t.shape[1] == expected_wboth_cols
                 ):
                     (
                         ring_idx,
@@ -3349,6 +3357,7 @@ class DeepSeekV41AscendStepRunner:
                         self.row_rel_pos_npu[:rows],
                         lat_buf,
                         self.kv_arena,
+                        sc_dim=sc_dim_w,
                         mla_arena_base=self.mla_arena_base[kv_src],
                         eps=self.norm_eps,
                     )
@@ -3358,7 +3367,7 @@ class DeepSeekV41AscendStepRunner:
                     if comp.wboth_bf16_t is not None:
                         c_both = torch.matmul(x_norm, comp.wboth_bf16_t).float()
                         c_kv = c_both[:, : self.head_dim]
-                        c_sc = c_both[:, self.head_dim : self.head_dim + 1]
+                        c_sc = c_both[:, self.head_dim : self.head_dim + sc_dim_w]
                     else:
                         x_f32 = x_norm.float()
                         c_kv = torch.matmul(x_f32, comp.wkv_weight.t())

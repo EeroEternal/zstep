@@ -282,6 +282,7 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
                 ctypes.c_void_p,
                 ctypes.c_int32,
+                ctypes.c_int32,
                 ctypes.c_int64,
                 ctypes.c_float,
                 ctypes.c_void_p,
@@ -634,6 +635,43 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_tp_top2_reduce.restype = None
+        if hasattr(lib, "zstep_launch_engram_lookup_dequant"):
+            lib.zstep_launch_engram_lookup_dequant.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_engram_lookup_dequant.restype = None
+        if hasattr(lib, "zstep_launch_engram_gated_residual"):
+            lib.zstep_launch_engram_gated_residual.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.zstep_launch_engram_gated_residual.restype = None
         if hasattr(lib, "zstep_set_max_aiv_cores"):
             lib.zstep_set_max_aiv_cores.argtypes = [ctypes.c_int32]
             lib.zstep_set_max_aiv_cores.restype = None
@@ -674,6 +712,78 @@ class _AscendCOpsBridge:
 
     def has_tp_top2_reduce(self) -> bool:
         return hasattr(self._lib, "zstep_launch_tp_top2_reduce")
+
+    def has_engram_lookup_dequant(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_engram_lookup_dequant")
+
+    def has_engram_gated_residual(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_engram_gated_residual")
+
+    def engram_lookup_dequant(
+        self,
+        token_ids_i32: torch.Tensor,
+        prev_window_i32: torch.Tensor,
+        row_seq_ids_i64: torch.Tensor,
+        row_rel_pos_i64: torch.Tensor,
+        token_map_i64: torch.Tensor,
+        multipliers_i64: torch.Tensor,
+        primes_i64: torch.Tensor,
+        offsets_i64: torch.Tensor,
+        weight_u8: torch.Tensor,
+        scale_u8: torch.Tensor,
+        code_lut_f32: torch.Tensor,
+        scale_lut_f32: torch.Tensor,
+        out_bf16: torch.Tensor,
+        *,
+        vocab_start_idx: int,
+        vocab_end_idx: int,
+        pad_compressed_id: int,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_engram_lookup_dequant(
+            token_ids_i32.data_ptr(),
+            prev_window_i32.data_ptr(),
+            row_seq_ids_i64.data_ptr(),
+            row_rel_pos_i64.data_ptr(),
+            token_map_i64.data_ptr(),
+            multipliers_i64.data_ptr(),
+            primes_i64.data_ptr(),
+            offsets_i64.data_ptr(),
+            weight_u8.data_ptr(),
+            scale_u8.data_ptr(),
+            code_lut_f32.data_ptr(),
+            scale_lut_f32.data_ptr(),
+            out_bf16.data_ptr(),
+            int(token_ids_i32.shape[0]),
+            int(prev_window_i32.shape[0]),
+            int(token_map_i64.shape[0]),
+            int(vocab_start_idx),
+            int(vocab_end_idx),
+            max(1, int(weight_u8.shape[0])),
+            int(pad_compressed_id),
+            self._stream_ptr(out_bf16.device),
+        )
+        return out_bf16
+
+    def engram_gated_residual(
+        self,
+        h_stream_bf16: torch.Tensor,
+        h_orig_bf16: torch.Tensor | None,
+        kv_proj_bf16: torch.Tensor,
+        qk_prod_f32: torch.Tensor,
+        *,
+        norm_eps: float = 1.0e-20,
+    ) -> torch.Tensor:
+        self._lib.zstep_launch_engram_gated_residual(
+            h_stream_bf16.data_ptr(),
+            h_orig_bf16.data_ptr() if h_orig_bf16 is not None else 0,
+            kv_proj_bf16.data_ptr(),
+            qk_prod_f32.data_ptr(),
+            int(h_stream_bf16.shape[0]),
+            int(h_stream_bf16.shape[2]),
+            float(norm_eps),
+            self._stream_ptr(h_stream_bf16.device),
+        )
+        return h_stream_bf16
 
     def tp_top1_reduce(
         self,
@@ -1473,6 +1583,7 @@ class _AscendCOpsBridge:
         latent_unrot_out: torch.Tensor,
         kv_arena: torch.Tensor,
         *,
+        sc_dim: int = 1,
         mla_arena_base: int,
         eps: float = 1e-6,
     ) -> None:
@@ -1490,6 +1601,7 @@ class _AscendCOpsBridge:
             latent_unrot_out.data_ptr(),
             kv_arena.data_ptr(),
             int(c_both.shape[0]),
+            int(sc_dim),
             int(mla_arena_base),
             float(eps),
             self._stream_ptr(c_both.device),
@@ -2096,6 +2208,36 @@ def _get_ue8m0_lut(device: torch.device) -> torch.Tensor:
         lut = torch.tensor(vals, dtype=torch.float32, device=device)
         _UE8M0_LUT_CACHE[device] = lut
     return lut
+
+
+_INT8_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_ROT_T_BF16_CACHE: dict[tuple[int, int, int, torch.device], torch.Tensor] = {}
+
+
+def _get_int8_lut(device: torch.device) -> torch.Tensor:
+    lut = _INT8_LUT_CACHE.get(device)
+    if lut is None:
+        vals = [float(b - 256 if b >= 128 else b) for b in range(256)]
+        lut = torch.tensor(vals, dtype=torch.float32, device=device)
+        _INT8_LUT_CACHE[device] = lut
+    return lut
+
+
+def _get_rot_t_bf16(rotation_block_f32: torch.Tensor) -> torch.Tensor:
+    key = (
+        id(rotation_block_f32),
+        int(rotation_block_f32.data_ptr()),
+        int(rotation_block_f32._version),
+        rotation_block_f32.device,
+    )
+    cached = _ROT_T_BF16_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rot_t = rotation_block_f32.t().to(torch.bfloat16).contiguous()
+    if len(_ROT_T_BF16_CACHE) >= 32:
+        _ROT_T_BF16_CACHE.clear()
+    _ROT_T_BF16_CACHE[key] = rot_t
+    return rot_t
 
 
 def _find_cann_root() -> Path | None:
@@ -3260,13 +3402,91 @@ def engram_lookup_dequant_npu(
     vocab_end_idx: int,
     pad_compressed_id: int,
     out: torch.Tensor,
+    code_is_int8: bool = False,
 ) -> torch.Tensor:
-    """Exact stateless Engram V2 4-gram lookup + FP8(E4M3FN, UE8M0) dequant -> `[rows, 6144]` BF16.
+    """Exact stateless Engram V2 4-gram lookup + E4M3FN/int8_sym + UE8M0 dequant -> `[rows, 6144]`.
 
-    100% vectorized on NPU AIV with zero AiCPU fallbacks and full NPUGraph compatibility.
+    Uses fused Ascend C `dsv41_engram_lookup_dequant` on NPU (short-circuiting out-of-shard
+    misses with zero HBM reads) with a vectorized PyTorch fallback for CPU/reference tests.
     """
     rows = token_ids.shape[0]
     device = token_ids.device
+    if (
+        device.type == "npu"
+        and out.dtype == torch.bfloat16
+        and out.shape == (rows, 6144)
+        and out.is_contiguous()
+        and weight_fp8.dtype == torch.uint8
+        and scale_u8.dtype == torch.uint8
+        and weight_fp8.ndim == 2
+        and weight_fp8.shape[1] == 256
+        and scale_u8.ndim == 2
+        and scale_u8.shape[1] == 8
+        and weight_fp8.is_contiguous()
+        and scale_u8.is_contiguous()
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_engram_lookup_dequant():
+            tok_i32 = (
+                token_ids
+                if token_ids.dtype == torch.int32 and token_ids.is_contiguous()
+                else token_ids.to(torch.int32).contiguous()
+            )
+            prev_i32 = (
+                prev_window
+                if prev_window.dtype == torch.int32 and prev_window.is_contiguous()
+                else prev_window.to(torch.int32).contiguous()
+            )
+            seq_i64 = (
+                row_seq_ids
+                if row_seq_ids.dtype == torch.int64 and row_seq_ids.is_contiguous()
+                else row_seq_ids.to(torch.int64).contiguous()
+            )
+            rel_i64 = (
+                row_rel_pos
+                if row_rel_pos.dtype == torch.int64 and row_rel_pos.is_contiguous()
+                else row_rel_pos.to(torch.int64).contiguous()
+            )
+            tmap_i64 = (
+                token_map
+                if token_map.dtype == torch.int64 and token_map.is_contiguous()
+                else token_map.to(torch.int64).contiguous()
+            )
+            mult_i64 = (
+                multipliers
+                if multipliers.dtype == torch.int64 and multipliers.is_contiguous()
+                else multipliers.to(torch.int64).contiguous()
+            )
+            primes_i64 = (
+                primes
+                if primes.dtype == torch.int64 and primes.is_contiguous()
+                else primes.to(torch.int64).contiguous()
+            )
+            offs_i64 = (
+                offsets
+                if offsets.dtype == torch.int64 and offsets.is_contiguous()
+                else offsets.to(torch.int64).contiguous()
+            )
+            code_lut = _get_int8_lut(device) if code_is_int8 else _get_e4m3_lut(device)
+            scale_lut = _get_ue8m0_lut(device)
+            return ext.engram_lookup_dequant(
+                tok_i32,
+                prev_i32,
+                seq_i64,
+                rel_i64,
+                tmap_i64,
+                mult_i64,
+                primes_i64,
+                offs_i64,
+                weight_fp8,
+                scale_u8,
+                code_lut,
+                scale_lut,
+                out,
+                vocab_start_idx=vocab_start_idx,
+                vocab_end_idx=vocab_end_idx,
+                pad_compressed_id=pad_compressed_id,
+            )
     row_idx = torch.arange(rows, dtype=torch.int64, device=device)
 
     # Gather 4-gram [shift=0, 1, 2, 3] from token_ids and prev_window[seq_idx, 0..2]
@@ -3313,12 +3533,13 @@ def engram_lookup_dequant_npu(
 
     w_u8 = weight_fp8.index_select(0, local_r)  # [rows * 24, 256]
     s_u8 = scale_u8.index_select(0, local_r)  # [rows * 24, 8]
-    # Both E4M3 (3-bit mantissa) and UE8M0 (exact power-of-2, 8-bit exp) are bit-for-bit
-    # exact in BF16; using flat index_select on BF16 LUTs is ~30x faster on Ascend 910C
-    # (15.47ms -> 0.51ms across 2 Engram layers at B=256) than multi-dim fancy indexing in FP32.
-    e4m3_bf16 = _get_e4m3_lut(device).to(torch.bfloat16)
+    code_bf16 = (
+        _get_int8_lut(device).to(torch.bfloat16)
+        if code_is_int8
+        else _get_e4m3_lut(device).to(torch.bfloat16)
+    )
     ue8m0_bf16 = _get_ue8m0_lut(device).to(torch.bfloat16)
-    w_b = e4m3_bf16.index_select(0, w_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 32)
+    w_b = code_bf16.index_select(0, w_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 32)
     s_b = ue8m0_bf16.index_select(0, s_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 1)
     mask_b = in_range.to(torch.bfloat16).view(rows, 24, 1, 1)
     out.copy_((w_b * s_b * mask_b).reshape(rows, 6144))
@@ -3331,17 +3552,60 @@ def engram_gated_residual_npu(
     qk_prod_f32: torch.Tensor,
     *,
     norm_eps: float = 1.0e-20,
+    rotation_block_f32: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """In-place Engram V2 gated residual update on 4-stream `h_stream` (`[rows, 4, H]`)."""
     rows, _hc, hidden = h_stream.shape
+    if (
+        h_stream.device.type == "npu"
+        and h_stream.dtype == torch.bfloat16
+        and kv_proj.dtype == torch.bfloat16
+        and qk_prod_f32.dtype == torch.float32
+        and h_stream.ndim == 3
+        and h_stream.shape[1] == 4
+        and hidden <= 5120
+        and hidden % 64 == 0
+        and kv_proj.shape == (rows, 5 * hidden)
+        and qk_prod_f32.shape == (4, hidden)
+        and h_stream.is_contiguous()
+        and (
+            rotation_block_f32 is None
+            or (
+                rotation_block_f32.ndim == 2
+                and rotation_block_f32.shape[0] == rotation_block_f32.shape[1]
+                and rotation_block_f32.shape[0] > 0
+                and hidden % int(rotation_block_f32.shape[0]) == 0
+            )
+        )
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_engram_gated_residual():
+            kv_c = kv_proj if kv_proj.is_contiguous() else kv_proj.contiguous()
+            qk_c = qk_prod_f32 if qk_prod_f32.is_contiguous() else qk_prod_f32.contiguous()
+            h_orig_bf16: torch.Tensor | None = None
+            if rotation_block_f32 is not None:
+                bsz = int(rotation_block_f32.shape[0])
+                rot_t_bf16 = _get_rot_t_bf16(rotation_block_f32)
+                h_orig_bf16 = torch.mm(h_stream.view(-1, bsz), rot_t_bf16).view_as(h_stream)
+            return ext.engram_gated_residual(
+                h_stream,
+                h_orig_bf16,
+                kv_c,
+                qk_c,
+                norm_eps=norm_eps,
+            )
     key_f32 = kv_proj[:, : 4 * hidden].float().view(rows, 4, hidden)
     val_f32 = kv_proj[:, 4 * hidden :].float().unsqueeze(1)
     h_f32 = h_stream.float()
-    rstd = torch.rsqrt(h_f32.square().mean(-1) + norm_eps) * torch.rsqrt(
+    orig_f32 = h_f32
+    if rotation_block_f32 is not None:
+        bsz = int(rotation_block_f32.shape[0])
+        orig_f32 = (orig_f32.unflatten(-1, (-1, bsz)) @ rotation_block_f32.t()).flatten(-2)
+    rstd = torch.rsqrt(orig_f32.square().mean(-1) + norm_eps) * torch.rsqrt(
         key_f32.square().mean(-1) + norm_eps
     )
     dot = (
-        (h_f32 * qk_prod_f32.unsqueeze(0) * key_f32).sum(-1)
+        (orig_f32 * qk_prod_f32.unsqueeze(0) * key_f32).sum(-1)
         * rstd
         * (float(hidden) ** -0.5)
     )
