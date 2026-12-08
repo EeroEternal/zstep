@@ -397,6 +397,41 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         parse(&["--model-dir", hy4_path, "--enable-prefix-caching"]).is_err(),
         "explicit --enable-prefix-caching on hy_v4_flash must fail loudly"
     );
+
+    // Explicit vs default `--allreduce-blocks` / `--allreduce-threads` tracking (Issue #200):
+    // Omitted flags keep explicit=false so SAIL runners honor ZSTEP_SAIL_AR_* / policy JSON,
+    // while explicitly passing even default numeric values (8 / 256) marks explicit=true.
+    let ar_default = parse(&["--model-dir", "/tmp/m"]).expect("ar default ok");
+    assert_eq!(ar_default.allreduce_blocks, 8);
+    assert_eq!(ar_default.allreduce_threads, 256);
+    assert!(!ar_default.allreduce_blocks_explicit);
+    assert!(!ar_default.allreduce_threads_explicit);
+    let ar_default_launch = ar_default.engine_config(None).launch;
+    assert!(!ar_default_launch.allreduce_blocks_explicit);
+    assert!(!ar_default_launch.allreduce_threads_explicit);
+
+    let ar_explicit_same = parse(&[
+        "--model-dir",
+        "/tmp/m",
+        "--allreduce-blocks",
+        "8",
+        "--allreduce-threads",
+        "256",
+    ])
+    .expect("ar explicit default values ok");
+    assert_eq!(ar_explicit_same.allreduce_blocks, 8);
+    assert_eq!(ar_explicit_same.allreduce_threads, 256);
+    assert!(ar_explicit_same.allreduce_blocks_explicit);
+    assert!(ar_explicit_same.allreduce_threads_explicit);
+    let ar_explicit_launch = ar_explicit_same.engine_config(None).launch;
+    assert!(ar_explicit_launch.allreduce_blocks_explicit);
+    assert!(ar_explicit_launch.allreduce_threads_explicit);
+
+    let ar_blocks_only =
+        parse(&["--model-dir", "/tmp/m", "--allreduce-blocks", "64"]).expect("ar blocks only ok");
+    assert_eq!(ar_blocks_only.allreduce_blocks, 64);
+    assert!(ar_blocks_only.allreduce_blocks_explicit);
+    assert!(!ar_blocks_only.allreduce_threads_explicit);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

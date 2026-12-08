@@ -112,6 +112,8 @@ pub struct ServeArgs {
     pub dram_tier: zs_scheduler::DramTierConfig,
     pub allreduce_blocks: u32,
     pub allreduce_threads: u32,
+    pub allreduce_blocks_explicit: bool,
+    pub allreduce_threads_explicit: bool,
     pub speculative: SpeculativeConfig,
     pub swa_kv_pages_env: Option<usize>,
 }
@@ -656,6 +658,8 @@ impl ServeArgs {
             dram_tier,
             allreduce_blocks: parse_map_number(&values, "--allreduce-blocks", 8u32)?,
             allreduce_threads: parse_map_number(&values, "--allreduce-threads", 256u32)?,
+            allreduce_blocks_explicit: values.contains_key("--allreduce-blocks"),
+            allreduce_threads_explicit: values.contains_key("--allreduce-threads"),
             speculative,
             swa_kv_pages_env,
         };
@@ -815,6 +819,8 @@ impl ServeArgs {
                 router_top_k: 6,
                 allreduce_blocks: self.allreduce_blocks,
                 allreduce_threads: self.allreduce_threads,
+                allreduce_blocks_explicit: self.allreduce_blocks_explicit,
+                allreduce_threads_explicit: self.allreduce_threads_explicit,
                 model_dir: Some(self.model_dir.clone()),
                 num_kv_pages,
                 num_recurrent_checkpoints,

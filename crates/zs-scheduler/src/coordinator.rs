@@ -118,6 +118,8 @@ pub struct WorkerLaunchConfig {
     pub router_top_k: u32,
     pub allreduce_blocks: u32,
     pub allreduce_threads: u32,
+    pub allreduce_blocks_explicit: bool,
+    pub allreduce_threads_explicit: bool,
     pub model_dir: Option<PathBuf>,
     pub num_kv_pages: u32,
     pub num_recurrent_checkpoints: u32,
@@ -783,6 +785,12 @@ fn spawn_workers(
             .arg(config.launch.allreduce_threads.to_string())
             .arg("--num-kv-pages")
             .arg(config.launch.num_kv_pages.to_string());
+        if config.launch.allreduce_blocks_explicit {
+            command.arg("--allreduce-blocks-explicit");
+        }
+        if config.launch.allreduce_threads_explicit {
+            command.arg("--allreduce-threads-explicit");
+        }
         if let Some(model_dir) = &config.launch.model_dir {
             command.arg("--model-dir").arg(model_dir);
         }

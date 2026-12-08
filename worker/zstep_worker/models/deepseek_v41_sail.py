@@ -33,7 +33,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from zstep_worker.env_config import WorkerRuntimeConfig
+from zstep_worker.env_config import WorkerRuntimeConfig, resolve_sail_allreduce_grid
 from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sail import dsv41_sail_ops as sail_ops
 from zstep_worker.kernels_sail.ppu_collectives import (
@@ -239,8 +239,11 @@ class DeepSeekV41SailStepRunner:
         self.indexer_candidate_sparse = int(
             self.runtime_config.sail_indexer_candidate_sparse
         )
-        ar_blocks = int(self.runtime_config.sail_ar_blocks or allreduce_blocks)
-        ar_threads = int(self.runtime_config.sail_ar_threads or allreduce_threads)
+        ar_blocks, ar_threads = resolve_sail_allreduce_grid(
+            self.runtime_config,
+            allreduce_blocks=allreduce_blocks,
+            allreduce_threads=allreduce_threads,
+        )
 
         self.observer = _SailOperatorObserver(
             self.runtime_config.sail_observe_path, self.rank, self.world_size
@@ -419,7 +422,8 @@ class DeepSeekV41SailStepRunner:
             free_b, tot_b = torch.cuda.mem_get_info(self.device)
             print(
                 f"[zstep-sail] DeepSeekV41SailStepRunner TP=8 ready in "
-                f"{time.monotonic() - t0:.2f}s | decode_graphs={sorted(self.decode_graphs)} | "
+                f"{time.monotonic() - t0:.2f}s | ar={self.icn_comm.blocks}x{self.icn_comm.threads} | "
+                f"decode_graphs={sorted(self.decode_graphs)} | "
                 f"lc_tiers={self.decode_graph_tiers} | "
                 f"verify_graphs={sorted(self.verify_graphs)} | "
                 f"dspark={self.dspark_enabled} | "

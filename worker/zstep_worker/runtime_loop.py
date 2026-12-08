@@ -392,10 +392,34 @@ def _probe_runtime_environment(
     )
 
 
+def _apply_sail_ar_cli_overrides(
+    runtime_config: WorkerRuntimeConfig,
+    args: argparse.Namespace,
+    *,
+    is_sail: bool,
+) -> WorkerRuntimeConfig:
+    """Fold explicit CLI ``--allreduce-blocks`` / ``--allreduce-threads`` into SAIL config."""
+    if not is_sail:
+        return runtime_config
+    explicit_blocks = bool(getattr(args, "allreduce_blocks_explicit", False))
+    explicit_threads = bool(getattr(args, "allreduce_threads_explicit", False))
+    if not explicit_blocks and not explicit_threads:
+        return runtime_config
+    return runtime_config.with_sail_allreduce_override(
+        blocks=int(args.allreduce_blocks) if explicit_blocks else None,
+        threads=int(args.allreduce_threads) if explicit_threads else None,
+    )
+
+
 class RuntimeLoop:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
-        self.runtime_config: WorkerRuntimeConfig = WorkerRuntimeConfig.from_env()
+        base_runtime_config = WorkerRuntimeConfig.from_env()
+        self.runtime_config: WorkerRuntimeConfig = _apply_sail_ar_cli_overrides(
+            base_runtime_config,
+            args,
+            is_sail=base_runtime_config.is_sail_backend(),
+        )
         self.runtime_config.apply_flashinfer_attention_env()
         if not self.runtime_config.is_sail_backend():
             with suppress(ImportError):
@@ -406,8 +430,9 @@ class RuntimeLoop:
                 maybe_install_flashinfer_nvfp4_preprocess_patch(
                     legacy_preprocess=self.runtime_config.sm120_nvfp4_legacy_preprocess
                 )
+        logged_config_line = self.runtime_config.format_log_line()
         if args.rank == 0:
-            print(self.runtime_config.format_log_line(), flush=True)
+            print(logged_config_line, flush=True)
         # Pin host CPU affinity to this rank's PCIe NUMA domain BEFORE touching SHM or CUDA.
         self.numa_topology: DeviceNumaTopology = pin_process_to_device_numa(args.rank)
         self.bridge = ShmBridge(name=args.shm_name, shm_fd=args.shm_fd)
@@ -516,6 +541,12 @@ class RuntimeLoop:
                                     f"reason={res.fallback_reason}",
                                     flush=True,
                                 )
+                self.runtime_config = _apply_sail_ar_cli_overrides(
+                    self.runtime_config, args, is_sail=is_sail
+                )
+                effective_config_line = self.runtime_config.format_log_line()
+                if args.rank == 0 and effective_config_line != logged_config_line:
+                    print(effective_config_line, flush=True)
                 self.runner = instantiate_step_runner(
                     model_type=self.model_type,
                     model_dir=Path(args.model_dir),
@@ -895,6 +926,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--router-top-k", required=True, type=int)
     parser.add_argument("--allreduce-blocks", required=True, type=int)
     parser.add_argument("--allreduce-threads", required=True, type=int)
+    parser.add_argument("--allreduce-blocks-explicit", action="store_true")
+    parser.add_argument("--allreduce-threads-explicit", action="store_true")
     parser.add_argument("--model-dir", default="")
     parser.add_argument("--num-kv-pages", default=32768, type=int)
     return parser.parse_args()

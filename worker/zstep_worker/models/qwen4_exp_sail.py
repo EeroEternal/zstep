@@ -31,7 +31,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from zstep_worker.env_config import WorkerRuntimeConfig, env_flag
+from zstep_worker.env_config import WorkerRuntimeConfig, env_flag, resolve_sail_allreduce_grid
 from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sail.ppu_collectives import (
     PpuIcnCollectives,
@@ -421,8 +421,11 @@ class Qwen4ExpSailStepRunner:
                 self.pccl_group = None
 
         ar_algo = self.runtime_config.sail_ar_algo
-        ar_blocks = int(allreduce_blocks) if allreduce_blocks > 0 else 64
-        ar_threads = int(allreduce_threads) if allreduce_threads > 0 else 512
+        ar_blocks, ar_threads = resolve_sail_allreduce_grid(
+            self.runtime_config,
+            allreduce_blocks=allreduce_blocks,
+            allreduce_threads=allreduce_threads,
+        )
         self.icn_comm = PpuIcnCollectives(
             name=allreduce_name,
             rank=self.rank,
@@ -604,6 +607,7 @@ class Qwen4ExpSailStepRunner:
             print(
                 f"Qwen4ExpSailStepRunner ready in {time.monotonic() - t0:.2f}s "
                 f"(free_hbm={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB, "
+                f"ar={self.icn_comm.blocks}x{self.icn_comm.threads}, "
                 f"decode_graphs={sorted(self.decode_graphs.keys())})",
                 flush=True,
             )

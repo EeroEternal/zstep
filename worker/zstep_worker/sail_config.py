@@ -40,6 +40,38 @@ VALID_SAIL_MHC_BACKENDS = frozenset({"legacy_2pass", "vec_1pass_ozaki"})
 VALID_SAIL_AR_ALGOS = frozenset({"flat", "ring4_icn"})
 
 _NON_POLICY_FIELDS = frozenset({"policy_path", "observe_path", "policy_load_result"})
+VALID_SAIL_AR_THREADS = (64, 128, 256, 512)
+
+
+def validate_sail_allreduce_grid(ar_blocks: int, ar_threads: int) -> tuple[int, int]:
+    """Validate a SAIL ICN AllReduce ``(blocks, threads)`` launch grid."""
+    blocks = int(ar_blocks)
+    threads = int(ar_threads)
+    if not 1 <= blocks <= 64:
+        raise ValueError(f"sail_ar_blocks must be in 1..=64 (got {blocks})")
+    if threads not in VALID_SAIL_AR_THREADS:
+        raise ValueError(f"sail_ar_threads must be 64, 128, 256, or 512 (got {threads})")
+    return blocks, threads
+
+
+def resolve_sail_allreduce_grid(
+    runtime_config: object,
+    *,
+    allreduce_blocks: int = 0,
+    allreduce_threads: int = 0,
+) -> tuple[int, int]:
+    """Resolve the effective SAIL ``PpuIcnCollectives`` ``(blocks, threads)`` grid.
+
+    Prefer the typed ``runtime_config.sail_ar_blocks`` / ``sail_ar_threads`` values
+    (which already incorporate explicit CLI overrides, ``ZSTEP_SAIL_AR_*`` env vars,
+    and approved SAIL policy JSON), falling back to ``allreduce_blocks`` /
+    ``allreduce_threads`` only if the runtime config value is unset (<= 0).
+    """
+    cfg_blocks = int(getattr(runtime_config, "sail_ar_blocks", 0) or 0)
+    cfg_threads = int(getattr(runtime_config, "sail_ar_threads", 0) or 0)
+    eff_blocks = cfg_blocks if cfg_blocks > 0 else (int(allreduce_blocks) if allreduce_blocks > 0 else 8)
+    eff_threads = cfg_threads if cfg_threads > 0 else (int(allreduce_threads) if allreduce_threads > 0 else 256)
+    return validate_sail_allreduce_grid(eff_blocks, eff_threads)
 
 
 def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
@@ -133,12 +165,10 @@ class SailRuntimeConfig:
                 return val.strip() or fallback
             return fallback
 
-        ar_blocks = _sail_int("ZSTEP_SAIL_AR_BLOCKS", "ar_blocks", 8)
-        if not 1 <= ar_blocks <= 64:
-            raise ValueError(f"sail_ar_blocks must be in 1..=64 (got {ar_blocks})")
-        ar_threads = _sail_int("ZSTEP_SAIL_AR_THREADS", "ar_threads", 256)
-        if ar_threads not in (64, 128, 256, 512):
-            raise ValueError(f"sail_ar_threads must be 64, 128, 256, or 512 (got {ar_threads})")
+        ar_blocks, ar_threads = validate_sail_allreduce_grid(
+            _sail_int("ZSTEP_SAIL_AR_BLOCKS", "ar_blocks", 8),
+            _sail_int("ZSTEP_SAIL_AR_THREADS", "ar_threads", 256),
+        )
         ar_oneshot_max_bytes = _sail_int(
             "ZSTEP_SAIL_AR_ONESHOT_MAX_BYTES", "ar_oneshot_max_bytes", 131072
         )
