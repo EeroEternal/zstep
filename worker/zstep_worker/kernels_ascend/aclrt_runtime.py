@@ -204,6 +204,19 @@ def detect_cann_version() -> str:
     return ""
 
 
+def parse_cann_major_version(cann_version: str) -> str:
+    """Extract the leading numeric CANN major version (`"9.1.0"` -> `"9"`, `"8.2.RC1"` -> `"8"`)."""
+    if not cann_version:
+        return ""
+    match = re.search(r"(\d+)\.\d+", str(cann_version))
+    if match:
+        return match.group(1)
+    match_int = re.fullmatch(r"\s*(?:cann[-_]?)?(\d+)\s*", str(cann_version), re.IGNORECASE)
+    if match_int:
+        return match_int.group(1)
+    return ""
+
+
 def _default_acl_config_path() -> str:
     """Return `torch_npu/acl_default.json` if installed, without importing `torch`/`torch_npu`.
 
@@ -226,8 +239,21 @@ def resolve_aot_ops_library(
     *,
     explicit_path: str = "",
     soc_version: str = "",
+    cann_version: str = "",
+    prebuilt_dir: Path | None = None,
 ) -> Path | None:
-    """Resolve pre-compiled AOT `libzstep_ascend_ops.so` in deterministic priority order."""
+    """Resolve pre-compiled AOT `libzstep_ascend_ops.so` in deterministic priority order.
+
+    Lookup priority under `prebuilt/`:
+      1. `explicit_path` (`ZSTEP_ASCEND_AOT_OPS_LIB`)
+      2. `libzstep_ascend_ops_<soc>_cann<major>.so`
+      3. `libzstep_ascend_ops_dav2201_cann<major>.so`
+      4. `libzstep_ascend_ops_cann<major>.so`
+      5. `libzstep_ascend_ops_<soc>.so`
+      6. `libzstep_ascend_ops_dav2201.so`
+      7. `libzstep_ascend_ops.so`
+      8. `csrc/build/libzstep_ascend_ops.so` (default package directory only)
+    """
     if explicit_path:
         p = Path(explicit_path).expanduser()
         if p.is_file():
@@ -235,18 +261,29 @@ def resolve_aot_ops_library(
         raise FileNotFoundError(f"Configured AOT ops library does not exist: {p}")
 
     pkg_dir = Path(__file__).resolve().parent
-    prebuilt_dir = pkg_dir / "prebuilt"
+    search_prebuilt = prebuilt_dir if prebuilt_dir is not None else (pkg_dir / "prebuilt")
+    eff_cann = cann_version if cann_version else detect_cann_version()
+    cann_major = parse_cann_major_version(eff_cann)
+    safe_soc = re.sub(r"[^A-Za-z0-9_.-]+", "_", soc_version) if soc_version else ""
+
     candidates: list[Path] = []
-    if soc_version:
-        safe_soc = re.sub(r"[^A-Za-z0-9_.-]+", "_", soc_version)
-        candidates.append(prebuilt_dir / f"libzstep_ascend_ops_{safe_soc}.so")
+    if cann_major:
+        if safe_soc:
+            candidates.append(
+                search_prebuilt / f"libzstep_ascend_ops_{safe_soc}_cann{cann_major}.so"
+            )
+        candidates.append(search_prebuilt / f"libzstep_ascend_ops_dav2201_cann{cann_major}.so")
+        candidates.append(search_prebuilt / f"libzstep_ascend_ops_cann{cann_major}.so")
+    if safe_soc:
+        candidates.append(search_prebuilt / f"libzstep_ascend_ops_{safe_soc}.so")
     candidates.extend(
         [
-            prebuilt_dir / "libzstep_ascend_ops_dav2201.so",
-            prebuilt_dir / "libzstep_ascend_ops.so",
-            pkg_dir / "csrc" / "build" / "libzstep_ascend_ops.so",
+            search_prebuilt / "libzstep_ascend_ops_dav2201.so",
+            search_prebuilt / "libzstep_ascend_ops.so",
         ]
     )
+    if prebuilt_dir is None:
+        candidates.append(pkg_dir / "csrc" / "build" / "libzstep_ascend_ops.so")
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -1497,7 +1534,10 @@ def probe_ascend_capabilities(
     resolved_so: Path | None = None
 
     with suppress(Exception):
-        resolved_so = resolve_aot_ops_library(explicit_path=aot_ops_lib)
+        resolved_so = resolve_aot_ops_library(
+            explicit_path=aot_ops_lib,
+            cann_version=cann_ver,
+        )
 
     try:
         backend: _ShimBackend | _DirectAclBackend
@@ -1527,7 +1567,11 @@ def probe_ascend_capabilities(
 
     if resolved_so is None and soc:
         with suppress(Exception):
-            resolved_so = resolve_aot_ops_library(explicit_path=aot_ops_lib, soc_version=soc)
+            resolved_so = resolve_aot_ops_library(
+                explicit_path=aot_ops_lib,
+                soc_version=soc,
+                cann_version=cann_ver,
+            )
 
     return AscendCapabilities(
         available=available,

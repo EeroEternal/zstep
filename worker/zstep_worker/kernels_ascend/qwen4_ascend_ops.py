@@ -1322,7 +1322,9 @@ def qwen4_moe_w8a8_grouped_matmul(
             output_dtype=torch.bfloat16,
         )[0]
         act = torch_npu.npu_swiglu(gu, dim=-1)
-        act_i8, act_sc = torch_npu.npu_dynamic_quant(act)
+        from zstep_worker.kernels_ascend.dsv41_ascend_ops import dense_dynamic_quant_i8
+
+        act_i8, act_sc = dense_dynamic_quant_i8(act)
     dn = torch_npu.npu_grouped_matmul(
         [act_i8],
         [w2_i8],
