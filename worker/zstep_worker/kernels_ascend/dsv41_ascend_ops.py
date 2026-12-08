@@ -613,6 +613,45 @@ class _AscendCOpsBridge:
                 ctypes.c_void_p,
             ]
             lib.zstep_launch_attn_sink_softmax_bf16.restype = None
+        if hasattr(lib, "zstep_launch_mix_seq_shared_mla"):
+            lib.zstep_launch_mix_seq_shared_mla.argtypes = [
+                ctypes.c_void_p,  # q
+                ctypes.c_void_p,  # kv_arena
+                ctypes.c_void_p,  # swa_rel
+                ctypes.c_void_p,  # mla_slots
+                ctypes.c_void_p,  # valid
+                ctypes.c_void_p,  # sink
+                ctypes.c_void_p,  # cos_sin
+                ctypes.c_void_p,  # positions
+                ctypes.c_void_p,  # out
+                ctypes.c_void_p,  # workspace
+                ctypes.c_int32,   # B
+                ctypes.c_int32,   # W
+                ctypes.c_int32,   # H
+                ctypes.c_int32,   # W_ext
+                ctypes.c_int32,   # C_mla
+                ctypes.c_int64,   # layer_swa_base
+                ctypes.c_float,   # sm_scale
+                ctypes.c_void_p,  # stream
+            ]
+            lib.zstep_launch_mix_seq_shared_mla.restype = None
+        if hasattr(lib, "zstep_launch_mix_sparse_prefill_mla"):
+            lib.zstep_launch_mix_sparse_prefill_mla.argtypes = [
+                ctypes.c_void_p,  # q
+                ctypes.c_void_p,  # kv_arena
+                ctypes.c_void_p,  # topk_idxs
+                ctypes.c_void_p,  # sink
+                ctypes.c_void_p,  # cos_sin
+                ctypes.c_void_p,  # positions
+                ctypes.c_void_p,  # out
+                ctypes.c_void_p,  # workspace
+                ctypes.c_int32,   # S
+                ctypes.c_int32,   # H
+                ctypes.c_int32,   # K_topk
+                ctypes.c_float,   # sm_scale
+                ctypes.c_void_p,  # stream
+            ]
+            lib.zstep_launch_mix_sparse_prefill_mla.restype = None
         if hasattr(lib, "zstep_launch_tp_top1_reduce"):
             lib.zstep_launch_tp_top1_reduce.argtypes = [
                 ctypes.c_void_p,
@@ -706,6 +745,12 @@ class _AscendCOpsBridge:
 
     def has_attn_sink_softmax_bf16(self) -> bool:
         return hasattr(self._lib, "zstep_launch_attn_sink_softmax_bf16")
+
+    def has_mix_seq_shared_mla(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mix_seq_shared_mla")
+
+    def has_mix_sparse_prefill_mla(self) -> bool:
+        return hasattr(self._lib, "zstep_launch_mix_sparse_prefill_mla")
 
     def has_tp_top1_reduce(self) -> bool:
         return hasattr(self._lib, "zstep_launch_tp_top1_reduce")
@@ -866,6 +911,142 @@ class _AscendCOpsBridge:
             self._stream_ptr(scores_bf16.device),
         )
         return probs_bf16
+
+    def mix_seq_shared_mla(
+        self,
+        q: torch.Tensor,
+        kv_source: torch.Tensor,
+        valid_bool: torch.Tensor,
+        attn_sink_f32: torch.Tensor,
+        out: torch.Tensor,
+        workspace: torch.Tensor,
+        *,
+        num_seqs: int,
+        width: int,
+        num_heads: int,
+        w_ext: int,
+        c_mla: int = 0,
+        swa_rel_i32: torch.Tensor | None = None,
+        mla_slots_i32: torch.Tensor | None = None,
+        layer_swa_base: int = 0,
+        sm_scale: float,
+        cos_sin_f32: torch.Tensor | None = None,
+        positions_i32: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        valid_c = valid_bool if valid_bool.is_contiguous() else valid_bool.contiguous()
+        sink_c = (
+            attn_sink_f32
+            if attn_sink_f32.is_contiguous() and attn_sink_f32.dtype == torch.float32
+            else attn_sink_f32.float().contiguous()
+        )
+        swa_c = (
+            None
+            if swa_rel_i32 is None
+            else (
+                swa_rel_i32
+                if swa_rel_i32.is_contiguous() and swa_rel_i32.dtype == torch.int32
+                else swa_rel_i32.to(torch.int32).contiguous()
+            )
+        )
+        mla_c = (
+            None
+            if mla_slots_i32 is None
+            else (
+                mla_slots_i32
+                if mla_slots_i32.is_contiguous() and mla_slots_i32.dtype == torch.int32
+                else mla_slots_i32.to(torch.int32).contiguous()
+            )
+        )
+        cs_c = (
+            None
+            if cos_sin_f32 is None
+            else (cos_sin_f32 if cos_sin_f32.is_contiguous() else cos_sin_f32.contiguous())
+        )
+        pos_c = (
+            None
+            if positions_i32 is None
+            else (
+                positions_i32
+                if positions_i32.is_contiguous() and positions_i32.dtype == torch.int32
+                else positions_i32.to(torch.int32).contiguous()
+            )
+        )
+        self._lib.zstep_launch_mix_seq_shared_mla(
+            q.data_ptr(),
+            kv_source.data_ptr(),
+            swa_c.data_ptr() if swa_c is not None else 0,
+            mla_c.data_ptr() if mla_c is not None else 0,
+            valid_c.data_ptr(),
+            sink_c.data_ptr(),
+            cs_c.data_ptr() if cs_c is not None else 0,
+            pos_c.data_ptr() if pos_c is not None else 0,
+            out.data_ptr(),
+            workspace.data_ptr(),
+            int(num_seqs),
+            int(width),
+            int(num_heads),
+            int(w_ext),
+            int(c_mla),
+            int(layer_swa_base),
+            float(sm_scale),
+            self._stream_ptr(q.device),
+        )
+        return out
+
+    def mix_sparse_prefill_mla(
+        self,
+        q: torch.Tensor,
+        kv_arena: torch.Tensor,
+        topk_idxs_i32: torch.Tensor,
+        attn_sink_f32: torch.Tensor,
+        out: torch.Tensor,
+        workspace: torch.Tensor,
+        *,
+        sm_scale: float,
+        cos_sin_f32: torch.Tensor | None = None,
+        positions_i32: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q_c = q if q.is_contiguous() else q.contiguous()
+        topk_c = (
+            topk_idxs_i32
+            if topk_idxs_i32.is_contiguous() and topk_idxs_i32.dtype == torch.int32
+            else topk_idxs_i32.to(torch.int32).contiguous()
+        )
+        sink_c = (
+            attn_sink_f32
+            if attn_sink_f32.is_contiguous() and attn_sink_f32.dtype == torch.float32
+            else attn_sink_f32.float().contiguous()
+        )
+        cs_c = (
+            None
+            if cos_sin_f32 is None
+            else (cos_sin_f32 if cos_sin_f32.is_contiguous() else cos_sin_f32.contiguous())
+        )
+        pos_c = (
+            None
+            if positions_i32 is None
+            else (
+                positions_i32
+                if positions_i32.is_contiguous() and positions_i32.dtype == torch.int32
+                else positions_i32.to(torch.int32).contiguous()
+            )
+        )
+        self._lib.zstep_launch_mix_sparse_prefill_mla(
+            q_c.data_ptr(),
+            kv_arena.data_ptr(),
+            topk_c.data_ptr(),
+            sink_c.data_ptr(),
+            cs_c.data_ptr() if cs_c is not None else 0,
+            pos_c.data_ptr() if pos_c is not None else 0,
+            out.data_ptr(),
+            workspace.data_ptr(),
+            int(q_c.shape[0]),
+            int(q_c.shape[1]),
+            int(topk_c.shape[1]),
+            float(sm_scale),
+            self._stream_ptr(q_c.device),
+        )
+        return out
 
     def bf16_add_top1_pack(
         self,
@@ -3027,7 +3208,7 @@ def _should_use_bmm_sink_softmax(
     aiv_cores: int | None = None,
 ) -> bool:
     """Return True when BMM + AscendC `attn_sink_softmax_bf16` beats FIA on 910C."""
-    if hq > 16 or not (0 < k_seq <= 512):
+    if hq > 16 or not (0 < k_seq <= 640):
         return False
     bwh = num_seqs * width * hq
     if aiv_cores is not None and aiv_cores >= 48:
@@ -3048,6 +3229,35 @@ def _should_use_bmm_sink_softmax(
     #   (TP=4 prefill:b1/b2 & mixed:*:p1, saving 2-5.7 ms/step), while b3/b4 (6144/8192)
     #   route to FIA+quant (saving 7.9-15.1 ms/step).
     return bwh <= (4096 if want_quant else 6144)
+
+
+def mix_seq_shared_mla_ws_bytes(
+    num_seqs: int, k_seq: int, *, n_aic: int | None = None
+) -> int:
+    """Minimum 512B-aligned workspace size in bytes for `dsv41_mix_seq_shared_mla`."""
+    k_pad = ((int(k_seq) + 63) // 64) * 64
+    if n_aic is None:
+        vec_cores = get_npu_vector_core_num()
+        n_aic = max(24, (vec_cores // 2) if vec_cores is not None else 24)
+    kv_nz_bytes = ((int(num_seqs) * k_pad * 512 * 2 + 511) // 512) * 512
+    scores_slot = ((64 * k_pad * 4 + 511) // 512) * 512
+    probs_slot = ((64 * k_pad * 2 + 511) // 512) * 512
+    return kv_nz_bytes + int(n_aic) * 2 * (scores_slot + probs_slot)
+
+
+def mix_sparse_prefill_mla_ws_bytes(
+    num_heads: int, k_topk: int, *, n_aic: int | None = None
+) -> int:
+    """Minimum 512B-aligned workspace size in bytes for `dsv41_mix_sparse_prefill_mla`."""
+    k_pad = ((int(k_topk) + 63) // 64) * 64
+    if n_aic is None:
+        vec_cores = get_npu_vector_core_num()
+        n_aic = max(24, (vec_cores // 2) if vec_cores is not None else 24)
+    kv_slot = ((k_pad * 512 * 2 + 511) // 512) * 512
+    mask_slot = (((k_pad * 2 + 16) * 4 + 511) // 512) * 512
+    scores_slot = ((int(num_heads) * k_pad * 4 + 511) // 512) * 512
+    probs_slot = ((int(num_heads) * k_pad * 2 + 511) // 512) * 512
+    return int(n_aic) * (3 * (kv_slot + mask_slot) + 2 * (scores_slot + probs_slot))
 
 
 def sparse_mla_seq_shared_npu(
@@ -3071,15 +3281,19 @@ def sparse_mla_seq_shared_npu(
     out_i8: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     heads_per_group: int = 8,
+    mix_ws_buf: torch.Tensor | None = None,
+    swa_rel_i32: torch.Tensor | None = None,
+    mla_slots_i32: torch.Tensor | None = None,
+    layer_swa_base: int = 0,
+    use_mix_mla: bool = False,
 ) -> tuple[torch.Tensor, bool]:
     """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
 
-    Gathers KV ONCE per sequence (`[B, K_seq, 1, 512]`) instead of `W` times per token,
-    and executes `npu_fused_infer_attention_score` with `q: [B, W, Hq, 512]` so Cube M
-    scales by `W` (e.g., `8 -> 32` for `K=3`). For long-query prefill chunks
-    (`width >= 32, num_seqs <= 4, k_seq <= 512`) where dense-mask BSND FIA underutilizes
-    AI Cores, uses Cube `torch.bmm` + exact FP32 `attn_sink` softmax + pre-gathered
-    `npu_rotary_mul` inverse RoPE (up to 1.9x faster, <=5e-4 BF16 diff).
+    When `use_mix_mla=True` and `mix_ws_buf` is provided (`K_seq <= 640`, `Hq <= 16`,
+    `D == 512`), dispatches the single-kernel `KERNEL_TYPE_MIX_AIC_1_2` fused
+    `dsv41_mix_seq_shared_mla` (KV gather + ND->NZ + QK Cube + vectorized attn_sink
+    softmax + PV Cube + fused InvRoPE). Otherwise falls back to staged BMM + AscendC
+    softmax or `npu_fused_infer_attention_score`.
     """
     import torch_npu
 
@@ -3087,19 +3301,6 @@ def sparse_mla_seq_shared_npu(
     width = int(valid_3d.shape[1])
     k_seq = int(valid_3d.shape[2])
     rows, hq, dim = q.shape
-    if kv_seq_pre is not None:
-        kv_seq = kv_seq_pre
-    else:
-        assert seq_slots_i32 is not None
-        kv_2d = kv_arena.view(-1, dim)
-        flat_idx = seq_slots_i32.reshape(-1).to(torch.int64)
-        total_k = num_seqs * k_seq
-        if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
-            kv_flat = kv_gather_buf[:total_k]
-            torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
-        else:
-            kv_flat = kv_2d.index_select(0, flat_idx)
-        kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
 
     ext = get_ascend_ops_extension()
     want_quant = (
@@ -3115,6 +3316,94 @@ def sparse_mla_seq_shared_npu(
         and ext.has_mla_sink_inv_rope_quant()
         and ext.has_inv_rope_quant()
     )
+    if (
+        use_mix_mla
+        and mix_ws_buf is not None
+        and ext is not None
+        and ext.has_mix_seq_shared_mla()
+        and dim == 512
+        and 0 < hq <= 16
+        and 0 < k_seq <= 640
+        and q.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and kv_arena.dtype == torch.bfloat16
+        and valid_3d.dtype == torch.bool
+        and (int(mix_ws_buf.numel()) * int(mix_ws_buf.element_size()))
+        >= mix_seq_shared_mla_ws_bytes(num_seqs, k_seq)
+    ):
+        if swa_rel_i32 is not None:
+            kv_src = kv_arena
+            w_ext = int(swa_rel_i32.shape[-1])
+            c_mla = int(mla_slots_i32.shape[-1]) if mla_slots_i32 is not None else 0
+            swa_arg: torch.Tensor | None = swa_rel_i32
+            mla_arg: torch.Tensor | None = mla_slots_i32
+            swa_base_arg = int(layer_swa_base)
+        elif kv_seq_pre is not None:
+            kv_src = kv_seq_pre
+            w_ext = k_seq
+            c_mla = 0
+            swa_arg = None
+            mla_arg = None
+            swa_base_arg = 0
+        else:
+            assert seq_slots_i32 is not None
+            kv_src = kv_arena
+            w_ext = k_seq
+            c_mla = 0
+            swa_arg = seq_slots_i32
+            mla_arg = None
+            swa_base_arg = 0
+        fuse_rope = (not want_quant) and (cos_sin is not None) and (positions_i32 is not None)
+        ext.mix_seq_shared_mla(
+            q,
+            kv_src,
+            valid_3d,
+            attn_sink,
+            out,
+            mix_ws_buf,
+            num_seqs=num_seqs,
+            width=width,
+            num_heads=hq,
+            w_ext=w_ext,
+            c_mla=c_mla,
+            swa_rel_i32=swa_arg,
+            mla_slots_i32=mla_arg,
+            layer_swa_base=swa_base_arg,
+            sm_scale=sm_scale,
+            cos_sin_f32=cos_sin if fuse_rope else None,
+            positions_i32=positions_i32 if fuse_rope else None,
+        )
+        if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+            ext.inv_rope_quant(
+                out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
+            )
+            return out, True
+        if fuse_rope:
+            return out, True
+        if cos_step is not None and neg_sin_step is not None:
+            rot = torch_npu.npu_rotary_mul(
+                out[..., -64:].unsqueeze(0),
+                cos_step,
+                neg_sin_step,
+                rotary_mode="interleave",
+            ).squeeze(0)
+            out[..., -64:].copy_(rot)
+            return out, True
+        return out, False
+
+    if kv_seq_pre is not None:
+        kv_seq = kv_seq_pre
+    else:
+        assert seq_slots_i32 is not None
+        kv_2d = kv_arena.view(-1, dim)
+        flat_idx = seq_slots_i32.reshape(-1).to(torch.int64)
+        total_k = num_seqs * k_seq
+        if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
+            kv_flat = kv_gather_buf[:total_k]
+            torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
+        else:
+            kv_flat = kv_2d.index_select(0, flat_idx)
+        kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
     if (
         ext is not None
         and ext.has_attn_sink_softmax_bf16()
@@ -3277,14 +3566,67 @@ def sparse_mla_forward(
     out_i8: torch.Tensor | None = None,
     out_sc: torch.Tensor | None = None,
     heads_per_group: int = 8,
+    mix_ws_buf: torch.Tensor | None = None,
+    use_mix_sparse: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, bool]:
     """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
 
-    Dispatches to custom Ascend C Split-K (48-core decode) or direct Ascend C kernel
-    when `libzstep_ascend_ops.so` is available, chunking `Hq > 8` in groups of 8 heads.
+    When `use_mix_sparse=True` and `mix_ws_buf` is provided (`0 < Hq <= 64`, `0 < K <= 640`,
+    `D == 512`, BF16), dispatches the single-kernel `KERNEL_TYPE_MIX_AIC_1_2` persistent
+    3-slot KV ring `dsv41_mix_sparse_prefill_mla`. Otherwise falls back to FIA or AIV AscendC.
     """
-    rows, hq, _dim = q.shape
-    max_topk = topk_idxs.shape[1]
+    rows, hq, dim = q.shape
+    max_topk = int(topk_idxs.shape[1])
+    if (
+        use_mix_sparse
+        and mix_ws_buf is not None
+        and q.device.type == "npu"
+        and backend == "auto"
+        and dim == 512
+        and 0 < hq <= 64
+        and 0 < max_topk <= 640
+        and q.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and kv_arena.dtype == torch.bfloat16
+    ):
+        ext_mix = get_ascend_ops_extension()
+        if (
+            ext_mix is not None
+            and ext_mix.has_mix_sparse_prefill_mla()
+            and (int(mix_ws_buf.numel()) * int(mix_ws_buf.element_size()))
+            >= mix_sparse_prefill_mla_ws_bytes(hq, max_topk)
+        ):
+            want_quant = (
+                out_i8 is not None
+                and out_sc is not None
+                and cos_sin is not None
+                and positions_i32 is not None
+                and hq <= 16
+                and 0 < heads_per_group <= 8
+                and (hq % heads_per_group) == 0
+                and ext_mix.has_inv_rope_quant()
+            )
+            fuse_rope = (not want_quant) and (cos_sin is not None) and (positions_i32 is not None)
+            ext_mix.mix_sparse_prefill_mla(
+                q,
+                kv_arena,
+                topk_idxs,
+                attn_sink,
+                out,
+                mix_ws_buf,
+                sm_scale=sm_scale,
+                cos_sin_f32=cos_sin if fuse_rope else None,
+                positions_i32=positions_i32 if fuse_rope else None,
+            )
+            if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+                ext_mix.inv_rope_quant(
+                    out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
+                )
+                return out, True
+            if cos_sin is not None and positions_i32 is not None:
+                return out, fuse_rope
+            return out
+
     # Cube FIA (`npu_fused_infer_attention_score`) is 2.9ms across 40 layers even at B=1
     # (vs 19-57ms for AIV vector AscendC kernel), so default `auto` uses FIA for all batch sizes.
     use_ascendc = q.device.type == "npu" and backend == "ascendc"

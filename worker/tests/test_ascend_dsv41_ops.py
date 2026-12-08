@@ -2621,3 +2621,222 @@ def test_ascend_comp_cr2_vec_gate_512_parity_on_npu() -> None:
         assert st_kv_err < 1e-4, f"cr2 sc_dim={sc_dim} st_kv_err={st_kv_err}"
         assert st_sc_err < 1e-4, f"cr2 sc_dim={sc_dim} st_sc_err={st_sc_err}"
         assert ar_err < 2e-2, f"cr2 sc_dim={sc_dim} ar_err={ar_err}"
+
+
+def test_ascend_mix_mla_ws_bytes_cpu() -> None:
+    """MIX MLA workspace calculators are 512B-aligned and cover 24-AIC 910C <= 64 MiB."""
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    for b in (1, 16, 32, 64):
+        for k in (1, 64, 128, 383, 640):
+            n = ops.mix_seq_shared_mla_ws_bytes(b, k, n_aic=24)
+            assert n > 0 and (n % 512) == 0
+    assert ops.mix_seq_shared_mla_ws_bytes(64, 640, n_aic=24) <= 64 * 1024 * 1024
+
+    for h in (8, 16, 64):
+        for k in (1, 128, 362, 596, 640):
+            n = ops.mix_sparse_prefill_mla_ws_bytes(h, k, n_aic=24)
+            assert n > 0 and (n % 512) == 0
+    assert ops.mix_sparse_prefill_mla_ws_bytes(64, 640, n_aic=24) <= 64 * 1024 * 1024
+
+
+def test_ascend_mix_seq_shared_mla_parity_and_graph_on_npu() -> None:
+    """`dsv41_mix_seq_shared_mla` matches FP32 ref across shapes, all-invalid, and NPUGraph."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    if ext is None or not ext.has_mix_seq_shared_mla():
+        pytest.skip("Ascend C extension lacks mix_seq_shared_mla")
+
+    torch.manual_seed(701)
+    ws = torch.empty((64 * 1024 * 1024,), dtype=torch.uint8, device=dev)
+    kv_arena = torch.randn((4096, 1, 512), dtype=torch.bfloat16, device=dev) * 0.2
+    cos_sin = torch.randn((4096, 64), dtype=torch.float32, device=dev)
+    sm_scale = 512.0**-0.5
+
+    for b, w, h, w_ext, c_mla in (
+        (1, 5, 16, 132, 128),
+        (16, 5, 16, 132, 256),
+        (32, 5, 8, 132, 256),
+        (2, 256, 16, 383, 256),
+        (1, 1, 8, 128, 4),
+    ):
+        k_seq = w_ext + c_mla
+        q = torch.randn((b * w, h, 512), dtype=torch.bfloat16, device=dev) * 0.2
+        sink = torch.randn((h,), dtype=torch.float32, device=dev) * 0.5
+        swa_rel = torch.randint(-1, 2000, (b, w_ext), dtype=torch.int32, device=dev)
+        mla_sl = (
+            torch.randint(0, 2000, (b, c_mla), dtype=torch.int32, device=dev)
+            if c_mla > 0
+            else None
+        )
+        valid = torch.rand((b, w, k_seq), device=dev) > 0.25
+        valid[0, 0, :] = False  # Exercise all-invalid query row
+        pos = torch.randint(0, 4000, (b * w,), dtype=torch.int32, device=dev)
+        layer_swa_base = 128
+
+        swa_safe = torch.where(swa_rel >= 0, swa_rel + layer_swa_base, torch.zeros_like(swa_rel))
+        all_slots = torch.cat((swa_safe, mla_sl), dim=-1) if mla_sl is not None else swa_safe
+        out_ref = torch.empty_like(q)
+        _, d_ref = ops.sparse_mla_seq_shared_npu(
+            q,
+            kv_arena,
+            sink,
+            all_slots,
+            valid,
+            out=out_ref,
+            sm_scale=sm_scale,
+            cos_sin=cos_sin,
+            positions_i32=pos,
+            use_mix_mla=False,
+        )
+        out_mix = torch.empty_like(q)
+        _, d_mix = ops.sparse_mla_seq_shared_npu(
+            q,
+            kv_arena,
+            sink,
+            None,
+            valid,
+            out=out_mix,
+            sm_scale=sm_scale,
+            cos_sin=cos_sin,
+            positions_i32=pos,
+            mix_ws_buf=ws,
+            swa_rel_i32=swa_rel,
+            mla_slots_i32=mla_sl,
+            layer_swa_base=layer_swa_base,
+            use_mix_mla=True,
+        )
+        torch.npu.synchronize(dev)
+        assert d_ref and d_mix
+        assert out_mix[0].abs().max().item() == 0.0
+        err = (out_ref.float() - out_mix.float()).abs().max().item()
+        assert err < 2.5e-2, f"mix_seq_shared {(b, w, h, w_ext, c_mla)} err={err}"
+
+    # Verify NPUGraph capture & replay determinism
+    b, w, h, w_ext, c_mla = 4, 5, 16, 132, 128
+    q = torch.randn((b * w, h, 512), dtype=torch.bfloat16, device=dev) * 0.2
+    sink = torch.randn((h,), dtype=torch.float32, device=dev) * 0.5
+    swa_rel = torch.randint(-1, 2000, (b, w_ext), dtype=torch.int32, device=dev)
+    mla_sl = torch.randint(0, 2000, (b, c_mla), dtype=torch.int32, device=dev)
+    valid = torch.rand((b, w, w_ext + c_mla), device=dev) > 0.2
+    pos = torch.randint(0, 4000, (b * w,), dtype=torch.int32, device=dev)
+    out_eager = torch.empty_like(q)
+    out_graph = torch.empty_like(q)
+    ops.sparse_mla_seq_shared_npu(
+        q,
+        kv_arena,
+        sink,
+        None,
+        valid,
+        out=out_eager,
+        sm_scale=sm_scale,
+        cos_sin=cos_sin,
+        positions_i32=pos,
+        mix_ws_buf=ws,
+        swa_rel_i32=swa_rel,
+        mla_slots_i32=mla_sl,
+        layer_swa_base=128,
+        use_mix_mla=True,
+    )
+    torch.npu.synchronize(dev)
+    g = torch.npu.NPUGraph()
+    with torch.npu.graph(g):
+        ops.sparse_mla_seq_shared_npu(
+            q,
+            kv_arena,
+            sink,
+            None,
+            valid,
+            out=out_graph,
+            sm_scale=sm_scale,
+            cos_sin=cos_sin,
+            positions_i32=pos,
+            mix_ws_buf=ws,
+            swa_rel_i32=swa_rel,
+            mla_slots_i32=mla_sl,
+            layer_swa_base=128,
+            use_mix_mla=True,
+        )
+    out_graph.zero_()
+    g.replay()
+    torch.npu.synchronize(dev)
+    assert torch.equal(out_graph, out_eager)
+
+
+def test_ascend_mix_sparse_prefill_mla_parity_on_npu() -> None:
+    """`dsv41_mix_sparse_prefill_mla` matches eager ref for H in {8, 16, 64}, K<=640."""
+    torch = pytest.importorskip("torch")
+    if not _has_npu():
+        pytest.skip("Ascend NPU not available")
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    if ext is None or not ext.has_mix_sparse_prefill_mla():
+        pytest.skip("Ascend C extension lacks mix_sparse_prefill_mla")
+
+    torch.manual_seed(702)
+    ws = torch.empty((64 * 1024 * 1024,), dtype=torch.uint8, device=dev)
+    kv_arena = torch.randn((4096, 1, 512), dtype=torch.bfloat16, device=dev) * 0.2
+    cos_sin = torch.randn((4096, 64), dtype=torch.float32, device=dev)
+    sm_scale = 512.0**-0.5
+
+    for s, h, k, mask_mode, do_rope in (
+        (1, 8, 1, "masked", False),
+        (5, 16, 37, "masked", True),
+        (48, 8, 128, "full", True),
+        (64, 16, 362, "masked", True),
+        (73, 64, 640, "full", True),
+        (25, 64, 596, "masked", False),
+        (3, 8, 640, "all_invalid", True),
+    ):
+        q = torch.randn((s, h, 512), dtype=torch.bfloat16, device=dev) * 0.2
+        sink = torch.randn((h,), dtype=torch.float32, device=dev) * 0.5
+        pos = torch.randint(0, 4000, (s,), dtype=torch.int32, device=dev)
+        if mask_mode == "all_invalid":
+            topk = torch.full((s, k), -1, dtype=torch.int32, device=dev)
+        elif mask_mode == "masked":
+            topk = torch.randint(-200, 4000, (s, k), dtype=torch.int32, device=dev)
+        else:
+            topk = torch.randint(0, 4000, (s, k), dtype=torch.int32, device=dev)
+        out_ref = torch.empty_like(q)
+        out_mix = torch.empty_like(q)
+        r_ref = ops.sparse_mla_forward(
+            q,
+            kv_arena,
+            sink,
+            topk,
+            out=out_ref,
+            sm_scale=sm_scale,
+            cos_sin=cos_sin if do_rope else None,
+            positions_i32=pos if do_rope else None,
+            use_mix_sparse=False,
+        )
+        if do_rope and not (isinstance(r_ref, tuple) and r_ref[1]):
+            ops.apply_rope_inplace(out_ref, cos_sin, pos, rope_dim=64, inverse=True)
+        r_mix = ops.sparse_mla_forward(
+            q,
+            kv_arena,
+            sink,
+            topk,
+            out=out_mix,
+            sm_scale=sm_scale,
+            cos_sin=cos_sin if do_rope else None,
+            positions_i32=pos if do_rope else None,
+            mix_ws_buf=ws,
+            use_mix_sparse=True,
+        )
+        if do_rope:
+            assert isinstance(r_mix, tuple) and r_mix[1]
+        torch.npu.synchronize(dev)
+        if mask_mode == "all_invalid":
+            assert out_mix.abs().max().item() == 0.0
+        err = (out_ref.float() - out_mix.float()).abs().max().item()
+        assert err < 2.5e-2, f"mix_sparse_prefill {(s, h, k, mask_mode, do_rope)} err={err}"

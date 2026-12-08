@@ -648,7 +648,18 @@ class DeepSeekV41AscendDSparkDrafter:
                 + self._k_offs[None, :]
             )
             if use_seq_shared and seq_all_valid_3d is not None:
-                if (
+                stage_swa_base = runner.swa_arena_base[stage.arena_swa_layer_idx]
+                use_mix_d = (
+                    runner._mix_mla_enabled
+                    and runner._mla_mix_ws_buf is not None
+                    and ctx_rel_i32 is not None
+                    and runner.local_heads <= 16
+                    and int(seq_all_valid_3d.shape[2]) <= 640
+                )
+                if use_mix_d:
+                    kv_seq_d = None
+                    seq_all_slots = None
+                elif (
                     ext_attn is not None
                     and ext_attn.has_swa_mla_kv_gather()
                     and ctx_rel_i32 is not None
@@ -659,7 +670,7 @@ class DeepSeekV41AscendDSparkDrafter:
                         ctx_rel_i32,
                         draft_s2d,
                         runner._mla_gather_kv_buf,
-                        layer_swa_base=runner.swa_arena_base[stage.arena_swa_layer_idx],
+                        layer_swa_base=stage_swa_base,
                         copy_mla=1,
                     )
                     seq_all_slots = None
@@ -667,7 +678,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     kv_seq_d = None
                     ctx_slots_safe = torch.where(
                         valid_ctx,
-                        runner.swa_arena_base[stage.arena_swa_layer_idx] + base_ctx_slots,
+                        stage_swa_base + base_ctx_slots,
                         zero_i32,
                     )
                     seq_all_slots = torch.cat((ctx_slots_safe, draft_s2d), dim=-1)
@@ -688,6 +699,11 @@ class DeepSeekV41AscendDSparkDrafter:
                     out_i8=attn_o_i8,
                     out_sc=attn_o_sc,
                     heads_per_group=8,
+                    mix_ws_buf=runner._mla_mix_ws_buf if use_mix_d else None,
+                    swa_rel_i32=ctx_rel_i32 if use_mix_d else None,
+                    mla_slots_i32=draft_s2d if use_mix_d else None,
+                    layer_swa_base=stage_swa_base,
+                    use_mix_mla=use_mix_d,
                 )
             else:
                 topk_view = self.draft_topk_buf[:rows]

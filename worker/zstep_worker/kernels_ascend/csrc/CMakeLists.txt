@@ -36,6 +36,7 @@ ascendc_library(zstep_dsv41_kernels STATIC
     dsv41_ascend_kernels.cpp
     dsv41_cube_kernels.cpp
     dsv41_mix_kernels.cpp
+    dsv41_mix_mla_kernels.cpp
     qwen4_ascend_kernels.cpp
     qwen4_mix_kernels.cpp
 )

@@ -51,6 +51,8 @@
 #include "aclrtlaunch_dsv41_swiglu_quant_router_topk.h"
 #include "aclrtlaunch_dsv41_bf16_add_top1_pack.h"
 #include "aclrtlaunch_dsv41_attn_sink_softmax_bf16.h"
+#include "aclrtlaunch_dsv41_mix_seq_shared_mla.h"
+#include "aclrtlaunch_dsv41_mix_sparse_prefill_mla.h"
 #include "aclrtlaunch_dsv41_tp_top1_reduce.h"
 #include "aclrtlaunch_dsv41_tp_top2_reduce.h"
 #include "aclrtlaunch_dsv41_engram_lookup_dequant.h"
@@ -1526,7 +1528,7 @@ void zstep_launch_attn_sink_softmax_bf16(
     float sm_scale,
     void* stream)
 {
-    if (BW <= 0 || H <= 0 || H > 16 || K_seq <= 0 || K_seq > 512) {
+    if (BW <= 0 || H <= 0 || H > 16 || K_seq <= 0 || K_seq > 640) {
         return;
     }
     uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(BW) * H);
@@ -1667,6 +1669,95 @@ void zstep_launch_engram_gated_residual(
         rows,
         H,
         norm_eps);
+}
+
+void zstep_launch_mix_seq_shared_mla(
+    void* q,
+    void* kv_arena,
+    void* swa_rel,
+    void* mla_slots,
+    void* valid,
+    void* sink,
+    void* cos_sin,
+    void* positions,
+    void* out,
+    void* workspace,
+    int32_t B,
+    int32_t W,
+    int32_t H,
+    int32_t W_ext,
+    int32_t C_mla,
+    int64_t layer_swa_base,
+    float sm_scale,
+    void* stream)
+{
+    int32_t K_seq = W_ext + C_mla;
+    if (B <= 0 || W <= 0 || H <= 0 || H > 16 || K_seq <= 0 || K_seq > 640 || workspace == nullptr) {
+        return;
+    }
+    uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
+    if (cube_blocks == 0) {
+        cube_blocks = 20;
+    }
+    ACLRT_LAUNCH_KERNEL(dsv41_mix_seq_shared_mla)(
+        cube_blocks,
+        reinterpret_cast<aclrtStream>(stream),
+        q,
+        kv_arena,
+        swa_rel,
+        mla_slots,
+        valid,
+        sink,
+        cos_sin,
+        positions,
+        out,
+        workspace,
+        B,
+        W,
+        H,
+        W_ext,
+        C_mla,
+        layer_swa_base,
+        sm_scale);
+}
+
+void zstep_launch_mix_sparse_prefill_mla(
+    void* q,
+    void* kv_arena,
+    void* topk_idxs,
+    void* sink,
+    void* cos_sin,
+    void* positions,
+    void* out,
+    void* workspace,
+    int32_t S,
+    int32_t H,
+    int32_t K_topk,
+    float sm_scale,
+    void* stream)
+{
+    if (S <= 0 || H <= 0 || H > 64 || K_topk <= 0 || K_topk > 640 || workspace == nullptr) {
+        return;
+    }
+    uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
+    if (cube_blocks == 0) {
+        cube_blocks = 20;
+    }
+    ACLRT_LAUNCH_KERNEL(dsv41_mix_sparse_prefill_mla)(
+        cube_blocks,
+        reinterpret_cast<aclrtStream>(stream),
+        q,
+        kv_arena,
+        topk_idxs,
+        sink,
+        cos_sin,
+        positions,
+        out,
+        workspace,
+        S,
+        H,
+        K_topk,
+        sm_scale);
 }
 
 // ============================================================================
