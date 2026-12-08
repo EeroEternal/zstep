@@ -53,6 +53,8 @@ __aicore__ inline void ProcessMlaKvTile(
     }
     int32_t n_elems = n_tok * MLA_HEAD_DIM;
     AscendC::Cast(kvFp32, kvBf16, AscendC::RoundMode::CAST_NONE, n_elems);
+    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
     AscendC::PipeBarrier<PIPE_V>();
 
     // Compute Q @ K^T dot products for all Hq heads across n_tok tokens.
@@ -152,6 +154,7 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_fwd(
     int32_t max_topk,
     float sm_scale)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t row = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
 
@@ -197,6 +200,8 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_fwd(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
         AscendC::Cast(qFp32, qBf16, AscendC::RoundMode::CAST_NONE, Hq * MLA_HEAD_DIM);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Muls(qFp32, qFp32, sm_scale, Hq * MLA_HEAD_DIM);
         AscendC::Duplicate(oFp32, 0.0f, Hq * MLA_HEAD_DIM);
@@ -235,9 +240,13 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_fwd(
                     ProcessMlaKvTile(
                         MLA_TILE_TOK, Hq, kvBf16, kvFp32, qFp32, oFp32,
                         prodFp32, part8Fp32, scoresFp32, probsFp32, m_acc, l_acc);
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
                     n_valid = 0;
                 }
             }
+            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
         }
         if (n_valid > 0) {
             for (int32_t t = 0; t < n_valid; ++t) {
@@ -249,6 +258,8 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_fwd(
             ProcessMlaKvTile(
                 n_valid, Hq, kvBf16, kvFp32, qFp32, oFp32,
                 prodFp32, part8Fp32, scoresFp32, probsFp32, m_acc, l_acc);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
         }
 
         // Final normalize: o_h /= l_acc[h] (sink already included via m_init=sink, l_init=1.0).
@@ -282,6 +293,7 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_splitk(
     int32_t num_splits,
     float sm_scale)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t total_work = num_rows * num_splits;
     if (bid >= total_work) return;
@@ -362,9 +374,13 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_splitk(
                 ProcessMlaKvTile(
                     MLA_TILE_TOK, Hq, kvBf16, kvFp32, qFp32, oFp32,
                     prodFp32, part8Fp32, scoresFp32, probsFp32, m_acc, l_acc);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
                 n_valid = 0;
             }
         }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
     }
     if (n_valid > 0) {
         for (int32_t t = 0; t < n_valid; ++t) {
@@ -408,6 +424,7 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_splitk_reduce(
     int32_t Hq,
     int32_t num_splits)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t total = num_rows * Hq;
     if (bid >= total) return;
@@ -479,6 +496,8 @@ extern "C" __global__ __aicore__ void dsv41_sparse_mla_splitk_reduce(
         float w = wFp32.GetValue(sp);
         l_global += l_sp * w;
         AscendC::Axpy(accFp32, tmpFp32, w, MLA_HEAD_DIM);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::PipeBarrier<PIPE_V>();
     }
 
@@ -505,6 +524,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_add(
     int32_t num_rows,
     int32_t hidden_size)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t chunks_per_row = (hidden_size + MHC_D_CHUNK - 1) / MHC_D_CHUNK;
@@ -556,6 +576,8 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_add(
             AscendC::Cast(hInFp32[j * MHC_D_CHUNK], hInBf16[j * MHC_D_CHUNK],
                           AscendC::RoundMode::CAST_NONE, dn);
         }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::PipeBarrier<PIPE_V>();
 
         for (int32_t s = 0; s < 4; ++s) {
@@ -572,6 +594,8 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_add(
                 AscendC::Axpy(outFp32[s * MHC_D_CHUNK], src_j, c_sj, dn);
             }
         }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID0);
         AscendC::PipeBarrier<PIPE_V>();
 
         for (int32_t s = 0; s < 4; ++s) {
@@ -605,6 +629,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_pre_rmsnorm(
     int32_t hidden_size,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -678,6 +703,10 @@ extern "C" __global__ __aicore__ void dsv41_mhc_pre_rmsnorm(
             }
             AscendC::PipeBarrier<PIPE_V>();
         }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
 
         // RMSNorm: rrms = rsqrt(mean(mix^2) + eps)
         AscendC::Mul(tmpFp32, mixFp32, mixFp32, hidden_size);
@@ -746,6 +775,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_post_pre_rmsnorm(
     int32_t splits,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     const bool has_sub2 = (sub2_out_gm != nullptr);
@@ -1502,6 +1532,8 @@ extern "C" __global__ __aicore__ void dsv41_rope_inplace(
         }
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         w += hb;
@@ -1525,6 +1557,7 @@ extern "C" __global__ __aicore__ void dsv41_mla_sink_inv_rope(
     int32_t H,
     int32_t W)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t total = num_rows * H;
@@ -1685,6 +1718,8 @@ extern "C" __global__ __aicore__ void dsv41_mla_sink_inv_rope(
         AscendC::DataCopy(outG[head_off], outBf16, elems);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID0);
         w += hb;
@@ -1712,6 +1747,7 @@ extern "C" __global__ __aicore__ void dsv41_mla_sink_inv_rope_quant(
     int32_t heads_per_group,
     int32_t out_row_stride)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (heads_per_group <= 0 || heads_per_group > 8 || (H % heads_per_group) != 0) {
@@ -1929,6 +1965,7 @@ extern "C" __global__ __aicore__ void dsv41_inv_rope_quant(
     int32_t heads_per_group,
     int32_t out_row_stride)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (heads_per_group <= 0 || heads_per_group > 8 || (H % heads_per_group) != 0) {
@@ -2092,6 +2129,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_sinkhorn(
     int32_t sinkhorn_iters,
     float hc_eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -2207,6 +2245,8 @@ extern "C" __global__ __aicore__ void dsv41_mhc_sinkhorn(
         AscendC::DataCopy(combG[static_cast<int64_t>(r) * 16], combOut, 16);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
     }
 }
 
@@ -2230,6 +2270,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_sinkhorn_bf16_rstd(
     int32_t sinkhorn_iters,
     float hc_eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows) return;
@@ -2280,11 +2321,15 @@ extern "C" __global__ __aicore__ void dsv41_mhc_sinkhorn_bf16_rstd(
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
         AscendC::Cast(projBuf, projBf16, AscendC::RoundMode::CAST_NONE, 32);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID1);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
 
         float rstd = rstdBuf.GetValue(0);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID1);
         float s0_r = s0 * rstd;
         float s1_r = s1 * rstd;
         float s2_r = s2 * rstd;
@@ -2417,6 +2462,7 @@ extern "C" __global__ __aicore__ void dsv41_mxfp4_gather_dequant(
     int32_t rows_per_exp,
     int32_t K)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t num_blocks = AscendC::GetBlockNum();
     if (num_sel <= 0 || rows_per_exp <= 0 || K <= 0 || (K & 31) != 0) return;
@@ -2543,6 +2589,8 @@ extern "C" __global__ __aicore__ void dsv41_mxfp4_gather_dequant(
 
         // 2. 100% Vector E2M1 nibble unpack -> FP32
         AscendC::Cast(hTmp, packUb, AscendC::RoundMode::CAST_NONE, th_v);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::PipeBarrier<PIPE_V>();
         auto i16Tmp = u16Tmp.ReinterpretCast<int16_t>();
         AscendC::Cast(i16Tmp, hTmp, AscendC::RoundMode::CAST_TRUNC, th_v);
@@ -2595,6 +2643,7 @@ extern "C" __global__ __aicore__ void dsv41_qkv_norm_rope_scatter(
     int64_t layer_swa_base,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t tot_dim = q_dim + kv_dim;
@@ -2791,6 +2840,7 @@ extern "C" __global__ __aicore__ void dsv41_kv_norm_rope_scatter(
     int64_t arena_base,
     float eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
 
@@ -3169,6 +3219,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_gemv_bf16_f32(
     int32_t K,
     int32_t N)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
 
@@ -3304,6 +3355,7 @@ extern "C" __global__ __aicore__ void dsv41_router_topk_bf16(
     int32_t top_k,
     float route_scale)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
 
@@ -3420,6 +3472,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_quant_pack_meta(
     int32_t H,
     int32_t top_k)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     int32_t row_stride = H + 64;
@@ -3532,6 +3585,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_route_scan(
     int32_t E_loc,
     int32_t top_k)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     constexpr int32_t CHUNK_T = 256;
@@ -3628,6 +3682,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_route_assign(
     int32_t E_loc,
     int32_t max_slots)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     if (AscendC::GetBlockIdx() != 0) {
         return;
     }
@@ -3712,6 +3767,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_route_scatter(
     GM_ADDR tok_slot_map_gm,
     int32_t E_loc)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     if (bid >= E_loc) {
         return;
@@ -3797,6 +3853,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_gather_a_zz(
     GM_ADDR a_zz_gm,
     int32_t H)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
 
@@ -3872,6 +3929,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_swiglu_quant_a2_zz(
     int32_t I,
     float swiglu_limit)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     constexpr int32_t TILE_N = 256;
@@ -4148,6 +4206,7 @@ extern "C" __global__ __aicore__ void dsv41_cube_moe_dequant_reduce(
     int32_t H,
     int32_t top_k)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     constexpr int32_t TILE_H = 512;
@@ -4358,6 +4417,7 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allgather(
     int32_t world_size,
     int32_t chunk_bytes)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t p = AscendC::GetBlockIdx();
     if (p >= world_size) {
         return;
@@ -4448,6 +4508,7 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_reducescatter_bf16(
     int32_t world_size,
     int32_t slice_elems)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     if (bid >= world_size) {
         return;
@@ -4593,6 +4654,7 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allreduce_bf16(
     int32_t world_size,
     int32_t num_elems)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     if (bid >= world_size) {
         return;
@@ -4747,6 +4809,7 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allgather_mc(
     int32_t k_sub,
     int32_t chunk_bytes)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t total_blocks = world_size * k_sub;
     if (bid >= total_blocks || k_sub <= 0) {
@@ -4849,6 +4912,7 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_reducescatter_bf16_mc(
     int32_t k_sub,
     int32_t slice_elems)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t total_blocks = world_size * k_sub;
     if (bid >= total_blocks || k_sub <= 0) {
@@ -5018,6 +5082,7 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allgather_qx_sx(
     int32_t qx_chunk_bytes,
     int32_t use_mc_layout)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t total_blocks = world_size * k_sub;
     if (bid >= total_blocks || k_sub <= 0 || mhc_rows <= 0 || qx_chunk_bytes <= 0) {
@@ -5432,6 +5497,7 @@ extern "C" __global__ __aicore__ void dsv41_bf16_top2_pack(
     int32_t vocab_size,
     int32_t vocab_offset)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows || vocab_size < 16 || (vocab_size & 15) != 0) {
@@ -5750,6 +5816,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_gemv_part(
     int32_t K,
     int32_t splits)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     if (splits <= 1 || bid >= M * splits) {
         return;
@@ -5804,6 +5871,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_gemv_sinkhorn_finalize(
     int32_t sinkhorn_iters,
     float hc_eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (splits <= 1 || bid >= M) {
@@ -5883,6 +5951,7 @@ extern "C" __global__ __aicore__ void dsv41_mhc_gemv_sinkhorn(
     int32_t sinkhorn_iters,
     float hc_eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     (void)ws_gm;
     (void)splits;
     int32_t bid = AscendC::GetBlockIdx();
@@ -5980,6 +6049,7 @@ extern "C" __global__ __aicore__ void dsv41_swiglu_quant_router_topk(
     float swiglu_limit,
     float route_scale)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     const bool has_router = (logits_gm != nullptr && bias_gm != nullptr && E > 0 && top_k > 0);
@@ -6191,6 +6261,7 @@ extern "C" __global__ __aicore__ void dsv41_bf16_add_top1_pack(
     int32_t b_col_off,
     int32_t vocab_offset)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (bid >= num_rows || vocab_size < 16 || (vocab_size & 15) != 0) {
@@ -6682,6 +6753,7 @@ extern "C" __global__ __aicore__ void dsv41_tp_top1_reduce(
     int32_t rows,
     int32_t rows_pad)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (world_size <= 0 || world_size > 16 || rows <= 0 || rows_pad < rows) {
@@ -6761,6 +6833,7 @@ extern "C" __global__ __aicore__ void dsv41_tp_top2_reduce(
     int32_t rows,
     int32_t rows_pad)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (world_size <= 0 || world_size > 16 || rows <= 0 || rows_pad < rows) {
@@ -6901,6 +6974,7 @@ extern "C" __global__ __aicore__ void dsv41_engram_lookup_dequant(
     int64_t local_vocab,
     int64_t pad_compressed_id)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (rows <= 0) {
@@ -7154,6 +7228,7 @@ extern "C" __global__ __aicore__ void dsv41_engram_gated_residual(
     int32_t H,
     float norm_eps)
 {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     int32_t bid = AscendC::GetBlockIdx();
     int32_t nblocks = AscendC::GetBlockNum();
     if (rows <= 0 || H <= 0 || H > 5120 || (H % 64) != 0) {
