@@ -259,6 +259,8 @@ struct Arguments {
     router_top_k: u32,
     allreduce_blocks: u32,
     allreduce_threads: u32,
+    allreduce_blocks_explicit: bool,
+    allreduce_threads_explicit: bool,
     ready_timeout_secs: u64,
     step_timeout_secs: u64,
     heartbeat_timeout_ms: u64,
@@ -303,6 +305,8 @@ impl Default for Arguments {
             router_top_k: 6,
             allreduce_blocks: 16,
             allreduce_threads: 256,
+            allreduce_blocks_explicit: false,
+            allreduce_threads_explicit: false,
             ready_timeout_secs: 600,
             step_timeout_secs: 120,
             heartbeat_timeout_ms: DEFAULT_HEARTBEAT_TIMEOUT.as_millis() as u64,
@@ -805,6 +809,8 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             router_top_k: args.router_top_k,
             allreduce_blocks: args.allreduce_blocks,
             allreduce_threads: args.allreduce_threads,
+            allreduce_blocks_explicit: args.allreduce_blocks_explicit,
+            allreduce_threads_explicit: args.allreduce_threads_explicit,
             model_dir: args.model_dir.clone(),
             num_kv_pages,
             num_recurrent_checkpoints: 0,
@@ -1063,8 +1069,14 @@ fn parse_arguments(raw: &[String]) -> Result<Arguments, String> {
             "--output-features" => args.output_features = parse_number(option, value)?,
             "--router-experts" => args.router_experts = parse_number(option, value)?,
             "--router-top-k" => args.router_top_k = parse_number(option, value)?,
-            "--allreduce-blocks" => args.allreduce_blocks = parse_number(option, value)?,
-            "--allreduce-threads" => args.allreduce_threads = parse_number(option, value)?,
+            "--allreduce-blocks" => {
+                args.allreduce_blocks = parse_number(option, value)?;
+                args.allreduce_blocks_explicit = true;
+            }
+            "--allreduce-threads" => {
+                args.allreduce_threads = parse_number(option, value)?;
+                args.allreduce_threads_explicit = true;
+            }
             "--ready-timeout-secs" => args.ready_timeout_secs = parse_number(option, value)?,
             "--step-timeout-secs" => args.step_timeout_secs = parse_number(option, value)?,
             "--heartbeat-timeout-ms" => args.heartbeat_timeout_ms = parse_number(option, value)?,

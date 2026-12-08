@@ -11,7 +11,7 @@ values can be logged once at startup and audited without scattered `os.environ` 
 from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 
 from zstep_worker.ascend_config import (
@@ -35,6 +35,8 @@ from zstep_worker.sail_config import (
     VALID_SAIL_SPARSE_ATTN_BACKENDS as VALID_SAIL_SPARSE_ATTN_BACKENDS,
     VALID_WORKER_BACKENDS as VALID_WORKER_BACKENDS,
     SailRuntimeConfig as SailRuntimeConfig,
+    resolve_sail_allreduce_grid as resolve_sail_allreduce_grid,
+    validate_sail_allreduce_grid as validate_sail_allreduce_grid,
 )
 from zstep_worker.sm120_config import (
     VALID_NVFP4_ACT_MODES as VALID_NVFP4_ACT_MODES,
@@ -669,6 +671,25 @@ class WorkerRuntimeConfig:
 
     def effective_shm_max_ag_numel(self, default_numel: int) -> int:
         return default_numel if self.shm_max_ag_numel is None else self.shm_max_ag_numel
+
+    def with_sail_allreduce_override(
+        self,
+        *,
+        blocks: int | None = None,
+        threads: int | None = None,
+    ) -> WorkerRuntimeConfig:
+        """Return a copy with explicit CLI SAIL AllReduce grid overrides validated and applied."""
+        if blocks is None and threads is None:
+            return self
+        eff_blocks, eff_threads = validate_sail_allreduce_grid(
+            self.sail_ar_blocks if blocks is None else blocks,
+            self.sail_ar_threads if threads is None else threads,
+        )
+        return replace(
+            self,
+            sail_ar_blocks=eff_blocks,
+            sail_ar_threads=eff_threads,
+        )
 
     def format_log_line(self) -> str:
         return (

@@ -531,3 +531,120 @@ def test_ascend_runtime_config_thin_aot_knobs() -> None:
     with pytest.raises(ValueError, match="ZSTEP_ASCEND_P2P_BOOTSTRAP"):
         WorkerRuntimeConfig.from_env({"ZSTEP_ASCEND_P2P_BOOTSTRAP": "invalid"})
 
+
+def test_sail_allreduce_grid_precedence_logging_and_runner_ratchet(tmp_path) -> None:
+    """Guard Issue #200: SAIL runners & logs must agree on AR grid across policy, env, and CLI."""
+    import argparse
+    import json
+    from pathlib import Path
+
+    from zstep_worker.env_config import resolve_sail_allreduce_grid
+    from zstep_worker.runtime_loop import _apply_sail_ar_cli_overrides
+
+    # 1. Policy JSON sets 64x512; default (non-explicit) CLI 8x256 must NOT override it.
+    policy_file = tmp_path / "sail_policy.json"
+    policy_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "zstep.policy.v1",
+                "policy_id": "test-sail-ar-64x512",
+                "target_backend": "sail",
+                "fingerprint": {
+                    "model": "",
+                    "precision": "",
+                    "device": "",
+                    "topology": {},
+                    "runtime": {},
+                    "source_fingerprint": "",
+                },
+                "policy": {"ar_blocks": 64, "ar_threads": 512, "ar_algo": "ring4_icn"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_policy = WorkerRuntimeConfig.from_env(
+        {"ZSTEP_BACKEND": "sail", "ZSTEP_SAIL_POLICY_PATH": str(policy_file)}
+    )
+    assert cfg_policy.sail_policy_load_result is not None
+    assert cfg_policy.sail_policy_load_result.applied is True
+    args_default = argparse.Namespace(
+        allreduce_blocks=8,
+        allreduce_threads=256,
+        allreduce_blocks_explicit=False,
+        allreduce_threads_explicit=False,
+    )
+    eff_policy = _apply_sail_ar_cli_overrides(cfg_policy, args_default, is_sail=True)
+    assert resolve_sail_allreduce_grid(eff_policy, allreduce_blocks=8, allreduce_threads=256) == (
+        64,
+        512,
+    )
+    assert "sail=sail(ar=64x512," in eff_policy.format_log_line()
+
+    # 2. Env ZSTEP_SAIL_AR_BLOCKS=64 / THREADS=512 with non-explicit CLI 8x256 stays 64x512.
+    cfg_env = WorkerRuntimeConfig.from_env(
+        {
+            "ZSTEP_BACKEND": "sail",
+            "ZSTEP_SAIL_AR_BLOCKS": "64",
+            "ZSTEP_SAIL_AR_THREADS": "512",
+        }
+    )
+    eff_env = _apply_sail_ar_cli_overrides(cfg_env, args_default, is_sail=True)
+    assert resolve_sail_allreduce_grid(eff_env, allreduce_blocks=8, allreduce_threads=256) == (
+        64,
+        512,
+    )
+    assert "sail=sail(ar=64x512," in eff_env.format_log_line()
+
+    # 3. Explicit CLI --allreduce-blocks 8 --allreduce-threads 256 overrides env/policy 64x512
+    #    AND updates the logged ar=BxT fragment to match what PpuIcnCollectives launches.
+    args_explicit_both = argparse.Namespace(
+        allreduce_blocks=8,
+        allreduce_threads=256,
+        allreduce_blocks_explicit=True,
+        allreduce_threads_explicit=True,
+    )
+    eff_cli_both = _apply_sail_ar_cli_overrides(cfg_env, args_explicit_both, is_sail=True)
+    assert resolve_sail_allreduce_grid(eff_cli_both, allreduce_blocks=8, allreduce_threads=256) == (
+        8,
+        256,
+    )
+    assert "sail=sail(ar=8x256," in eff_cli_both.format_log_line()
+
+    # 4. Partial explicit CLI (--allreduce-blocks 16 only) overrides blocks while keeping threads=512.
+    args_explicit_blocks = argparse.Namespace(
+        allreduce_blocks=16,
+        allreduce_threads=256,
+        allreduce_blocks_explicit=True,
+        allreduce_threads_explicit=False,
+    )
+    eff_cli_blocks = _apply_sail_ar_cli_overrides(cfg_env, args_explicit_blocks, is_sail=True)
+    assert resolve_sail_allreduce_grid(
+        eff_cli_blocks, allreduce_blocks=16, allreduce_threads=256
+    ) == (16, 512)
+    assert "sail=sail(ar=16x512," in eff_cli_blocks.format_log_line()
+
+    # 5. Invalid explicit SAIL grid fails fast; non-SAIL backend is unaffected by SAIL bounds.
+    args_invalid = argparse.Namespace(
+        allreduce_blocks=128,
+        allreduce_threads=256,
+        allreduce_blocks_explicit=True,
+        allreduce_threads_explicit=False,
+    )
+    with pytest.raises(ValueError, match="sail_ar_blocks must be in 1..=64"):
+        _apply_sail_ar_cli_overrides(cfg_env, args_invalid, is_sail=True)
+    eff_sm120 = _apply_sail_ar_cli_overrides(cfg_env, args_invalid, is_sail=False)
+    assert eff_sm120.sail_ar_blocks == 64
+
+    # 6. Source ratchet: BOTH SAIL step runners must use resolve_sail_allreduce_grid
+    #    and never fall back to `int(allreduce_blocks) if allreduce_blocks > 0`.
+    models_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "models"
+    for fname in ("qwen4_exp_sail.py", "deepseek_v41_sail.py"):
+        src = (models_dir / fname).read_text(encoding="utf-8")
+        assert "resolve_sail_allreduce_grid(" in src, (
+            f"[SAIL-AR-GRID] {fname} must resolve PpuIcnCollectives grid via "
+            "resolve_sail_allreduce_grid() so ZSTEP_SAIL_AR_* and policy JSON are honored. "
+            "Fix: replace raw allreduce_blocks/allreduce_threads logic with resolve_sail_allreduce_grid()."
+        )
+        assert "int(allreduce_blocks) if allreduce_blocks > 0" not in src
+
+
