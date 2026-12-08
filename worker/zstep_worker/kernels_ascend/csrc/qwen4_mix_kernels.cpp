@@ -53,6 +53,7 @@ __aicore__ inline int64_t q4_mix_p2p_load_i64_mte2(
     return val;
 }
 
+template <int32_t KT>
 __aicore__ inline void q4_mix_cube_w8a8_gmm_pass(
     int32_t bid,
     int32_t nblocks,
@@ -76,10 +77,9 @@ __aicore__ inline void q4_mix_cube_w8a8_gmm_pass(
     constexpr int32_t NT = 256;
     constexpr int32_t NT_SUB = 64;
     constexpr int32_t MT = 16;
-    constexpr int32_t KT = 256;
-    constexpr int32_t W_SUB = NT_SUB * KT;   // 16 KB
-    constexpr int32_t W_TILE = NT * KT;      // 64 KB
-    constexpr int32_t X_TILE = KT * MT;      // 4 KB
+    constexpr int32_t W_SUB = NT_SUB * KT;   // 16 KB (KT=256) or 8 KB (KT=128)
+    constexpr int32_t W_TILE = NT * KT;      // 64 KB (KT=256) or 32 KB (KT=128)
+    constexpr int32_t X_TILE = KT * MT;      // 4 KB (KT=256) or 2 KB (KT=128)
     constexpr int32_t C_TILE = NT * MT;      // 4096 int32 = 16 KB
 
     int32_t n_tiles = N / NT;
@@ -328,7 +328,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         AscendC::TQue<AscendC::QuePosition::B2, 2> inQB2;
         AscendC::TQue<AscendC::QuePosition::CO1, 1> outQCO1;
 
-        pipe.InitBuffer(inQB1, 1, MAX_SUB * MT * 2048);
+        pipe.InitBuffer(inQB1, 1, MAX_SUB * MT * 2560);
         pipe.InitBuffer(wL0ABuf, 4 * W_SUB);
         pipe.InitBuffer(inQB2, 2, MAX_SUB * X_TILE);
         pipe.InitBuffer(outQCO1, 1, MAX_SUB * C_TILE * sizeof(int32_t));
@@ -365,7 +365,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         int32_t g_mid = (num_groups >= 10) ? (num_groups / 2) : 0;
 
         // Barrier 2: AIC GMM13[0..g_mid)
-        q4_mix_cube_w8a8_gmm_pass(
+        q4_mix_cube_w8a8_gmm_pass<256>(
             bid, nblocks, 0, g_mid, grp_desc,
             a13_zz_gm, w13_nz_gm, c13_i32_gm,
             2 * I, H,
@@ -373,7 +373,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         AscendC::SyncAll<false>();
 
         // Barrier 3: AIC GMM13[g_mid..num_groups) || AIV SwiGLU[0..s_mid)
-        q4_mix_cube_w8a8_gmm_pass(
+        q4_mix_cube_w8a8_gmm_pass<256>(
             bid, nblocks, g_mid, num_groups, grp_desc,
             a13_zz_gm, w13_nz_gm, c13_i32_gm,
             2 * I, H,
@@ -381,19 +381,35 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         AscendC::SyncAll<false>();
 
         // Barrier 4: AIC GMM2[0..g_mid) || AIV SwiGLU[s_mid..num_active)
-        q4_mix_cube_w8a8_gmm_pass(
-            bid, nblocks, 0, g_mid, grp_desc,
-            a2_zz_gm, w2_nz_gm, c2_i32_gm,
-            H, I,
-            inQB1, wL0A, inQB2, outQCO1);
+        if ((I & 255) == 0) {
+            q4_mix_cube_w8a8_gmm_pass<256>(
+                bid, nblocks, 0, g_mid, grp_desc,
+                a2_zz_gm, w2_nz_gm, c2_i32_gm,
+                H, I,
+                inQB1, wL0A, inQB2, outQCO1);
+        } else {
+            q4_mix_cube_w8a8_gmm_pass<128>(
+                bid, nblocks, 0, g_mid, grp_desc,
+                a2_zz_gm, w2_nz_gm, c2_i32_gm,
+                H, I,
+                inQB1, wL0A, inQB2, outQCO1);
+        }
         AscendC::SyncAll<false>();
 
         // Barrier 5: AIC GMM2[g_mid..num_groups) || AIV Dequant5a1[0..s_mid)
-        q4_mix_cube_w8a8_gmm_pass(
-            bid, nblocks, g_mid, num_groups, grp_desc,
-            a2_zz_gm, w2_nz_gm, c2_i32_gm,
-            H, I,
-            inQB1, wL0A, inQB2, outQCO1);
+        if ((I & 255) == 0) {
+            q4_mix_cube_w8a8_gmm_pass<256>(
+                bid, nblocks, g_mid, num_groups, grp_desc,
+                a2_zz_gm, w2_nz_gm, c2_i32_gm,
+                H, I,
+                inQB1, wL0A, inQB2, outQCO1);
+        } else {
+            q4_mix_cube_w8a8_gmm_pass<128>(
+                bid, nblocks, g_mid, num_groups, grp_desc,
+                a2_zz_gm, w2_nz_gm, c2_i32_gm,
+                H, I,
+                inQB1, wL0A, inQB2, outQCO1);
+        }
         AscendC::SyncAll<false>();
 
         AscendC::WaitFlag<AscendC::HardEvent::M_MTE2>(EVENT_ID0);
@@ -489,9 +505,10 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         // --------------------------------------------------------------------
         {
             constexpr int32_t CHUNK_T = 256;
+            constexpr int32_t MAP_STRIDE = 16;
             uint32_t off = 0;
-            auto idsChunk = Q4MixUbAlloc<int32_t>(ub, CHUNK_T * 8, off);
-            auto negRow = Q4MixUbAlloc<int32_t>(ub, CHUNK_T * 8, off);
+            auto idsChunk = Q4MixUbAlloc<int32_t>(ub, CHUNK_T * MAP_STRIDE, off);
+            auto negRow = Q4MixUbAlloc<int32_t>(ub, CHUNK_T * MAP_STRIDE, off);
             auto tokOut = Q4MixUbAlloc<int32_t>(ub, Q4_MIX_MAX_PER_EXP, off);
             auto cntBuf = Q4MixUbAlloc<int32_t>(ub, 8, off);
 
@@ -500,7 +517,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
             tokMapG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(tok_map_gm));
             wsG.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(route_ws_gm));
 
-            AscendC::Duplicate(negRow, static_cast<int32_t>(-1), CHUNK_T * 8);
+            AscendC::Duplicate(negRow, static_cast<int32_t>(-1), CHUNK_T * MAP_STRIDE);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
 
@@ -511,22 +528,26 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
             for (int32_t t0 = tb; t0 < te; t0 += CHUNK_T) {
                 int32_t nt = te - t0;
                 if (nt > CHUNK_T) nt = CHUNK_T;
-                AscendC::DataCopy(tokMapG[static_cast<int64_t>(t0) * 8], negRow, nt * 8);
+                AscendC::DataCopy(
+                    tokMapG[static_cast<int64_t>(t0) * MAP_STRIDE], negRow, nt * MAP_STRIDE);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
 
             // Load all topk_ids once if T <= CHUNK_T (common fast path!)
             AscendC::DataCopyExtParams cp1i32{1, 4u, 0, 0, 0};
+            AscendC::DataCopyPadExtParams<int32_t> padI32{false, 0, 0, 0};
             if (T <= CHUNK_T) {
-                AscendC::DataCopy(idsChunk, idsG[0], T * 8);
+                AscendC::DataCopyExtParams cpIds{
+                    1, static_cast<uint32_t>(T * top_k * 4), 0, 0, 0};
+                AscendC::DataCopyPad(idsChunk, idsG[0], cpIds, padI32);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                 for (int32_t le = v_id; le < E_loc; le += v_num) {
                     int32_t target_ge = e_lo + le;
                     int32_t cnt = 0;
                     for (int32_t t = 0; t < T; ++t) {
-                        int32_t base = t * 8;
+                        int32_t base = t * top_k;
                         for (int32_t k = 0; k < top_k; ++k) {
                             if (idsChunk.GetValue(base + k) == target_ge) {
                                 if (cnt < Q4_MIX_MAX_PER_EXP) {
@@ -557,11 +578,14 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
                     for (int32_t t0 = 0; t0 < T; t0 += CHUNK_T) {
                         int32_t nt = T - t0;
                         if (nt > CHUNK_T) nt = CHUNK_T;
-                        AscendC::DataCopy(idsChunk, idsG[static_cast<int64_t>(t0) * 8], nt * 8);
+                        AscendC::DataCopyExtParams cpIds{
+                            1, static_cast<uint32_t>(nt * top_k * 4), 0, 0, 0};
+                        AscendC::DataCopyPad(
+                            idsChunk, idsG[static_cast<int64_t>(t0) * top_k], cpIds, padI32);
                         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                         for (int32_t i = 0; i < nt; ++i) {
-                            int32_t base = i * 8;
+                            int32_t base = i * top_k;
                             for (int32_t k = 0; k < top_k; ++k) {
                                 if (idsChunk.GetValue(base + k) == target_ge) {
                                     if (cnt < Q4_MIX_MAX_PER_EXP) {
@@ -676,13 +700,15 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         // Stage 1d: route_scatter (for le = v_id; le < E_loc; le += v_num)
         // --------------------------------------------------------------------
         {
+            constexpr int32_t XSC_CACHE_CAP = 1024;
             uint32_t off = 0;
             auto metaBuf = Q4MixUbAlloc<int32_t>(ub, 2 * Q4_MIX_MAX_E_LOC, off);
-            auto xScAll = Q4MixUbAlloc<float>(ub, Q4_MIX_MAX_PER_EXP, off);
+            auto xScAll = Q4MixUbAlloc<float>(ub, XSC_CACHE_CAP, off);
             auto tokKIn = Q4MixUbAlloc<int32_t>(ub, Q4_MIX_MAX_PER_EXP, off);
             auto tokOut = Q4MixUbAlloc<int32_t>(ub, Q4_MIX_MAX_PER_EXP, off);
             auto scOut = Q4MixUbAlloc<float>(ub, Q4_MIX_MAX_PER_EXP, off);
             auto mapOne = Q4MixUbAlloc<int32_t>(ub, 8, off);
+            auto scOne = Q4MixUbAlloc<float>(ub, 8, off);
 
             AscendC::GlobalTensor<int32_t> wsG, slotTokG, tokMapG;
             AscendC::GlobalTensor<float> xscG, slotScG;
@@ -694,7 +720,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
 
             AscendC::DataCopy(metaBuf, wsG[0], 2 * Q4_MIX_MAX_E_LOC);
             int32_t t_al = (T + 7) & ~7;
-            if (t_al <= Q4_MIX_MAX_PER_EXP) {
+            if (t_al <= XSC_CACHE_CAP) {
                 AscendC::DataCopy(xScAll, xscG[0], t_al);
             }
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
@@ -728,17 +754,20 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
                     int32_t sl = sb + (i >> 4);
                     int32_t m = i & 15;
                     tokOut.SetValue(i, t);
-                    if (t < Q4_MIX_MAX_PER_EXP) {
+                    if (t < XSC_CACHE_CAP && t_al <= XSC_CACHE_CAP) {
                         scOut.SetValue(i, xScAll.GetValue(t));
                     } else {
-                        AscendC::DataCopyPad(scOut[i], xscG[t], cp1i32, padF32);
+                        AscendC::DataCopyPad(scOne, xscG[t], cp1i32, padF32);
                         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
                         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+                        scOut.SetValue(i, scOne.GetValue(0));
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID2);
                     }
                     mapOne.SetValue(0, (sl << 4) | m);
                     AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(EVENT_ID0);
-                    AscendC::DataCopyPad(tokMapG[static_cast<int64_t>(t) * 8 + k], mapOne, cp1i32);
+                    AscendC::DataCopyPad(tokMapG[static_cast<int64_t>(t) * 16 + k], mapOne, cp1i32);
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID0);
                 }
@@ -830,7 +859,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         // Stage 3: Dequant + Exact Unclamped SwiGLU + Dynamic INT8 Quant -> a2_zz
         // --------------------------------------------------------------------
         if (num_active > 0) {
-            constexpr int32_t TILE_N = 256;
+            constexpr int32_t TILE_N = 128;
             uint32_t off = 0;
             auto slotEidBuf = Q4MixUbAlloc<int32_t>(ub, Q4_MIX_MAX_SLOTS, off);
             auto slotCntBuf = Q4MixUbAlloc<int32_t>(ub, Q4_MIX_MAX_SLOTS, off);
@@ -1116,8 +1145,8 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
             : moe_out_gm;
         {
             uint32_t off = 0;
-            auto tokMapBuf = Q4MixUbAlloc<int32_t>(ub, 8, off);
-            auto wBuf = Q4MixUbAlloc<float>(ub, 8, off);
+            auto tokMapBuf = Q4MixUbAlloc<int32_t>(ub, 16, off);
+            auto wBuf = Q4MixUbAlloc<float>(ub, 16, off);
             auto sgBf16 = Q4MixUbAlloc<bfloat16_t>(ub, 16, off);
             auto sgFp32 = Q4MixUbAlloc<float>(ub, 16, off);
             auto inBf16 = Q4MixUbAlloc<bfloat16_t>(ub, H, off);
@@ -1139,10 +1168,12 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
 
             AscendC::DataCopyExtParams cp1bf16{1, 2u, 0, 0, 0};
             AscendC::DataCopyPadExtParams<bfloat16_t> padBf16{false, 0, 0, 0};
+            AscendC::DataCopyExtParams cpTopkF32{1, static_cast<uint32_t>(top_k * 4), 0, 0, 0};
+            AscendC::DataCopyPadExtParams<float> padF32{false, 0, 0, 0};
 
             for (int32_t t = v_id; t < T; t += v_num) {
-                AscendC::DataCopy(tokMapBuf, tokMapG[static_cast<int64_t>(t) * 8], 8);
-                AscendC::DataCopy(wBuf, topkWG[static_cast<int64_t>(t) * 8], 8);
+                AscendC::DataCopy(tokMapBuf, tokMapG[static_cast<int64_t>(t) * 16], 16);
+                AscendC::DataCopyPad(wBuf, topkWG[static_cast<int64_t>(t) * top_k], cpTopkF32, padF32);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
 

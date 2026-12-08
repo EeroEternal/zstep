@@ -1780,12 +1780,12 @@ void zstep_launch_mix_sparse_prefill_mla(
 // ============================================================================
 
 void zstep_launch_qwen4_grouped_gemma_rmsnorm(
-    void* x, void* w, void* out, int32_t num_rows, float eps, void* stream)
+    void* x, void* w, void* out, int32_t num_rows, int32_t hidden_size, float eps, void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
     ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
-        block_dim, reinterpret_cast<aclrtStream>(stream), x, w, out, num_rows, eps);
+        block_dim, reinterpret_cast<aclrtStream>(stream), x, w, out, num_rows, hidden_size, eps);
 }
 
 void zstep_launch_qwen4_ungrouped_gemma_rmsnorm(
@@ -1798,21 +1798,22 @@ void zstep_launch_qwen4_ungrouped_gemma_rmsnorm(
 }
 
 void zstep_launch_qwen4_hc_down_act(
-    void* down_inj, void* low_out, void* inj_out, int32_t num_rows, int32_t stride, void* stream)
+    void* down_inj, void* low_out, void* inj_out, int32_t num_rows, int32_t stride, int32_t hc_low, void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0 || hc_low <= 0) return;
     uint32_t block_dim = zstep_clamp_block_dim(num_rows);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act)(
-        block_dim, reinterpret_cast<aclrtStream>(stream), down_inj, low_out, inj_out, num_rows, stride);
+        block_dim, reinterpret_cast<aclrtStream>(stream), down_inj, low_out, inj_out, num_rows, stride, hc_low);
 }
 
 void zstep_launch_qwen4_hc_up_mix_mean(
-    void* up, void* h_norm, void* mixed_out, int32_t num_rows, void* stream)
+    void* up, void* h_norm, void* mixed_out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
-    if (num_rows <= 0) return;
-    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * 8);
+    if (num_rows <= 0 || hidden_size <= 0) return;
+    int64_t n_chunks = hidden_size / 256;
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * n_chunks);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean)(
-        block_dim, reinterpret_cast<aclrtStream>(stream), up, h_norm, mixed_out, num_rows);
+        block_dim, reinterpret_cast<aclrtStream>(stream), up, h_norm, mixed_out, num_rows, hidden_size);
 }
 
 void zstep_launch_qwen4_hc_combine_and_rmsnorm(
@@ -1822,14 +1823,15 @@ void zstep_launch_qwen4_hc_combine_and_rmsnorm(
     void* next_w,
     void* next_h_norm,
     int32_t num_rows,
+    int32_t hidden_size,
     float eps,
     void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
     ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
-        hyper, sub_out, inj, next_w, next_h_norm, num_rows, eps);
+        hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
 }
 
 void zstep_launch_qwen4_ple_ngram_lookup(
@@ -1852,9 +1854,10 @@ void zstep_launch_qwen4_ple_ngram_lookup(
     int64_t eos_id,
     int32_t is_decode,
     int32_t has_save,
+    int32_t hidden_size,
     void* stream)
 {
-    if (num_seqs <= 0 || num_rows <= 0) return;
+    if (num_seqs <= 0 || num_rows <= 0 || hidden_size <= 0) return;
     aclrtStream s = reinterpret_cast<aclrtStream>(stream);
     if (!is_decode && !has_save && num_rows >= 32 && num_seqs <= 512) {
         int32_t n_tiles = (num_rows + 31) / 32;
@@ -1875,7 +1878,7 @@ void zstep_launch_qwen4_ple_ngram_lookup(
     ACLRT_LAUNCH_KERNEL(qwen4_ple_ngram_gather)(
         zstep_clamp_block_dim(num_rows), s,
         tok_triples, layer_mult, vocab_sizes, offsets, ngram_shard, out_emb,
-        num_rows, row_start, row_end);
+        num_rows, row_start, row_end, hidden_size);
 }
 
 void zstep_launch_qwen4_ple_signed_sqrt_gate_norm(
@@ -1888,15 +1891,16 @@ void zstep_launch_qwen4_ple_signed_sqrt_gate_norm(
     void* gv_out,
     void* gvn_out,
     int32_t num_rows,
+    int32_t hidden_size,
     float eps,
     void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
     ACLRT_LAUNCH_KERNEL(qwen4_ple_signed_sqrt_gate_norm)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         key_raw, val, hyper, norm_key_w, norm_query_w, norm_conv_w,
-        gv_out, gvn_out, num_rows, eps);
+        gv_out, gvn_out, num_rows, hidden_size, eps);
 }
 
 void zstep_launch_qwen4_ple_dilated_conv1d_add(
@@ -1910,16 +1914,18 @@ void zstep_launch_qwen4_ple_dilated_conv1d_add(
     void* req_slots,
     void* positions,
     int32_t num_seqs,
+    int32_t hc_hidden,
     int32_t is_decode,
     int32_t has_save,
     void* stream)
 {
-    if (num_seqs <= 0) return;
-    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * 8);
+    if (num_seqs <= 0 || hc_hidden <= 0) return;
+    int64_t n_chunks = hc_hidden / 1024;
+    uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks);
     ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         gv, gvn, conv_w, conv_state, save_state, hyper, qsl, req_slots, positions,
-        num_seqs, is_decode, has_save);
+        num_seqs, hc_hidden, is_decode, has_save);
 }
 
 void zstep_launch_qwen4_ple_dilated_conv1d_add_prefill(
@@ -1933,18 +1939,20 @@ void zstep_launch_qwen4_ple_dilated_conv1d_add_prefill(
     void* positions,
     int32_t num_seqs,
     int32_t num_rows,
+    int32_t hc_hidden,
     void* stream)
 {
-    if (num_seqs <= 0 || num_rows <= 0) return;
+    if (num_seqs <= 0 || num_rows <= 0 || hc_hidden <= 0) return;
     aclrtStream s = reinterpret_cast<aclrtStream>(stream);
-    int64_t n_tiles = static_cast<int64_t>((num_rows + 3) / 4) * 8;
+    int64_t n_chunks = hc_hidden / 1024;
+    int64_t n_tiles = static_cast<int64_t>((num_rows + 3) / 4) * n_chunks;
     ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_fwd)(
         zstep_clamp_block_dim(n_tiles), s,
         gv, gvn, conv_w, conv_state, hyper, qsl, req_slots, positions,
-        num_seqs, num_rows);
+        num_seqs, num_rows, hc_hidden);
     ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_state)(
-        zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * 8), s,
-        gvn, conv_state, qsl, req_slots, positions, num_seqs);
+        zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks), s,
+        gvn, conv_state, qsl, req_slots, positions, num_seqs, hc_hidden);
 }
 
 void zstep_launch_qwen4_gdn_conv1d(
@@ -1964,7 +1972,7 @@ void zstep_launch_qwen4_gdn_conv1d(
     void* stream)
 {
     if (num_seqs <= 0 || conv_dim <= 0) return;
-    int32_t n_chunks = conv_dim / 512;
+    int32_t n_chunks = conv_dim / 256;
     uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks);
     ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d)(
         block_dim, reinterpret_cast<aclrtStream>(stream),
@@ -1988,7 +1996,7 @@ void zstep_launch_qwen4_gdn_conv1d_prefill(
 {
     if (num_seqs <= 0 || num_rows <= 0 || conv_dim <= 0) return;
     aclrtStream s = reinterpret_cast<aclrtStream>(stream);
-    int32_t n_chunks = conv_dim / 512;
+    int32_t n_chunks = conv_dim / 256;
     int64_t n_tiles = static_cast<int64_t>((num_rows + 7) / 8) * n_chunks;
     ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
         zstep_clamp_block_dim(n_tiles), s,
@@ -2286,6 +2294,7 @@ void zstep_launch_qwen4_batch_rollback_states(
     int32_t max_slots_save,
     int32_t n_v,
     int32_t conv_dim,
+    int32_t hc_hidden,
     void* stream)
 {
     if (num_rb <= 0) return;
@@ -2295,16 +2304,16 @@ void zstep_launch_qwen4_batch_rollback_states(
         block_dim, reinterpret_cast<aclrtStream>(stream),
         ssm_states, save_ssm, conv_states, save_conv, idx_k_tails, save_idx_k,
         ple_conv, save_ple_conv, ple_hist, save_ple_hist, dst_slots, src_slots,
-        num_rb, n_gdn_layers, n_qsa_layers, max_slots_state, max_slots_save, n_v, conv_dim);
+        num_rb, n_gdn_layers, n_qsa_layers, max_slots_state, max_slots_save, n_v, conv_dim, hc_hidden);
 }
 
 void zstep_launch_qwen4_mtp_fuse_streams(
-    void* fc_emb, void* fc_hid, void* out, int32_t num_rows, void* stream)
+    void* fc_emb, void* fc_hid, void* out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return;
     uint32_t block_dim = zstep_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
     ACLRT_LAUNCH_KERNEL(qwen4_mtp_fuse_streams)(
-        block_dim, reinterpret_cast<aclrtStream>(stream), fc_emb, fc_hid, out, num_rows);
+        block_dim, reinterpret_cast<aclrtStream>(stream), fc_emb, fc_hid, out, num_rows, hidden_size);
 }
 
 void zstep_launch_qwen4_mtp_idx_k_tail_copy(
