@@ -33,6 +33,64 @@ __global__ void icn_allreduce_bf16_kernel(
     const int slot = static_cast<int>((step - 1ULL) & (kRingSlots - 1));
     char* my_base = s_peers[rank];
 
+    // Fast 1-hop direct peer push for TP=2 (no self-copy, single barrier, 1x inbox stride).
+    if (world_size == 2) {
+        const int peer = rank ^ 1;
+        if (step > kRingSlots) {
+            const unsigned long long min_done = step - kRingSlots;
+            if (tid == 0) {
+                if (!spin_wait_flag(
+                        flag_slot_ptr(my_base, kDoneFlagsBase, slot, bid, 0, peer),
+                        min_done,
+                        abort_ptr)) {
+                    s_abort = 1;
+                }
+            }
+            __syncthreads();
+            if (s_abort) return;
+        }
+
+        const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
+        uint4* __restrict__ peer_dst = reinterpret_cast<uint4*>(s_peers[peer] + slot_off);
+        for (int64_t idx = static_cast<int64_t>(bid) * blockDim.x + tid;
+             idx < num_vecs;
+             idx += static_cast<int64_t>(gdim) * blockDim.x) {
+            peer_dst[idx] = input[idx];
+        }
+        __syncthreads();
+        __threadfence_system();
+        if (tid == 0) {
+            atomicExch(flag_slot_ptr(s_peers[peer], kReadyFlagsBase, slot, bid, 0, rank), step);
+            if (!spin_wait_flag(
+                    flag_slot_ptr(my_base, kReadyFlagsBase, slot, bid, 0, peer),
+                    step,
+                    abort_ptr)) {
+                s_abort = 1;
+            }
+        }
+        __syncthreads();
+        if (s_abort) return;
+        __threadfence_system();
+
+        const uint4* __restrict__ my_inbox = reinterpret_cast<const uint4*>(my_base + slot_off);
+        for (int64_t idx = static_cast<int64_t>(bid) * blockDim.x + tid;
+             idx < num_vecs;
+             idx += static_cast<int64_t>(gdim) * blockDim.x) {
+            float a[8], b[8];
+            unpack_bf16x8(input[idx], a);
+            unpack_bf16x8(__ldcv(my_inbox + idx), b);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) a[k] += b[k];
+            output[idx] = pack_bf16x8(a);
+        }
+        __syncthreads();
+        __threadfence_system();
+        if (tid == 0) {
+            atomicExch(flag_slot_ptr(s_peers[peer], kDoneFlagsBase, slot, bid, 0, rank), step);
+        }
+        return;
+    }
+
     // Ring backpressure across > kRingSlots steps
     if (step > kRingSlots) {
         const unsigned long long min_done = step - kRingSlots;
@@ -49,7 +107,7 @@ __global__ void icn_allreduce_bf16_kernel(
     }
 
     const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
-    const int64_t rank_inbox_stride = slot_stride_bytes / (2 * kMaxRanks);
+    const int64_t rank_inbox_stride = slot_stride_bytes / (2 * world_size);
 
     if (num_vecs <= oneshot_max_vecs) {
         // One-Shot Push: contiguous 128-bit burst per peer (staggered order avoids incast).
@@ -240,7 +298,7 @@ __global__ void icn_allreduce_f32_kernel(
     }
 
     const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
-    const int64_t rank_inbox_stride = slot_stride_bytes / (2 * kMaxRanks);
+    const int64_t rank_inbox_stride = slot_stride_bytes / (2 * world_size);
 
     if ((numel & 3LL) == 0LL) {
         const int64_t num_vecs = numel >> 2;
@@ -556,7 +614,7 @@ __global__ void icn_allgather_bf16_kernel(
     }
 
     const int64_t slot_off = kDataBaseOffset + static_cast<int64_t>(slot) * slot_stride_bytes;
-    const int64_t rank_inbox_stride = slot_stride_bytes / kMaxRanks;
+    const int64_t rank_inbox_stride = slot_stride_bytes / world_size;
     const int64_t total_in_vecs = outer_rows * vecs_per_row;
 
     for (int64_t idx = static_cast<int64_t>(bid) * blockDim.x + tid;
