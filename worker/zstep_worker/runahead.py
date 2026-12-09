@@ -27,19 +27,25 @@ class _EventBackend(Protocol):
     def sync_event(self, event: int) -> None: ...
 
 
+class _TorchEvent(Protocol):
+    def record(self, stream: object = ...) -> None: ...
+    def query(self) -> bool: ...
+    def synchronize(self) -> None: ...
+
+
 class _TorchEventAdapter:
     """Fallback backend using `torch.cuda.Event` when `libcuda.so.1` is unavailable."""
 
     def __init__(self, device: object) -> None:
         self._device = device
         self._next_id: int = 1
-        self._events: dict[int, object] = {}
+        self._events: dict[int, _TorchEvent] = {}
 
     def create_event(self, flags: int = CU_EVENT_DISABLE_TIMING) -> int:
         import torch
 
         del flags
-        ev = torch.cuda.Event(enable_timing=False)
+        ev: _TorchEvent = torch.cuda.Event(enable_timing=False)
         token = self._next_id
         self._next_id += 1
         self._events[token] = ev
@@ -53,13 +59,13 @@ class _TorchEventAdapter:
 
         del stream
         ev = self._events[event]
-        ev.record(torch.cuda.current_stream(self._device))  # type: ignore[attr-defined]
+        ev.record(torch.cuda.current_stream(self._device))
 
     def query_event(self, event: int) -> bool:
-        return bool(self._events[event].query())  # type: ignore[attr-defined]
+        return bool(self._events[event].query())
 
     def sync_event(self, event: int) -> None:
-        self._events[event].synchronize()  # type: ignore[attr-defined]
+        self._events[event].synchronize()
 
 
 class _TorchNpuEventAdapter:
@@ -68,13 +74,13 @@ class _TorchNpuEventAdapter:
     def __init__(self, device: object) -> None:
         self._device = device
         self._next_id: int = 1
-        self._events: dict[int, object] = {}
+        self._events: dict[int, _TorchEvent] = {}
 
     def create_event(self, flags: int = CU_EVENT_DISABLE_TIMING) -> int:
         import torch
 
         del flags
-        ev = torch.npu.Event(enable_timing=False)
+        ev: _TorchEvent = torch.npu.Event(enable_timing=False)
         token = self._next_id
         self._next_id += 1
         self._events[token] = ev
@@ -88,13 +94,13 @@ class _TorchNpuEventAdapter:
 
         del stream
         ev = self._events[event]
-        ev.record(torch.npu.current_stream(self._device))  # type: ignore[attr-defined]
+        ev.record(torch.npu.current_stream(self._device))
 
     def query_event(self, event: int) -> bool:
-        return bool(self._events[event].query())  # type: ignore[attr-defined]
+        return bool(self._events[event].query())
 
     def sync_event(self, event: int) -> None:
-        self._events[event].synchronize()  # type: ignore[attr-defined]
+        self._events[event].synchronize()
 
 
 class PrefillRunAheadGuard:

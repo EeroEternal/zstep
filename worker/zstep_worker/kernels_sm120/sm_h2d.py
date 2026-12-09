@@ -14,16 +14,20 @@ isolating control-plane metadata from bulk KV Copy Engine traffic.
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 
+triton: Any
+tl: Any
 try:
     import triton
     import triton.language as tl
 
     _HAS_TRITON = True
 except ImportError:
-    triton = None  # type: ignore[assignment]
-    tl = None  # type: ignore[assignment]
+    triton = None
+    tl = None
     _HAS_TRITON = False
 
 

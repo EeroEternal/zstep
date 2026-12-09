@@ -27,6 +27,7 @@ from contextlib import ExitStack, suppress
 import ctypes
 from datetime import timedelta
 import gc
+import importlib
 import os
 from pathlib import Path
 import select
@@ -464,7 +465,7 @@ class RuntimeLoop:
                 import torch
 
                 with suppress(ImportError):
-                    import torch_npu  # noqa: F401
+                    importlib.import_module("torch_npu")
 
                 from zstep_worker.capabilities import (
                     UnsupportedCombinationError,

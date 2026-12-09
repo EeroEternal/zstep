@@ -4,31 +4,33 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
+from pathlib import Path
 import sys
 import types
+from typing import Any, cast
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from zstep_worker.kernels_sm120.b12x_dsv41 import (  # noqa: E402
-    DEFAULT_MEGA_GATE_MIN_TOKENS,
-    SM120_DSA_CANDIDATE_COVER_TOKENS,
-    B12xPrepareSummary,
-    _CUTLASS_LARGE_M_THRESHOLDS,
-    _MHC_STATE_BY_DEV,
-    _compute_b12x_source_fingerprint,
-    _compute_mhc_split_cap,
-    _prepare_sm12x_mega_gate,
-    _slice_arena_for_specs,
-    _specs_nbytes,
-    _wrap_mhc_forward_join,
-    attach_sm120_mhc_shm_ar,
-    close_b12x_dsv41_model,
-    flush_sm120_mhc_before_ar,
-    is_sm120_dsa_decode_available,
-    maybe_enable_b12x_for_dsv41,
-)
+_b12x = importlib.import_module("zstep_worker.kernels_sm120.b12x_dsv41")
+DEFAULT_MEGA_GATE_MIN_TOKENS = _b12x.DEFAULT_MEGA_GATE_MIN_TOKENS
+SM120_DSA_CANDIDATE_COVER_TOKENS = _b12x.SM120_DSA_CANDIDATE_COVER_TOKENS
+B12xPrepareSummary = _b12x.B12xPrepareSummary
+_CUTLASS_LARGE_M_THRESHOLDS = _b12x._CUTLASS_LARGE_M_THRESHOLDS
+_MHC_STATE_BY_DEV = _b12x._MHC_STATE_BY_DEV
+_compute_b12x_source_fingerprint = _b12x._compute_b12x_source_fingerprint
+_compute_mhc_split_cap = _b12x._compute_mhc_split_cap
+_prepare_sm12x_mega_gate = _b12x._prepare_sm12x_mega_gate
+_slice_arena_for_specs = _b12x._slice_arena_for_specs
+_specs_nbytes = _b12x._specs_nbytes
+_wrap_mhc_forward_join = _b12x._wrap_mhc_forward_join
+attach_sm120_mhc_shm_ar = _b12x.attach_sm120_mhc_shm_ar
+close_b12x_dsv41_model = _b12x.close_b12x_dsv41_model
+flush_sm120_mhc_before_ar = _b12x.flush_sm120_mhc_before_ar
+is_sm120_dsa_decode_available = _b12x.is_sm120_dsa_decode_available
+maybe_enable_b12x_for_dsv41 = _b12x.maybe_enable_b12x_for_dsv41
 
 
 @dataclass(frozen=True)
@@ -78,14 +80,14 @@ def test_scratch_arena_slices_are_1024_byte_aligned() -> None:
 def test_close_b12x_dsv41_model_is_idempotent() -> None:
     close_b12x_dsv41_model(None)
 
-    plain = torch.nn.Linear(4, 4, bias=False)
+    plain: Any = torch.nn.Linear(4, 4, bias=False)
     close_b12x_dsv41_model(plain)
 
     sess = _FakeSession()
-    plain._b12x_session = sess  # type: ignore[attr-defined]
-    plain._b12x_scratch_arenas = (torch.zeros(4), {})  # type: ignore[attr-defined]
-    plain._sm120_mega_gate_state = object()  # type: ignore[attr-defined]
-    plain._sm120_mhc_dev = 77  # type: ignore[attr-defined]
+    plain._b12x_session = sess
+    plain._b12x_scratch_arenas = (torch.zeros(4), {})
+    plain._sm120_mega_gate_state = object()
+    plain._sm120_mhc_dev = 77
     flushed: list[object] = []
 
     def _fake_flush(stream: object) -> None:
@@ -99,10 +101,10 @@ def test_close_b12x_dsv41_model_is_idempotent() -> None:
         flush=_fake_flush,
     )
 
-    fake_dsa_api = types.ModuleType("flashinfer.experimental.sm120_dsa_indexer._api")
-    fake_dsa_api._LOGITS = {0: torch.zeros(4)}  # type: ignore[attr-defined]
-    fake_dsa_api._LONG_WS = {0: torch.zeros(4)}  # type: ignore[attr-defined]
-    fake_dsa_api._RETIRED = [torch.zeros(4)]  # type: ignore[attr-defined]
+    fake_dsa_api: Any = types.ModuleType("flashinfer.experimental.sm120_dsa_indexer._api")
+    fake_dsa_api._LOGITS = {0: torch.zeros(4)}
+    fake_dsa_api._LONG_WS = {0: torch.zeros(4)}
+    fake_dsa_api._RETIRED = [torch.zeros(4)]
     mod_key = "flashinfer.experimental.sm120_dsa_indexer._api"
     prev_mod = sys.modules.get(mod_key)
     sys.modules[mod_key] = fake_dsa_api
@@ -140,8 +142,8 @@ def test_close_b12x_dsv41_model_is_idempotent() -> None:
 def test_mhc_multi_model_owner_refcount_and_forward_join_guard() -> None:
     assert _compute_mhc_split_cap(lambda _k, n: 16 if n <= 2500 else 2, 4096) == 40000
 
-    target = torch.nn.Linear(4, 4, bias=False)
-    draft = torch.nn.Linear(4, 4, bias=False)
+    target: Any = torch.nn.Linear(4, 4, bias=False)
+    draft: Any = torch.nn.Linear(4, 4, bias=False)
     dev_idx = 78
     join_flushes: list[int] = []
 
@@ -158,8 +160,8 @@ def test_mhc_multi_model_owner_refcount_and_forward_join_guard() -> None:
         flush=_fake_flush,
         owners={id(target), id(draft)},
     )
-    target._sm120_mhc_dev = dev_idx  # type: ignore[attr-defined]
-    draft._sm120_mhc_dev = dev_idx  # type: ignore[attr-defined]
+    target._sm120_mhc_dev = dev_idx
+    draft._sm120_mhc_dev = dev_idx
     _wrap_mhc_forward_join(target, dev_idx)
     _wrap_mhc_forward_join(draft, dev_idx)
     try:
@@ -273,9 +275,9 @@ def test_require_sm120_exp_rejects_silent_fallback(monkeypatch: pytest.MonkeyPat
 
 
 def test_b12x_source_fingerprint_changes_with_source(
-    tmp_path: pytest.TempPathFactory,
+    tmp_path: Path,
 ) -> None:
-    pkg = tmp_path / "b12x"  # type: ignore[operator]
+    pkg = tmp_path / "b12x"
     pkg.mkdir()
     init_py = pkg / "__init__.py"
     init_py.write_text("__version__ = '1'\n", encoding="utf-8")
@@ -300,7 +302,6 @@ def test_b12x_source_fingerprint_changes_with_source(
 def test_dsv41_runner_abort_close_survives_early_init_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from pathlib import Path
     from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
 
     closed_channels: list[str] = []
@@ -315,9 +316,9 @@ def test_dsv41_runner_abort_close_survives_early_init_failure(
         def close(self, *, abort: bool = False) -> None:
             closed_channels.append(f"close:{self.tag}:{abort}")
 
-    def _fail_early(self: DeepSeekV41StepRunner, **kwargs: object) -> None:
-        self.shm_ar = _FakeChan("ar")  # type: ignore[assignment]
-        self.argmax_channel = _FakeChan("argmax")  # type: ignore[assignment]
+    def _fail_early(self: Any, **kwargs: object) -> None:
+        self.shm_ar = _FakeChan("ar")
+        self.argmax_channel = _FakeChan("argmax")
         raise ValueError("synthetic early _init_impl validation error")
 
     monkeypatch.setattr(DeepSeekV41StepRunner, "_init_impl", _fail_early)
@@ -325,7 +326,7 @@ def test_dsv41_runner_abort_close_survives_early_init_failure(
         DeepSeekV41StepRunner(
             model_dir=Path("/nonexistent"),
             rank=0,
-            bridge=None,  # type: ignore[arg-type]
+            bridge=cast(Any, None),
             dist_init_file="/tmp/fake",
             allreduce_name="fake",
             allreduce_blocks=8,
@@ -343,8 +344,8 @@ def test_attach_sm120_mhc_shm_ar_uses_weakrefs_and_cleans_up() -> None:
         pass
 
     dev_idx = 79
-    owner = torch.nn.Linear(4, 4, bias=False)
-    owner._sm120_mhc_dev = dev_idx  # type: ignore[attr-defined]
+    owner: Any = torch.nn.Linear(4, 4, bias=False)
+    owner._sm120_mhc_dev = dev_idx
     _MHC_STATE_BY_DEV[dev_idx] = types.SimpleNamespace(
         dev=torch.device("cpu"),
         mhc_stream=None,
@@ -383,13 +384,13 @@ def test_attach_sm120_mhc_shm_ar_uses_weakrefs_and_cleans_up() -> None:
 def test_close_b12x_evicts_csmla_per_owner_independently_of_mhc() -> None:
     from zstep_worker.kernels_sm120.b12x_dsv41 import _CSMLA_STATE_BY_DEV
 
-    main_model = torch.nn.Linear(4, 4)
-    dspark_model = torch.nn.Linear(4, 4)
+    main_model: Any = torch.nn.Linear(4, 4)
+    dspark_model: Any = torch.nn.Linear(4, 4)
     dev_idx = 777
     sig_dec = (8, 128, 512, True, "decode")
     sig_ext = (8, 128, 512, True, "extend")
-    main_model._b12x_csmla_dev = dev_idx  # type: ignore[attr-defined]
-    dspark_model._b12x_csmla_dev = dev_idx  # type: ignore[attr-defined]
+    main_model._b12x_csmla_dev = dev_idx
+    dspark_model._b12x_csmla_dev = dev_idx
     # Intentionally leave `_sm120_mhc_dev` unset (None) on both models.
     _CSMLA_STATE_BY_DEV[dev_idx] = {
         sig_dec: (
@@ -426,15 +427,15 @@ def test_attach_decode_ar_and_close_restores_wo_proj() -> None:
         def _orig_impl(self, x: torch.Tensor) -> torch.Tensor:
             return x
 
-    parent = torch.nn.Module()
-    attn = _FakeAttn()
+    parent: Any = torch.nn.Module()
+    attn: Any = _FakeAttn()
     orig_fn = attn._o_proj
-    attn._zstep_orig_o_proj = orig_fn  # type: ignore[attr-defined]
-    attn._o_proj = lambda x: x + 1  # type: ignore[method-assign]
+    attn._zstep_orig_o_proj = orig_fn
+    attn._o_proj = lambda x: x + 1
     parent.add_module("attn", attn)
-    parent._b12x_wo_z_buf = torch.zeros(4)  # type: ignore[attr-defined]
+    parent._b12x_wo_z_buf = torch.zeros(4)
     dev_idx = 778
-    parent._sm120_mhc_dev = dev_idx  # type: ignore[attr-defined]
+    parent._sm120_mhc_dev = dev_idx
     _MHC_STATE_BY_DEV[dev_idx] = types.SimpleNamespace(
         dev=torch.device("cpu"),
         deferred=None,

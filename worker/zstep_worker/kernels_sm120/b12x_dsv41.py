@@ -69,7 +69,7 @@ from pathlib import Path
 import sys
 import time
 import types
-from typing import Any
+from typing import Any, cast
 import weakref
 
 import torch
@@ -207,13 +207,13 @@ def is_sm120_dsa_decode_available() -> bool:
             )
         return False
     try:
-        from flashinfer.experimental.sm120_dsa_indexer._api import (  # noqa: F401
+        from flashinfer.experimental.sm120_dsa_indexer._api import (
             dsa_indexer_det_topk_paged,
         )
         from flashinfer.utils import is_sm120f_supported
 
         dev = torch.device("cuda", torch.cuda.current_device())
-        supported = bool(is_sm120f_supported(dev))
+        supported = bool(callable(dsa_indexer_det_topk_paged) and is_sm120f_supported(dev))
     except (ImportError, RuntimeError, AttributeError) as exc:
         if require_exp:
             raise RuntimeError(
@@ -279,10 +279,12 @@ def maybe_enable_b12x_for_dsv41() -> bool:
             _prepend_pythonpath(cand)
 
     try:
-        import b12x  # noqa: F401
-        from b12x.gemm import block_fp8_linear  # noqa: F401
-        from b12x.moe import fused_moe  # noqa: F401
-        from b12x.preparation import PreparationSession  # noqa: F401
+        import b12x
+        from b12x.gemm import block_fp8_linear
+        from b12x.moe import fused_moe
+        from b12x.preparation import PreparationSession
+
+        del b12x, block_fp8_linear, fused_moe, PreparationSession
     except ImportError as exc:
         msg = (
             "SM120 `b12x` overlay package could not be imported "
@@ -584,7 +586,7 @@ def install_b12x_dsv41_quant_patches() -> bool:
             self._b12x_enabled = True
             self.moe_kernel = None
             # Mark non-None so `RoutedExperts._ensure_moe_quant_config_init` is a no-op.
-            self.moe_quant_config = True  # type: ignore[assignment]
+            cast(Any, self).moe_quant_config = True
 
             # Release source checkpoint tensors (~10 GiB saved across 40 layers per GPU).
             for pname in (
@@ -914,7 +916,7 @@ def install_b12x_dsv41_quant_patches() -> bool:
             layer._b12x_prepared_experts = prepared
             self._b12x_enabled = True
             self.moe_kernel = None
-            self.moe_quant_config = True  # type: ignore[assignment]
+            cast(Any, self).moe_quant_config = True
 
             for pname in (
                 "w13_weight",
@@ -1256,7 +1258,7 @@ def install_mxfp4_engram_patches() -> bool:
 
     if getattr(c_engram, "_zstep_mxfp4_engram_patched", False):
         return True
-    c_engram._zstep_mxfp4_engram_patched = True  # type: ignore[attr-defined]
+    cast(Any, c_engram)._zstep_mxfp4_engram_patched = True
 
     @triton.jit(
         do_not_specialize=[
@@ -1486,7 +1488,7 @@ def install_sm120_dsa_indexer_patches() -> bool:
             )
             canonicalize_prefill_topk(logits, row_starts, row_ends, indices, top_k)
 
-        _canonical_top_k_per_row_prefill._zstep_topk_canon_patched = True  # type: ignore[attr-defined]
+        cast(Any, _canonical_top_k_per_row_prefill)._zstep_topk_canon_patched = True
         ops.top_k_per_row_prefill = _canonical_top_k_per_row_prefill
 
     orig_forward_cuda = indexer_cls.forward_cuda
@@ -2340,7 +2342,7 @@ def _prepare_sm12x_mega_gate(
         runner.router.select_experts = sel_fn
         runner._zstep_mega_gate_patched = True
 
-    model._sm120_mega_gate_state = _Sm120MegaGateState(  # type: ignore[attr-defined]
+    cast(Any, model)._sm120_mega_gate_state = _Sm120MegaGateState(
         scratch_flat=scratch_flat,
         score_barriers_u64=score_barriers_u64,
         barriers_i32_flat=barriers_i32_flat,
@@ -2441,9 +2443,10 @@ def _wrap_mhc_forward_join(target_mod: torch.nn.Module, dev_idx: int) -> None:
                 )
                 _sync_mhc_state_in(s, main_s)
 
-    target_mod._zstep_sm120_orig_forward = orig_fwd  # type: ignore[attr-defined]
-    target_mod._zstep_sm120_mhc_fwd_wrapped = True  # type: ignore[attr-defined]
-    target_mod.forward = _wrapped_forward  # type: ignore[method-assign]
+    target_any: Any = target_mod
+    target_any._zstep_sm120_orig_forward = orig_fwd
+    target_any._zstep_sm120_mhc_fwd_wrapped = True
+    target_any.forward = _wrapped_forward
 
 
 def flush_sm120_mhc_before_ar(device_idx: int | None) -> None:
@@ -2613,7 +2616,7 @@ def _prepare_sm120_mhc_overlap(
                 st.mix_flat = torch.empty((mcap * 24,), **f32)
                 st.sqr_flat = torch.empty((mcap,), **f32)
 
-    model._sm120_mhc_dev = dev_idx  # type: ignore[attr-defined]
+    cast(Any, model)._sm120_mhc_dev = dev_idx
     _wrap_mhc_forward_join(model, dev_idx)
     inner_model = getattr(model, "model", None)
     if isinstance(inner_model, torch.nn.Module):
@@ -3001,8 +3004,8 @@ def _prepare_sm120_mhc_overlap(
         ):
             src_mod = sys.modules.get(mod_name)
             if src_mod is not None and getattr(src_mod, "mhc_post_tilelang", None) is orig_post:
-                src_mod.mhc_post_tilelang = _patched_post  # type: ignore[attr-defined]
-        dsv41_model._zstep_sm120_mhc_fns = (  # type: ignore[attr-defined]
+                cast(Any, src_mod).mhc_post_tilelang = _patched_post
+        cast(Any, dsv41_model)._zstep_sm120_mhc_fns = (
             orig_post,
             orig_shifted,
             _patched_post,
@@ -3020,9 +3023,9 @@ def _prepare_sm120_mhc_overlap(
             if mod is None:
                 continue
             if getattr(mod, "mhc_post_tilelang", None) is orig_p:
-                mod.mhc_post_tilelang = patch_p  # type: ignore[attr-defined]
+                cast(Any, mod).mhc_post_tilelang = patch_p
             if getattr(mod, "mhc_shifted_post_pre", None) is orig_s:
-                mod.mhc_shifted_post_pre = patch_s  # type: ignore[attr-defined]
+                cast(Any, mod).mhc_shifted_post_pre = patch_s
 
 
 def prepare_b12x_dsv41_model(
@@ -3653,7 +3656,7 @@ def prepare_b12x_dsv41_model(
 
                 attn_m._zstep_orig_o_proj = orig_op
                 attn_m._o_proj = _fast_o_proj
-            model._b12x_wo_z_buf = wo_z_buf  # type: ignore[attr-defined]
+            cast(Any, model)._b12x_wo_z_buf = wo_z_buf
 
         csmla_arena: torch.Tensor | None = None
         if csmla_plans:
@@ -3728,7 +3731,7 @@ def prepare_b12x_dsv41_model(
                     return orig_smla(**kw)
 
                 _smla_mod.flashinfer_trtllm_batch_decode_sparse_mla_dsv4 = _patched_smla
-                _smla_mod._zstep_b12x_csmla_patched = True  # type: ignore[attr-defined]
+                cast(Any, _smla_mod)._zstep_b12x_csmla_patched = True
 
             merged_tbl = _CSMLA_STATE_BY_DEV.setdefault(dev_idx, {})
             for sig, new_entries in dev_tbl_new.items():
@@ -3736,17 +3739,18 @@ def prepare_b12x_dsv41_model(
                 combined = existing + new_entries
                 reverse_order = sig[4] == "extend"
                 merged_tbl[sig] = tuple(sorted(combined, key=lambda e: e[0], reverse=reverse_order))
-            model._b12x_csmla_dev = dev_idx  # type: ignore[attr-defined]
+            cast(Any, model)._b12x_csmla_dev = dev_idx
 
-        model._b12x_session = active_sess  # type: ignore[attr-defined]
-        model._b12x_scratch_arenas = (  # type: ignore[attr-defined]
+        model_any: Any = model
+        model_any._b12x_session = active_sess
+        model_any._b12x_scratch_arenas = (
             moe_arena if moe_layers else None,
             slot_arenas,
             csmla_arena,
         )
     except BaseException:
         _evict_csmla_owner(dev_idx, id(model))
-        model._b12x_csmla_dev = None  # type: ignore[attr-defined]
+        cast(Any, model)._b12x_csmla_dev = None
         if active_sess is not None:
             active_sess.close()
         raise
@@ -3770,27 +3774,30 @@ def prepare_b12x_dsv41_model(
 def close_b12x_dsv41_model(model: torch.nn.Module | None) -> None:
     """Release retained `b12x`, `sm12x_mega_gate`, and `sm120_dsa_indexer` state during teardown."""
     if model is not None:
+        model_any: Any = model
         sess = getattr(model, "_b12x_session", None)
         if sess is not None:
-            model._b12x_session = None  # type: ignore[attr-defined]
+            model_any._b12x_session = None
             sess.close()
         if hasattr(model, "_b12x_scratch_arenas"):
-            model._b12x_scratch_arenas = None  # type: ignore[attr-defined]
+            model_any._b12x_scratch_arenas = None
         if hasattr(model, "_b12x_wo_z_buf"):
-            model._b12x_wo_z_buf = None  # type: ignore[attr-defined]
+            model_any._b12x_wo_z_buf = None
         for sub_m in model.modules():
             if hasattr(sub_m, "_zstep_orig_o_proj"):
-                sub_m._o_proj = sub_m._zstep_orig_o_proj  # type: ignore[attr-defined]
+                sub_any: Any = sub_m
+                sub_any._o_proj = sub_any._zstep_orig_o_proj
                 delattr(sub_m, "_zstep_orig_o_proj")
         if hasattr(model, "_sm120_mega_gate_state"):
-            model._sm120_mega_gate_state = None  # type: ignore[attr-defined]
+            model_any._sm120_mega_gate_state = None
         for target_mod in (model, getattr(model, "model", None)):
             if isinstance(target_mod, torch.nn.Module) and hasattr(
                 target_mod, "_zstep_sm120_orig_forward"
             ):
-                target_mod.forward = target_mod._zstep_sm120_orig_forward  # type: ignore[method-assign]
+                target_any: Any = target_mod
+                target_any.forward = target_any._zstep_sm120_orig_forward
                 delattr(target_mod, "_zstep_sm120_orig_forward")
-                target_mod._zstep_sm120_mhc_fwd_wrapped = False  # type: ignore[attr-defined]
+                target_any._zstep_sm120_mhc_fwd_wrapped = False
         mhc_dev = getattr(model, "_sm120_mhc_dev", None)
         if mhc_dev is not None:
             st = _MHC_STATE_BY_DEV.get(mhc_dev)
@@ -3802,11 +3809,11 @@ def close_b12x_dsv41_model(model: torch.nn.Module | None) -> None:
                         _MHC_STATE_BY_DEV.pop(mhc_dev, None)
                 else:
                     _MHC_STATE_BY_DEV.pop(mhc_dev, None)
-            model._sm120_mhc_dev = None  # type: ignore[attr-defined]
+            model_any._sm120_mhc_dev = None
         csmla_dev = getattr(model, "_b12x_csmla_dev", None)
         if csmla_dev is not None:
             _evict_csmla_owner(csmla_dev, id(model))
-            model._b12x_csmla_dev = None  # type: ignore[attr-defined]
+            model_any._b12x_csmla_dev = None
 
     dsa_api = sys.modules.get("flashinfer.experimental.sm120_dsa_indexer._api")
     if dsa_api is not None:

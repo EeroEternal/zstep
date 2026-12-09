@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, dataclass
+import importlib
 import json
 from pathlib import Path
 import time
@@ -141,7 +142,7 @@ def validate_against_json_schema(schema: dict[str, Any], instance: Any) -> list[
     """Validate `instance` against `schema` using `jsonschema` (if installed) + built-in Draft 2020-12 checks."""
     errors = _builtin_validate_schema(schema, schema, instance)
     try:
-        import jsonschema  # type: ignore[import-not-found]
+        jsonschema = importlib.import_module("jsonschema")
 
         validator = jsonschema.Draft202012Validator(schema)
         for err in validator.iter_errors(instance):
