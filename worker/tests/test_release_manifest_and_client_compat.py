@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 
@@ -513,7 +514,7 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
     # 4. Valid sail-overlay plan with mirror + cosign produces deterministic commands.
     plan = pub.validate_publish_inputs(
         repo_root=_REPO_ROOT,
-        engine="xengine",
+        engine="zstep",
         backend="sail-overlay",
         tag="v1.6.2",
         registry="ghcr.io/example",
@@ -526,7 +527,7 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
         allow_mutable_base=False,
         sign_image=True,
     )
-    assert plan.image_ref == "ghcr.io/example/xengine:v1.6.2-sail-overlay"
+    assert plan.image_ref == "ghcr.io/example/zstep:v1.6.2-sail-overlay"
     assert plan.mirror_cmd[:3] == ["skopeo", "copy", "--all"]
     assert plan.sign_cmd[:2] == ["cosign", "sign"]
 
@@ -536,3 +537,32 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
     leaky.write_text(f"ssh root@{ip_str}\n", encoding="utf-8")
     hits = pub.scan_files_for_privacy_leaks(tmp_path, ["leaky.txt"])
     assert any("private_ipv4" in h for h in hits)
+
+
+def test_dockerfiles_rust_image_satisfies_workspace_and_lockfile_msrv():
+    cargo_toml = (_REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    msrv_match = re.search(r'^rust-version\s*=\s*"(\d+)\.(\d+)"', cargo_toml, re.MULTILINE)
+    assert msrv_match is not None, "Cargo.toml must declare workspace rust-version"
+    min_ver = (int(msrv_match.group(1)), int(msrv_match.group(2)))
+
+    # Cargo.lock pins transitive crates (e.g. uuid >= 1.29) whose MSRV is rustc >= 1.89.
+    cargo_lock = (_REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8")
+    if re.search(r'name = "uuid"\nversion = "1\.(?:2[9-9]|[3-9]\d)\.', cargo_lock):
+        min_ver = max(min_ver, (1, 89))
+
+    dockerfiles = sorted((_REPO_ROOT / "deploy" / "docker").glob("Dockerfile.*"))
+    assert dockerfiles, "Expected at least one deploy/docker/Dockerfile.*"
+    for df in dockerfiles:
+        text = df.read_text(encoding="utf-8")
+        m = re.search(r"^ARG\s+RUST_IMAGE=rust:(\d+)\.(\d+)", text, re.MULTILINE)
+        assert m is not None, (
+            f"[Docker-Rust-MSRV-01] {df.name} must pin ARG RUST_IMAGE=rust:<major>.<minor>-... "
+            "| Unpinned or missing Rust builder images break reproducible musl/release Docker builds "
+            "| Fix: set `ARG RUST_IMAGE=rust:1.100-bookworm` (or newer) in deploy/docker/Dockerfile.*."
+        )
+        df_ver = (int(m.group(1)), int(m.group(2)))
+        assert df_ver >= min_ver, (
+            f"[Docker-Rust-MSRV-01] {df.name} uses rust:{df_ver[0]}.{df_ver[1]} < required "
+            f"{min_ver[0]}.{min_ver[1]} | Cargo.lock fails to build under older rustc images "
+            f"| Fix: bump `ARG RUST_IMAGE` in {df.name} to rust:{min_ver[0]}.{min_ver[1]}+ (e.g. rust:1.100-bookworm)."
+        )
