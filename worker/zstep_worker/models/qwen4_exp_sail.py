@@ -512,7 +512,11 @@ class Qwen4ExpSailStepRunner:
 
         # Load weights & allocate KV / GDN / PLE caches
         self._load_all_weights()
-        self.vision_cfg: Qwen4VisionConfig | None = Qwen4VisionConfig.from_model_dir(self.model_dir)
+        self.vision_cfg: Qwen4VisionConfig | None = (
+            None
+            if self.runtime_config.disable_vision
+            else Qwen4VisionConfig.from_model_dir(self.model_dir)
+        )
         self.vision_tower: Qwen4VisionTower | None = (
             Qwen4VisionTower.load_from_model_dir(
                 self.model_dir,
@@ -657,6 +661,7 @@ class Qwen4ExpSailStepRunner:
                 f"(tp={self.world_size}, free_hbm={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB, "
                 f"kv_pages={self.num_kv_pages}, est_max_kv_pages~{self.num_kv_pages + headroom_pages}, "
                 f"ssm_dtype={self.ssm_state_dtype_name}, ple_offload={int(self._ple_offload)}, "
+                f"vision={int(self.vision_tower is not None)}, "
                 f"ar={self.icn_comm.blocks}x{self.icn_comm.threads}, "
                 f"decode_graphs={sorted(self.decode_graphs.keys())})",
                 flush=True,
@@ -1893,9 +1898,7 @@ class Qwen4ExpSailStepRunner:
                     eff_sin = mm_sin_row if use_row_cs else self.sin_gpu
                     assert eff_cos is not None and eff_sin is not None
                     prologue_pos = (
-                        self._row_idx_i32_gpu[:rows]
-                        if use_row_cs
-                        else (rope_positions if verify_width > 0 else positions)
+                        self._row_idx_i32_gpu[:rows] if use_row_cs else rope_positions
                     )
                     q, gate = qwen4_attn_prologue(
                         qkv_idx,
@@ -1930,6 +1933,7 @@ class Qwen4ExpSailStepRunner:
                         eps=self.cfg.rms_norm_eps,
                         n_q_heads=self.n_q_heads_local,
                         use_row_cos_sin=use_row_cs,
+                        rope_positions=rope_positions,
                     )
                     if not self._disable_sparse_indexer and max_kv_pos >= self.cfg.indexer_budget:
                         attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
@@ -1955,6 +1959,7 @@ class Qwen4ExpSailStepRunner:
                             page_size=self.page_block_tokens,
                             n_q_heads=self.n_q_heads_local,
                             use_row_cos_sin=use_row_cs,
+                            rope_positions=rope_positions,
                         )
                     else:
                         attn_out = qwen4_paged_gqa_prefill_varlen_gated(

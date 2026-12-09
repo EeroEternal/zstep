@@ -116,6 +116,8 @@ pub struct ServeArgs {
     pub allreduce_threads_explicit: bool,
     pub speculative: SpeculativeConfig,
     pub swa_kv_pages_env: Option<usize>,
+    pub disable_vision: bool,
+    pub backend_env: Option<String>,
 }
 
 fn default_python_executable() -> String {
@@ -197,6 +199,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--dynamic-prefill-budget",
         "--no-dynamic-prefill-budget",
         "--spec-mixed-prefill",
+        "--disable-vision",
+        "--no-disable-vision",
     ];
     let mut values = BTreeMap::new();
     let mut index = 0;
@@ -234,6 +238,16 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         }
         if flag == "--spec-mixed-prefill" {
             values.insert("--spec-mixed-prefill".to_owned(), "true".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--disable-vision" {
+            values.insert("--disable-vision".to_owned(), "true".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--no-disable-vision" {
+            values.insert("--disable-vision".to_owned(), "false".to_owned());
             index += 1;
             continue;
         }
@@ -284,11 +298,23 @@ impl ServeArgs {
                 )
             });
         let env_swa_kv_pages = std::env::var("ZSTEP_SWA_KV_PAGES").ok();
-        Self::parse_with_all_env(
+        let env_disable_vision = std::env::var("ZSTEP_DISABLE_VISION")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                !matches!(
+                    v.trim(),
+                    "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+                )
+            });
+        let env_backend = std::env::var("ZSTEP_BACKEND").ok();
+        Self::parse_with_runtime_env(
             argv,
             env_api_key.as_deref(),
             env_remote_metrics,
             env_swa_kv_pages.as_deref(),
+            env_disable_vision,
+            env_backend.as_deref(),
         )
     }
 
@@ -301,11 +327,30 @@ impl ServeArgs {
         Self::parse_with_all_env(argv, env_api_key, env_remote_metrics, None)
     }
 
+    #[cfg(test)]
     pub fn parse_with_all_env(
         argv: &[String],
         env_api_key: Option<&str>,
         env_remote_metrics: Option<bool>,
         env_swa_kv_pages: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::parse_with_runtime_env(
+            argv,
+            env_api_key,
+            env_remote_metrics,
+            env_swa_kv_pages,
+            None,
+            None,
+        )
+    }
+
+    pub fn parse_with_runtime_env(
+        argv: &[String],
+        env_api_key: Option<&str>,
+        env_remote_metrics: Option<bool>,
+        env_swa_kv_pages: Option<&str>,
+        env_disable_vision: Option<bool>,
+        env_backend: Option<&str>,
     ) -> Result<Self, String> {
         let values = validate_known_flags(argv)?;
         let model_dir_raw = values
@@ -401,9 +446,12 @@ impl ServeArgs {
         let explicit_enable_apc =
             values.get("--enable-prefix-caching").map(String::as_str) == Some("true");
         let is_qwen4 = is_qwen4_exp_dir(&model_dir);
-        let is_ascend_backend = std::env::var("ZSTEP_BACKEND")
-            .ok()
-            .is_some_and(|b| matches!(b.trim().to_ascii_lowercase().as_str(), "ascend" | "npu"));
+        let normalized_backend = env_backend
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty());
+        let is_ascend_backend = normalized_backend
+            .as_deref()
+            .is_some_and(|b| matches!(b, "ascend" | "npu"));
         let apc_unsupported_reason: Option<&'static str> = if is_hy4 {
             Some(
                 "--enable-prefix-caching is not supported on hy_v4_flash (decoupled SWA ring + Indexed MLA pools); omit it or pass --no-enable-prefix-caching",
@@ -613,6 +661,11 @@ impl ServeArgs {
             })?),
             None => None,
         };
+        let disable_vision = match values.get("--disable-vision").map(String::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => env_disable_vision.unwrap_or(false),
+        };
         let args = Self {
             model_dir,
             served_model_name,
@@ -671,6 +724,8 @@ impl ServeArgs {
             allreduce_threads_explicit: values.contains_key("--allreduce-threads"),
             speculative,
             swa_kv_pages_env,
+            disable_vision,
+            backend_env: normalized_backend,
         };
         if is_dsv41
             && let Some(explicit) = args.swa_kv_pages_env
@@ -762,6 +817,22 @@ impl ServeArgs {
                 }
             } else if is_hy4_flash_dir(&self.model_dir) {
                 4_096.0
+            } else if self
+                .backend_env
+                .as_deref()
+                .is_some_and(|b| matches!(b, "sail" | "ppu"))
+            {
+                match self.world_size {
+                    1 => 4_096.0,
+                    2 => {
+                        if self.disable_vision {
+                            229_376.0
+                        } else {
+                            196_608.0
+                        }
+                    }
+                    _ => 262_144.0,
+                }
             } else {
                 match self.world_size {
                     1 => 4_096.0,
@@ -848,6 +919,7 @@ impl ServeArgs {
                 dram_kv_blocks: self.dram_tier.num_dram_blocks,
                 swa_kv_pages: self.resolved_swa_kv_pages(),
                 max_model_len: Some(self.max_model_len),
+                disable_vision: self.disable_vision,
                 cancel_flag,
             },
             ready_timeout: self.ready_timeout,

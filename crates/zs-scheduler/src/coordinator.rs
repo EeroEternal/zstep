@@ -128,6 +128,7 @@ pub struct WorkerLaunchConfig {
     /// Decoupled SWA 128-token KV pages per GPU for DeepSeek-V4.1 (`0` disables decoupling).
     pub swa_kv_pages: usize,
     pub max_model_len: Option<usize>,
+    pub disable_vision: bool,
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -834,6 +835,11 @@ fn spawn_workers(
             command.env("ZSTEP_SWA_KV_PAGES", config.launch.swa_kv_pages.to_string());
         } else {
             command.env_remove("ZSTEP_SWA_KV_PAGES");
+        }
+        if config.launch.disable_vision {
+            command.env("ZSTEP_DISABLE_VISION", "1");
+        } else {
+            command.env_remove("ZSTEP_DISABLE_VISION");
         }
         if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
             command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");

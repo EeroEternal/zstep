@@ -1919,6 +1919,7 @@ def _qwen4_qsa_idx_compress_prefill_kernel(
     sin_ptr,
     query_start_loc_ptr,
     positions_ptr,
+    rope_positions_ptr,
     req_slots_ptr,
     block_table_ptr,
     idx_k_comp_cache_ptr,
@@ -1931,6 +1932,7 @@ def _qwen4_qsa_idx_compress_prefill_kernel(
     eps,
     K_IDX_OFF: tl.constexpr = 2560,
     USE_ROW_COS_SIN: tl.constexpr = False,
+    HAS_ROPE_POS: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     blk_slot = tl.program_id(1).to(tl.int64)
@@ -1942,6 +1944,9 @@ def _qwen4_qsa_idx_compress_prefill_kernel(
         return
 
     start_pos = tl.load(positions_ptr + q_start).to(tl.int64)
+    rope_delta = (
+        tl.load(rope_positions_ptr + q_start).to(tl.int64) - start_pos if HAS_ROPE_POS else 0
+    )
     end_pos = start_pos + chunk_len
     req_slot = tl.load(req_slots_ptr + q_start).to(tl.int64)
 
@@ -1983,7 +1988,11 @@ def _qwen4_qsa_idx_compress_prefill_kernel(
         k1 = m1 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 32 + half_d).to(tl.float32))
         k_hi = m_hi * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 64 + d64).to(tl.float32))
 
-        cos_idx = tl.maximum(q_start, q_start + (b_pos - start_pos)) if USE_ROW_COS_SIN else b_pos
+        cos_idx = (
+            tl.maximum(q_start, q_start + (b_pos - start_pos))
+            if USE_ROW_COS_SIN
+            else tl.maximum(0, b_pos + rope_delta)
+        )
         c0 = tl.load(cos_ptr + cos_idx * 64 + half_d).to(tl.float32)
         s0 = tl.load(sin_ptr + cos_idx * 64 + half_d).to(tl.float32)
         c1 = tl.load(cos_ptr + cos_idx * 64 + 32 + half_d).to(tl.float32)
@@ -2646,8 +2655,10 @@ def qwen4_qsa_idx_compress_prefill(
     eps: float = 1e-6,
     n_q_heads: int = 3,
     use_row_cos_sin: bool = False,
+    rope_positions: torch.Tensor | None = None,
 ) -> None:
     max_blks = max(1, (max_seq_len + 3) // 4 + 1)
+    has_rope_pos = rope_positions is not None
     _qwen4_qsa_idx_compress_prefill_kernel[(num_seqs, max_blks)](
         qkv_idx,
         idx_k_norm_w,
@@ -2655,6 +2666,7 @@ def qwen4_qsa_idx_compress_prefill(
         sin,
         query_start_loc,
         positions,
+        rope_positions if rope_positions is not None else positions,
         req_slots,
         block_table,
         idx_k_comp_cache,
@@ -2667,6 +2679,7 @@ def qwen4_qsa_idx_compress_prefill(
         eps,
         K_IDX_OFF=n_q_heads * 512 + 1024,
         USE_ROW_COS_SIN=use_row_cos_sin,
+        HAS_ROPE_POS=has_rope_pos,
         num_warps=4,
     )
 
@@ -3826,6 +3839,7 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
     page_size: int = 16,
     n_q_heads: int = 3,
     use_row_cos_sin: bool = False,
+    rope_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Long-context (>2048) Block-4 Top-512 sparse tiled FlashAttention-2 prefill."""
     rows = q.shape[0]
@@ -3843,7 +3857,7 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
         cos,
         sin,
         query_start_loc,
-        positions,
+        rope_positions if rope_positions is not None else positions,
         tile_q,
         qkv_idx.stride(0),
         max_q_blks,

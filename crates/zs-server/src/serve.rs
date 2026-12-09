@@ -2061,7 +2061,10 @@ fn now_secs() -> u64 {
 /// Run `zstep serve`.
 pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let args = ServeArgs::parse(argv)?;
-    let tokenizer = Tokenizer::from_model_dir(&args.model_dir)?;
+    let mut tokenizer = Tokenizer::from_model_dir(&args.model_dir)?;
+    if args.disable_vision {
+        tokenizer.disable_multimodal();
+    }
     let git_sha = zs_wire::resolve_git_sha(false).unwrap_or_else(|_| "unknown".to_owned());
     let num_kv_pages = args.resolved_num_kv_pages() as usize;
     let max_pages_per_seq = args.resolved_max_pages_per_seq() as usize;

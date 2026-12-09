@@ -493,4 +493,20 @@ def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
     assert "_qwen4_paged_gqa_decode_splitk_grouped_kernel" in ops_src
     assert "_qwen4_paged_gqa_decode_sparse_splitk_grouped_kernel" in ops_src
     assert "dn_bn, dn_warps, dn_stages = 512, 8, 2" in ops_src
+
+    # 8. Source ratchets for multimodal + MTP-3 mRoPE alignment and --disable-vision
+    mtp_src = (
+        Path(__file__).resolve().parents[1] / "zstep_worker" / "models" / "qwen4_mtp_sail.py"
+    ).read_text(encoding="utf-8")
+    dsv_sail_src = (
+        Path(__file__).resolve().parents[1] / "zstep_worker" / "models" / "deepseek_v41_sail.py"
+    ).read_text(encoding="utf-8")
+    assert "else (rope_positions if verify_width > 0 else positions)" not in sail_src
+    assert "rope_positions=rope_positions," in sail_src
+    assert "HAS_ROPE_POS: tl.constexpr = False" in ops_src
+    assert "def _slot_mrope_delta(" in mtp_src
+    assert "rope_positions_gpu=self.rope_positions_gpu[" in mtp_src
+    assert "rope_positions_gpu=self.tail_rope_positions_gpu[" in mtp_src
+    assert "self.runtime_config.disable_vision" in sail_src
+    assert "self.runtime_config.disable_vision" in dsv_sail_src
     assert "BLOCK_D=triton.next_power_of_2(head_dim)" in ops_src

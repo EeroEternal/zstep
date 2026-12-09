@@ -421,6 +421,61 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
             .expect("qwen4 tp2 128k apc"),
         (32, 255)
     );
+    // SAIL backend scales default KV pool to match 96 GiB PPU-ZW810E headroom,
+    // and `--disable-vision` / `ZSTEP_DISABLE_VISION` unlocks extra TP=2 pages.
+    let parse_sail = |args: &[&str], env_disable_vision: Option<bool>| {
+        let raw: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        ServeArgs::parse_with_runtime_env(&raw, None, None, None, env_disable_vision, Some("sail"))
+    };
+    let sail_tp2 =
+        parse_sail(&["--model-dir", qwen4_path, "--world-size", "2"], None).expect("sail tp2 ok");
+    assert!(!sail_tp2.disable_vision);
+    assert_eq!(sail_tp2.resolved_num_kv_pages(), 196_608);
+    assert!(!sail_tp2.engine_config(None).launch.disable_vision);
+
+    let sail_tp2_novis = parse_sail(
+        &[
+            "--model-dir",
+            qwen4_path,
+            "--world-size",
+            "2",
+            "--disable-vision",
+        ],
+        None,
+    )
+    .expect("sail tp2 --disable-vision ok");
+    assert!(sail_tp2_novis.disable_vision);
+    assert_eq!(sail_tp2_novis.resolved_num_kv_pages(), 229_376);
+    assert!(sail_tp2_novis.engine_config(None).launch.disable_vision);
+
+    let sail_tp2_env_novis = parse_sail(
+        &["--model-dir", qwen4_path, "--world-size", "2"],
+        Some(true),
+    )
+    .expect("sail tp2 env disable vision ok");
+    assert!(sail_tp2_env_novis.disable_vision);
+    assert_eq!(sail_tp2_env_novis.resolved_num_kv_pages(), 229_376);
+
+    let sail_tp2_cli_re_enable = parse_sail(
+        &[
+            "--model-dir",
+            qwen4_path,
+            "--world-size",
+            "2",
+            "--no-disable-vision",
+        ],
+        Some(true),
+    )
+    .expect("sail tp2 --no-disable-vision ok");
+    assert!(!sail_tp2_cli_re_enable.disable_vision);
+    assert_eq!(sail_tp2_cli_re_enable.resolved_num_kv_pages(), 196_608);
+
+    let sail_tp4 =
+        parse_sail(&["--model-dir", qwen4_path, "--world-size", "4"], None).expect("sail tp4 ok");
+    assert_eq!(sail_tp4.resolved_num_kv_pages(), 262_144);
+    let sail_tp8 =
+        parse_sail(&["--model-dir", qwen4_path, "--world-size", "8"], None).expect("sail tp8 ok");
+    assert_eq!(sail_tp8.resolved_num_kv_pages(), 262_144);
     let qwen4_no_apc =
         parse(&["--model-dir", qwen4_path, "--no-enable-prefix-caching"]).expect("qwen4 no-apc");
     assert!(!qwen4_no_apc.enable_prefix_caching);
