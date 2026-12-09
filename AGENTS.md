@@ -1,5 +1,19 @@
 # zstep Agent Rules
 
+## Dual-Engine Synchronization (`zstep` ↔ `XEngine`)
+
+- `zstep` and `XEngine` are synchronized sibling engines. Any optimization, bug
+  fix, feature, or release landed on `zstep` MUST be synchronized immediately to
+  `XEngine` (`../XEngine`):
+  - One-command sync + CI + push/PR after merging to `zstep/main`:
+    `../XEngine/scripts/auto_sync_from_zstep.sh --mode push-main` (or `--mode pr`)
+  - Or sync a specific commit range / working branch manually:
+    `../XEngine/scripts/sync_engine.sh sync --direction zstep-to-xengine --zstep-repo . --xengine-repo ../XEngine --rev <base>..HEAD`
+    followed by `(cd ../XEngine && ./scripts/ci_linux.sh --quiet)`.
+- Keep identifier naming clean and bijective (`zs-*` / `zstep_worker` /
+  `ZSTEP_*` / `ZsLedger`) so automated bidirectional rewrites remain
+  collision-free.
+
 ## Intranet Linux CI Only (Never GitHub Actions or macOS)
 
 - GitHub Actions CI is permanently disabled for `zstep`. Never add or restore
