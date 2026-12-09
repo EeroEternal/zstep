@@ -105,7 +105,7 @@ impl RestoreSlot {
 /// ASCII `"ZSTEP_V1"` in little-endian (`0x5A53_5445_505F_5631`).
 pub const ZSTEP_SHM_MAGIC: u64 = 0x5A53_5445_505F_5631;
 /// Wire ABI version. Must match exactly between master and GPU workers.
-pub const ZSTEP_PROTOCOL_VERSION: u32 = 6;
+pub const ZSTEP_PROTOCOL_VERSION: u32 = 7;
 /// Maximum GPU workers supported per single-node shared-memory segment.
 pub const MAX_WORKERS: usize = 16;
 /// Token ID sentinel indicating the GPU worker should self-bootstrap the token
@@ -146,6 +146,11 @@ pub const STEP_FLAG_PENALTY: u32 = 1 << 4;
 /// active vocabulary logit bitmask for constrained/structured decoding (always paired with
 /// [`STEP_FLAG_SAMPLING`]).
 pub const STEP_FLAG_LOGIT_MASK: u32 = 1 << 5;
+/// [`StepHeader::flags`] bit indicating at least one active prefill sequence in this step
+/// consumes pre-encoded multimodal vision embeddings (and/or 3D mRoPE / DeepStack inputs).
+pub const STEP_FLAG_MULTIMODAL: u32 = 1 << 6;
+/// Fixed UTF-8 byte capacity for the staged multimodal payload manifest path inside `StepPlanSlot`.
+pub const MM_MANIFEST_PATH_BYTES: usize = 512;
 /// Maximum vocabulary size covered by per-sequence SHM logit bitmasks (`262,144` tokens).
 pub const MAX_LOGIT_MASK_VOCAB: usize = 262_144;
 /// Number of `u32` bitmask words per sequence (`MAX_LOGIT_MASK_VOCAB / 32 = 8192`, 32 KiB).
@@ -173,6 +178,7 @@ pub enum StepOpcode {
     WarmupCaptureGraphs = 2,
     ReloadForward = 3,
     KvTransfer = 4,
+    EncodeMultimodal = 5,
     Shutdown = 99,
 }
 
@@ -278,6 +284,7 @@ pub struct StepPlanLayout {
     pub penalty_reset_mask_offset: usize,
     pub logit_mask_row_flags_offset: usize,
     pub logit_mask_bits_offset: usize,
+    pub mm_manifest_path_offset: usize,
 }
 
 /// Geometry parameters that size the shared-memory segment.
@@ -422,7 +429,10 @@ impl StepPlanLayout {
         cursor = align_up(cursor + max_b, VEC_ALIGN);
 
         let logit_mask_bits_offset = cursor;
-        cursor = align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, 4096);
+        cursor = align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, VEC_ALIGN);
+
+        let mm_manifest_path_offset = cursor;
+        cursor = align_up(cursor + MM_MANIFEST_PATH_BYTES, 4096);
 
         Self {
             total_slot_bytes: cursor,
@@ -448,6 +458,7 @@ impl StepPlanLayout {
             penalty_reset_mask_offset,
             logit_mask_row_flags_offset,
             logit_mask_bits_offset,
+            mm_manifest_path_offset,
         }
     }
 
@@ -490,7 +501,9 @@ impl StepPlanLayout {
             STEP_FLAG_SAMPLING as u64,
             STEP_FLAG_PENALTY as u64,
             STEP_FLAG_LOGIT_MASK as u64,
+            STEP_FLAG_MULTIMODAL as u64,
             LOGIT_MASK_WORDS as u64,
+            MM_MANIFEST_PATH_BYTES as u64,
             MAX_DECODE_GRAPH_SEQS as u64,
             std::mem::offset_of!(ShmSuperblock, total_shm_bytes) as u64,
             std::mem::offset_of!(ShmSuperblock, plan_slot_offsets) as u64,
@@ -529,6 +542,7 @@ impl StepPlanLayout {
             self.penalty_reset_mask_offset as u64,
             self.logit_mask_row_flags_offset as u64,
             self.logit_mask_bits_offset as u64,
+            self.mm_manifest_path_offset as u64,
             result_slot_stride as u64,
         ];
 
@@ -901,6 +915,7 @@ mod tests {
                     layout.logit_mask_bits_offset,
                     geom.max_seqs as usize * LOGIT_MASK_WORDS * 4,
                 ),
+                (layout.mm_manifest_path_offset, MM_MANIFEST_PATH_BYTES),
             ];
             for window in regions.windows(2) {
                 let (prev_off, prev_len) = window[0];
@@ -944,7 +959,7 @@ mod tests {
             page_block_tokens: 128,
             spec_verify_width: 1,
         });
-        assert_eq!(dsv.layout_hash(16384), 0x24e8_0983_250a_6cc6);
+        assert_eq!(dsv.layout_hash(16384), 0x266b_b533_6dbe_49b9);
 
         let qwen_geom = ShmGeometry::from_vram_budget(VramGeometrySpec {
             world_size: 8,
@@ -959,7 +974,7 @@ mod tests {
         })
         .expect("qwen35 32g vram geometry");
         let qwen = StepPlanLayout::compute(qwen_geom);
-        assert_eq!(qwen.layout_hash(16384), 0xfc9a_fb86_4797_88c1);
+        assert_eq!(qwen.layout_hash(16384), 0xce79_4324_60b1_ae1e);
 
         let odd = StepPlanLayout::compute(ShmGeometry {
             world_size: 1,
@@ -970,7 +985,7 @@ mod tests {
             page_block_tokens: 64,
             spec_verify_width: 1,
         });
-        assert_eq!(odd.layout_hash(4096), 0x4711_1444_6e8f_8ce4);
+        assert_eq!(odd.layout_hash(4096), 0x3a8d_f5a0_467e_53f5);
     }
 
     #[test]

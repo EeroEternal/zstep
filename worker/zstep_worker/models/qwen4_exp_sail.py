@@ -75,12 +75,20 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     resolve_sail_sp_hc_min_rows,
     select_qwen4_verify_bucket,
 )
+from zstep_worker.multimodal import (
+    Qwen4VisionConfig,
+    Qwen4VisionTower,
+    SlotMultimodalState,
+    load_staged_manifest,
+    merge_qwen4_multimodal_prefill,
+)
 from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
     STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_MULTIMODAL,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -504,11 +512,27 @@ class Qwen4ExpSailStepRunner:
 
         # Load weights & allocate KV / GDN / PLE caches
         self._load_all_weights()
+        self.vision_cfg: Qwen4VisionConfig | None = Qwen4VisionConfig.from_model_dir(self.model_dir)
+        self.vision_tower: Qwen4VisionTower | None = (
+            Qwen4VisionTower.load_from_model_dir(
+                self.model_dir,
+                self.vision_cfg,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            if self.vision_cfg is not None
+            else None
+        )
+        self._slot_mm_states: dict[int, SlotMultimodalState] = {}
+        self._slot_mm_fresh: set[int] = set()
+        self._slot_mrope_deltas_np = np.zeros(self.max_seqs + 1, dtype=np.int32)
         self._allocate_caches_and_workspaces()
 
         # Double-buffered events & host staging
         self.start_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        self._mm_start_event = torch.cuda.Event(enable_timing=True)
+        self._mm_end_event = torch.cuda.Event(enable_timing=True)
         self._step_parity = 0
         self.penalty_state = SlotPenaltyState(self.max_seqs, device=self.device)
 
@@ -1132,6 +1156,9 @@ class Qwen4ExpSailStepRunner:
         self.token_ids_gpu = torch.zeros(max_t, dtype=torch.int64, device=dev)
         self.positions_cpu = torch.zeros(max_t, dtype=torch.int32, pin_memory=True)
         self.positions_gpu = torch.zeros(max_t, dtype=torch.int32, device=dev)
+        self.rope_positions_cpu = torch.zeros(max_t, dtype=torch.int32, pin_memory=True)
+        self.rope_positions_gpu = torch.zeros(max_t, dtype=torch.int32, device=dev)
+        self._row_idx_i32_gpu = torch.arange(max_t, dtype=torch.int32, device=dev)
         self.req_slots_cpu = torch.zeros(max_t, dtype=torch.int32, pin_memory=True)
         self.req_slots_gpu = torch.zeros(max_t, dtype=torch.int32, device=dev)
         self.slot_mapping_cpu = torch.zeros(max_t, dtype=torch.int64, pin_memory=True)
@@ -1579,14 +1606,41 @@ class Qwen4ExpSailStepRunner:
         save_chunk_aligned: bool = False,
         capture_multi_hidden: bool = False,
         verify_width: int = 0,
+        is_multimodal: bool = False,
     ) -> torch.Tensor:
         tok_ids = self.token_ids_gpu[:rows]
         positions = self.positions_gpu[:rows]
+        rope_positions = self.rope_positions_gpu[:rows]
         req_slots = self.req_slots_gpu[:rows]
         slot_mapping = self.slot_mapping_gpu[:rows]
 
         # Embed & repeat across hc_count=4 streams -> [rows, 10240]
         emb = F.embedding(tok_ids, self.embed_tokens_w)
+        mm_cos_row: torch.Tensor | None = None
+        mm_sin_row: torch.Tensor | None = None
+        deepstack_buf: torch.Tensor | None = None
+        if (
+            is_multimodal
+            and not is_decode
+            and verify_width == 0
+            and self.vision_cfg is not None
+            and self._slot_mm_states
+            and q_start_np is not None
+            and slot_np is not None
+            and pos_np is not None
+        ):
+            mm_cos_row, mm_sin_row, deepstack_buf = merge_qwen4_multimodal_prefill(
+                slot_states=self._slot_mm_states,
+                emb=emb,
+                q_start_np=q_start_np,
+                slot_np=slot_np,
+                pos_np=pos_np,
+                positions_gpu=positions,
+                cos_table=self.cos_gpu,
+                sin_table=self.sin_gpu,
+                mrope_section=self.vision_cfg.mrope_section,
+                mrope_interleaved=self.vision_cfg.mrope_interleaved,
+            )
         hyper = self.hyper_buf[:rows]
         hyper.copy_(emb.repeat(1, self.cfg.hc_count))
 
@@ -1613,6 +1667,7 @@ class Qwen4ExpSailStepRunner:
         enable_sp_hc = (
             (not is_decode)
             and (verify_width == 0)
+            and (deepstack_buf is None)
             and self.world_size > 1
             and rows >= resolve_sail_sp_hc_min_rows(self.world_size)
             and (self.pccl_group is not None)
@@ -1791,6 +1846,7 @@ class Qwen4ExpSailStepRunner:
                         page_size=self.page_block_tokens,
                         eps=self.cfg.rms_norm_eps,
                         n_q_heads=self.n_q_heads_local,
+                        rope_positions=rope_positions,
                     )
                     if is_longctx:
                         attn_out = qwen4_paged_gqa_decode_sparse_gated(
@@ -1832,13 +1888,22 @@ class Qwen4ExpSailStepRunner:
                             n_q_heads=self.n_q_heads_local,
                         )
                 else:
+                    use_row_cs = mm_cos_row is not None and mm_sin_row is not None
+                    eff_cos = mm_cos_row if use_row_cs else self.cos_gpu
+                    eff_sin = mm_sin_row if use_row_cs else self.sin_gpu
+                    assert eff_cos is not None and eff_sin is not None
+                    prologue_pos = (
+                        self._row_idx_i32_gpu[:rows]
+                        if use_row_cs
+                        else (rope_positions if verify_width > 0 else positions)
+                    )
                     q, gate = qwen4_attn_prologue(
                         qkv_idx,
                         layer.q_norm_w,
                         layer.k_norm_w,
-                        self.cos_gpu,
-                        self.sin_gpu,
-                        positions,
+                        eff_cos,
+                        eff_sin,
+                        prologue_pos,
                         slot_mapping,
                         self.k_cache[layer.kv_idx],
                         self.v_cache[layer.kv_idx],
@@ -1852,8 +1917,8 @@ class Qwen4ExpSailStepRunner:
                     qwen4_qsa_idx_compress_prefill(
                         qkv_idx,
                         layer.idx_k_norm_w,
-                        self.cos_gpu,
-                        self.sin_gpu,
+                        eff_cos,
+                        eff_sin,
                         self.query_start_loc_gpu,
                         positions,
                         req_slots,
@@ -1864,6 +1929,7 @@ class Qwen4ExpSailStepRunner:
                         max_seq_len=max_seq_len,
                         eps=self.cfg.rms_norm_eps,
                         n_q_heads=self.n_q_heads_local,
+                        use_row_cos_sin=use_row_cs,
                     )
                     if not self._disable_sparse_indexer and max_kv_pos >= self.cfg.indexer_budget:
                         attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
@@ -1871,8 +1937,8 @@ class Qwen4ExpSailStepRunner:
                             gate,
                             qkv_idx,
                             layer.idx_q_norm_w,
-                            self.cos_gpu,
-                            self.sin_gpu,
+                            eff_cos,
+                            eff_sin,
                             self.k_cache[layer.kv_idx],
                             self.v_cache[layer.kv_idx],
                             self.idx_k_comp_cache[layer.kv_idx],
@@ -1888,6 +1954,7 @@ class Qwen4ExpSailStepRunner:
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
                             n_q_heads=self.n_q_heads_local,
+                            use_row_cos_sin=use_row_cs,
                         )
                     else:
                         attn_out = qwen4_paged_gqa_prefill_varlen_gated(
@@ -1976,8 +2043,11 @@ class Qwen4ExpSailStepRunner:
             else:
                 moe_out = self.icn_comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
             next_layer = self.layers[idx + 1] if (idx + 1) < num_layers else None
-            if next_layer is not None and next_layer.layer_idx == ple_layer_idx:
+            has_deepstack_add = deepstack_buf is not None and idx < deepstack_buf.shape[0]
+            if has_deepstack_add or (next_layer is not None and next_layer.layer_idx == ple_layer_idx):
                 hyper = gated_residual_inject(hyper, moe_out, mlp_inj, out=hyper)
+                if has_deepstack_add and deepstack_buf is not None:
+                    hyper.add_(deepstack_buf[idx].repeat(1, self.cfg.hc_count))
                 pre_normed = None
             else:
                 next_norm_w = (
@@ -2561,6 +2631,7 @@ class Qwen4ExpSailStepRunner:
             self.slot_mapping_gpu[:b].fill_(self.dummy_kv_page * self.page_block_tokens)
             self.seq_lens_gpu[:b].fill_(2)
             self.block_table_gpu[:b].fill_(self.dummy_kv_page)
+            self.rope_positions_gpu[:b].copy_(self.positions_gpu[:b])
 
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
@@ -2648,6 +2719,7 @@ class Qwen4ExpSailStepRunner:
                 self.positions_gpu[:rows].copy_(
                     torch.arange(1, width + 1, dtype=torch.int32, device=self.device).repeat(b)
                 )
+                self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
                 self.req_slots_gpu[:rows].copy_(
                     torch.arange(b, dtype=torch.int32, device=self.device).repeat_interleave(width)
                 )
@@ -2712,6 +2784,7 @@ class Qwen4ExpSailStepRunner:
                             lc_base, lc_base + width, dtype=torch.int32, device=self.device
                         ).repeat(b)
                     )
+                    self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
                     self.seq_lens_gpu[:b].fill_(lc_base + width)
                     with torch.cuda.stream(capture_stream):
                         for _ in range(2):
@@ -2899,6 +2972,36 @@ class Qwen4ExpSailStepRunner:
         )
 
     @torch.inference_mode()
+    def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
+        """Execute `StepOpcode::EncodeMultimodal`: run Qwen4 vision tower for one request slot."""
+        req_slot = int(header.num_seqs)
+        path_len = int(header.num_encoder_tokens)
+        cached_prefix = int(header.num_decoder_rows)
+        if path_len == 0:
+            self._slot_mm_states.pop(req_slot, None)
+            self._slot_mm_fresh.discard(req_slot)
+            if 0 <= req_slot < len(self._slot_mrope_deltas_np):
+                self._slot_mrope_deltas_np[req_slot] = 0
+            return 1
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "received StepOpcode::EncodeMultimodal on a text-only Qwen4ExpSailStepRunner"
+            )
+        manifest_path = plan.mm_manifest_path(path_len)
+        manifest = load_staged_manifest(manifest_path)
+        self._mm_start_event.record()
+        state = self.vision_tower.encode_manifest(
+            manifest, cached_prefix_tokens=cached_prefix
+        )
+        self._mm_end_event.record()
+        self._mm_end_event.synchronize()
+        self._slot_mm_states[req_slot] = state
+        self._slot_mm_fresh.add(req_slot)
+        if 0 <= req_slot < len(self._slot_mrope_deltas_np):
+            self._slot_mrope_deltas_np[req_slot] = int(state.mrope_position_delta)
+        return max(1, int(self._mm_start_event.elapsed_time(self._mm_end_event) * 1000.0))
+
+    @torch.inference_mode()
     def launch(self, plan: StepPlanView, header: StepHeader) -> _Qwen4LaunchedStep | None:
         total_tokens = int(header.num_encoder_tokens)
         num_seqs = int(header.num_seqs)
@@ -2915,6 +3018,7 @@ class Qwen4ExpSailStepRunner:
         is_sampling = bool(flags & STEP_FLAG_SAMPLING)
         is_penalty = bool(flags & STEP_FLAG_PENALTY)
         is_logit_mask = bool(flags & STEP_FLAG_LOGIT_MASK)
+        is_multimodal = bool(flags & STEP_FLAG_MULTIMODAL)
         need_stochastic_path = is_sampling or is_logit_mask
 
         tok_np = plan.token_ids(total_tokens)
@@ -3016,6 +3120,14 @@ class Qwen4ExpSailStepRunner:
             if bucket > num_seqs:
                 p_c[num_seqs:bucket] = 1
             self.positions_gpu[:bucket].copy_(self.positions_cpu[:bucket], non_blocking=True)
+
+            rp_c = self.rope_positions_cpu[:bucket].numpy()
+            rp_c[:num_seqs] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+            if bucket > num_seqs:
+                rp_c[num_seqs:bucket] = 1
+            self.rope_positions_gpu[:bucket].copy_(
+                self.rope_positions_cpu[:bucket], non_blocking=True
+            )
 
             rs_c = self.req_slots_cpu[:bucket].numpy()
             rs_c[:num_seqs] = slot_np
@@ -3212,6 +3324,26 @@ class Qwen4ExpSailStepRunner:
                 self.positions_cpu[:copy_rows], non_blocking=True
             )
 
+            # Clear stale multimodal slot state when a recycled slot starts a fresh text-only prompt.
+            if not is_decode and not is_spec_verify:
+                for s_i in range(num_seqs):
+                    beg = int(q_start_np[s_i])
+                    if int(pos_np[beg]) == 0:
+                        s_slot = int(slot_np[beg])
+                        if s_slot in self._slot_mm_fresh:
+                            self._slot_mm_fresh.discard(s_slot)
+                        elif not is_multimodal:
+                            self._slot_mm_states.pop(s_slot, None)
+                            self._slot_mrope_deltas_np[s_slot] = 0
+
+            rp_c = self.rope_positions_cpu[:copy_rows].numpy()
+            rp_c[:total_tokens] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+            if copy_rows > total_tokens:
+                rp_c[total_tokens:copy_rows] = 0
+            self.rope_positions_gpu[:copy_rows].copy_(
+                self.rope_positions_cpu[:copy_rows], non_blocking=True
+            )
+
             rs_c = self.req_slots_cpu[:copy_rows].numpy()
             rs_c[:total_tokens] = slot_np
             if copy_rows > total_tokens:
@@ -3343,6 +3475,7 @@ class Qwen4ExpSailStepRunner:
                     save_ple_tok_hist=save_ple_hist_arg,
                     save_chunk_aligned=save_chunk_aligned,
                     capture_multi_hidden=(self.mtp_drafter is not None),
+                    is_multimodal=is_multimodal,
                 )
 
                 if num_sample > 0:

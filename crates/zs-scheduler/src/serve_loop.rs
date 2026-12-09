@@ -145,6 +145,10 @@ pub type EventSink = Arc<dyn Fn(LoopEvent) + Send + Sync>;
 /// A request submitted to the loop.
 pub struct SubmitRequest {
     pub prompt_tokens: Vec<i32>,
+    /// Optional salted APC prefix-cache keys (used for multimodal spans; `None` uses `prompt_tokens`).
+    pub cache_key_tokens: Option<Vec<i32>>,
+    /// Optional RAII-managed staged multimodal payload for vision-enabled checkpoints.
+    pub multimodal: Option<MultimodalRequestPayload>,
     pub max_new_tokens: usize,
     pub sampling: SamplingParams,
     pub constraint: Option<Box<dyn TokenConstraint>>,
@@ -555,6 +559,8 @@ fn run_loop(
                         online.waiting.push_back(PendingRequest {
                             request_id: request_id as usize,
                             prompt_tokens: request.prompt_tokens,
+                            cache_key_tokens: request.cache_key_tokens,
+                            multimodal: request.multimodal,
                             target_output_len: request.max_new_tokens.max(1),
                             sampling: request.sampling,
                             constraint: request.constraint,
@@ -1088,6 +1094,15 @@ fn online_step(
         if preempted > 0 {
             metrics.preemptions.fetch_add(preempted, Ordering::Relaxed);
         }
+        engine.prepare_admissible_multimodal_requests(
+            &mut online.active,
+            &mut online.slot_to_active,
+            &mut online.waiting,
+            max_seqs,
+            page_block_tokens,
+            max_pages_per_seq,
+            step_now,
+        )?;
         let waiting_admissible = engine.front_request_admissible(
             &online.active,
             &online.waiting,
@@ -1931,6 +1946,8 @@ mod tests {
                 online.waiting.push_back(PendingRequest {
                     request_id: id as usize,
                     prompt_tokens: vec![11; prompt_len],
+                    cache_key_tokens: None,
+                    multimodal: None,
                     target_output_len: target_out,
                     sampling: SamplingParams::default(),
                     constraint: None,
@@ -1964,6 +1981,8 @@ mod tests {
                     kv_leases: Vec::new(),
                     page_ids: Vec::new(),
                     prefilled_tokens: req.prompt_tokens.len() / 2,
+                    cache_key_tokens: None,
+                    multimodal: None,
                     computed_prompt_tokens: req.prompt_tokens.len() / 2,
                     cached_prefix_tokens: 0,
                     restore_checkpoint_id: -1,
@@ -2137,6 +2156,8 @@ mod tests {
             prompt_tokens: vec![10, 11],
             prefilled_tokens: 2,
             computed_prompt_tokens: 2,
+            cache_key_tokens: None,
+            multimodal: None,
             cached_prefix_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
@@ -2230,6 +2251,8 @@ mod tests {
             kv_leases: vec![lease1],
             page_ids: vec![page1],
             prompt_tokens: vec![10; 144],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: 144,
             computed_prompt_tokens: 144,
             cached_prefix_tokens: 128,
@@ -2264,6 +2287,8 @@ mod tests {
             kv_leases: vec![lease2],
             page_ids: vec![page2],
             prompt_tokens: vec![20; 112],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: 112,
             computed_prompt_tokens: 112,
             cached_prefix_tokens: 96,
@@ -2333,6 +2358,8 @@ mod tests {
         let req_id = handle
             .submit(SubmitRequest {
                 prompt_tokens: vec![1, 2],
+                cache_key_tokens: None,
+                multimodal: None,
                 max_new_tokens: 10,
                 sampling: SamplingParams::default(),
                 constraint: None,
@@ -2349,6 +2376,8 @@ mod tests {
         assert_eq!(handle.state(), EngineState::Draining);
         let rejected = handle.submit(SubmitRequest {
             prompt_tokens: vec![1],
+            cache_key_tokens: None,
+            multimodal: None,
             max_new_tokens: 4,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2433,6 +2462,8 @@ mod tests {
                 online.waiting.push_back(PendingRequest {
                     request_id: id as usize,
                     prompt_tokens: prompt,
+                    cache_key_tokens: None,
+                    multimodal: None,
                     target_output_len: target_out,
                     sampling: SamplingParams::default(),
                     constraint: None,
@@ -2670,6 +2701,8 @@ mod tests {
             kv_leases: Vec::new(),
             page_ids: Vec::new(),
             prompt_tokens: vec![10; 15],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: 15,
             computed_prompt_tokens: 15,
             cached_prefix_tokens: 0,
@@ -2707,6 +2740,8 @@ mod tests {
             kv_leases: Vec::new(),
             page_ids: Vec::new(),
             prompt_tokens: vec![20; 8],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: 8,
             computed_prompt_tokens: 8,
             cached_prefix_tokens: 0,
@@ -2821,6 +2856,8 @@ mod tests {
                 prompt_tokens: vec![10, 20, 30, 40],
                 prefilled_tokens: prefilled,
                 computed_prompt_tokens: prefilled,
+                cache_key_tokens: None,
+                multimodal: None,
                 cached_prefix_tokens: 0,
                 restore_checkpoint_id: -1,
                 pending_checkpoints: Vec::new(),

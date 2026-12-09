@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 
 ZSTEP_SHM_MAGIC: int = 0x5A53_5445_505F_5631
-ZSTEP_PROTOCOL_VERSION: int = 6
+ZSTEP_PROTOCOL_VERSION: int = 7
 SHM_SUPERBLOCK_STRUCT_BYTES: int = 128
 SHM_SUPERBLOCK_REGION_BYTES: int = 4096
 SUPERBLOCK_TOTAL_BYTES_OFFSET: int = 48
@@ -72,8 +72,10 @@ STEP_FLAG_NEXT_PREPUBLISHED: int = 1 << 2
 STEP_FLAG_SAMPLING: int = 1 << 3
 STEP_FLAG_PENALTY: int = 1 << 4
 STEP_FLAG_LOGIT_MASK: int = 1 << 5
+STEP_FLAG_MULTIMODAL: int = 1 << 6
 MAX_LOGIT_MASK_VOCAB: int = 262_144
 LOGIT_MASK_WORDS: int = MAX_LOGIT_MASK_VOCAB // 32
+MM_MANIFEST_PATH_BYTES: int = 512
 DECODE_GRAPH_BUCKETS: tuple[int, ...] = (
     1,
     2,
@@ -206,6 +208,7 @@ class StepPlanLayout:
     penalty_reset_mask_offset: int
     logit_mask_row_flags_offset: int
     logit_mask_bits_offset: int
+    mm_manifest_path_offset: int
 
     @classmethod
     def compute(cls, g: ShmGeometry) -> StepPlanLayout:
@@ -278,7 +281,10 @@ class StepPlanLayout:
         cursor = _align_up(cursor + max_b, VEC_ALIGN)
 
         logit_mask_bits_offset = cursor
-        cursor = _align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, 4096)
+        cursor = _align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, VEC_ALIGN)
+
+        mm_manifest_path_offset = cursor
+        cursor = _align_up(cursor + MM_MANIFEST_PATH_BYTES, 4096)
 
         return cls(
             total_slot_bytes=cursor,
@@ -304,6 +310,7 @@ class StepPlanLayout:
             penalty_reset_mask_offset=penalty_reset_mask_offset,
             logit_mask_row_flags_offset=logit_mask_row_flags_offset,
             logit_mask_bits_offset=logit_mask_bits_offset,
+            mm_manifest_path_offset=mm_manifest_path_offset,
         )
 
 
@@ -342,7 +349,9 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
         STEP_FLAG_SAMPLING,
         STEP_FLAG_PENALTY,
         STEP_FLAG_LOGIT_MASK,
+        STEP_FLAG_MULTIMODAL,
         LOGIT_MASK_WORDS,
+        MM_MANIFEST_PATH_BYTES,
         MAX_DECODE_GRAPH_SEQS,
         SUPERBLOCK_TOTAL_BYTES_OFFSET,
         SUPERBLOCK_PLAN_OFFSETS_OFFSET,
@@ -381,6 +390,7 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
         layout.penalty_reset_mask_offset,
         layout.logit_mask_row_flags_offset,
         layout.logit_mask_bits_offset,
+        layout.mm_manifest_path_offset,
         result_slot_stride,
     )
     for word in words:
@@ -819,6 +829,16 @@ class StepPlanView:
             dtype=np.dtype(np.uint32),
         )
         return flat.reshape(num_seqs, LOGIT_MASK_WORDS)
+
+    def mm_manifest_path(self, length: int) -> str:
+        if length < 0 or length > MM_MANIFEST_PATH_BYTES:
+            raise ValueError(
+                f"mm_manifest_path length {length} exceeds limit {MM_MANIFEST_PATH_BYTES}"
+            )
+        if length == 0:
+            return ""
+        start = self.base + self.layout.mm_manifest_path_offset
+        return bytes(self.bridge._mapping[start : start + length]).decode("utf-8")
 
 
 class StepResultView:

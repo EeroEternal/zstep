@@ -16,16 +16,26 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 
 pub mod chat;
+pub mod multimodal;
 pub mod qwen4_tools;
 pub mod stream;
 pub mod structured;
 pub mod tools;
 
 pub use chat::{
-    ChatMessage, ChatTemplateFormat, ChatTemplateOptions, EncodeSegment, MessageContent,
-    ReasoningPiece, ReasoningSplitter, ThinkingMode, normalize_hy4_thinking,
-    normalize_qwen4_thinking, render_qwen4_segments, split_reasoning_content,
-    split_reasoning_content_for_format,
+    ChatMessage, ChatTemplateFormat, ChatTemplateOptions, ContentPiece, EncodeSegment,
+    EncodeSegmentKind, MediaUrlField, MessageContent, ReasoningPiece, ReasoningSplitter,
+    ThinkingMode, VideoUrlField, normalize_hy4_thinking, normalize_qwen4_thinking,
+    render_deepseek_segments_with_mm, render_qwen4_segments, render_qwen4_segments_with_mm,
+    split_reasoning_content, split_reasoning_content_for_format,
+};
+pub use multimodal::{
+    DEEPSEEK_IMAGE_TOKEN, MAX_MULTIMODAL_ITEMS_PER_REQUEST, MAX_SINGLE_MEDIA_BYTES,
+    MAX_VIDEO_FRAMES_PER_ITEM, MediaModality, MultimodalConfig, MultimodalPromptData,
+    QWEN_IMAGE_PAD_TOKEN, QWEN_VIDEO_PAD_TOKEN, QWEN_VISION_END_TOKEN, QWEN_VISION_START_TOKEN,
+    StagedMediaItem, VisionArchitecture, build_cache_key_tokens, compute_image_layout,
+    compute_qwen_video_layout, decode_base64, decode_media_url, deepseek_v41_image_geometry,
+    hash_media_frames, probe_image_dimensions, qwen_smart_resize,
 };
 pub use qwen4_tools::{Qwen4ToolChoiceConstraint, Qwen4ToolError, parse_qwen4_tool_calls};
 pub use stream::{FinishReason, StreamDecoder, StreamDelta};
@@ -96,11 +106,14 @@ pub const HY_ARGVALUE_END_TOKEN: &str = "</arg_value:opensource>";
 pub const HY_TOOLRESPONSE_BEGIN_TOKEN: &str = "<tool_response:opensource>";
 pub const HY_TOOLRESPONSE_END_TOKEN: &str = "</tool_response:opensource>";
 
-/// Rendered prompt string plus the encoded token IDs for one message list.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Rendered prompt string, encoded token IDs, APC prefix-cache key tokens,
+/// and staged multimodal media metadata for one message list.
+#[derive(Debug, Clone)]
 pub struct EncodedChat {
     pub prompt: String,
     pub token_ids: Vec<u32>,
+    pub cache_key_tokens: Vec<i32>,
+    pub multimodal: MultimodalPromptData,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -198,6 +211,7 @@ pub struct Tokenizer {
     model_type: Option<String>,
     is_qwen4: bool,
     generation_defaults: GenerationDefaults,
+    multimodal_config: Option<MultimodalConfig>,
     pub model_dir: PathBuf,
     constraint_index: Arc<OnceLock<Arc<VocabConstraintIndex>>>,
 }
@@ -332,6 +346,9 @@ impl Tokenizer {
             (None, Arc::clone(&inner))
         };
 
+        let multimodal_config =
+            MultimodalConfig::from_model_dir(&model_dir, |tok| inner.token_to_id(tok));
+
         Ok(Self {
             inner,
             plain_inner,
@@ -340,9 +357,14 @@ impl Tokenizer {
             model_type,
             is_qwen4,
             generation_defaults,
+            multimodal_config,
             model_dir,
             constraint_index: Arc::new(OnceLock::new()),
         })
+    }
+
+    pub fn multimodal_config(&self) -> Option<&MultimodalConfig> {
+        self.multimodal_config.as_ref()
     }
 
     pub fn generation_defaults(&self) -> GenerationDefaults {
@@ -476,32 +498,232 @@ impl Tokenizer {
         chat::render_chat(messages, options)
     }
 
-    /// Render + encode a chat request.
+    /// Render + encode a chat request (including multimodal image/video placeholder expansion
+    /// when the loaded checkpoint exposes a vision tower).
     pub fn encode_chat(
         &self,
         messages: &[ChatMessage],
         options: &ChatTemplateOptions,
     ) -> Result<EncodedChat> {
-        if options.format == ChatTemplateFormat::Qwen4 {
-            let segs = chat::render_qwen4_segments(messages, options)?;
-            let mut prompt = String::new();
-            let mut token_ids = Vec::new();
-            for seg in segs {
-                if seg.text.is_empty() {
-                    continue;
+        let mm_cfg = self.multimodal_config.as_ref();
+        match options.format {
+            ChatTemplateFormat::Qwen4 => {
+                let segs = chat::render_qwen4_segments_with_mm(messages, options, mm_cfg)?;
+                self.encode_segments_with_mm(segs, mm_cfg)
+            }
+            ChatTemplateFormat::DeepSeekV41 => {
+                let segs = chat::render_deepseek_segments_with_mm(messages, options, mm_cfg)?;
+                self.encode_segments_with_mm(segs, mm_cfg)
+            }
+            ChatTemplateFormat::ChatMl | ChatTemplateFormat::HyV4Flash => {
+                let prompt = chat::render_chat(messages, options)?;
+                let token_ids = self.encode(&prompt)?;
+                let cache_key_tokens = token_ids.iter().map(|&id| id as i32).collect();
+                Ok(EncodedChat {
+                    prompt,
+                    token_ids,
+                    cache_key_tokens,
+                    multimodal: MultimodalPromptData::default(),
+                })
+            }
+        }
+    }
+
+    fn encode_segments_with_mm(
+        &self,
+        segs: Vec<EncodeSegment>,
+        mm_cfg: Option<&MultimodalConfig>,
+    ) -> Result<EncodedChat> {
+        let mut prompt = String::new();
+        let mut token_ids: Vec<u32> = Vec::new();
+        let mut items: Vec<StagedMediaItem> = Vec::new();
+        let mut mrope_delta: i32 = 0;
+
+        for seg in segs {
+            match seg.kind {
+                EncodeSegmentKind::Text {
+                    text,
+                    allow_special,
+                } => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    prompt.push_str(&text);
+                    if allow_special {
+                        token_ids.extend(self.encode(&text)?);
+                    } else {
+                        token_ids.extend(self.encode_plain(&text)?);
+                    }
                 }
-                prompt.push_str(&seg.text);
-                if seg.allow_special {
-                    token_ids.extend(self.encode(&seg.text)?);
-                } else {
-                    token_ids.extend(self.encode_plain(&seg.text)?);
+                EncodeSegmentKind::Image { url } => {
+                    let Some(cfg) = mm_cfg.filter(|c| c.supports_images()) else {
+                        return Err(TokenizerError::Unsupported(
+                            "multimodal content part type `image_url` is not supported".to_owned(),
+                        ));
+                    };
+                    if items.len() >= MAX_MULTIMODAL_ITEMS_PER_REQUEST {
+                        return Err(TokenizerError::Invalid(format!(
+                            "request exceeds maximum of {MAX_MULTIMODAL_ITEMS_PER_REQUEST} multimodal items"
+                        )));
+                    }
+                    let raw = decode_media_url(&url)?;
+                    let (width, height) = probe_image_dimensions(&raw)?;
+                    let (grid_thw, llm_grid_hw, num_tokens) =
+                        compute_image_layout(width, height, cfg)?;
+                    let content_hash =
+                        hash_media_frames(MediaModality::Image, std::slice::from_ref(&raw));
+                    let image_token_id = cfg.image_token_id.ok_or_else(|| {
+                        TokenizerError::Unsupported(
+                            "model config is missing `image_token_id`".to_owned(),
+                        )
+                    })?;
+
+                    let span_start = token_ids.len();
+                    let token_offset = match cfg.architecture {
+                        VisionArchitecture::Qwen4Vl => {
+                            let vs = cfg.vision_start_token_id.ok_or_else(|| {
+                                TokenizerError::Unsupported(
+                                    "model config is missing `vision_start_token_id`".to_owned(),
+                                )
+                            })?;
+                            let ve = cfg.vision_end_token_id.ok_or_else(|| {
+                                TokenizerError::Unsupported(
+                                    "model config is missing `vision_end_token_id`".to_owned(),
+                                )
+                            })?;
+                            prompt.push_str(QWEN_VISION_START_TOKEN);
+                            prompt.push_str(QWEN_IMAGE_PAD_TOKEN);
+                            prompt.push_str(QWEN_VISION_END_TOKEN);
+                            token_ids.push(vs);
+                            let off = token_ids.len();
+                            token_ids.extend(std::iter::repeat_n(image_token_id, num_tokens));
+                            token_ids.push(ve);
+                            let extent = llm_grid_hw[0].max(llm_grid_hw[1]) as i32;
+                            mrope_delta += extent - (num_tokens as i32);
+                            off
+                        }
+                        VisionArchitecture::DeepSeekV41 => {
+                            prompt.push_str(DEEPSEEK_IMAGE_TOKEN);
+                            let off = token_ids.len();
+                            token_ids.extend(std::iter::repeat_n(image_token_id, num_tokens));
+                            off
+                        }
+                    };
+                    let span_end = token_ids.len();
+                    items.push(StagedMediaItem {
+                        modality: MediaModality::Image,
+                        content_hash,
+                        frame_bytes: vec![raw],
+                        width,
+                        height,
+                        token_offset,
+                        num_vision_tokens: num_tokens,
+                        span_start,
+                        span_end,
+                        grid_thw,
+                        llm_grid_hw,
+                        timestamps: Vec::new(),
+                        frame_token_offsets: Vec::new(),
+                    });
+                }
+                EncodeSegmentKind::Video { frame_urls, fps } => {
+                    let Some(cfg) = mm_cfg.filter(|c| c.supports_videos()) else {
+                        return Err(TokenizerError::Unsupported(
+                            "multimodal content part type `video_url` is not supported".to_owned(),
+                        ));
+                    };
+                    if items.len() >= MAX_MULTIMODAL_ITEMS_PER_REQUEST {
+                        return Err(TokenizerError::Invalid(format!(
+                            "request exceeds maximum of {MAX_MULTIMODAL_ITEMS_PER_REQUEST} multimodal items"
+                        )));
+                    }
+                    if frame_urls.is_empty() {
+                        return Err(TokenizerError::Invalid(
+                            "video item must include at least one frame".to_owned(),
+                        ));
+                    }
+                    let mut frame_bytes = Vec::with_capacity(frame_urls.len());
+                    let mut base_dims: Option<(u32, u32)> = None;
+                    for frame_url in &frame_urls {
+                        let raw = decode_media_url(frame_url)?;
+                        let dims = probe_image_dimensions(&raw)?;
+                        if base_dims.is_none() {
+                            base_dims = Some(dims);
+                        }
+                        frame_bytes.push(raw);
+                    }
+                    let (width, height) = base_dims.unwrap_or((1, 1));
+                    let eff_fps = fps.unwrap_or(cfg.default_video_fps);
+                    let (grid_thw, llm_grid_hw, timestamps) =
+                        compute_qwen_video_layout(frame_bytes.len(), width, height, eff_fps, cfg)?;
+                    let content_hash = hash_media_frames(MediaModality::Video, &frame_bytes);
+                    let video_token_id = cfg.video_token_id.ok_or_else(|| {
+                        TokenizerError::Unsupported(
+                            "model config is missing `video_token_id`".to_owned(),
+                        )
+                    })?;
+                    let vs = cfg.vision_start_token_id.ok_or_else(|| {
+                        TokenizerError::Unsupported(
+                            "model config is missing `vision_start_token_id`".to_owned(),
+                        )
+                    })?;
+                    let ve = cfg.vision_end_token_id.ok_or_else(|| {
+                        TokenizerError::Unsupported(
+                            "model config is missing `vision_end_token_id`".to_owned(),
+                        )
+                    })?;
+                    let tokens_per_frame = (llm_grid_hw[0] as usize) * (llm_grid_hw[1] as usize);
+                    let extent = llm_grid_hw[0].max(llm_grid_hw[1]) as i32;
+                    let span_start = token_ids.len();
+                    let mut frame_token_offsets = Vec::with_capacity(timestamps.len());
+                    for &ts in &timestamps {
+                        let ts_text = format!("<{ts:.1} seconds>");
+                        prompt.push_str(&ts_text);
+                        token_ids.extend(self.encode_plain(&ts_text)?);
+                        prompt.push_str(QWEN_VISION_START_TOKEN);
+                        prompt.push_str(QWEN_VIDEO_PAD_TOKEN);
+                        prompt.push_str(QWEN_VISION_END_TOKEN);
+                        token_ids.push(vs);
+                        frame_token_offsets.push(token_ids.len());
+                        token_ids.extend(std::iter::repeat_n(video_token_id, tokens_per_frame));
+                        token_ids.push(ve);
+                        mrope_delta += extent - (tokens_per_frame as i32);
+                    }
+                    let span_end = token_ids.len();
+                    items.push(StagedMediaItem {
+                        modality: MediaModality::Video,
+                        content_hash,
+                        frame_bytes,
+                        width,
+                        height,
+                        token_offset: frame_token_offsets.first().copied().unwrap_or(span_start),
+                        num_vision_tokens: (grid_thw[0] as usize) * tokens_per_frame,
+                        span_start,
+                        span_end,
+                        grid_thw,
+                        llm_grid_hw,
+                        timestamps,
+                        frame_token_offsets,
+                    });
                 }
             }
-            return Ok(EncodedChat { prompt, token_ids });
         }
-        let prompt = chat::render_chat(messages, options)?;
-        let token_ids = self.encode(&prompt)?;
-        Ok(EncodedChat { prompt, token_ids })
+
+        let multimodal = MultimodalPromptData {
+            items,
+            mrope_position_delta: mrope_delta,
+        };
+        let cache_key_tokens = if multimodal.is_empty() {
+            token_ids.iter().map(|&id| id as i32).collect()
+        } else {
+            build_cache_key_tokens(&token_ids, &multimodal)
+        };
+        Ok(EncodedChat {
+            prompt,
+            token_ids,
+            cache_key_tokens,
+            multimodal,
+        })
     }
 
     /// Enforce `prompt + max_new_tokens <= max_model_len` before admitting a request.
@@ -674,5 +896,239 @@ mod tests {
         assert!(tokenizer.is_eos(1), "EOS token id must be 1");
         let (token_str, token_bytes) = tokenizer.decode_single_token(1);
         assert_eq!(token_bytes, token_str.as_bytes());
+    }
+
+    fn encode_base64_for_test(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    fn make_png_data_url(width: u32, height: u32, salt: u8) -> String {
+        let mut buf = Vec::with_capacity(32);
+        buf.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        buf.extend_from_slice(&13u32.to_be_bytes());
+        buf.extend_from_slice(b"IHDR");
+        buf.extend_from_slice(&width.to_be_bytes());
+        buf.extend_from_slice(&height.to_be_bytes());
+        buf.extend_from_slice(&[8, 2, 0, 0, 0, salt]);
+        format!("data:image/png;base64,{}", encode_base64_for_test(&buf))
+    }
+
+    #[test]
+    fn encodes_qwen4_and_deepseek_multimodal_prompts_and_rejects_text_only() {
+        let base = std::env::temp_dir().join(format!("zstep_mm_tok_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let qwen_dir = base.join("qwen4_exp");
+        let ds_dir = base.join("dsv41");
+        let txt_dir = base.join("qwen4_text_only");
+        std::fs::create_dir_all(&qwen_dir).expect("mkdir qwen");
+        std::fs::create_dir_all(&ds_dir).expect("mkdir ds");
+        std::fs::create_dir_all(&txt_dir).expect("mkdir txt");
+
+        let qwen_tok_json = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 248044, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248045, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248053, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248054, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248056, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248057, "content": "<|video_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248068, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 248069, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {"type": "Whitespace"},
+          "post_processor": null,
+          "decoder": null,
+          "model": {
+            "type": "WordLevel",
+            "vocab": {
+              "[UNK]": 0, "describe": 1, "this": 2, "video": 3,
+              "<|im_start|>": 248044, "<|im_end|>": 248045,
+              "<|vision_start|>": 248053, "<|vision_end|>": 248054,
+              "<|image_pad|>": 248056, "<|video_pad|>": 248057,
+              "<think>": 248068, "</think>": 248069
+            },
+            "unk_token": "[UNK]"
+          }
+        }"#;
+        std::fs::write(qwen_dir.join("tokenizer.json"), qwen_tok_json).expect("write qwen tok");
+        std::fs::write(
+            qwen_dir.join("config.json"),
+            r#"{
+              "model_type": "qwen4_exp",
+              "language_model_only": false,
+              "image_token_id": 248056,
+              "video_token_id": 248057,
+              "vision_start_token_id": 248053,
+              "vision_end_token_id": 248054,
+              "vision_config": {
+                "model_type": "qwen4_exp_vision",
+                "depth": 27,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2
+              }
+            }"#,
+        )
+        .expect("write qwen cfg");
+
+        std::fs::write(txt_dir.join("tokenizer.json"), qwen_tok_json).expect("write txt tok");
+        std::fs::write(
+            txt_dir.join("config.json"),
+            r#"{
+              "model_type": "qwen4_moe",
+              "language_model_only": true,
+              "vision_config": {"model_type": "qwen4_moe_vision", "depth": 27}
+            }"#,
+        )
+        .expect("write txt cfg");
+
+        let ds_tok_json = r#"{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {"id": 0, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 1, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 128803, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 128804, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 128798, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 128799, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 129264, "content": "<｜deepseek_image｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {"type": "Whitespace"},
+          "post_processor": null,
+          "decoder": null,
+          "model": {
+            "type": "WordLevel",
+            "vocab": {
+              "<｜begin▁of▁sentence｜>": 0, "<｜end▁of▁sentence｜>": 1,
+              "[UNK]": 2, "describe": 3,
+              "<think>": 128798, "</think>": 128799,
+              "<｜User｜>": 128803, "<｜Assistant｜>": 128804,
+              "<｜deepseek_image｜>": 129264
+            },
+            "unk_token": "[UNK]"
+          }
+        }"#;
+        std::fs::write(ds_dir.join("tokenizer.json"), ds_tok_json).expect("write ds tok");
+        std::fs::write(
+            ds_dir.join("config.json"),
+            r#"{
+              "model_type": "deepseek_v41",
+              "image_token_id": 129264,
+              "vision_config": {
+                "model_type": "deepseek_v41_vision",
+                "num_hidden_layers": 32,
+                "patch_size": 14,
+                "downsample_ratio": 3,
+                "max_image_tokens": 1024,
+                "min_pixels": 295936
+              }
+            }"#,
+        )
+        .expect("write ds cfg");
+
+        let qwen_tok = Tokenizer::from_model_dir(&qwen_dir).expect("load qwen");
+        let ds_tok = Tokenizer::from_model_dir(&ds_dir).expect("load ds");
+        let txt_tok = Tokenizer::from_model_dir(&txt_dir).expect("load txt");
+
+        let url1 = make_png_data_url(448, 448, 1);
+        let url2 = make_png_data_url(448, 448, 2);
+        let img_msg1: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": url1}},
+                {"type": "text", "text": "describe"}
+            ]
+        }))
+        .expect("msg1");
+        let img_msg2: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": url2}},
+                {"type": "text", "text": "describe"}
+            ]
+        }))
+        .expect("msg2");
+
+        let q_opts = ChatTemplateOptions::for_format(ChatTemplateFormat::Qwen4);
+        let q_enc1 = qwen_tok
+            .encode_chat(std::slice::from_ref(&img_msg1), &q_opts)
+            .expect("qwen img1");
+        let q_enc2 = qwen_tok
+            .encode_chat(&[img_msg2], &q_opts)
+            .expect("qwen img2");
+        assert_eq!(q_enc1.multimodal.items.len(), 1);
+        assert_eq!(q_enc1.multimodal.items[0].num_vision_tokens, 196);
+        assert_eq!(q_enc1.multimodal.mrope_position_delta, 14 - 196);
+        assert_eq!(q_enc1.token_ids, q_enc2.token_ids);
+        assert_ne!(
+            q_enc1.cache_key_tokens, q_enc2.cache_key_tokens,
+            "distinct images must never collide in APC cache_key_tokens"
+        );
+
+        // Qwen3.8 multi-frame video
+        let vid_msg: ChatMessage = serde_json::from_value(serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "video_url", "video_url": {"urls": [make_png_data_url(256, 256, 3), make_png_data_url(256, 256, 4)], "fps": 2.0}},
+                {"type": "text", "text": "video"}
+            ]
+        }))
+        .expect("vid msg");
+        let q_vid = qwen_tok
+            .encode_chat(std::slice::from_ref(&vid_msg), &q_opts)
+            .expect("qwen vid");
+        assert_eq!(q_vid.multimodal.items.len(), 1);
+        assert_eq!(q_vid.multimodal.items[0].modality, MediaModality::Video);
+        assert_eq!(q_vid.multimodal.items[0].grid_thw[0], 1);
+
+        // DeepSeek-V4.1 image succeeds, video rejected
+        let ds_opts = ChatTemplateOptions::chat();
+        let ds_enc = ds_tok
+            .encode_chat(std::slice::from_ref(&img_msg1), &ds_opts)
+            .expect("ds img");
+        assert_eq!(ds_enc.multimodal.items.len(), 1);
+        assert_eq!(ds_enc.multimodal.mrope_position_delta, 0);
+        let img_tok_count = ds_enc.token_ids.iter().filter(|&&id| id == 129_264).count();
+        assert_eq!(img_tok_count, ds_enc.multimodal.items[0].num_vision_tokens);
+        assert!(matches!(
+            ds_tok.encode_chat(&[vid_msg], &ds_opts),
+            Err(TokenizerError::Unsupported(_))
+        ));
+
+        // language_model_only=true rejects images cleanly
+        assert!(matches!(
+            txt_tok.encode_chat(&[img_msg1], &q_opts),
+            Err(TokenizerError::Unsupported(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

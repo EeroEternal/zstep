@@ -1,5 +1,5 @@
 {
-  "protocol_version": 6,
+  "protocol_version": 7,
   "pod_offsets": {
     "ShmSuperblock": {
       "magic": 0,
@@ -101,9 +101,10 @@
         "penalty_reset_mask_offset": 273920,
         "logit_mask_row_flags_offset": 274176,
         "logit_mask_bits_offset": 274432,
-        "total_slot_bytes": 4468736,
+        "total_slot_bytes": 4472832,
         "result_slot_stride": 16384,
-        "layout_hash_hex": "0x24e80983250a6cc6"
+        "layout_hash_hex": "0x266bb5336dbe49b9",
+        "mm_manifest_path_offset": 4468736
       }
     },
     {
@@ -140,9 +141,10 @@
         "penalty_reset_mask_offset": 2375168,
         "logit_mask_row_flags_offset": 2375424,
         "logit_mask_bits_offset": 2375680,
-        "total_slot_bytes": 6569984,
+        "total_slot_bytes": 6574080,
         "result_slot_stride": 16384,
-        "layout_hash_hex": "0xfc9afb86479788c1"
+        "layout_hash_hex": "0xce79432460b1ae1e",
+        "mm_manifest_path_offset": 6569984
       }
     },
     {
@@ -181,7 +183,8 @@
         "logit_mask_bits_offset": 5376,
         "total_slot_bytes": 106496,
         "result_slot_stride": 4096,
-        "layout_hash_hex": "0x471114446e8f8ce4"
+        "layout_hash_hex": "0x3a8df5a0467e53f5",
+        "mm_manifest_path_offset": 103680
       }
     }
   ]

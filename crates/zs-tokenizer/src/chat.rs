@@ -1,14 +1,17 @@
 // Copyright (c) 2026 zstep Contributors
 // SPDX-License-Identifier: MIT
 
-//! Chat prompt rendering for DeepSeek-V4.1 (`encoding/encoding.py::encode_messages`)
-//! and generic ChatML (`Qwen3.5-35B-A3B` / `Qwen2.5`).
-//!
-//! Tool calling, images, task tokens, and response-format schemas are not implemented
-//! in P0 (`static_capability_zstep` reports `tool_calling = Unsupported`) and return
-//! [`TokenizerError::Unsupported`] rather than silently degrading.
+//! Chat prompt rendering for DeepSeek-V4.1 (`encoding/encoding.py::encode_messages`),
+//! Qwen4 (`encoding_qwen4.py`), HY-V4-Flash, and generic ChatML (`Qwen3.5-35B-A3B` / `Qwen2.5`),
+//! including multimodal (`image_url` / `video_url`) content part extraction gated on model vision
+//! capabilities.
 
 use serde::{Deserialize, Serialize};
+
+use crate::multimodal::{
+    DEEPSEEK_IMAGE_TOKEN, MultimodalConfig, QWEN_IMAGE_PAD_TOKEN, QWEN_VIDEO_PAD_TOKEN,
+    QWEN_VISION_END_TOKEN, QWEN_VISION_START_TOKEN,
+};
 
 use crate::qwen4_tools::{
     render_qwen4_assistant_tool_calls, render_qwen4_tools_segments, reorder_qwen4_tool_results,
@@ -41,25 +44,149 @@ pub enum ChatTemplateFormat {
 
 /// Segment inside a token-space prompt (`allow_special=true` for protocol control scaffolding,
 /// `allow_special=false` for user/assistant/tool text so literal `<think>` or `<|im_end|>`
-/// never becomes a special token).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// never becomes a special token, plus explicit multimodal image/video segments).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EncodeSegmentKind {
+    Text {
+        text: String,
+        allow_special: bool,
+    },
+    Image {
+        url: String,
+    },
+    Video {
+        frame_urls: Vec<String>,
+        fps: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct EncodeSegment {
     pub text: String,
     pub allow_special: bool,
+    pub kind: EncodeSegmentKind,
 }
 
 impl EncodeSegment {
     pub fn special(text: impl Into<String>) -> Self {
+        let s = text.into();
         Self {
-            text: text.into(),
+            kind: EncodeSegmentKind::Text {
+                text: s.clone(),
+                allow_special: true,
+            },
+            text: s,
             allow_special: true,
         }
     }
 
     pub fn data(text: impl Into<String>) -> Self {
+        let s = text.into();
         Self {
-            text: text.into(),
+            kind: EncodeSegmentKind::Text {
+                text: s.clone(),
+                allow_special: false,
+            },
+            text: s,
             allow_special: false,
+        }
+    }
+
+    pub fn media_image(url: impl Into<String>, placeholder: &str) -> Self {
+        Self {
+            text: placeholder.to_owned(),
+            allow_special: true,
+            kind: EncodeSegmentKind::Image { url: url.into() },
+        }
+    }
+
+    pub fn media_video(frame_urls: Vec<String>, fps: Option<f64>, placeholder: &str) -> Self {
+        Self {
+            text: placeholder.to_owned(),
+            allow_special: true,
+            kind: EncodeSegmentKind::Video { frame_urls, fps },
+        }
+    }
+}
+
+/// Extracted OpenAI message content piece (text, image URL, or video frame URLs).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContentPiece {
+    Text(String),
+    Image {
+        url: String,
+    },
+    Video {
+        frame_urls: Vec<String>,
+        fps: Option<f64>,
+    },
+}
+
+/// OpenAI `image_url` value (`{"url": "...", "detail": "..."}` or shorthand string).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MediaUrlField {
+    Url(String),
+    Object {
+        url: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+}
+
+impl MediaUrlField {
+    pub fn url(&self) -> &str {
+        match self {
+            Self::Url(s) => s.as_str(),
+            Self::Object { url, .. } => url.as_str(),
+        }
+    }
+}
+
+/// OpenAI / Qwen-VL `video_url` / `video` value (single URL, frame URL list, or `{url|urls, fps}`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VideoUrlField {
+    Single(String),
+    Frames(Vec<String>),
+    Object {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        urls: Option<Vec<String>>,
+        #[serde(default)]
+        fps: Option<f64>,
+    },
+}
+
+impl VideoUrlField {
+    pub fn into_frames_and_fps(self) -> Result<(Vec<String>, Option<f64>)> {
+        match self {
+            Self::Single(url) => Ok((vec![url], None)),
+            Self::Frames(urls) => {
+                if urls.is_empty() {
+                    return Err(TokenizerError::Invalid(
+                        "video frame URL list must not be empty".to_owned(),
+                    ));
+                }
+                Ok((urls, None))
+            }
+            Self::Object { url, urls, fps } => {
+                if let Some(list) = urls {
+                    if list.is_empty() {
+                        return Err(TokenizerError::Invalid(
+                            "video_url `urls` list must not be empty".to_owned(),
+                        ));
+                    }
+                    Ok((list, fps))
+                } else if let Some(single) = url {
+                    Ok((vec![single], fps))
+                } else {
+                    Err(TokenizerError::Invalid(
+                        "video content part is missing `url` or `urls`".to_owned(),
+                    ))
+                }
+            }
         }
     }
 }
@@ -79,9 +206,19 @@ pub struct ContentPart {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<MediaUrlField>,
+    #[serde(default)]
+    pub image: Option<MediaUrlField>,
+    #[serde(default)]
+    pub video_url: Option<VideoUrlField>,
+    #[serde(default)]
+    pub video: Option<VideoUrlField>,
+    #[serde(default)]
+    pub fps: Option<f64>,
 }
 
-/// OpenAI message `content` (`string` or `[{type: "text", text: "..."}]`).
+/// OpenAI message `content` (`string` or `[{type: "text"|"image_url"|"video_url", ...}]`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum MessageContent {
@@ -92,28 +229,95 @@ pub enum MessageContent {
 
 impl MessageContent {
     pub fn resolve_text(&self) -> Result<String> {
+        let pieces = self.resolve_pieces(None)?;
+        let mut joined = String::new();
+        for piece in pieces {
+            if let ContentPiece::Text(t) = piece {
+                joined.push_str(&t);
+            }
+        }
+        Ok(joined)
+    }
+
+    pub fn resolve_pieces(&self, mm_cfg: Option<&MultimodalConfig>) -> Result<Vec<ContentPiece>> {
         match self {
-            Self::Text(text) => Ok(text.clone()),
+            Self::Text(text) => Ok(if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![ContentPiece::Text(text.clone())]
+            }),
             Self::Parts(parts) => {
-                let mut joined = String::new();
+                let mut pieces = Vec::with_capacity(parts.len());
                 for part in parts {
-                    if part.kind != "text" {
-                        return Err(TokenizerError::Unsupported(format!(
-                            "multimodal content part type `{}` is not supported",
-                            part.kind
-                        )));
+                    match part.kind.as_str() {
+                        "text" => {
+                            let Some(text) = &part.text else {
+                                return Err(TokenizerError::Invalid(
+                                    "content part of type `text` is missing `text` field"
+                                        .to_owned(),
+                                ));
+                            };
+                            if !text.is_empty() {
+                                pieces.push(ContentPiece::Text(text.clone()));
+                            }
+                        }
+                        "image_url" | "image" | "input_image" => {
+                            let Some(cfg) = mm_cfg.filter(|c| c.supports_images()) else {
+                                return Err(TokenizerError::Unsupported(format!(
+                                    "multimodal content part type `{}` is not supported",
+                                    part.kind
+                                )));
+                            };
+                            let _ = cfg;
+                            let field = part
+                                .image_url
+                                .as_ref()
+                                .or(part.image.as_ref())
+                                .ok_or_else(|| {
+                                    TokenizerError::Invalid(format!(
+                                        "content part of type `{}` is missing `image_url` field",
+                                        part.kind
+                                    ))
+                                })?;
+                            pieces.push(ContentPiece::Image {
+                                url: field.url().to_owned(),
+                            });
+                        }
+                        "video_url" | "video" => {
+                            let Some(cfg) = mm_cfg.filter(|c| c.supports_videos()) else {
+                                return Err(TokenizerError::Unsupported(format!(
+                                    "multimodal content part type `{}` is not supported",
+                                    part.kind
+                                )));
+                            };
+                            let _ = cfg;
+                            let field = part
+                                .video_url
+                                .clone()
+                                .or_else(|| part.video.clone())
+                                .ok_or_else(|| {
+                                    TokenizerError::Invalid(format!(
+                                        "content part of type `{}` is missing `video_url` field",
+                                        part.kind
+                                    ))
+                                })?;
+                            let (frame_urls, field_fps) = field.into_frames_and_fps()?;
+                            pieces.push(ContentPiece::Video {
+                                frame_urls,
+                                fps: part.fps.or(field_fps),
+                            });
+                        }
+                        other => {
+                            return Err(TokenizerError::Unsupported(format!(
+                                "multimodal content part type `{other}` is not supported"
+                            )));
+                        }
                     }
-                    let Some(text) = &part.text else {
-                        return Err(TokenizerError::Invalid(
-                            "content part of type `text` is missing `text` field".to_owned(),
-                        ));
-                    };
-                    joined.push_str(text);
                 }
-                Ok(joined)
+                Ok(pieces)
             }
             Self::UnsupportedValue(_) => Err(TokenizerError::Invalid(
-                "message `content` must be a string or an array of text parts".to_owned(),
+                "message `content` must be a string or an array of content parts".to_owned(),
             )),
         }
     }
@@ -187,6 +391,99 @@ impl ChatMessage {
         }
     }
 
+    fn resolved_pieces(&self, mm_cfg: Option<&MultimodalConfig>) -> Result<Vec<ContentPiece>> {
+        if let Some(blocks) = &self.content_blocks {
+            let Some(cfg) = mm_cfg.filter(|c| c.supports_images()) else {
+                return Err(TokenizerError::Unsupported(
+                    "multimodal content blocks are not supported".to_owned(),
+                ));
+            };
+            let Some(arr) = blocks.as_array() else {
+                return Err(TokenizerError::Invalid(
+                    "`content_blocks` must be a JSON array".to_owned(),
+                ));
+            };
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, block) in arr.iter().enumerate() {
+                let btype = block
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if idx > 0 {
+                    out.push(ContentPiece::Text("\n\n".to_owned()));
+                }
+                match btype {
+                    "text" => {
+                        let txt = block
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if !txt.is_empty() {
+                            out.push(ContentPiece::Text(txt.to_owned()));
+                        }
+                    }
+                    "image" | "image_url" => {
+                        let url = block
+                            .get("image_url")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("url").and_then(serde_json::Value::as_str))
+                            })
+                            .or_else(|| {
+                                block.get("image").and_then(|v| {
+                                    v.as_str().or_else(|| {
+                                        v.get("url").and_then(serde_json::Value::as_str)
+                                    })
+                                })
+                            })
+                            .or_else(|| block.get("url").and_then(serde_json::Value::as_str))
+                            .ok_or_else(|| {
+                                TokenizerError::Invalid(format!(
+                                    "content_blocks entry of type `{btype}` is missing image URL"
+                                ))
+                            })?;
+                        out.push(ContentPiece::Image {
+                            url: url.to_owned(),
+                        });
+                    }
+                    "video" | "video_url" => {
+                        if !cfg.supports_videos() {
+                            return Err(TokenizerError::Unsupported(format!(
+                                "multimodal content_blocks type `{btype}` is not supported"
+                            )));
+                        }
+                        let raw_val = block
+                            .get("video_url")
+                            .or_else(|| block.get("video"))
+                            .ok_or_else(|| {
+                                TokenizerError::Invalid(format!(
+                                    "content_blocks entry of type `{btype}` is missing video URL"
+                                ))
+                            })?;
+                        let field: VideoUrlField = serde_json::from_value(raw_val.clone())
+                            .map_err(|err| {
+                                TokenizerError::Invalid(format!(
+                                    "invalid video_url in content_blocks: {err}"
+                                ))
+                            })?;
+                        let (frame_urls, fps) = field.into_frames_and_fps()?;
+                        out.push(ContentPiece::Video { frame_urls, fps });
+                    }
+                    other => {
+                        return Err(TokenizerError::Unsupported(format!(
+                            "multimodal content_blocks type `{other}` is not supported"
+                        )));
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        match &self.content {
+            None => Ok(Vec::new()),
+            Some(content) => content.resolve_pieces(mm_cfg),
+        }
+    }
+
     fn resolved_reasoning(&self) -> Result<Option<String>> {
         if let Some(rc) = &self.reasoning_content {
             return Ok(Some(rc.clone()));
@@ -198,6 +495,10 @@ impl ChatMessage {
     }
 
     fn validate_supported(&self) -> Result<()> {
+        self.validate_supported_with_mm(None)
+    }
+
+    fn validate_supported_with_mm(&self, mm_cfg: Option<&MultimodalConfig>) -> Result<()> {
         if self.tools.is_some() {
             return Err(TokenizerError::Unsupported(
                 "per-message `tools` is not supported; pass top-level `tools` instead".to_owned(),
@@ -228,12 +529,17 @@ impl ChatMessage {
                 "internal task messages are not supported".to_owned(),
             ));
         }
-        if self.content_blocks.is_some() || self.audio.is_some() {
+        if self.audio.is_some() {
+            return Err(TokenizerError::Unsupported(
+                "multimodal audio inputs are not supported".to_owned(),
+            ));
+        }
+        if self.content_blocks.is_some() && !mm_cfg.is_some_and(MultimodalConfig::supports_images) {
             return Err(TokenizerError::Unsupported(
                 "multimodal content blocks are not supported".to_owned(),
             ));
         }
-        let _ = self.resolved_content()?;
+        let _ = self.resolved_pieces(mm_cfg)?;
         let _ = self.resolved_reasoning()?;
         Ok(())
     }
@@ -693,13 +999,56 @@ pub fn render_qwen4_segments(
     messages: &[ChatMessage],
     options: &ChatTemplateOptions,
 ) -> Result<Vec<EncodeSegment>> {
+    render_qwen4_segments_with_mm(messages, options, None)
+}
+
+fn push_qwen4_pieces(segs: &mut Vec<EncodeSegment>, pieces: Vec<ContentPiece>, trim: bool) {
+    let total = pieces.len();
+    for (idx, piece) in pieces.into_iter().enumerate() {
+        match piece {
+            ContentPiece::Text(t) => {
+                let s = if trim && total == 1 {
+                    t.trim().to_owned()
+                } else if trim && idx == 0 {
+                    t.trim_start().to_owned()
+                } else if trim && idx + 1 == total {
+                    t.trim_end().to_owned()
+                } else {
+                    t
+                };
+                if !s.is_empty() {
+                    segs.push(EncodeSegment::data(s));
+                }
+            }
+            ContentPiece::Image { url } => {
+                let placeholder = format!(
+                    "{QWEN_VISION_START_TOKEN}{QWEN_IMAGE_PAD_TOKEN}{QWEN_VISION_END_TOKEN}"
+                );
+                segs.push(EncodeSegment::media_image(url, &placeholder));
+            }
+            ContentPiece::Video { frame_urls, fps } => {
+                let placeholder = format!(
+                    "{QWEN_VISION_START_TOKEN}{QWEN_VIDEO_PAD_TOKEN}{QWEN_VISION_END_TOKEN}"
+                );
+                segs.push(EncodeSegment::media_video(frame_urls, fps, &placeholder));
+            }
+        }
+    }
+}
+
+/// Build token-space `EncodeSegment`s for `ChatTemplateFormat::Qwen4` with optional multimodal support.
+pub fn render_qwen4_segments_with_mm(
+    messages: &[ChatMessage],
+    options: &ChatTemplateOptions,
+    mm_cfg: Option<&MultimodalConfig>,
+) -> Result<Vec<EncodeSegment>> {
     if messages.is_empty() {
         return Err(TokenizerError::Invalid(
             "messages must contain at least one entry".to_owned(),
         ));
     }
     for message in messages {
-        message.validate_supported()?;
+        message.validate_supported_with_mm(mm_cfg)?;
     }
     let resolved_choice =
         validate_tools_and_choice(options.tools.as_deref(), options.tool_choice.as_ref())?;
@@ -740,20 +1089,16 @@ pub fn render_qwen4_segments(
     segs.push(EncodeSegment::special("<|im_end|>\n"));
 
     for (idx, msg) in effective.iter().enumerate() {
-        let content = msg.resolved_content()?;
+        let pieces = msg.resolved_pieces(mm_cfg)?;
         match msg.role.as_str() {
             "system" => {
                 segs.push(EncodeSegment::special("<|im_start|>system\n"));
-                if !content.is_empty() {
-                    segs.push(EncodeSegment::data(content));
-                }
+                push_qwen4_pieces(&mut segs, pieces, false);
                 segs.push(EncodeSegment::special("<|im_end|>\n"));
             }
             "user" => {
                 segs.push(EncodeSegment::special("<|im_start|>user\n"));
-                if !content.is_empty() {
-                    segs.push(EncodeSegment::data(content));
-                }
+                push_qwen4_pieces(&mut segs, pieces, false);
                 segs.push(EncodeSegment::special("<|im_end|>\n"));
             }
             "assistant" => {
@@ -772,10 +1117,7 @@ pub fn render_qwen4_segments(
                 }
                 segs.push(EncodeSegment::special("</think>"));
 
-                let trimmed_content = content.trim();
-                if !trimmed_content.is_empty() {
-                    segs.push(EncodeSegment::data(trimmed_content.to_owned()));
-                }
+                push_qwen4_pieces(&mut segs, pieces, true);
                 if let Some(raw_calls) = &msg.tool_calls {
                     segs.extend(render_qwen4_assistant_tool_calls(raw_calls)?);
                 }
@@ -786,9 +1128,7 @@ pub fn render_qwen4_segments(
             }
             "tool" => {
                 segs.push(EncodeSegment::special("<|im_start|>tool\n"));
-                if !content.is_empty() {
-                    segs.push(EncodeSegment::data(content));
-                }
+                push_qwen4_pieces(&mut segs, pieces, false);
                 segs.push(EncodeSegment::special("\n<|im_end|>\n"));
             }
             other => {
@@ -1489,6 +1829,182 @@ impl ReasoningSplitter {
             vec![ReasoningPiece::Content(rest)]
         }
     }
+}
+
+fn push_deepseek_pieces(
+    segs: &mut Vec<EncodeSegment>,
+    pending_text: &mut String,
+    pieces: Vec<ContentPiece>,
+) -> Result<()> {
+    for piece in pieces {
+        match piece {
+            ContentPiece::Text(t) => pending_text.push_str(&t),
+            ContentPiece::Image { url } => {
+                if !pending_text.is_empty() {
+                    segs.push(EncodeSegment::special(std::mem::take(pending_text)));
+                }
+                segs.push(EncodeSegment::media_image(url, DEEPSEEK_IMAGE_TOKEN));
+            }
+            ContentPiece::Video { .. } => {
+                return Err(TokenizerError::Unsupported(
+                    "multimodal content part type `video_url` is not supported for DeepSeek-V4.1"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Build token-space `EncodeSegment`s for `ChatTemplateFormat::DeepSeekV41` with optional multimodal support.
+pub fn render_deepseek_segments_with_mm(
+    messages: &[ChatMessage],
+    options: &ChatTemplateOptions,
+    mm_cfg: Option<&MultimodalConfig>,
+) -> Result<Vec<EncodeSegment>> {
+    if messages.is_empty() {
+        return Err(TokenizerError::Invalid(
+            "messages must contain at least one entry".to_owned(),
+        ));
+    }
+    for message in messages {
+        message.validate_supported_with_mm(mm_cfg)?;
+    }
+    let resolved_choice =
+        validate_tools_and_choice(options.tools.as_deref(), options.tool_choice.as_ref())?;
+    let tools_slice = options.tools.as_deref().unwrap_or(&[]);
+    let mut tools_prompt = if matches!(resolved_choice, ResolvedToolChoice::None) {
+        String::new()
+    } else {
+        render_deepseek_tools_prompt(tools_slice, &resolved_choice)
+    };
+    note_single_tool(&mut tools_prompt, options.parallel_tool_calls);
+
+    let effective = if options.thinking_mode == ThinkingMode::Thinking && options.drop_thinking {
+        drop_thinking_messages(messages)
+    } else {
+        messages.to_vec()
+    };
+    if effective.is_empty() {
+        return Err(TokenizerError::Invalid(
+            "no messages left to render after dropping thinking history".to_owned(),
+        ));
+    }
+
+    let last_user_index = find_last_user_index(&effective);
+    let thinking = options.thinking_mode == ThinkingMode::Thinking;
+    let mut segs: Vec<EncodeSegment> = Vec::with_capacity(effective.len() * 4 + 4);
+    let mut buf = String::new();
+    if options.add_bos {
+        buf.push_str(BOS_TOKEN);
+    }
+
+    for (index, message) in effective.iter().enumerate() {
+        let effort_prompt = render_reasoning_effort(
+            index,
+            options.thinking_mode,
+            options.reasoning_effort.as_deref(),
+        )?;
+        let inject_tools = index == 0 && !tools_prompt.is_empty();
+        if index == 0 && (!effort_prompt.is_empty() || inject_tools || message.role == "system") {
+            buf.push_str(SYSTEM_TOKEN);
+        }
+        buf.push_str(&effort_prompt);
+
+        let pieces = message.resolved_pieces(mm_cfg)?;
+        let has_content = !pieces.is_empty();
+        match message.role.as_str() {
+            "system" => {
+                if index > 0 {
+                    buf.push_str(SYSTEM_TOKEN);
+                }
+                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
+                if inject_tools {
+                    if has_content {
+                        buf.push_str("\n\n");
+                    }
+                    buf.push_str(&tools_prompt);
+                }
+            }
+            "user" => {
+                if inject_tools {
+                    buf.push_str(&tools_prompt);
+                }
+                buf.push_str(USER_TOKEN);
+                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
+            }
+            "latest_reminder" => {
+                if inject_tools {
+                    buf.push_str(&tools_prompt);
+                }
+                buf.push_str(LATEST_REMINDER_TOKEN);
+                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
+            }
+            "tool" => {
+                if inject_tools {
+                    buf.push_str(&tools_prompt);
+                }
+                let prev_is_tool = index > 0 && effective[index - 1].role == "tool";
+                let next_is_tool =
+                    index + 1 < effective.len() && effective[index + 1].role == "tool";
+                if !prev_is_tool {
+                    buf.push_str(DSML_FUNCTION_RESULTS_START);
+                    buf.push('\n');
+                }
+                buf.push_str("<result>");
+                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
+                buf.push_str("</result>\n");
+                if !next_is_tool {
+                    buf.push_str(DSML_FUNCTION_RESULTS_END);
+                }
+            }
+            "assistant" => {
+                if inject_tools {
+                    buf.push_str(&tools_prompt);
+                }
+                if thinking && (last_user_index.is_some_and(|last| index > last)) {
+                    buf.push_str(message.reasoning_content.as_deref().unwrap_or(""));
+                    buf.push_str(THINK_END_TOKEN);
+                }
+                push_deepseek_pieces(&mut segs, &mut buf, pieces)?;
+                if let Some(raw_calls) = &message.tool_calls {
+                    let dsml = render_deepseek_tool_calls(raw_calls)?;
+                    if !dsml.is_empty() {
+                        if has_content {
+                            buf.push('\n');
+                        }
+                        buf.push_str(&dsml);
+                    }
+                }
+                if !message.wo_eos {
+                    buf.push_str(EOS_TOKEN);
+                }
+            }
+            other => {
+                return Err(TokenizerError::Invalid(format!("unknown role `{other}`")));
+            }
+        }
+
+        if index + 1 < effective.len() && !effective[index + 1].is_assistant_or_reminder() {
+            continue;
+        }
+        let is_last_in_tool_run = message.role == "tool"
+            && !(index + 1 < effective.len() && effective[index + 1].role == "tool");
+        if message.role == "user" || (message.role == "system" && index > 0) || is_last_in_tool_run
+        {
+            buf.push_str(ASSISTANT_TOKEN);
+            let last_user = last_user_index.unwrap_or(usize::MAX);
+            if thinking && (!options.drop_thinking || index >= last_user) {
+                buf.push_str(THINK_START_TOKEN);
+            } else {
+                buf.push_str(THINK_END_TOKEN);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        segs.push(EncodeSegment::special(buf));
+    }
+    Ok(segs)
 }
 
 /// Render a prompt string from OpenAI-style messages according to `options.format`.

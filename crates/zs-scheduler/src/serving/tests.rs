@@ -77,6 +77,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
             kv_leases: Vec::new(),
             page_ids: Vec::new(),
             prompt_tokens: vec![42],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: 1,
             computed_prompt_tokens: 1,
             cached_prefix_tokens: 0,
@@ -179,6 +181,8 @@ fn overlapped_decode_lookback_includes_token_from_inflight_step() {
         prompt_tokens: vec![10, 11, 12, 13],
         prefilled_tokens: 4,
         computed_prompt_tokens: 4,
+        cache_key_tokens: None,
+        multimodal: None,
         cached_prefix_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
@@ -241,6 +245,8 @@ fn decode_sequences_force_single_prefill_interleaving() {
         .map(|request_id| PendingRequest {
             request_id,
             prompt_tokens: vec![256; 1024],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 8,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -433,6 +439,8 @@ fn engram_lookback_window_spans_prompt_boundary_and_generated_tokens() {
         prompt_tokens: vec![101, 102],
         prefilled_tokens: 2,
         computed_prompt_tokens: 2,
+        cache_key_tokens: None,
+        multimodal: None,
         cached_prefix_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
@@ -495,6 +503,8 @@ fn decode_continues_for_all_respects_inflight_prefill_and_waiting() {
             prompt_tokens: vec![10, 20, 30, 40],
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
+            cache_key_tokens: None,
+            multimodal: None,
             cached_prefix_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
@@ -570,6 +580,8 @@ fn admission_reserves_whole_request_against_earlier_promises() {
         kv_leases: Vec::new(),
         page_ids: Vec::new(),
         prompt_tokens: vec![1; 32],
+        cache_key_tokens: None,
+        multimodal: None,
         prefilled_tokens: 16,
         computed_prompt_tokens: 16,
         cached_prefix_tokens: 0,
@@ -667,6 +679,8 @@ fn inadmissible_waiting_request_keeps_overlap_open_until_retirement() {
             kv_leases: Vec::new(),
             page_ids: Vec::new(),
             prompt_tokens: vec![1; 16],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: 16,
             computed_prompt_tokens: 16,
             cached_prefix_tokens: 0,
@@ -699,6 +713,8 @@ fn inadmissible_waiting_request_keeps_overlap_open_until_retirement() {
     waiting.push_back(PendingRequest {
         request_id: 1,
         prompt_tokens: vec![1; 32],
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 65, // demand = 6 pages > 5 unreserved pages
         sampling: SamplingParams::default(),
         constraint: None,
@@ -771,6 +787,8 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
         PendingRequest {
             request_id: 1,
             prompt_tokens: vec![9; 16],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 65,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -816,6 +834,8 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
     waiting.push_back(PendingRequest {
         request_id: 2,
         prompt_tokens: prompt_b.clone(),
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 1,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -921,6 +941,8 @@ fn apc_admission_reservation_protects_evictable_headroom_and_shares_pinned_prefi
     waiting.push_back(PendingRequest {
         request_id: 3,
         prompt_tokens: prompt_b,
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 17, // demand = ceil((48 + 16)/16) = 4, matched = 2, extra = 2 <= 3
         sampling: SamplingParams::default(),
         constraint: None,
@@ -959,6 +981,8 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
             PendingRequest {
                 request_id,
                 prompt_tokens: shared_prompt.clone(),
+                cache_key_tokens: None,
+                multimodal: None,
                 target_output_len: 8,
                 sampling: SamplingParams::default(),
                 constraint: None,
@@ -1060,6 +1084,8 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         PendingRequest {
             request_id: 10,
             prompt_tokens: hybrid_prompt.clone(),
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 4,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1123,6 +1149,8 @@ fn duplicate_cold_promotion_canonicalizes_pages_and_hybrid_checkpoints_roundtrip
         PendingRequest {
             request_id: 11,
             prompt_tokens: hybrid_prompt,
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 4,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1168,6 +1196,8 @@ fn rewind_rejected_suffix_pages_reclaims_exclusive_pages_after_prefix_promotion(
         PendingRequest {
             request_id: 21,
             prompt_tokens: prompt,
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 16,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1279,6 +1309,8 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
         PendingRequest {
             request_id: 31,
             prompt_tokens: prompt,
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 4,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1458,6 +1490,8 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
         prompt_tokens: vec![1, 2, 3],
         prefilled_tokens: 3,
         computed_prompt_tokens: 3,
+        cache_key_tokens: None,
+        multimodal: None,
         cached_prefix_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
@@ -1516,6 +1550,8 @@ fn srpt_prefers_shorter_and_apc_hit_requests_over_cold_long_prompt() {
     let cold_long = PendingRequest {
         request_id: 1,
         prompt_tokens: (1..=64).collect(),
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 4,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -1526,6 +1562,8 @@ fn srpt_prefers_shorter_and_apc_hit_requests_over_cold_long_prompt() {
     let cold_mid = PendingRequest {
         request_id: 2,
         prompt_tokens: (1000..1032).collect(),
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 4,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -1538,6 +1576,8 @@ fn srpt_prefers_shorter_and_apc_hit_requests_over_cold_long_prompt() {
     let apc_hit = PendingRequest {
         request_id: 3,
         prompt_tokens: apc_hit_prompt,
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 4,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -1599,6 +1639,8 @@ fn srpt_tie_breaks_equal_uncached_lengths_in_fifo_order() {
         PendingRequest {
             request_id: 10,
             prompt_tokens: vec![1; 32],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 4,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1608,6 +1650,8 @@ fn srpt_tie_breaks_equal_uncached_lengths_in_fifo_order() {
         PendingRequest {
             request_id: 11,
             prompt_tokens: vec![2; 32],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 4,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1644,6 +1688,8 @@ fn starvation_cap_promotes_aged_request_and_holds_kv_until_it_fits() {
         PendingRequest {
             request_id: 1,
             prompt_tokens: vec![1; 64],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 1,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1654,6 +1700,8 @@ fn starvation_cap_promotes_aged_request_and_holds_kv_until_it_fits() {
         PendingRequest {
             request_id: 2,
             prompt_tokens: vec![2; 8],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 1,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1805,6 +1853,8 @@ fn ordered_partial_prefill_indices_uses_srpt_with_starvation_promotion() {
             kv_leases: Vec::new(),
             page_ids: Vec::new(),
             prompt_tokens: vec![1; prompt_len],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
             cached_prefix_tokens: 0,
@@ -1869,6 +1919,8 @@ fn pp_1f1b_cohorts_ready_requires_four_prompt_complete_sequences_with_headroom()
             kv_leases: Vec::new(),
             page_ids: Vec::new(),
             prompt_tokens: vec![1; prompt_len],
+            cache_key_tokens: None,
+            multimodal: None,
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
             cached_prefix_tokens: 0,
@@ -1947,6 +1999,8 @@ fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
         kv_leases: Vec::new(),
         page_ids: Vec::new(),
         prompt_tokens: vec![1; 16],
+        cache_key_tokens: None,
+        multimodal: None,
         prefilled_tokens: 16,
         computed_prompt_tokens: 16,
         cached_prefix_tokens: 0,
@@ -2008,6 +2062,8 @@ fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_a
         PendingRequest {
             request_id: 101,
             prompt_tokens: vec![10; 16],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 128,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2017,6 +2073,8 @@ fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_a
         PendingRequest {
             request_id: 102,
             prompt_tokens: vec![20; 16],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 128,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2026,6 +2084,8 @@ fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_a
         PendingRequest {
             request_id: 103,
             prompt_tokens: vec![30; 16],
+            cache_key_tokens: None,
+            multimodal: None,
             target_output_len: 128,
             sampling: SamplingParams::default(),
             constraint: Some(Box::new(DummyConstraint) as Box<dyn TokenConstraint>),
@@ -2198,6 +2258,8 @@ fn zs_ledger_wired_alloc_promote_dedup_evict_fence_drain_and_quarantine() {
             PendingRequest {
                 request_id: req_id,
                 prompt_tokens: prompt.clone(),
+                cache_key_tokens: None,
+                multimodal: None,
                 target_output_len: 16,
                 sampling: SamplingParams::default(),
                 constraint: None,
@@ -2355,6 +2417,8 @@ fn zs_scheduler_emit_ledger_verification_traces() {
     let req1 = PendingRequest {
         request_id: 101,
         prompt_tokens: (0..32).collect(),
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 4,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -2427,6 +2491,8 @@ fn zs_scheduler_emit_ledger_verification_traces() {
     let req2 = PendingRequest {
         request_id: 201,
         prompt_tokens: shared_prompt.clone(),
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 4,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -2496,6 +2562,8 @@ fn zs_scheduler_emit_ledger_verification_traces() {
     let req3 = PendingRequest {
         request_id: 202,
         prompt_tokens: prompt3,
+        cache_key_tokens: None,
+        multimodal: None,
         target_output_len: 4,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -2754,4 +2822,40 @@ fn pbt_request_kv_page_demand_and_effective_prefill_cap_monotonicity() {
             assert_eq!(eff, max_chunk.max(max_step));
         }
     }
+}
+
+#[test]
+fn multimodal_salted_apc_keys_prevent_cross_image_prefix_collision() {
+    let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::new(4).expect("tree");
+    let prompt_tokens = vec![10, 11, 248056, 248056, 248056, 248056, 12, 13, 14];
+    let keys_img_a = vec![10, 11, -101, -102, -103, -104, 12, 13, 14];
+    let keys_img_b = vec![10, 11, -201, -202, -203, -204, 12, 13, 14];
+
+    let req_a = PendingRequest {
+        request_id: 1,
+        prompt_tokens: prompt_tokens.clone(),
+        cache_key_tokens: Some(keys_img_a.clone()),
+        multimodal: None,
+        target_output_len: 1,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    assert_eq!(req_a.apc_key_tokens(), keys_img_a.as_slice());
+
+    let p0 = pool.allocate(1).expect("p0");
+    let p1 = pool.allocate(1).expect("p1");
+    let empty_lease = tree.match_prefix(&[]);
+    let _lease = tree
+        .extend_prefix(empty_lease, &keys_img_a[..8], vec![p0, p1])
+        .expect("extend prefix");
+
+    // Identical image keys hit all 8 cached prefix tokens (2 pages of 4).
+    assert_eq!(tree.peek_prefix_bounded(&keys_img_a, 8), (2, 0));
+    assert_eq!(tree.match_prefix(&keys_img_a).matched_tokens(), 8);
+    // Different image with identical placeholder token_ids MUST NOT match the cached image pages!
+    assert_eq!(tree.peek_prefix_bounded(&keys_img_b, 8), (0, 0));
+    assert_eq!(tree.match_prefix(&keys_img_b).matched_tokens(), 0);
 }

@@ -1525,6 +1525,8 @@ def dsv41_moe_tp8_forward(
     block_m: int = 32,
     num_warps: int = 4,
     prefill_backend: str = "triton_grouped",
+    gate_bias_vl: torch.Tensor | None = None,
+    is_image_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """TP=8 routed MXFP4 + shared BF16 MoE forward (returns unreduced local BF16 sum)."""
     rows, hidden_dim = x.shape
@@ -1548,9 +1550,27 @@ def dsv41_moe_tp8_forward(
         torch.matmul(x.float(), gate_weight.t(), out=r_logits)
     t_weights = topk_weights_buf.view(-1)[: rows * top_k].view(rows, top_k)
     t_ids = topk_ids_buf.view(-1)[: rows * top_k].view(rows, top_k)
-    ext.launch_dsv41_router_topk(
-        r_logits, gate_bias, t_weights, t_ids, top_k, float(route_scale), stream_handle
-    )
+    if gate_bias_vl is not None and is_image_mask is not None:
+        raw_logits = (
+            r_logits[:, :num_experts] + r_logits[:, num_experts:]
+            if r_logits.shape[1] == 2 * num_experts
+            else r_logits
+        )
+        scores = torch.sqrt(torch.nn.functional.softplus(raw_logits.float()).clamp_min(0.0))
+        row_bias = torch.where(
+            is_image_mask[:rows].unsqueeze(1),
+            gate_bias_vl.unsqueeze(0),
+            gate_bias.unsqueeze(0),
+        )
+        _, top_idx = torch.topk(scores + row_bias, k=top_k, dim=-1, sorted=False)
+        top_w = scores.gather(1, top_idx)
+        top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1.0e-20)) * float(route_scale)
+        t_ids.copy_(top_idx.to(torch.int32))
+        t_weights.copy_(top_w.to(torch.float32))
+    else:
+        ext.launch_dsv41_router_topk(
+            r_logits, gate_bias, t_weights, t_ids, top_k, float(route_scale), stream_handle
+        )
 
     do_ue8m0 = act_quant_x_buf is not None or x_quant_precomputed is not None
     if x_quant_precomputed is not None:

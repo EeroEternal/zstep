@@ -2854,3 +2854,267 @@ async fn stop_string_reports_prompt_tokens_details_cached_tokens_in_stream_and_n
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
 }
+
+fn tiny_png_data_url(width: u32, height: u32) -> String {
+    let mut png = Vec::with_capacity(33);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&width.to_be_bytes());
+    png.extend_from_slice(&height.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(png.len().div_ceil(3) * 4);
+    for chunk in png.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+        let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        b64.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    format!("data:image/png;base64,{b64}")
+}
+
+fn vision_test_state(
+    model_config_json: &str,
+    extra_added_tokens: &str,
+    handle: Option<ServeLoopHandle>,
+) -> Arc<AppState> {
+    static COUNTER: AtomicU64 = AtomicU64::new(100_000);
+    let dir = TempModelDir(std::env::temp_dir().join(format!(
+        "zstep_serve_mm_tok_{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir_all(&dir.0).expect("temp dir");
+    let tok_json = format!(
+        r#"{{
+          "version": "1.0",
+          "truncation": null,
+          "padding": null,
+          "added_tokens": [
+            {{"id": 10, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": 11, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": 12, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": 13, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+            {{"id": 14, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}}
+            {extra_added_tokens}
+          ],
+          "normalizer": null,
+          "pre_tokenizer": {{"type": "Whitespace"}},
+          "post_processor": null,
+          "decoder": null,
+          "model": {{
+            "type": "WordLevel",
+            "vocab": {{
+              "[UNK]": 0, "hello": 1, "world": 2, "!": 3, "hi": 4,
+              "<｜begin▁of▁sentence｜>": 10, "<｜end▁of▁sentence｜>": 11,
+              "<｜System｜>": 12, "<｜User｜>": 13, "<｜Assistant｜>": 14
+            }},
+            "unk_token": "[UNK]"
+          }}
+        }}"#
+    );
+    std::fs::write(dir.0.join("tokenizer.json"), tok_json).expect("write tokenizer");
+    std::fs::write(dir.0.join("config.json"), model_config_json).expect("write config");
+    let tokenizer = Tokenizer::from_model_dir(&dir.0).expect("load vision tokenizer");
+    let phase_arc = if let Some(ref h) = handle {
+        h.set_state(EngineState::Ready);
+        h.state_arc()
+    } else {
+        Arc::new(AtomicU8::new(EngineState::Ready as u8))
+    };
+    Arc::new(AppState {
+        phase: phase_arc,
+        handle: Mutex::new(handle),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        allow_remote_metrics: true,
+        tokenizer,
+        served_model_name: "zstep-mm-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: true,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: 4096,
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multimodal_chat_completions_accepts_vision_models_and_rejects_text_only_or_unsupported() {
+    let img_url = tiny_png_data_url(64, 64);
+
+    // 1. Text-only model rejects image_url with HTTP 400.
+    let text_handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript::default());
+    let text_addr = spawn_server(test_state(EngineState::Ready, Some(text_handle.clone()))).await;
+    let img_req = json!({
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hello"},
+                {"type": "image_url", "image_url": {"url": img_url}}
+            ]
+        }],
+        "stream": false,
+        "max_tokens": 4
+    })
+    .to_string();
+    let img_req_clone = img_req.clone();
+    let (status_txt, _, body_txt) = tokio::task::spawn_blocking(move || {
+        http(
+            text_addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&img_req_clone),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        status_txt, 400,
+        "text-only must reject image_url: {body_txt}"
+    );
+    text_handle.shutdown();
+    let _ = text_handle.join(Duration::from_secs(2));
+
+    // 2. Qwen4 vision model accepts image_url and rejects audio.
+    let qwen_handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2],
+        ..Default::default()
+    });
+    let qwen_cfg = r#"{
+        "model_type": "qwen4_moe",
+        "language_model_only": false,
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "vision_config": {
+            "model_type": "qwen4_moe_vision",
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2
+        }
+    }"#;
+    let qwen_added = r#",
+        {"id": 248044, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248045, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248053, "content": "<|vision_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248054, "content": "<|vision_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248056, "content": "<|image_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+        {"id": 248057, "content": "<|video_pad|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    "#;
+    let qwen_addr = spawn_server(vision_test_state(
+        qwen_cfg,
+        qwen_added,
+        Some(qwen_handle.clone()),
+    ))
+    .await;
+    let img_req_q = img_req.clone();
+    let (status_q, _, body_q) = tokio::task::spawn_blocking(move || {
+        http(
+            qwen_addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&img_req_q),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        status_q, 200,
+        "Qwen4 vision must accept image_url: {body_q}"
+    );
+
+    let audio_req = json!({
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "input_audio", "text": "x"}]
+        }],
+        "stream": false
+    })
+    .to_string();
+    let (status_aud, _, body_aud) = tokio::task::spawn_blocking(move || {
+        http(
+            qwen_addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(&audio_req),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status_aud, 400, "audio must still be rejected: {body_aud}");
+    qwen_handle.shutdown();
+    let _ = qwen_handle.join(Duration::from_secs(2));
+
+    // 3. DeepSeek-V4.1 vision model accepts image_url and rejects video_url.
+    let ds_handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript {
+        tokens: vec![1, 2],
+        ..Default::default()
+    });
+    let ds_cfg = r#"{
+        "model_type": "deepseek_v41",
+        "image_token_id": 129264,
+        "vision_config": {
+            "model_type": "deepseek_v41_vision",
+            "patch_size": 14,
+            "downsample_ratio": 3,
+            "max_image_tokens": 1024,
+            "min_pixels": 295936
+        }
+    }"#;
+    let ds_added = r#",
+        {"id": 129264, "content": "<｜deepseek_image｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+    "#;
+    let ds_addr = spawn_server(vision_test_state(ds_cfg, ds_added, Some(ds_handle.clone()))).await;
+    let (status_ds, _, body_ds) = tokio::task::spawn_blocking(move || {
+        http(ds_addr, "POST", "/v1/chat/completions", Some(&img_req), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        status_ds, 200,
+        "DeepSeek-V4.1 vision must accept image_url: {body_ds}"
+    );
+
+    let vid_req = json!({
+        "messages": [{
+            "role": "user",
+            "content": [{"type": "video_url", "video_url": {"url": [tiny_png_data_url(32, 32)]}}]
+        }],
+        "stream": false
+    })
+    .to_string();
+    let (status_vid, _, body_vid) = tokio::task::spawn_blocking(move || {
+        http(ds_addr, "POST", "/v1/chat/completions", Some(&vid_req), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        status_vid, 400,
+        "DeepSeek-V4.1 image-only model must reject video_url: {body_vid}"
+    );
+    ds_handle.shutdown();
+    let _ = ds_handle.join(Duration::from_secs(2));
+}

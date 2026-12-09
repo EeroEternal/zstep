@@ -64,12 +64,20 @@ from zstep_worker.models._fp8_scale_utils import (
     validate_unquantized_weight_dtype as _validate_unquantized_weight_dtype,
 )
 from zstep_worker.models.deepseek_v41_sail_dspark import DeepSeekV41SailDSparkDrafter
+from zstep_worker.multimodal import (
+    DeepSeekV41VisionConfig,
+    DeepSeekV41VisionTower,
+    SlotMultimodalState,
+    load_staged_manifest,
+    merge_deepseek_multimodal_prefill,
+)
 from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
     DECODE_GRAPH_BUCKETS,
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
     STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_MULTIMODAL,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -385,8 +393,31 @@ class DeepSeekV41SailStepRunner:
         self.engram_primes_gpu = self._pinned_to_gpu(torch.from_numpy(primes_np))
         self.engram_offsets_gpu = self._pinned_to_gpu(torch.from_numpy(offsets_np))
 
+        # Vision tower metadata (mark `image_token_id` as dead in Engram hash map so image spans
+        # cleanly break text n-grams across chunks and lookback windows).
+        self.vision_cfg: DeepSeekV41VisionConfig | None = DeepSeekV41VisionConfig.from_model_dir(
+            self.model_dir
+        )
+        self.image_token_id: int = (
+            self.vision_cfg.image_token_id if self.vision_cfg is not None else -1
+        )
+        if 0 <= self.image_token_id < self.engram_token_map_gpu.shape[0]:
+            self.engram_token_map_gpu[self.image_token_id] = -1
+
         # Load all TP=8 sharded & replicated weights in parallel
         self._load_all_weights()
+        self.vision_tower: DeepSeekV41VisionTower | None = (
+            DeepSeekV41VisionTower.load_from_model_dir(
+                self.model_dir,
+                self.vision_cfg,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            if self.vision_cfg is not None
+            else None
+        )
+        self._slot_mm_states: dict[int, SlotMultimodalState] = {}
+        self._slot_mm_fresh: set[int] = set()
         del self._init_stage_u8
         gc.collect()
         torch.cuda.empty_cache()
@@ -412,6 +443,8 @@ class DeepSeekV41SailStepRunner:
         self._penalty_state: SlotPenaltyState | None = None
         self.start_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
+        self._mm_start_event = torch.cuda.Event(enable_timing=True)
+        self._mm_end_event = torch.cuda.Event(enable_timing=True)
         self._h2d_done_event = torch.cuda.Event()
         self.draft_copy_done_event = torch.cuda.Event()
 
@@ -637,6 +670,7 @@ class DeepSeekV41SailStepRunner:
 
             _add_task(f"{prefix}.ffn.gate.weight", ("full",))
             _add_task(f"{prefix}.ffn.gate.bias", ("full",))
+            _add_optional_task(f"{prefix}.ffn.gate.bias_vl", ("full",))
             for sw in ("w1", "w3"):
                 _add_task(f"{prefix}.ffn.shared_experts.{sw}.weight", ("row_slice", r * ipr, (r + 1) * ipr))
                 _add_optional_task(
@@ -1036,6 +1070,13 @@ class DeepSeekV41SailStepRunner:
                 hc_attn_fn_ozaki_bf16=sail_ops.make_ozaki2_bf16(hc_attn_f32),
                 hc_ffn_fn_ozaki_bf16=sail_ops.make_ozaki2_bf16(hc_ffn_f32),
                 gate_weight_ozaki_bf16=sail_ops.make_ozaki2_bf16(gate_w_f32),
+                gate_bias_vl_f32=(
+                    self._pinned_to_gpu(
+                        loaded_cpu.pop(f"{prefix}.ffn.gate.bias_vl"), dtype=torch.float32
+                    )
+                    if f"{prefix}.ffn.gate.bias_vl" in loaded_cpu
+                    else None
+                ),
             )
 
         self.layers: list[_LayerWeights] = [
@@ -1565,6 +1606,7 @@ class DeepSeekV41SailStepRunner:
         rows: int,
         num_seqs: int,
         qsl_gpu: torch.Tensor,
+        is_image_mask: torch.Tensor | None = None,
     ) -> None:
         ev_e = self.observer.begin("engram_compressor_indexer")
         ext = get_sail_ops_extension()
@@ -1599,6 +1641,9 @@ class DeepSeekV41SailStepRunner:
             sail_ops.inplace_act_quant_ue8m0(red_emb)
         kv_proj = self.engram_kv_buf[:rows]
         torch.matmul(red_emb, eng.wkv_bf16.t(), out=kv_proj)
+        if is_image_mask is not None:
+            # DeepSeek-V4.1 image sentinel tokens receive zero Engram residual contribution.
+            kv_proj.masked_fill_(is_image_mask.unsqueeze(1), 0.0)
         if self.engram_indexer_backend in (
             "fused_hggc",
             "fused_hggc_ozaki",
@@ -2280,12 +2325,31 @@ class DeepSeekV41SailStepRunner:
         uniform_width: int,
         qsl_np: np.ndarray | None = None,
         seq_lens_np: np.ndarray | None = None,
+        slot_np: np.ndarray | None = None,
+        pos_np: np.ndarray | None = None,
+        is_multimodal: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run all 40 DeepSeek-V4.1-Flash backbone layers and return `(normed_hidden, main_x)`."""
-        toks_i64 = self.token_ids_gpu[:rows].to(torch.int64).clamp(
-            min=0, max=self.vocab_size - 1
-        )
+        raw_toks = self.token_ids_gpu[:rows]
+        toks_i64 = raw_toks.to(torch.int64).clamp(min=0, max=self.vocab_size - 1)
         emb = F.embedding(toks_i64, self.embed_weight)
+        is_image_mask: torch.Tensor | None = None
+        if (
+            is_multimodal
+            and self.image_token_id >= 0
+            and qsl_np is not None
+            and slot_np is not None
+            and pos_np is not None
+        ):
+            if self._slot_mm_states:
+                merge_deepseek_multimodal_prefill(
+                    slot_states=self._slot_mm_states,
+                    emb=emb,
+                    q_start_np=qsl_np,
+                    slot_np=slot_np,
+                    pos_np=pos_np,
+                )
+            is_image_mask = raw_toks == self.image_token_id
         self.h_stream_buf[0][:rows].copy_(emb.unsqueeze(1).expand(rows, 4, self.hidden_size))
         self.pre_mix_buf[0][:rows].zero_()
         self.pre_mix_buf[0][:rows, 0] = 1.0
@@ -2319,7 +2383,12 @@ class DeepSeekV41SailStepRunner:
 
             if lw.engram is not None:
                 self._run_engram_layer(
-                    h_cur, lw.engram, rows=rows, num_seqs=num_seqs, qsl_gpu=qsl_gpu
+                    h_cur,
+                    lw.engram,
+                    rows=rows,
+                    num_seqs=num_seqs,
+                    qsl_gpu=qsl_gpu,
+                    is_image_mask=is_image_mask,
                 )
 
             if self.dspark_enabled and lid in self.dspark_target_layers:
@@ -2658,6 +2727,8 @@ class DeepSeekV41SailStepRunner:
                 block_m=self.moe_block_m,
                 num_warps=self.moe_num_warps,
                 prefill_backend=self.moe_prefill_backend,
+                gate_bias_vl=lw.gate_bias_vl_f32 if is_image_mask is not None else None,
+                is_image_mask=is_image_mask,
             )
             self.observer.end(ev_moe)
 
@@ -2968,6 +3039,32 @@ class DeepSeekV41SailStepRunner:
         )
 
     @torch.inference_mode()
+    def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
+        """Execute `StepOpcode::EncodeMultimodal`: run DeepSeek-V4.1 ViT + Aligner for one slot."""
+        req_slot = int(header.num_seqs)
+        path_len = int(header.num_encoder_tokens)
+        cached_prefix = int(header.num_decoder_rows)
+        if path_len == 0:
+            self._slot_mm_states.pop(req_slot, None)
+            self._slot_mm_fresh.discard(req_slot)
+            return 1
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "received StepOpcode::EncodeMultimodal on a text-only DeepSeekV41SailStepRunner"
+            )
+        manifest_path = plan.mm_manifest_path(path_len)
+        manifest = load_staged_manifest(manifest_path)
+        self._mm_start_event.record()
+        state = self.vision_tower.encode_manifest(
+            manifest, cached_prefix_tokens=cached_prefix
+        )
+        self._mm_end_event.record()
+        self._mm_end_event.synchronize()
+        self._slot_mm_states[req_slot] = state
+        self._slot_mm_fresh.add(req_slot)
+        return max(1, int(self._mm_start_event.elapsed_time(self._mm_end_event) * 1000.0))
+
+    @torch.inference_mode()
     def execute(
         self, plan: StepPlanView, header: StepHeader
     ) -> tuple[list[SeqResult], int]:
@@ -3004,6 +3101,7 @@ class DeepSeekV41SailStepRunner:
         is_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
         is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+        is_multimodal = (header.flags & STEP_FLAG_MULTIMODAL) != 0
         use_dev_tok = is_decode and (header.flags & STEP_FLAG_DEVICE_TOKENS) != 0
 
         width = self.num_spec_tokens + 1
@@ -3530,6 +3628,16 @@ class DeepSeekV41SailStepRunner:
             )
             self._h2d_done_event.record()
 
+            if not is_decode:
+                for s_i in range(num_seqs):
+                    beg = int(q_start_np[s_i])
+                    if int(pos_np[beg]) == 0:
+                        s_slot = int(slot_np[beg])
+                        if s_slot in self._slot_mm_fresh:
+                            self._slot_mm_fresh.discard(s_slot)
+                        elif not is_multimodal:
+                            self._slot_mm_states.pop(s_slot, None)
+
             hidden, main_x_out = self._forward_backbone(
                 rows=total_tokens,
                 num_seqs=num_seqs,
@@ -3538,6 +3646,9 @@ class DeepSeekV41SailStepRunner:
                 uniform_width=1 if (total_tokens == num_seqs) else 0,
                 qsl_np=q_start_np,
                 seq_lens_np=seq_lens_np,
+                slot_np=slot_np,
+                pos_np=pos_np,
+                is_multimodal=is_multimodal,
             )
 
             # Seed DSpark context KV on non-speculative prefill/mixed steps too!

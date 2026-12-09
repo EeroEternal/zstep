@@ -28,17 +28,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 use zs_scheduler::{
     DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineState, LoopEvent, LoopFinishReason,
     OnlineConfig, OnlineMetrics, SamplingParams, ServeLoopHandle, ServingEngine, SpeculativeConfig,
-    SpeculativeMethod, SubmitError, SubmitRequest, TPOT_BUCKET_BOUNDS_SECS,
-    TTFT_BUCKET_BOUNDS_SECS, TokenConstraint, WorkerLaunchConfig, request_kv_page_demand,
-    spawn_serve_loop_with_state, splitmix64,
+    SpeculativeMethod, StagedMmItemSpec, StagedMmManifestSpec, SubmitError, SubmitRequest,
+    TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, TokenConstraint, WorkerLaunchConfig,
+    request_kv_page_demand, spawn_serve_loop_with_state, splitmix64, stage_multimodal_payload,
 };
 use zs_tokenizer::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, FinishReason as TokenizerFinishReason,
-    Qwen4ToolChoiceConstraint, Qwen4ToolError, ReasoningPiece, ReasoningSplitter,
+    MediaModality, Qwen4ToolChoiceConstraint, Qwen4ToolError, ReasoningPiece, ReasoningSplitter,
     ResolvedToolChoice, StreamDecoder, StreamToolEvent, StructuredOutputConstraint, ThinkingMode,
     Tokenizer, TokenizerError, ToolCallStreamParser, ToolChoice, ToolDefinition,
-    normalize_qwen4_thinking, parse_response_format, parse_tool_calls_with_tools,
-    split_reasoning_content_for_format, validate_tools_and_choice,
+    VisionArchitecture, normalize_qwen4_thinking, parse_response_format,
+    parse_tool_calls_with_tools, split_reasoning_content_for_format, validate_tools_and_choice,
 };
 use zs_wire::{MAX_DECODE_GRAPH_SEQS, ShmGeometry};
 
@@ -46,7 +46,7 @@ const DEFAULT_MAX_TOKENS: usize = 256;
 const MAX_STOP_SEQUENCES: usize = 4;
 const MAX_STOP_BYTES: usize = 256;
 const SSE_CHANNEL_CAPACITY: usize = 256;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 mod auth;
 mod cli;
@@ -1098,7 +1098,7 @@ async fn chat_completions(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "invalid_request_error",
                     "payload_too_large",
-                    "request body exceeds maximum size of 4 MiB",
+                    "request body exceeds maximum size of 64 MiB",
                 ),
                 &request_id,
             );
@@ -1342,6 +1342,54 @@ async fn chat_completions(
         .as_ref()
         .is_some_and(|options| options.include_usage);
     let prompt_ids: Vec<i32> = encoded.token_ids.iter().map(|id| *id as i32).collect();
+    let (cache_key_tokens, multimodal_payload) = if encoded.multimodal.is_empty() {
+        (None, None)
+    } else {
+        let arch = match state.tokenizer.multimodal_config().map(|c| c.architecture) {
+            Some(VisionArchitecture::DeepSeekV41) => "deepseek_v41",
+            Some(VisionArchitecture::Qwen4Vl) | None => "qwen4_vl",
+        };
+        let manifest = StagedMmManifestSpec {
+            architecture: arch,
+            prompt_len: prompt_ids.len(),
+            mrope_position_delta: encoded.multimodal.mrope_position_delta,
+            items: encoded
+                .multimodal
+                .items
+                .into_iter()
+                .map(|item| StagedMmItemSpec {
+                    modality: match item.modality {
+                        MediaModality::Image => "image",
+                        MediaModality::Video => "video",
+                    },
+                    token_offset: item.token_offset,
+                    num_vision_tokens: item.num_vision_tokens,
+                    span_start: item.span_start,
+                    span_end: item.span_end,
+                    grid_thw: item.grid_thw,
+                    llm_grid_hw: item.llm_grid_hw,
+                    timestamps: item.timestamps,
+                    frame_token_offsets: item.frame_token_offsets,
+                    frame_bytes: item.frame_bytes,
+                })
+                .collect(),
+        };
+        let staged = match stage_multimodal_payload(&manifest) {
+            Ok(payload) => payload,
+            Err(err) => {
+                return with_request_id(
+                    error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "multimodal_staging_failed",
+                        &format!("failed to stage multimodal payload: {err}"),
+                    ),
+                    &request_id,
+                );
+            }
+        };
+        (Some(encoded.cache_key_tokens), Some(staged))
+    };
 
     if stream_mode {
         let (tx, rx) = mpsc::channel::<LoopEvent>(SSE_CHANNEL_CAPACITY);
@@ -1364,6 +1412,8 @@ async fn chat_completions(
 
         let loop_request_id = match handle.submit(SubmitRequest {
             prompt_tokens: prompt_ids,
+            cache_key_tokens,
+            multimodal: multimodal_payload,
             max_new_tokens,
             sampling,
             constraint,
@@ -1632,6 +1682,8 @@ async fn chat_completions(
     });
     let loop_request_id = match handle.submit(SubmitRequest {
         prompt_tokens: prompt_ids,
+        cache_key_tokens,
+        multimodal: multimodal_payload,
         max_new_tokens,
         sampling,
         constraint,

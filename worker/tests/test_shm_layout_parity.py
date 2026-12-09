@@ -36,6 +36,7 @@ from zstep_worker.shm_bridge import (
     LOGIT_MASK_WORDS,
     MAX_DECODE_GRAPH_SEQS,
     MAX_LOGIT_MASK_VOCAB,
+    MM_MANIFEST_PATH_BYTES,
     SEQ_OUTPUT_LOGPROBS_OFFSET,
     SEQ_STEP_OUTPUT_BYTES,
     SHM_SUPERBLOCK_REGION_BYTES,
@@ -43,6 +44,7 @@ from zstep_worker.shm_bridge import (
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
     STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_MULTIMODAL,
     STEP_FLAG_NEXT_PREPUBLISHED,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
@@ -107,6 +109,7 @@ def _assert_layout_invariants(geom: ShmGeometry, layout: StepPlanLayout) -> None
         (layout.penalty_reset_mask_offset, geom.max_seqs),
         (layout.logit_mask_row_flags_offset, geom.max_seqs),
         (layout.logit_mask_bits_offset, geom.max_seqs * LOGIT_MASK_WORDS * 4),
+        (layout.mm_manifest_path_offset, MM_MANIFEST_PATH_BYTES),
     ]
     for (prev_off, prev_len), (next_off, _next_len) in zip(
         regions, regions[1:], strict=False
@@ -145,6 +148,8 @@ def test_step_plan_layout_invariants_and_vram_derivation() -> None:
     )
     _assert_layout_invariants(odd_geom, StepPlanLayout.compute(odd_geom))
 
+    assert STEP_FLAG_MULTIMODAL == (1 << 6)
+    assert MM_MANIFEST_PATH_BYTES == 512
     assert (
         ShmGeometry.from_vram_budget(
             world_size=8,
@@ -241,6 +246,7 @@ def test_cross_language_golden_layout_and_hash_parity() -> None:
             "penalty_reset_mask_offset",
             "logit_mask_row_flags_offset",
             "logit_mask_bits_offset",
+            "mm_manifest_path_offset",
             "total_slot_bytes",
         ):
             actual = getattr(layout, field_name)
@@ -461,15 +467,19 @@ def _publish_test_step(
     opcode: int,
     flags: int = 0,
     num_seqs: int = 1,
+    num_encoder_tokens: int | None = None,
+    num_decoder_rows: int | None = None,
 ) -> None:
     plan = bridge.plan(step_id)
+    enc_toks = num_seqs if num_encoder_tokens is None else num_encoder_tokens
+    dec_rows = num_seqs if num_decoder_rows is None else num_decoder_rows
     fields = struct.pack(
         "<12I",
         opcode,
         num_seqs,
+        enc_toks,
         num_seqs,
-        num_seqs,
-        num_seqs,
+        dec_rows,
         num_seqs,
         num_seqs,
         0,
@@ -680,6 +690,80 @@ def test_runtime_loop_missing_torch_guard_allows_fake_runner_and_rejects_real_wo
         master_real.close()
         loop_real.close(abort=True)
         shm_path_real.unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(not hasattr(os, "eventfd"), reason="Linux eventfd required")
+def test_runtime_loop_encode_multimodal_opcode_dispatch() -> None:
+    calls: list[tuple[int, str, int]] = []
+
+    class _MmRunner:
+        def execute(self, _plan: object, _header: object) -> tuple[list, int]:
+            return [], 1
+
+        def encode_multimodal(self, plan: object, header: object) -> int:
+            path_len = int(header.num_encoder_tokens)
+            path = plan.mm_manifest_path(path_len) if path_len > 0 else ""
+            calls.append((int(header.num_seqs), path, int(header.num_decoder_rows)))
+            return 42
+
+        def close(self, *, abort: bool = False) -> None:
+            pass
+
+    loop, master, plan_fd, done_fd, shm_path = _make_runtime_loop_fixture(_MmRunner())
+    worker_exc: list[BaseException] = []
+
+    def _run_worker() -> None:
+        try:
+            loop.run()
+        except BaseException as exc:
+            worker_exc.append(exc)
+
+    thread = threading.Thread(target=_run_worker, daemon=True)
+    thread.start()
+    try:
+        # Drain initial READY signal (step 0).
+        assert os.eventfd_read(done_fd) == 1
+
+        sample_path = b"/dev/shm/zstep_mm_test_1.bin"
+        plan1 = master.plan(1)
+        off1 = plan1.base + plan1.layout.mm_manifest_path_offset
+        master._mapping[off1 : off1 + len(sample_path)] = sample_path
+        _publish_test_step(
+            master,
+            step_id=1,
+            opcode=5,
+            flags=1 << 6,
+            num_seqs=3,
+            num_encoder_tokens=len(sample_path),
+            num_decoder_rows=64,
+        )
+        os.eventfd_write(plan_fd, 1)
+        assert os.eventfd_read(done_fd) == 1
+
+        # Clear-slot dispatch (`num_encoder_tokens = 0`)
+        _publish_test_step(
+            master,
+            step_id=2,
+            opcode=5,
+            flags=1 << 6,
+            num_seqs=3,
+            num_encoder_tokens=0,
+            num_decoder_rows=0,
+        )
+        os.eventfd_write(plan_fd, 1)
+        assert os.eventfd_read(done_fd) == 1
+
+        _publish_test_step(master, step_id=3, opcode=99, flags=0, num_seqs=0)
+        os.eventfd_write(plan_fd, 1)
+        assert os.eventfd_read(done_fd) == 1
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert not worker_exc
+        assert calls == [(3, sample_path.decode("utf-8"), 64), (3, "", 0)]
+    finally:
+        master.close()
+        loop.close(abort=True)
+        shm_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
