@@ -39,14 +39,34 @@ python3 scripts/generate_release_manifest.py --check dist/zstep_release_manifest
 | **`FlashInfer` & `Triton`** | SM120 attention / GEMM / custom kernels | **Apache-2.0 / MIT** | Retain respective open-source license notices. |
 | **`b12x` / third-party SM120 overlays** | Optional SM120 DeepSeek-V4.1 MXFP4/MLA acceleration (`ZSTEP_ENABLE_B12X`) | **Per upstream overlay license** | Mounted or installed in SM120 runtime image; audit upstream license before external container redistribution. |
 | **NVIDIA CUDA Toolkit & NCCL** | Base image (`deploy/docker/Dockerfile.sm120`) | **NVIDIA CUDA EULA / BSD-3-Clause (NCCL)** | Subject to NVIDIA EULA redistribution terms. |
-| **T-Head `SAIL SDK` / `HGGC` / `triton-for-sail` / `alixpu`** | Base image (`deploy/docker/Dockerfile.sail`) | **Proprietary / Vendor SDK Agreement** | **Do not redistribute publicly.** Build `Dockerfile.sail` on top of the licensed customer/intranet vendor base image only. |
+| **T-Head `SAIL SDK` / `HGGC` / `triton-for-sail` / `alixpu`** | Intranet base image (`deploy/docker/Dockerfile.sail`) | **Proprietary / Vendor SDK Agreement** | **Do not redistribute publicly.** Build `Dockerfile.sail` on top of the licensed customer/intranet vendor base image only; for public registries, publish the MIT-only `FROM scratch` overlay via `deploy/docker/Dockerfile.sail-overlay`. |
+| **Huawei `CANN` / `torch_npu`** | Ascend base image (`deploy/docker/Dockerfile.ascend`) | **Huawei CANN EULA / BSD-3-Clause (`torch_npu`)** | Subject to vendor terms. Prebuilt pure C-ABI `libzstep_ascend_ops_<soc>.so` (`scripts/build_ascend_aot.sh`) carries zero `libopapi`/`libhccl`/`libtorch_npu`/`liboptiling` linkage and enforces `GLIBC <= 2.34` / `GLIBCXX <= 3.4.29`. |
 
 ---
 
-## 3. Container Build Reproducibility Checklist
+## 3. Container Build Reproducibility & Public Registry Publishing (`scripts/publish_release_image.py`)
 
-Before cutting a release image (`Dockerfile.sm120` or `Dockerfile.sail`):
+Before cutting a release image (`Dockerfile.sm120`, `Dockerfile.ascend`, `Dockerfile.sail-overlay`, or intranet `Dockerfile.sail`):
 1. Record the exact base image digest (`image@sha256:...`), not just a mutable tag.
 2. Run `./scripts/ci_linux.sh --local` on the tagged commit and verify all Rust, `ruff`, and CPU/SHM/AST tests pass.
-3. Run the GPU/PPU container test subset (`test_sampler.py`, `test_cuda_driver_and_runahead.py`, `test_dram_kv_tier.py`, `test_topk_canon.py`) and `python -m zstep_worker.capabilities --model-dir <checkpoint>` inside the target image.
-4. Archive `zstep_release_manifest.json` alongside the release tag / Nebula bundle.
+3. Run the GPU/NPU/PPU container test subset (`test_sampler.py`, `test_cuda_driver_and_runahead.py`, `test_dram_kv_tier.py`, `test_topk_canon.py`) and `python -m zstep_worker.capabilities --model-dir <checkpoint>` inside the target image.
+4. Validate and execute public publishing with `scripts/publish_release_image.py` (runs on a Linux orchestrator / GCP VM, never GitHub Actions; dry-run by default; fail-closed against proprietary `sail` full-image uploads, unpinned base images, dirty trees, and privacy leaks):
+
+```bash
+# Dry-run plan + manifest + privacy/license gates (safe default)
+python3 scripts/publish_release_image.py \
+  --backend sm120 \
+  --tag v1.6.2 \
+  --registry ghcr.io/<org> \
+  --base-image vllm/vllm-openai@sha256:<64-hex>
+
+# MIT-only public SAIL overlay (no vendor SDK bundled)
+python3 scripts/publish_release_image.py \
+  --backend sail-overlay \
+  --tag v1.6.2 \
+  --registry ghcr.io/<org> \
+  --mirror-registry <optional-public-mirror> \
+  --push --confirm-publish --sign --sbom
+```
+
+5. Archive `zstep_release_manifest.json` alongside the release tag / Nebula bundle.

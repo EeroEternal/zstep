@@ -23,7 +23,7 @@ combinations are explicitly rejected at startup rather than silently falling bac
 | `sail` | T-Head PPU-ZW810E (CC 8.0) | `deepseek_v41` | `DeepSeekV41SailStepRunner` | `fp8`, `bf16` | `8` / `PP=1` | runner-defined | Yes | Yes | `none`, `dspark`, `ngram` | Yes | Yes | **No** | 8x PPU-ZW810E TP8 (`docs/14`, `#106` SAIL E2E @ `06ecec0`) |
 | `sail` | T-Head PPU-ZW810E (CC 8.0) | `qwen4_exp`, `qwen4_exp_text`, `qwen4_moe`, `qwen4_moe_text` | `Qwen4ExpSailStepRunner` | `fp8`, `bf16` | `2,4,8` / `PP=1` | runner-defined | Yes | Yes | `none`, `mtp` | Yes | Yes | **No** | 8x PPU-ZW810E TP2/TP4/TP8 (`docs/24`, APC + MTP-3 verified) |
 | `ascend` | Huawei Ascend 910C (CANN 9.0, 64GB HBM) | `deepseek_v41` | `DeepSeekV41AscendStepRunner` | `bf16`, `fp8`, `mxfp4` | `1,2,4,8,16` / `PP=1` | `128` | Yes | Yes | `none`, `ngram`, `dspark` | Yes | Yes | **No** | Ascend 910C CANN 9.0 (`torch_npu` + Ascend C + NPUGraph) |
-| `ascend` | Huawei Ascend 910C (CANN 9.3, 64GB HBM) | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | `Qwen4AscendStepRunner` | `bf16` | `2,4,8,16` / `PP=1` | `16` | Yes | No (auto-disabled) | `none`, `mtp`, `ngram` | Yes | Yes | **No** | Ascend 910C CANN 9.3 (`Qwen4-35B-A3B` BF16 + Ascend C + NPUGraph + MTP-3) |
+| `ascend` | Huawei Ascend 910C (CANN 9.3, 64GB HBM) | `qwen4_moe`, `qwen4_moe_text`, `qwen4_exp`, `qwen4_exp_text` | `Qwen4AscendStepRunner` | `bf16` | `1,2,4,8,16` / `PP=1` | `16` | Yes | Yes | `none`, `mtp`, `ngram` | Yes | Yes | **No** | Ascend 910C CANN 9.3 (`Qwen4-35B-A3B` BF16 + Ascend C + NPUGraph + MTP-3) |
 <!-- END GENERATED SUPPORT MATRIX -->
 
 > Regenerate this table from the single source of truth via:
