@@ -394,9 +394,9 @@ class Qwen4AscendStepRunner:
                 f"Qwen4AscendStepRunner requires page_block_tokens=16 (got {self.page_block_tokens})"
             )
         self.num_recurrent_checkpoints = int(self.runtime_config.num_recurrent_checkpoints)
-        if self.world_size not in (2, 4, 8, 16):
+        if self.world_size not in (1, 2, 4, 8, 16):
             raise ValueError(
-                f"Qwen4AscendStepRunner requires world_size in (2, 4, 8, 16) (got {self.world_size})"
+                f"Qwen4AscendStepRunner requires world_size in (1, 2, 4, 8, 16) (got {self.world_size})"
             )
 
         self.no_aclnn = bool(self.ascend_cfg.no_aclnn)
@@ -436,8 +436,11 @@ class Qwen4AscendStepRunner:
         # TP / Zero-AllToAll EP geometry
         self.n_q_local = self.cfg.num_attention_heads // self.world_size
         self.q_out_local_dim = self.n_q_local * self.cfg.head_dim
+        self.n_kv_local = max(1, self.cfg.num_key_value_heads // self.world_size)
         self.kv_group = max(1, self.world_size // self.cfg.num_key_value_heads)
-        self.kv_head_idx = (self.rank // self.kv_group) % self.cfg.num_key_value_heads
+        self.kv_head_idx = (
+            (self.rank // self.kv_group) * self.n_kv_local
+        ) % self.cfg.num_key_value_heads
         self.n_k_local = self.cfg.linear_num_key_heads // self.world_size
         self.n_v_local = self.cfg.linear_num_value_heads // self.world_size
         self.gdn_conv_dim = (2 * self.n_k_local + self.n_v_local) * self.cfg.linear_key_head_dim
@@ -448,7 +451,7 @@ class Qwen4AscendStepRunner:
         )
         self.qkv_idx_dim = (
             self.n_q_local * 2 * self.cfg.head_dim
-            + 2 * self.cfg.head_dim
+            + self.n_kv_local * 2 * self.cfg.head_dim
             + (self.cfg.indexer_n_heads + self.cfg.indexer_kv_heads) * self.cfg.indexer_head_dim
         )
         self.sh_inter_local = self.cfg.shared_expert_intermediate_size // self.world_size
@@ -640,6 +643,7 @@ class Qwen4AscendStepRunner:
             self.enable_npugraph
             and self.has_fia_op
             and self.num_qsa_layers > 0
+            and self.n_kv_local == 1
             and hasattr(torch.npu, "ExternalEvent")
             and hasattr(torch.npu, "graph_task_group_begin")
             and hasattr(torch_npu, "_npu_fused_infer_attention_score_get_max_workspace")
@@ -841,7 +845,7 @@ class Qwen4AscendStepRunner:
         q_lo = self.rank * self.n_q_local * 2 * self.cfg.head_dim
         q_hi = q_lo + self.n_q_local * 2 * self.cfg.head_dim
         kv_lo = self.kv_head_idx * self.cfg.head_dim
-        kv_hi = kv_lo + self.cfg.head_dim
+        kv_hi = kv_lo + self.n_kv_local * self.cfg.head_dim
         o_lo = self.rank * self.q_out_local_dim
         o_hi = o_lo + self.q_out_local_dim
 
@@ -1078,16 +1082,13 @@ class Qwen4AscendStepRunner:
         )
 
         # QSA KV + compressed-K caches
-        self.k_caches = torch.zeros(
-            (self.num_qsa_layers, num_pages, self.page_block_tokens, self.cfg.head_dim),
-            dtype=torch.bfloat16,
-            device=dev,
+        kv_cache_shape = (
+            (self.num_qsa_layers, self.n_kv_local, num_pages, self.page_block_tokens, self.cfg.head_dim)
+            if self.n_kv_local > 1
+            else (self.num_qsa_layers, num_pages, self.page_block_tokens, self.cfg.head_dim)
         )
-        self.v_caches = torch.zeros(
-            (self.num_qsa_layers, num_pages, self.page_block_tokens, self.cfg.head_dim),
-            dtype=torch.bfloat16,
-            device=dev,
-        )
+        self.k_caches = torch.zeros(kv_cache_shape, dtype=torch.bfloat16, device=dev)
+        self.v_caches = torch.zeros(kv_cache_shape, dtype=torch.bfloat16, device=dev)
         self.idx_k_comp_caches = torch.zeros(
             (
                 self.num_qsa_layers,
@@ -1946,6 +1947,7 @@ class Qwen4AscendStepRunner:
                     self.idx_k_comp_caches[ql],
                     num_seqs=num_seqs,
                     n_q=self.n_q_local,
+                    n_kv=self.n_kv_local,
                     eps=self.eps,
                     is_decode=is_decode,
                     save_idx_k_tails=self.save_idx_k_tails[ql] if is_verify else None,
@@ -2761,8 +2763,8 @@ class Qwen4AscendStepRunner:
         self.idx_k_tails[:, self.dummy_slot].zero_()
         self.ple_conv_state[self.dummy_slot].zero_()
         self.ple_tok_hist[self.dummy_slot].fill_(self.cfg.eos_token_id)
-        self.k_caches[:, self.dummy_kv_page].zero_()
-        self.v_caches[:, self.dummy_kv_page].zero_()
+        self.k_caches[..., self.dummy_kv_page, :, :].zero_()
+        self.v_caches[..., self.dummy_kv_page, :, :].zero_()
         self.idx_k_comp_caches[:, self.dummy_kv_page].zero_()
         torch.npu.synchronize()
 

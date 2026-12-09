@@ -1099,3 +1099,15 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
     assert "Q4_MIX_MAX_PER_EXP         = 1024;" in mix_src
     assert "XSC_CACHE_CAP = 4096;" in mix_src
     assert "max_tokens=4096" in runner_src
+
+    # 4. Single-card (world_size=1, n_kv_local>=1, Q4_MAX_NQ>=16) contract
+    from zstep_worker.capabilities import lookup_capability
+
+    cap = lookup_capability("ascend", "qwen4_exp")
+    assert cap is not None
+    assert 1 in cap.supported_world_sizes
+    assert cap.supports_apc is True
+    assert "world_size not in (1, 2, 4, 8, 16)" in runner_src
+    assert "self.n_kv_local = max(1, self.cfg.num_key_value_heads // self.world_size)" in runner_src
+    ascend_k_src = (csrc_dir / "qwen4_ascend_kernels.cpp").read_text(encoding="utf-8")
+    assert "constexpr int32_t Q4_MAX_NQ = 16;" in ascend_k_src
