@@ -492,5 +492,5 @@ def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
     assert "use_small_ring = nbytes <= self.small_ar_max_bytes" in comm_src
     assert "_qwen4_paged_gqa_decode_splitk_grouped_kernel" in ops_src
     assert "_qwen4_paged_gqa_decode_sparse_splitk_grouped_kernel" in ops_src
-    assert "_qwen4_moe_ep_down_gemv_parallel_kernel" in ops_src
+    assert "dn_bn, dn_warps, dn_stages = 512, 8, 2" in ops_src
     assert "BLOCK_D=triton.next_power_of_2(head_dim)" in ops_src

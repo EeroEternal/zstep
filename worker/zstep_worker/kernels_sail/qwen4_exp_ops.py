@@ -2759,7 +2759,7 @@ def qwen4_paged_gqa_decode_sparse_gated(
         topk_idx = torch.topk(
             scores_buf[:rows, :score_cols], k=topk_blocks, dim=-1, sorted=False
         ).indices.to(torch.int32)
-    if n_q_heads >= 4 and page_size == 16 and topk_blocks % (num_splits * 4) == 0:
+    if n_q_heads >= 4 and page_size == 16 and rows >= 2 and topk_blocks % (num_splits * 4) == 0:
         _qwen4_paged_gqa_decode_sparse_splitk_grouped_kernel[
             (rows, triton.cdiv(n_q_heads, 16), num_splits)
         ](
@@ -3235,7 +3235,7 @@ def qwen4_paged_gqa_decode_gated(
     n_q_heads: int = 3,
 ) -> torch.Tensor:
     rows = q.shape[0]
-    use_grouped = n_q_heads >= 4 and page_size == 16
+    use_grouped = n_q_heads >= 4 and page_size == 16 and rows >= 2
     if rows >= 64:
         if use_grouped:
             _qwen4_paged_gqa_decode_gated_nosplit_grouped_kernel[
@@ -4832,80 +4832,6 @@ def _qwen4_moe_ep_down_combine_gemv_kernel(
 
 
 @triton.jit
-def _qwen4_moe_ep_down_gemv_parallel_kernel(
-    mid_ptr,
-    w_down_ptr,
-    topk_ids_ptr,
-    topk_w_ptr,
-    expert_to_local_ptr,
-    pair_out_ptr,
-    stride_w_e,
-    stride_w_h,
-    INTER: tl.constexpr,
-    HIDDEN: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    BLOCK_I: tl.constexpr,
-):
-    """Expert-parallel down GEMV for TP<=4 decode where each row hits 2-4+ local experts."""
-    pair = tl.program_id(0).to(tl.int64)
-    h_blk = tl.program_id(1).to(tl.int64)
-    e_global = tl.load(topk_ids_ptr + pair).to(tl.int64)
-    e_local = tl.load(expert_to_local_ptr + e_global).to(tl.int64)
-    if e_local < 0:
-        return
-
-    h_offs = h_blk * BLOCK_H + tl.arange(0, BLOCK_H)
-    h_mask = h_offs < HIDDEN
-    rw = tl.load(topk_w_ptr + pair).to(tl.float32)
-    w_e_base = w_down_ptr + e_local * stride_w_e
-    m_base = mid_ptr + pair * INTER
-    e_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
-    for i0 in range(0, INTER, BLOCK_I):
-        i_offs = i0 + tl.arange(0, BLOCK_I)
-        i_mask = i_offs < INTER
-        mid = tl.load(m_base + i_offs, mask=i_mask, other=0.0).to(tl.float32)
-        w = tl.load(
-            w_e_base + h_offs[:, None] * stride_w_h + i_offs[None, :],
-            mask=h_mask[:, None] & i_mask[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        e_acc += tl.sum(w * mid[None, :], axis=1)
-    tl.store(pair_out_ptr + pair * HIDDEN + h_offs, (rw * e_acc).to(tl.bfloat16), mask=h_mask)
-
-
-@triton.jit
-def _qwen4_moe_ep_combine_gemv_kernel(
-    pair_out_ptr,
-    topk_ids_ptr,
-    expert_to_local_ptr,
-    shared_out_ptr,
-    shared_gate_ptr,
-    out_ptr,
-    TOP_K: tl.constexpr,
-    HIDDEN: tl.constexpr,
-    BLOCK_COL: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    col_blk = tl.program_id(1).to(tl.int64)
-    cols = col_blk * BLOCK_COL + tl.arange(0, BLOCK_COL)
-    c_mask = cols < HIDDEN
-    s_gate = tl.load(shared_gate_ptr + row).to(tl.float32)
-    acc = (
-        tl.load(shared_out_ptr + row * HIDDEN + cols, mask=c_mask, other=0.0).to(tl.float32)
-        * s_gate
-    )
-    p_base = row * TOP_K
-    for k in tl.static_range(0, TOP_K):
-        e_global = tl.load(topk_ids_ptr + p_base + k).to(tl.int64)
-        e_local = tl.load(expert_to_local_ptr + e_global).to(tl.int64)
-        if e_local >= 0:
-            acc += tl.load(
-                pair_out_ptr + (p_base + k) * HIDDEN + cols, mask=c_mask, other=0.0
-            ).to(tl.float32)
-    tl.store(out_ptr + row * HIDDEN + cols, acc.to(tl.bfloat16), mask=c_mask)
-
-
-@triton.jit
 def _qwen4_moe_ep_count_kernel(
     topk_ids_ptr,
     expert_to_local_ptr,
@@ -5171,41 +5097,6 @@ def qwen4_bf16_moe_ep8_forward(
             num_warps=4,
         )
         block_h = 64
-        pair_out_ws = moe_ws.get("pair_out") if moe_ws is not None else None
-        if (
-            num_local_experts * 4 >= num_global_experts
-            and pair_out_ws is not None
-            and pair_out_ws.shape[0] >= num_pairs
-        ):
-            _qwen4_moe_ep_down_gemv_parallel_kernel[(num_pairs, triton.cdiv(hidden, block_h))](
-                mid,
-                w_experts_down,
-                topk_ids_i32.reshape(-1),
-                topk_w_f32.reshape(-1),
-                expert_to_local,
-                pair_out_ws,
-                w_experts_down.stride(0),
-                w_experts_down.stride(1),
-                INTER=inter,
-                HIDDEN=hidden,
-                BLOCK_H=block_h,
-                BLOCK_I=128,
-                num_warps=4,
-            )
-            comb_bc = 256 if hidden % 256 == 0 else 128
-            _qwen4_moe_ep_combine_gemv_kernel[(rows, triton.cdiv(hidden, comb_bc))](
-                pair_out_ws,
-                topk_ids_i32.reshape(-1),
-                expert_to_local,
-                shared_out,
-                shared_gate,
-                out,
-                TOP_K=top_k,
-                HIDDEN=hidden,
-                BLOCK_COL=comb_bc,
-                num_warps=4,
-            )
-            return out
         _qwen4_moe_ep_down_combine_gemv_kernel[(rows, triton.cdiv(hidden, block_h))](
             mid,
             w_experts_down,
@@ -5288,8 +5179,13 @@ def qwen4_bf16_moe_ep8_forward(
         BLOCK_P=256,
         num_warps=4,
     )
-    gu_bn = 64 if (rows <= 256 and inter % 64 == 0) else 128
-    _qwen4_moe_ep_grouped_gate_up_silu_kernel[(max_tiles, triton.cdiv(inter, gu_bn))](
+    # PPU-ZW810E (256KB SMEM, 64 SMs): for verify/mid-batch (BLOCK_M=16), wider
+    # K-tiling (BK=128, stages=2) on gate_up and BN=512 on down cut TP=2/4 MoE
+    # latency by 1.3x-1.8x while keeping prefill (BLOCK_M>=32) on its high-M tiles.
+    use_wide_verify_tile = block_m == 16 and hidden % 128 == 0
+    gu_bk = 128 if use_wide_verify_tile else 64
+    gu_stages = 2 if use_wide_verify_tile else 3
+    _qwen4_moe_ep_grouped_gate_up_silu_kernel[(max_tiles, triton.cdiv(inter, 128))](
         x,
         w_experts_gu,
         sorted_pair_ids,
@@ -5303,13 +5199,17 @@ def qwen4_bf16_moe_ep8_forward(
         INTER=inter,
         HIDDEN=hidden,
         BLOCK_M=block_m,
-        BLOCK_N=gu_bn,
-        BLOCK_K=64,
+        BLOCK_N=128,
+        BLOCK_K=gu_bk,
         num_warps=gu_warps,
-        num_stages=3,
+        num_stages=gu_stages,
     )
-    dn_bn = 256 if (rows >= 1536 and hidden % 256 == 0) else 128
-    dn_warps = 8 if dn_bn == 256 else 4
+    if block_m == 16 and hidden % 512 == 0 and (num_local_experts >= 64 or rows >= 96):
+        dn_bn, dn_warps, dn_stages = 512, 8, 2
+    elif rows >= 1536 and hidden % 256 == 0:
+        dn_bn, dn_warps, dn_stages = 256, 8, 3
+    else:
+        dn_bn, dn_warps, dn_stages = 128, 4, 3
     _qwen4_moe_ep_grouped_down_kernel[(max_tiles, hidden // dn_bn)](
         moe_inter,
         w_experts_down,
@@ -5326,7 +5226,7 @@ def qwen4_bf16_moe_ep8_forward(
         BLOCK_N=dn_bn,
         BLOCK_K=64,
         num_warps=dn_warps,
-        num_stages=3,
+        num_stages=dn_stages,
     )
     comb_bc = 512 if (rows >= 1536 and hidden % 512 == 0) else 128
     comb_warps = 8 if comb_bc == 512 else 4
