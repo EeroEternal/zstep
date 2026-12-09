@@ -943,7 +943,15 @@ def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
 
 
 _APOLOGETIC_COMMENT_RE = re.compile(
-    r"#\s*(?:hack|workaround|kludge|quick\s*fix|temporary\s+fix|band-?aid)\b",
+    r"\b(?:hack|workaround|kludge|quick\s*fix|temporary\s+fix|band-?aid)\b",
+    re.IGNORECASE,
+)
+_C_STYLE_TOKEN_RE = re.compile(
+    r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n]){1,4}'|(?P<comment>//[^\n]*|/\*.*?\*/)",
+    re.DOTALL,
+)
+_ESCAPE_HATCH_COMMENT_RE = re.compile(
+    r"#\s*(?:noqa\b|type:\s*ignore\b)",
     re.IGNORECASE,
 )
 
@@ -961,21 +969,84 @@ def scan_apologetic_comments(source: str, rel_path: str) -> list[str]:
     return violations
 
 
-def test_worker_has_zero_apologetic_workaround_comments() -> None:
+def scan_c_style_apologetic_comments(source: str, rel_path: str) -> list[str]:
+    """Reject apologetic workaround/hack comments in Rust and C++/CUDA sources."""
     violations: list[str] = []
-    for path in sorted(WORKER_PKG.rglob("*.py")):
-        rel = path.relative_to(WORKER_PKG).as_posix()
-        violations.extend(scan_apologetic_comments(path.read_text(encoding="utf-8"), rel))
+    for match in _C_STYLE_TOKEN_RE.finditer(source):
+        comment = match.group("comment")
+        if comment is not None and _APOLOGETIC_COMMENT_RE.search(comment):
+            lineno = source.count("\n", 0, match.start()) + 1
+            preview = comment.strip().splitlines()[0]
+            violations.append(
+                f"[ZStep-Slop-01] {rel_path}:{lineno}: apologetic workaround comment `{preview}` "
+                "| teaches future agents to imitate shortcuts instead of fixing the root cause "
+                "| Fix: fix the underlying API/kernel invariant and keep comments strictly for hardware/ABI facts."
+            )
+    return violations
+
+
+def scan_python_escape_hatches(source: str, rel_path: str) -> list[str]:
+    """Reject `# noqa` and `# type: ignore` escape hatches across Python sources."""
+    violations: list[str] = []
+    for tok in tokenize.generate_tokens(StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _ESCAPE_HATCH_COMMENT_RE.search(tok.string):
+            violations.append(
+                f"[ZStep-Slop-02] {rel_path}:{tok.start[0]}: forbidden escape hatch `{tok.string.strip()}` "
+                "| silences linter/type checks instead of fixing the underlying import or type invariant "
+                "| Fix: use explicit typing (`Protocol`/`Any`/`cast`), `importlib.import_module`, or verify the imported symbol."
+            )
+    return violations
+
+
+def test_repo_has_zero_apologetic_workaround_comments() -> None:
+    repo_root = WORKER_PKG.parents[1]
+    violations: list[str] = []
+    for py_dir in (WORKER_PKG, repo_root / "worker" / "tests", repo_root / "scripts"):
+        for path in sorted(py_dir.rglob("*.py")):
+            rel = path.relative_to(repo_root).as_posix()
+            violations.extend(scan_apologetic_comments(path.read_text(encoding="utf-8"), rel))
+    for path in sorted((repo_root / "crates").rglob("*.rs")):
+        rel = path.relative_to(repo_root).as_posix()
+        violations.extend(scan_c_style_apologetic_comments(path.read_text(encoding="utf-8"), rel))
+    for path in sorted(WORKER_PKG.glob("kernels_*/csrc/**/*")):
+        if path.is_file() and path.suffix in {".cpp", ".cu", ".cuh"}:
+            rel = path.relative_to(repo_root).as_posix()
+            violations.extend(
+                scan_c_style_apologetic_comments(path.read_text(encoding="utf-8"), rel)
+            )
     assert not violations, "Apologetic workaround comments found:\n" + "\n".join(violations)
 
 
-def test_apologetic_comment_guard_catches_synthetic_slop() -> None:
-    bad = "buf.zero_()  # WORKAROUND: clear stale state\n"
-    hits = scan_apologetic_comments(bad, "models/bad.py")
+def test_python_sources_have_zero_escape_hatches() -> None:
+    repo_root = WORKER_PKG.parents[1]
+    violations: list[str] = []
+    for py_dir in (WORKER_PKG, repo_root / "worker" / "tests", repo_root / "scripts"):
+        for path in sorted(py_dir.rglob("*.py")):
+            rel = path.relative_to(repo_root).as_posix()
+            violations.extend(scan_python_escape_hatches(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Linter/type-checker escape hatches found:\n" + "\n".join(violations)
+
+
+def test_apologetic_comment_and_escape_hatch_guards_catch_synthetic_slop() -> None:
+    bad_py = "buf.zero_()  # WORKAROUND: clear stale state\n"
+    hits = scan_apologetic_comments(bad_py, "models/bad.py")
     assert len(hits) == 1 and "[ZStep-Slop-01]" in hits[0]
+
+    bad_rs = "let x = 0; // HACK: skip bounds check\n"
+    rs_hits = scan_c_style_apologetic_comments(bad_rs, "crates/bad.rs")
+    assert len(rs_hits) == 1 and "[ZStep-Slop-01]" in rs_hits[0]
 
     good = "# Hardware invariant: 64-byte cacheline aligned ring slot\n"
     assert scan_apologetic_comments(good, "models/good.py") == []
+    assert scan_c_style_apologetic_comments("// ABI invariant: 64B aligned\n", "crates/good.rs") == []
+
+    bad_escape = (
+        "import foo  # noqa: F401\n"
+        "x = 1  # type: ignore[assignment]\n"
+    )
+    esc_hits = scan_python_escape_hatches(bad_escape, "models/bad.py")
+    assert len(esc_hits) == 2 and all("[ZStep-Slop-02]" in h for h in esc_hits)
+    assert scan_python_escape_hatches(good, "models/good.py") == []
 
 
 def test_docs_benchmarks_have_single_canonical_directory() -> None:

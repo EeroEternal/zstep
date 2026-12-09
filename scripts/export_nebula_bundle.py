@@ -13,6 +13,7 @@ Validates an optional Evolith-approved policy JSON against
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from pathlib import Path
 import shlex
@@ -24,9 +25,9 @@ WORKER_DIR = REPO_ROOT / "worker"
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
-from zstep_worker.env_config import WorkerRuntimeConfig  # noqa: E402
-from zstep_worker.sail_config import SailRuntimeConfig  # noqa: E402
-from zstep_worker.sm120_config import Sm120RuntimeConfig  # noqa: E402
+WorkerRuntimeConfig = importlib.import_module("zstep_worker.env_config").WorkerRuntimeConfig
+SailRuntimeConfig = importlib.import_module("zstep_worker.sail_config").SailRuntimeConfig
+Sm120RuntimeConfig = importlib.import_module("zstep_worker.sm120_config").Sm120RuntimeConfig
 
 SAIL_POLICY_TO_ENV: dict[str, str] = SailRuntimeConfig.policy_env_map()
 SM120_POLICY_TO_ENV: dict[str, str] = {

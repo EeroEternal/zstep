@@ -5,24 +5,28 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
-
-try:
-    import torch
-    import torch.distributed as dist
-    import torch.multiprocessing as mp
-except ImportError:  # pragma: no cover - exercised in torch-free CI
-    torch = None  # type: ignore[assignment]
-    dist = None  # type: ignore[assignment]
-    mp = None  # type: ignore[assignment]
 
 from zstep_worker.p2p_probe import (
     _CudaIpcMemHandle,
     classify_pci_pair_relation,
     configure_adaptive_p2p_env,
 )
+
+torch: Any
+dist: Any
+mp: Any
+try:
+    import torch
+    import torch.distributed as dist
+    import torch.multiprocessing as mp
+except ImportError:  # pragma: no cover - exercised in torch-free CI
+    torch = None
+    dist = None
+    mp = None
 
 
 def test_cuda_ipc_mem_handle_preserves_embedded_null_bytes() -> None:
@@ -78,7 +82,7 @@ def test_shm_allreduce_partial_init_cleanup_preserves_exception(tmp_path: Path) 
                 capacity_elements=64,
                 blocks=1,
                 threads=32,
-                exchange_group=object(),  # type: ignore[arg-type]
+                exchange_group=cast(Any, object()),
             )
         assert not leaked_file.exists()
 
@@ -123,7 +127,7 @@ def test_shm_allgather_attach_pxb_ipc_tracks_owner_liveness() -> None:
         _closed=False,
     )
     with pytest.raises(ValueError, match="attach_pxb_ipc rank/world/device mismatch"):
-        ag.attach_pxb_ipc(bad_ar)  # type: ignore[arg-type]
+        ag.attach_pxb_ipc(cast(Any, bad_ar))
 
     # Closing `ar` before `ag` immediately zeroes IPC pointers (no dangling UAF).
     ar._closed = True

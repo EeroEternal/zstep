@@ -22,16 +22,17 @@
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from zstep_worker.sampler import (  # noqa: E402
-    SlotPenaltyState,
-    apply_logit_bitmask,
-    sample_tp8_logits,
-    splitmix64_uniform_f32,
-)
+_sampler = importlib.import_module("zstep_worker.sampler")
+SlotPenaltyState = _sampler.SlotPenaltyState
+apply_logit_bitmask = _sampler.apply_logit_bitmask
+sample_tp8_logits = _sampler.sample_tp8_logits
+splitmix64_uniform_f32 = _sampler.splitmix64_uniform_f32
 
 
 def _splitmix64_py(x: int) -> int:

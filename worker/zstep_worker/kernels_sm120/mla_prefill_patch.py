@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from typing import Any, cast
 
 _LOG = logging.getLogger(__name__)
 
@@ -147,8 +148,8 @@ def _load_patched_module(mod_name: str, patched_file: Path) -> object | None:
     spec = importlib.util.spec_from_file_location(mod_name, patched_file)
     if spec is None or spec.loader is None:
         return None
-    mod = importlib.util.module_from_spec(spec)
-    mod._zstep_mla_rope_prefetch = True  # type: ignore[attr-defined]
+    mod: Any = importlib.util.module_from_spec(spec)
+    mod._zstep_mla_rope_prefetch = True
     sys.modules[mod_name] = mod
     linecache.checkcache(str(patched_file))
     spec.loader.exec_module(mod)
@@ -251,4 +252,4 @@ def _bind_precomputed_prefill_mg(
             for sib_suffix in ("compressed_api", "api", "plan"):
                 sib = sys.modules.get(f"{parent_name}.{sib_suffix}")
                 if sib is not None and hasattr(sib, "UnifiedPrefillMGKernel"):
-                    sib.UnifiedPrefillMGKernel = kernel_cls  # type: ignore[attr-defined]
+                    cast(Any, sib).UnifiedPrefillMGKernel = kernel_cls

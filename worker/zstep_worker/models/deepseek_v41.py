@@ -37,7 +37,7 @@ import logging
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -577,7 +577,7 @@ class DeepSeekV41StepRunner:
             # already has >= 220 GiB free beyond page cache (`MemFree >= 350 GiB` on 1 TiB nodes).
             orig_drop_ckpt_cache = getattr(dsv41_model_mod, "drop_checkpoint_cache", None)
             if orig_drop_ckpt_cache is not None and host_avail_gib >= 320.0:
-                dsv41_model_mod.drop_checkpoint_cache = lambda *a, **kw: None  # type: ignore[attr-defined]
+                cast(Any, dsv41_model_mod).drop_checkpoint_cache = lambda *a, **kw: None
 
             if engram_gpu_layers >= 0:
                 engram_cls = dsv41_engram.Engram
@@ -617,7 +617,7 @@ class DeepSeekV41StepRunner:
             if engram_cls is not None and orig_create_embedding is not None:
                 engram_cls._create_embedding = orig_create_embedding
             if dsv41_model_mod is not None and orig_drop_ckpt_cache is not None:
-                dsv41_model_mod.drop_checkpoint_cache = orig_drop_ckpt_cache  # type: ignore[attr-defined]
+                cast(Any, dsv41_model_mod).drop_checkpoint_cache = orig_drop_ckpt_cache
         self.model.eval()
         if self.spec_method == "dspark":
             draft_config = self.vllm_config.speculative_config.draft_model_config.hf_config
@@ -3188,7 +3188,7 @@ class DeepSeekV41StepRunner:
                 cap.add_eager(_run_eh)
                 return out
 
-            eh.forward = _pw_eh  # type: ignore[method-assign]
+            cast(Any, eh).forward = _pw_eh
 
         for lyr in inner_model.layers:
             attn = getattr(lyr, "attn", None)

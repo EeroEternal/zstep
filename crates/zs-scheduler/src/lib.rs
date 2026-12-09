@@ -46,17 +46,6 @@ pub use serving::{
 };
 pub use zs_kv::{DEFAULT_LOADING_AREA_RATIO, DramTierConfig, DramTierStats};
 
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBConfig = EngineConfig;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBCoordinator = WorkerCoordinator;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBError = EngineError;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBMetrics = CoordinatorMetrics;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBServingEngine = ServingEngine;
-
 /// Select the smallest captured CUDA Graph bucket `>= active_rows`, or `0` (eager)
 /// if `active_rows` exceeds the largest captured graph bucket.
 pub fn select_graph_bucket(active_rows: u32, sorted_buckets: &[u32]) -> u32 {

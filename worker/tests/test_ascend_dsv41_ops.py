@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import importlib
+
 import pytest
 
 from zstep_worker.ascend_config import AscendRuntimeConfig
@@ -224,7 +226,7 @@ def test_ascend_backend_resolution_and_capability_matrix() -> None:
 def _has_npu() -> bool:
     try:
         import torch
-        import torch_npu  # noqa: F401
+        importlib.import_module("torch_npu")
 
         return bool(torch.npu.is_available())
     except Exception:
@@ -234,7 +236,7 @@ def _has_npu() -> bool:
 @pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
 def test_ascend_sparse_mla_and_mhc_parity_on_npu() -> None:
     import torch
-    import torch_npu  # noqa: F401
+    importlib.import_module("torch_npu")
 
     from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
 
@@ -457,7 +459,7 @@ def test_ascend_mhc_multicore_stress_on_npu() -> None:
     """100-iter bit-exact determinism & multi-core race stress test for Ascend C mHC kernels."""
     torch = pytest.importorskip("torch")
     try:
-        import torch_npu  # noqa: F401
+        importlib.import_module("torch_npu")
     except ImportError:
         pytest.skip("torch_npu not installed")
     if not torch.npu.is_available():
@@ -570,7 +572,7 @@ def test_ascend_seq_shared_mla_parity_on_npu() -> None:
     """Verify S_q=W sequence-shared SparseMLA is bit-exact against per-row FIA on 910C."""
     torch = pytest.importorskip("torch")
     try:
-        import torch_npu  # noqa: F401
+        importlib.import_module("torch_npu")
     except ImportError:
         pytest.skip("torch_npu not available")
     if not torch.npu.is_available():
@@ -651,7 +653,7 @@ def test_ascend_mhc_post_pre_rmsnorm_parity_and_stress_on_npu() -> None:
     """Verify fused dsv41_mhc_post_pre_rmsnorm is bit-exact and race-free across 100 iters."""
     torch = pytest.importorskip("torch")
     try:
-        import torch_npu  # noqa: F401
+        importlib.import_module("torch_npu")
     except ImportError:
         pytest.skip("torch_npu not available")
     if not torch.npu.is_available():
@@ -714,7 +716,7 @@ def test_ascend_mla_sink_inv_rope_parity_and_stress_on_npu() -> None:
     """Verify fused dsv41_mla_sink_inv_rope matches separate sink + inverse RoPE & is race-free."""
     torch = pytest.importorskip("torch")
     try:
-        import torch_npu  # noqa: F401
+        importlib.import_module("torch_npu")
     except ImportError:
         pytest.skip("torch_npu not available")
     if not torch.npu.is_available():
@@ -781,7 +783,7 @@ def test_ascend_prefill_seq_shared_mla_parity_on_npu() -> None:
     """Verify S_q=q_len sequence-shared prefill MLA matches per-row FIA + inv RoPE on 910C."""
     torch = pytest.importorskip("torch")
     try:
-        import torch_npu  # noqa: F401
+        importlib.import_module("torch_npu")
     except ImportError:
         pytest.skip("torch_npu not available")
     if not torch.npu.is_available():

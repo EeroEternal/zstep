@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch.utils.cpp_extension import load_inline
@@ -296,5 +296,5 @@ def maybe_install_flashinfer_nvfp4_preprocess_patch(*, legacy_preprocess: bool =
         return quantize_nvfp4_qkv_sm120(q, k, v, per_block_mean=per_block_mean)
 
     fi_nvfp4.nvfp4_attention_sm120_quantize_qkv = _patched_quantize
-    fi_nvfp4._zstep_fused_nvfp4_patched = True  # type: ignore[attr-defined]
+    cast(Any, fi_nvfp4)._zstep_fused_nvfp4_patched = True
     return True
