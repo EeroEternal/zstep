@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64)
 QWEN4_MTP_TAIL_BUCKETS: tuple[int, ...] = QWEN4_VERIFY_GRAPH_BUCKETS
 DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 64
 
@@ -186,3 +186,132 @@ def update_qwen4_mtp_bypass_state(
         return set(all_step_slots)
 
     return {slot for slot in all_step_slots if slot in bypassed_slots}
+
+
+def resolve_qwen4_verify_scratch_stride(num_spec_tokens: int) -> int:
+    """Return per-sequence recurrent rollback scratch slot stride for speculative verify.
+
+    Each verified sequence stores intermediate recurrent states for positions
+    `0 .. num_drafts - 1` (`<= num_spec_tokens`). Sizing strictly to
+    `max(1, num_spec_tokens)` instead of a hardcoded `8` cuts TP=2 FP32/BF16
+    MTP verify SSM scratch HBM by `8 / K` (`2.67x` for `K=3`).
+    """
+    return max(1, int(num_spec_tokens))
+
+
+def resolve_sail_gdn_state_dtype_name(configured: str, *, world_size: int) -> str:
+    """Resolve effective SAIL GDN recurrent state dtype (`'bf16'` or `'fp32'`).
+
+    In `'auto'` mode, keeps `'fp32'` on `TP >= 8` (preserving 8-card baselines)
+    and selects `'bf16'` on `TP <= 4` where each rank owns 2x-4x more GDN
+    V-heads, halving SSM HBM footprint and per-step GDN state memory traffic.
+    """
+    mode = configured.strip().lower()
+    if mode == "bf16":
+        return "bf16"
+    if mode == "fp32":
+        return "fp32"
+    if mode == "auto":
+        return "bf16" if world_size <= 4 else "fp32"
+    raise ValueError(f"Unsupported sail_gdn_state_dtype={configured!r}")
+
+
+def resolve_sail_ple_offload(
+    mode: str,
+    *,
+    world_size: int,
+    local_ple_bytes: int,
+    auto_threshold_bytes: int = 8 * 1024 * 1024 * 1024,
+) -> bool:
+    """Resolve whether to offload SAIL PLE n-gram shards to UVA pinned host RAM.
+
+    In `'auto'` mode, offloads only on `TP <= 2` when the local PLE shard is at
+    least `8 GiB` so 2-card deployments preserve HBM for the KV cache pool while
+    8-card deployments keep PLE shards resident in HBM.
+    """
+    norm = mode.strip().lower()
+    if norm in ("on", "1", "true", "yes"):
+        return True
+    if norm in ("off", "0", "false", "no"):
+        return False
+    if norm == "auto":
+        return world_size <= 2 and local_ple_bytes >= auto_threshold_bytes
+    raise ValueError(f"Unsupported qwen4_ple_offload={mode!r}")
+
+
+def resolve_sail_sp_hc_min_rows(world_size: int) -> int:
+    """Return minimum prefill token count to enable Sequence-Parallel HC on SAIL.
+
+    On `TP >= 4` (`128` tokens), 4x-8x HC compute/HBM reduction amortizes the
+    extra `all_gather + reduce_scatter` per layer. On `TP == 2`, SP-HC only
+    halves HC work, so gating at `1024` tokens avoids 160 small collectives on
+    short/medium prefills.
+    """
+    return 1024 if world_size <= 2 else 128
+
+
+def compute_sail_ipc_buffer_bytes(
+    *,
+    world_size: int,
+    ar_algo: str,
+    max_bf16_ar_elements: int,
+    max_f32_ar_elements: int,
+    max_bf16_ag_input_elements: int,
+    max_top2_rows: int,
+) -> int:
+    """Compute exact per-rank `PpuIcnCollectives` IPC HBM allocation in bytes."""
+    num_ring_slots = 4
+    max_ranks = 8
+    header_bytes = 524288
+    top2_header_bytes = 8192
+
+    def align_up(v: int, a: int) -> int:
+        return (v + a - 1) & ~(a - 1)
+
+    use_ring4 = ar_algo == "ring4_icn" and world_size == 8
+    bf16_inbox = align_up(align_up(max_bf16_ar_elements, 64) * 2, 4096)
+    if use_ring4:
+        bf16_stride = 5 * bf16_inbox
+    elif world_size == 2:
+        bf16_stride = bf16_inbox
+    else:
+        bf16_stride = 2 * world_size * bf16_inbox
+    bf16_ar_bytes = align_up(header_bytes + num_ring_slots * bf16_stride, 65536)
+
+    f32_inbox = align_up(align_up(max_f32_ar_elements, 64) * 4, 4096)
+    f32_stride = 3 * f32_inbox if use_ring4 else 2 * world_size * f32_inbox
+    f32_ar_bytes = align_up(header_bytes + num_ring_slots * f32_stride, 65536)
+
+    ag_inbox = align_up(align_up(max_bf16_ag_input_elements, 64) * 2, 4096)
+    bf16_ag_bytes = align_up(header_bytes + num_ring_slots * world_size * ag_inbox, 65536)
+
+    top2_rows = max(64, max_top2_rows)
+    top2_bytes = align_up(top2_header_bytes + num_ring_slots * max_ranks * (top2_rows * 2) * 8, 65536)
+
+    small_inbox = align_up(65536, 4096)
+    small_stride = small_inbox if world_size == 2 else 2 * world_size * small_inbox
+    small_ar_bytes = align_up(header_bytes + num_ring_slots * small_stride, 65536)
+
+    total = bf16_ar_bytes + f32_ar_bytes + bf16_ag_bytes + top2_bytes + small_ar_bytes
+    if use_ring4:
+        med_inbox = align_up(524288, 4096)
+        total += align_up(header_bytes + num_ring_slots * 2 * max_ranks * med_inbox, 65536)
+        f32_small_inbox = align_up(262144, 4096)
+        total += align_up(header_bytes + num_ring_slots * 2 * max_ranks * f32_small_inbox, 65536)
+    return total
+
+
+def estimate_qwen4_sail_kv_bytes_per_page(
+    *,
+    num_full_layers: int,
+    has_mtp: bool,
+    page_block_tokens: int,
+    head_dim: int = 256,
+    indexer_head_dim: int = 128,
+    indexer_compress_ratio: int = 4,
+) -> int:
+    """Return per-rank BF16 KV + QSA compressed-indexer bytes for one physical KV page."""
+    total_layers = max(0, num_full_layers) + (1 if has_mtp else 0)
+    kv_elems_per_layer = page_block_tokens * head_dim * 2
+    idx_elems_per_layer = (page_block_tokens // max(1, indexer_compress_ratio)) * indexer_head_dim
+    return total_layers * (kv_elems_per_layer + idx_elems_per_layer) * 2
