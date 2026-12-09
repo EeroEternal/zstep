@@ -727,7 +727,14 @@ impl ServeArgs {
                     self.page_block_tokens
                 ));
             }
-            Ok(((gdn_node_tokens / self.page_block_tokens) as usize, 255))
+            let max_ckpts = match self.world_size {
+                1 => 63,
+                _ => 255,
+            };
+            Ok((
+                (gdn_node_tokens / self.page_block_tokens) as usize,
+                max_ckpts,
+            ))
         }
     }
 
@@ -756,7 +763,12 @@ impl ServeArgs {
             } else if is_hy4_flash_dir(&self.model_dir) {
                 4_096.0
             } else {
-                49_152.0
+                match self.world_size {
+                    1 => 4_096.0,
+                    2 => 16_384.0,
+                    4 => 32_768.0,
+                    _ => 49_152.0,
+                }
             };
             let scaled = (self.gpu_memory_utilization / 0.95) * base;
             (scaled.round() as u32).max(128)

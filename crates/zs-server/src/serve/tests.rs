@@ -392,6 +392,35 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
             .num_recurrent_checkpoints,
         255
     );
+    let qwen4_tp1 = parse(&[
+        "--model-dir",
+        qwen4_path,
+        "--world-size",
+        "1",
+        "--enable-prefix-caching",
+    ])
+    .expect("qwen4 tp1 ok");
+    assert_eq!(
+        qwen4_tp1.resolved_apc_geometry().expect("qwen4 tp1 apc"),
+        (8, 63)
+    );
+    assert_eq!(qwen4_tp1.resolved_num_kv_pages(), 4_096);
+    let qwen4_tp2_128k = parse(&[
+        "--model-dir",
+        qwen4_path,
+        "--world-size",
+        "2",
+        "--max-model-len",
+        "131072",
+        "--enable-prefix-caching",
+    ])
+    .expect("qwen4 tp2 128k ok");
+    assert_eq!(
+        qwen4_tp2_128k
+            .resolved_apc_geometry()
+            .expect("qwen4 tp2 128k apc"),
+        (32, 255)
+    );
     let qwen4_no_apc =
         parse(&["--model-dir", qwen4_path, "--no-enable-prefix-caching"]).expect("qwen4 no-apc");
     assert!(!qwen4_no_apc.enable_prefix_caching);
