@@ -729,7 +729,6 @@ impl ServeArgs {
             }
             let max_ckpts = match self.world_size {
                 1 => 63,
-                2 => 127,
                 _ => 255,
             };
             Ok((
