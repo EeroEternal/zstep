@@ -10,6 +10,12 @@ from unittest.mock import patch
 
 import pytest
 
+from zstep_worker.p2p_probe import (
+    _CudaIpcMemHandle,
+    classify_pci_pair_relation,
+    configure_adaptive_p2p_env,
+)
+
 torch: Any
 dist: Any
 mp: Any
@@ -21,12 +27,6 @@ except ImportError:  # pragma: no cover - exercised in torch-free CI
     torch = None
     dist = None
     mp = None
-
-from zstep_worker.p2p_probe import (
-    _CudaIpcMemHandle,
-    classify_pci_pair_relation,
-    configure_adaptive_p2p_env,
-)
 
 
 def test_cuda_ipc_mem_handle_preserves_embedded_null_bytes() -> None:
