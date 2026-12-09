@@ -243,6 +243,7 @@ class WorkerRuntimeConfig:
     qwen4_disable_sparse_indexer: bool = False
     qwen4_mtp_max_batch_size: int = 0
     qwen4_ple_offload: str = "auto"
+    disable_vision: bool = False
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -528,6 +529,7 @@ class WorkerRuntimeConfig:
             ),
             qwen4_mtp_max_batch_size=qwen4_mtp_max_batch_size,
             qwen4_ple_offload=_parse_qwen4_ple_offload(env),
+            disable_vision=env_flag("ZSTEP_DISABLE_VISION", default=False, environ=env),
             hy4_engram_host_offload=env_flag(
                 "ZSTEP_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),

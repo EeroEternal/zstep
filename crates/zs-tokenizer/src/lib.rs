@@ -367,6 +367,10 @@ impl Tokenizer {
         self.multimodal_config.as_ref()
     }
 
+    pub fn disable_multimodal(&mut self) {
+        self.multimodal_config = None;
+    }
+
     pub fn generation_defaults(&self) -> GenerationDefaults {
         self.generation_defaults
     }
@@ -1125,7 +1129,16 @@ mod tests {
 
         // language_model_only=true rejects images cleanly
         assert!(matches!(
-            txt_tok.encode_chat(&[img_msg1], &q_opts),
+            txt_tok.encode_chat(std::slice::from_ref(&img_msg1), &q_opts),
+            Err(TokenizerError::Unsupported(_))
+        ));
+
+        // Explicit --disable-vision disables multimodal on a vision-capable model
+        let mut qwen_disabled = qwen_tok.clone();
+        qwen_disabled.disable_multimodal();
+        assert!(qwen_disabled.multimodal_config().is_none());
+        assert!(matches!(
+            qwen_disabled.encode_chat(&[img_msg1], &q_opts),
             Err(TokenizerError::Unsupported(_))
         ));
 

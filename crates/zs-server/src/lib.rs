@@ -817,6 +817,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             dram_kv_blocks: 0,
             swa_kv_pages: 0,
             max_model_len: None,
+            disable_vision: false,
             cancel_flag: None,
         },
         ready_timeout: Duration::from_secs(args.ready_timeout_secs),

@@ -99,6 +99,7 @@ class Qwen4MtpSailDrafter:
 
         self.tokens_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
         self.positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        self.rope_positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
         self.req_slots_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
         self.slot_mapping_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
         self.block_table_cpu = torch.full(
@@ -114,6 +115,7 @@ class Qwen4MtpSailDrafter:
 
         self.tokens_gpu = torch.zeros(mt, dtype=torch.int64, device=self.device)
         self.positions_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
+        self.rope_positions_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
         self.req_slots_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
         self.slot_mapping_gpu = torch.zeros(mt, dtype=torch.int64, device=self.device)
         self.block_table_gpu = torch.full(
@@ -148,6 +150,12 @@ class Qwen4MtpSailDrafter:
         self.tail_req_slots_gpu = torch.zeros(max_b, dtype=torch.int32, device=self.device)
         self.tail_positions_cpu = torch.zeros((tail_n, max_b), dtype=torch.int32, pin_memory=True)
         self.tail_positions_gpu = torch.zeros(
+            (tail_n, max_b), dtype=torch.int32, device=self.device
+        )
+        self.tail_rope_positions_cpu = torch.zeros(
+            (tail_n, max_b), dtype=torch.int32, pin_memory=True
+        )
+        self.tail_rope_positions_gpu = torch.zeros(
             (tail_n, max_b), dtype=torch.int32, device=self.device
         )
         self.tail_slot_mapping_cpu = torch.zeros(
@@ -359,6 +367,7 @@ class Qwen4MtpSailDrafter:
                             pos_start, pos_start + width, dtype=torch.int32, device=self.device
                         ).repeat(b)
                     )
+                    self.rope_positions_gpu[:max_rows].copy_(self.positions_gpu[:max_rows])
                     self.slot_mapping_gpu[:max_rows].copy_(
                         (
                             dummy_slot_base
@@ -368,6 +377,7 @@ class Qwen4MtpSailDrafter:
                     self.seq_lens_gpu[:b].fill_(pos_start + width)
                     for step in range(1, k):
                         self.tail_positions_gpu[step - 1, :b].fill_(pos_start + k + step)
+                        self.tail_rope_positions_gpu[step - 1, :b].fill_(pos_start + k + step)
                         self.tail_slot_mapping_gpu[step - 1, :b].fill_(
                             dummy_slot_base + width + step
                         )
@@ -386,6 +396,7 @@ class Qwen4MtpSailDrafter:
                         sh0, mh0 = self._forward_mtp(
                             tokens_gpu=self.tokens_gpu[:rows_val],
                             positions_gpu=self.positions_gpu[:rows_val],
+                            rope_positions_gpu=self.rope_positions_gpu[:rows_val],
                             req_slots_gpu=self.req_slots_gpu[:rows_val],
                             slot_mapping_gpu=self.slot_mapping_gpu[:rows_val],
                             block_table_gpu=self.block_table_gpu[:b_val],
@@ -413,6 +424,7 @@ class Qwen4MtpSailDrafter:
                             sh_s, mh_s = self._forward_mtp(
                                 tokens_gpu=self.tail_tokens_gpu[:b_val],
                                 positions_gpu=self.tail_positions_gpu[step - 1, :b_val],
+                                rope_positions_gpu=self.tail_rope_positions_gpu[step - 1, :b_val],
                                 req_slots_gpu=self.tail_req_slots_gpu[:b_val],
                                 slot_mapping_gpu=self.tail_slot_mapping_gpu[step - 1, :b_val],
                                 block_table_gpu=self.block_table_gpu[:b_val],
@@ -458,6 +470,7 @@ class Qwen4MtpSailDrafter:
                     pos_base = lc_pos_base if is_lc else 2
                     for step in range(1, k):
                         self.tail_positions_gpu[step - 1, :b].fill_(pos_base + step - 1)
+                        self.tail_rope_positions_gpu[step - 1, :b].fill_(pos_base + step - 1)
                         self.tail_slot_mapping_gpu[step - 1, :b].fill_(dummy_slot_base + step + 1)
                         self.tail_seq_lens_gpu[step - 1, :b].fill_(pos_base + step)
                     max_sl = runner.max_model_len if is_lc else 1
@@ -470,6 +483,7 @@ class Qwen4MtpSailDrafter:
                             sh_s, mh_s = self._forward_mtp(
                                 tokens_gpu=self.tail_tokens_gpu[:b_val],
                                 positions_gpu=self.tail_positions_gpu[step - 1, :b_val],
+                                rope_positions_gpu=self.tail_rope_positions_gpu[step - 1, :b_val],
                                 req_slots_gpu=self.tail_req_slots_gpu[:b_val],
                                 slot_mapping_gpu=self.tail_slot_mapping_gpu[step - 1, :b_val],
                                 block_table_gpu=self.block_table_gpu[:b_val],
@@ -513,11 +527,18 @@ class Qwen4MtpSailDrafter:
                 flush=True,
             )
 
+    def _slot_mrope_delta(self, req_slot: int) -> int:
+        deltas = getattr(self.runner, "_slot_mrope_deltas_np", None)
+        if deltas is not None and 0 <= req_slot < len(deltas):
+            return int(deltas[req_slot])
+        return 0
+
     def _forward_mtp(
         self,
         *,
         tokens_gpu: torch.Tensor,
         positions_gpu: torch.Tensor,
+        rope_positions_gpu: torch.Tensor | None = None,
         req_slots_gpu: torch.Tensor,
         slot_mapping_gpu: torch.Tensor,
         block_table_gpu: torch.Tensor,
@@ -555,6 +576,7 @@ class Qwen4MtpSailDrafter:
         assert attn_inj is not None
 
         qkv_idx = F.linear(x_attn, layer.w_qkv_idx)
+        eff_rope_pos = rope_positions_gpu if rope_positions_gpu is not None else positions_gpu
         is_longctx = (
             not runner._disable_sparse_indexer and max_seq_len > self.cfg.indexer_budget
         )
@@ -582,6 +604,7 @@ class Qwen4MtpSailDrafter:
                 page_size=runner.page_block_tokens,
                 eps=self.eps,
                 n_q_heads=runner.n_q_heads_local,
+                rope_positions=eff_rope_pos,
             )
             if is_longctx:
                 attn_out = qwen4_paged_gqa_decode_sparse_gated(
@@ -629,7 +652,7 @@ class Qwen4MtpSailDrafter:
                 layer.k_norm_w,
                 runner.cos_gpu,
                 runner.sin_gpu,
-                positions_gpu,
+                eff_rope_pos,
                 slot_mapping_gpu,
                 self.k_cache,
                 self.v_cache,
@@ -655,6 +678,7 @@ class Qwen4MtpSailDrafter:
                 max_seq_len=eff_max_q,
                 eps=self.eps,
                 n_q_heads=runner.n_q_heads_local,
+                rope_positions=eff_rope_pos,
             )
             if is_longctx:
                 attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
@@ -679,6 +703,7 @@ class Qwen4MtpSailDrafter:
                     budget=self.cfg.indexer_budget,
                     page_size=runner.page_block_tokens,
                     n_q_heads=runner.n_q_heads_local,
+                    rope_positions=eff_rope_pos,
                 )
             else:
                 attn_out = qwen4_paged_gqa_prefill_varlen_gated(
@@ -757,6 +782,8 @@ class Qwen4MtpSailDrafter:
         self.tokens_cpu[:rows].numpy()[:] = tokens.astype(np.int64, copy=False)
         pos_i32 = positions.astype(np.int32, copy=False)
         self.positions_cpu[:rows].numpy()[:] = pos_i32
+        delta = self._slot_mrope_delta(req_slot)
+        self.rope_positions_cpu[:rows].numpy()[:] = np.maximum(0, pos_i32 + delta)
         self.req_slots_cpu[:rows].fill_(req_slot)
 
         pos_i64 = positions.astype(np.int64, copy=False)
@@ -775,6 +802,7 @@ class Qwen4MtpSailDrafter:
 
         self.tokens_gpu[:rows].copy_(self.tokens_cpu[:rows], non_blocking=True)
         self.positions_gpu[:rows].copy_(self.positions_cpu[:rows], non_blocking=True)
+        self.rope_positions_gpu[:rows].copy_(self.rope_positions_cpu[:rows], non_blocking=True)
         self.req_slots_gpu[:rows].copy_(self.req_slots_cpu[:rows], non_blocking=True)
         self.slot_mapping_gpu[:rows].copy_(self.slot_mapping_cpu[:rows], non_blocking=True)
         self.block_table_gpu[0, :pt_cols].copy_(
@@ -787,6 +815,7 @@ class Qwen4MtpSailDrafter:
         return self._forward_mtp(
             tokens_gpu=self.tokens_gpu[:rows],
             positions_gpu=self.positions_gpu[:rows],
+            rope_positions_gpu=self.rope_positions_gpu[:rows],
             req_slots_gpu=self.req_slots_gpu[:rows],
             slot_mapping_gpu=self.slot_mapping_gpu[:rows],
             block_table_gpu=self.block_table_gpu[:1],
@@ -992,6 +1021,7 @@ class Qwen4MtpSailDrafter:
             max_rows = b * width
             tok_c = self.tokens_cpu[:max_rows].numpy()
             pos_c = self.positions_cpu[:max_rows].numpy()
+            rpos_c = self.rope_positions_cpu[:max_rows].numpy()
             rs_c = self.req_slots_cpu[:max_rows].numpy()
             sm_c = self.slot_mapping_cpu[:max_rows].numpy()
             rseq_c = self.row_seq_ids_cpu[:max_rows].numpy()
@@ -1002,6 +1032,7 @@ class Qwen4MtpSailDrafter:
             last_rows_c = self.batch_last_rows_cpu[:b].numpy()
             rs_t = self.tail_req_slots_cpu[:b].numpy()
             pos_t = self.tail_positions_cpu[: max(1, k - 1), :b].numpy()
+            rpos_t = self.tail_rope_positions_cpu[: max(1, k - 1), :b].numpy()
             sm_t = self.tail_slot_mapping_cpu[: max(1, k - 1), :b].numpy()
             sl_t = self.tail_seq_lens_cpu[: max(1, k - 1), :b].numpy()
 
@@ -1013,8 +1044,11 @@ class Qwen4MtpSailDrafter:
                 active_items
             ):
                 m_i = int(mtp_tokens.shape[0])
+                delta = self._slot_mrope_delta(req_slot)
+                pos_i32 = mtp_positions.astype(np.int32, copy=False)
                 tok_c[cur : cur + m_i] = mtp_tokens.astype(np.int64, copy=False)
-                pos_c[cur : cur + m_i] = mtp_positions.astype(np.int32, copy=False)
+                pos_c[cur : cur + m_i] = pos_i32
+                rpos_c[cur : cur + m_i] = np.maximum(0, pos_i32 + delta)
                 rs_c[cur : cur + m_i] = req_slot
                 rseq_c[cur : cur + m_i] = idx_s
                 src_r_c[cur : cur + m_i] = src_rows_np
@@ -1035,12 +1069,14 @@ class Qwen4MtpSailDrafter:
                     tp_col = min(np_pos // blk, max_col)
                     t_phys = int(pt_row[tp_col])
                     pos_t[step - 1, idx_s] = np_pos
+                    rpos_t[step - 1, idx_s] = max(0, np_pos + delta)
                     sm_t[step - 1, idx_s] = t_phys * blk + (np_pos % blk)
                     sl_t[step - 1, idx_s] = np_pos + 1
 
             if cur < max_rows:
                 tok_c[cur:max_rows] = 0
                 pos_c[cur:max_rows] = 0
+                rpos_c[cur:max_rows] = 0
                 rs_c[cur:max_rows] = runner.dummy_slot
                 sm_c[cur:max_rows] = -1
                 rseq_c[cur:max_rows] = 0
@@ -1053,11 +1089,15 @@ class Qwen4MtpSailDrafter:
                 rs_t[n_active:b] = runner.dummy_slot
                 if k > 1:
                     pos_t[: k - 1, n_active:b] = 0
+                    rpos_t[: k - 1, n_active:b] = 0
                     sm_t[: k - 1, n_active:b] = -1
                     sl_t[: k - 1, n_active:b] = 1
 
             self.tokens_gpu[:max_rows].copy_(self.tokens_cpu[:max_rows], non_blocking=True)
             self.positions_gpu[:max_rows].copy_(self.positions_cpu[:max_rows], non_blocking=True)
+            self.rope_positions_gpu[:max_rows].copy_(
+                self.rope_positions_cpu[:max_rows], non_blocking=True
+            )
             self.req_slots_gpu[:max_rows].copy_(self.req_slots_cpu[:max_rows], non_blocking=True)
             self.slot_mapping_gpu[:max_rows].copy_(
                 self.slot_mapping_cpu[:max_rows], non_blocking=True
@@ -1082,6 +1122,9 @@ class Qwen4MtpSailDrafter:
                 )
                 self.tail_positions_gpu[: k - 1, :b].copy_(
                     self.tail_positions_cpu[: k - 1, :b], non_blocking=True
+                )
+                self.tail_rope_positions_gpu[: k - 1, :b].copy_(
+                    self.tail_rope_positions_cpu[: k - 1, :b], non_blocking=True
                 )
                 self.tail_slot_mapping_gpu[: k - 1, :b].copy_(
                     self.tail_slot_mapping_cpu[: k - 1, :b], non_blocking=True
@@ -1121,6 +1164,7 @@ class Qwen4MtpSailDrafter:
 
             tok_c = self.tokens_cpu[:total_m].numpy()
             pos_c = self.positions_cpu[:total_m].numpy()
+            rpos_c = self.rope_positions_cpu[:total_m].numpy()
             rs_c = self.req_slots_cpu[:total_m].numpy()
             sm_c = self.slot_mapping_cpu[:total_m].numpy()
             rseq_c = self.row_seq_ids_cpu[:total_m].numpy()
@@ -1137,8 +1181,11 @@ class Qwen4MtpSailDrafter:
                 active_items
             ):
                 m_i = int(mtp_tokens.shape[0])
+                delta = self._slot_mrope_delta(req_slot)
+                pos_i32 = mtp_positions.astype(np.int32, copy=False)
                 tok_c[cur : cur + m_i] = mtp_tokens.astype(np.int64, copy=False)
-                pos_c[cur : cur + m_i] = mtp_positions.astype(np.int32, copy=False)
+                pos_c[cur : cur + m_i] = pos_i32
+                rpos_c[cur : cur + m_i] = np.maximum(0, pos_i32 + delta)
                 rs_c[cur : cur + m_i] = req_slot
                 rseq_c[cur : cur + m_i] = idx_s
                 pos_i64 = mtp_positions.astype(np.int64, copy=False)
@@ -1156,6 +1203,9 @@ class Qwen4MtpSailDrafter:
 
             self.tokens_gpu[:total_m].copy_(self.tokens_cpu[:total_m], non_blocking=True)
             self.positions_gpu[:total_m].copy_(self.positions_cpu[:total_m], non_blocking=True)
+            self.rope_positions_gpu[:total_m].copy_(
+                self.rope_positions_cpu[:total_m], non_blocking=True
+            )
             self.req_slots_gpu[:total_m].copy_(self.req_slots_cpu[:total_m], non_blocking=True)
             self.slot_mapping_gpu[:total_m].copy_(
                 self.slot_mapping_cpu[:total_m], non_blocking=True
@@ -1176,6 +1226,7 @@ class Qwen4MtpSailDrafter:
             sample_h, multi_h = self._forward_mtp(
                 tokens_gpu=self.tokens_gpu[:total_m],
                 positions_gpu=self.positions_gpu[:total_m],
+                rope_positions_gpu=self.rope_positions_gpu[:total_m],
                 req_slots_gpu=self.req_slots_gpu[:total_m],
                 slot_mapping_gpu=self.slot_mapping_gpu[:total_m],
                 block_table_gpu=self.block_table_gpu[:n_active],
@@ -1211,6 +1262,7 @@ class Qwen4MtpSailDrafter:
             rs_t = self.tail_req_slots_cpu[:b].numpy()
             bt_t = self.block_table_cpu[:b, :pt_cols].numpy()
             pos_t = self.tail_positions_cpu[: k - 1, :b].numpy()
+            rpos_t = self.tail_rope_positions_cpu[: k - 1, :b].numpy()
             sm_t = self.tail_slot_mapping_cpu[: k - 1, :b].numpy()
             sl_t = self.tail_seq_lens_cpu[: k - 1, :b].numpy()
 
@@ -1218,11 +1270,13 @@ class Qwen4MtpSailDrafter:
                 rs_t[i] = req_slot
                 bt_t[i] = pt_row
                 lp = last_positions[i]
+                delta = self._slot_mrope_delta(req_slot)
                 for step in range(1, k):
                     np_pos = lp + step
                     p_col = min(np_pos // runner.page_block_tokens, max_col)
                     phys_p = int(pt_row[p_col])
                     pos_t[step - 1, i] = np_pos
+                    rpos_t[step - 1, i] = max(0, np_pos + delta)
                     sm_t[step - 1, i] = (
                         phys_p * runner.page_block_tokens + (np_pos % runner.page_block_tokens)
                     )
@@ -1233,6 +1287,7 @@ class Qwen4MtpSailDrafter:
                 rs_t[n_active:b] = runner.dummy_slot
                 bt_t[n_active:b] = self.dummy_kv_page
                 pos_t[:, n_active:b] = 0
+                rpos_t[:, n_active:b] = 0
                 sm_t[:, n_active:b] = -1
                 sl_t[:, n_active:b] = 1
 
@@ -1242,6 +1297,9 @@ class Qwen4MtpSailDrafter:
             )
             self.tail_positions_gpu[: k - 1, :b].copy_(
                 self.tail_positions_cpu[: k - 1, :b], non_blocking=True
+            )
+            self.tail_rope_positions_gpu[: k - 1, :b].copy_(
+                self.tail_rope_positions_cpu[: k - 1, :b], non_blocking=True
             )
             self.tail_slot_mapping_gpu[: k - 1, :b].copy_(
                 self.tail_slot_mapping_cpu[: k - 1, :b], non_blocking=True
@@ -1271,13 +1329,15 @@ class Qwen4MtpSailDrafter:
                 if max_last_pos + step >= max_ctx:
                     break
                 pos_s = self.tail_positions_cpu[step - 1, :n_active].numpy()
+                rpos_s = self.tail_rope_positions_cpu[step - 1, :n_active].numpy()
                 sm_s = self.tail_slot_mapping_cpu[step - 1, :n_active].numpy()
                 sl_s = self.tail_seq_lens_cpu[step - 1, :n_active].numpy()
-                for i, (_, _, _, pt_row, _, _) in enumerate(active_items):
+                for i, (req_slot, _, _, pt_row, _, _) in enumerate(active_items):
                     np_pos = min(last_positions[i] + step, max_ctx - 1)
                     p_col = min(np_pos // runner.page_block_tokens, max_col)
                     phys_p = int(pt_row[p_col])
                     pos_s[i] = np_pos
+                    rpos_s[i] = max(0, np_pos + self._slot_mrope_delta(req_slot))
                     sm_s[i] = (
                         phys_p * runner.page_block_tokens + (np_pos % runner.page_block_tokens)
                     )
@@ -1289,6 +1349,9 @@ class Qwen4MtpSailDrafter:
                 self.tail_positions_gpu[step - 1, :n_active].copy_(
                     self.tail_positions_cpu[step - 1, :n_active], non_blocking=True
                 )
+                self.tail_rope_positions_gpu[step - 1, :n_active].copy_(
+                    self.tail_rope_positions_cpu[step - 1, :n_active], non_blocking=True
+                )
                 self.tail_slot_mapping_gpu[step - 1, :n_active].copy_(
                     self.tail_slot_mapping_cpu[step - 1, :n_active], non_blocking=True
                 )
@@ -1298,6 +1361,7 @@ class Qwen4MtpSailDrafter:
                 sh_s, mh_s = self._forward_mtp(
                     tokens_gpu=self.tail_tokens_gpu[:n_active],
                     positions_gpu=self.tail_positions_gpu[step - 1, :n_active],
+                    rope_positions_gpu=self.tail_rope_positions_gpu[step - 1, :n_active],
                     req_slots_gpu=self.tail_req_slots_gpu[:n_active],
                     slot_mapping_gpu=self.tail_slot_mapping_gpu[step - 1, :n_active],
                     block_table_gpu=self.block_table_gpu[:n_active],

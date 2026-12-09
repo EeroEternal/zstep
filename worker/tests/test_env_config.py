@@ -654,3 +654,12 @@ def test_sail_allreduce_grid_precedence_logging_and_runner_ratchet(tmp_path) -> 
         assert "int(allreduce_blocks) if allreduce_blocks > 0" not in src
 
 
+def test_disable_vision_env_flag_parsing() -> None:
+    assert WorkerRuntimeConfig.from_env({}).disable_vision is False
+    assert WorkerRuntimeConfig.from_env({"ZSTEP_DISABLE_VISION": "1"}).disable_vision is True
+    assert WorkerRuntimeConfig.from_env({"ZSTEP_DISABLE_VISION": "true"}).disable_vision is True
+    assert WorkerRuntimeConfig.from_env({"ZSTEP_DISABLE_VISION": "0"}).disable_vision is False
+    assert WorkerRuntimeConfig.from_env({"ZSTEP_DISABLE_VISION": "off"}).disable_vision is False
+
+
+

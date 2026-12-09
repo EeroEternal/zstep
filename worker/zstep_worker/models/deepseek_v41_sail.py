@@ -413,7 +413,7 @@ class DeepSeekV41SailStepRunner:
                 device=self.device,
                 dtype=torch.bfloat16,
             )
-            if self.vision_cfg is not None
+            if (self.vision_cfg is not None and not self.runtime_config.disable_vision)
             else None
         )
         self._slot_mm_states: dict[int, SlotMultimodalState] = {}
