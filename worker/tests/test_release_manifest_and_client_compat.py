@@ -12,6 +12,8 @@ from pathlib import Path
 import sys
 import threading
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -33,9 +35,11 @@ def test_generate_and_verify_release_manifest(tmp_path: Path):
     assert manifest["rust_workspace"]["cargo_lock_packages"] > 0
     assert manifest["vllm_compat"]["tested_vllm_version"] == "0.31.0"
     assert "deploy/docker/Dockerfile.sm120" in manifest["dockerfiles_sha256"]
+    assert "deploy/docker/Dockerfile.ascend" in manifest["dockerfiles_sha256"]
     assert "deploy/docker/Dockerfile.sail" in manifest["dockerfiles_sha256"]
+    assert "deploy/docker/Dockerfile.sail-overlay" in manifest["dockerfiles_sha256"]
     assert len(manifest["capability_matrix"]) >= 4
-    assert len(manifest["third_party_license_boundaries"]) >= 5
+    assert len(manifest["third_party_license_boundaries"]) >= 6
 
     out = tmp_path / "manifest.json"
     out.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
@@ -429,3 +433,106 @@ def test_bench_competitive_serving_separates_chunks_from_tokens_and_checks_real_
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
+    ascend_df = (_REPO_ROOT / "deploy" / "docker" / "Dockerfile.ascend").read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["zs-server"]' in ascend_df
+    assert "ZSTEP_WORKER_ROOT=/opt/zstep/worker" in ascend_df
+    assert "build_ascend_aot.sh" in ascend_df
+
+    overlay_df = (_REPO_ROOT / "deploy" / "docker" / "Dockerfile.sail-overlay").read_text(
+        encoding="utf-8"
+    )
+    assert "FROM scratch" in overlay_df
+    assert "x86_64-unknown-linux-musl" in overlay_df
+    assert "public-mit-overlay-only" in overlay_df
+
+    aot_script = (_REPO_ROOT / "scripts" / "build_ascend_aot.sh").read_text(encoding="utf-8")
+    assert "liboptiling" in aot_script
+    assert "MAX_GLIBC" in aot_script
+    assert "RPATH|RUNPATH" in aot_script
+
+    pub = _load_script("publish_release_image")
+    pinned_digest = "vllm/vllm-openai@sha256:" + ("a" * 64)
+
+    # 1. Proprietary full SAIL vendor image MUST be blocked for public registries.
+    with pytest.raises(ValueError, match="Release-License-01"):
+        pub.validate_publish_inputs(
+            repo_root=_REPO_ROOT,
+            engine="zstep",
+            backend="sail",
+            tag="v1.6.2",
+            registry="ghcr.io/example",
+            base_image=pinned_digest,
+            mirror_registry="",
+            soc_version="Ascend910_9392",
+            push=False,
+            confirm_publish=False,
+            allow_dirty=True,
+            allow_mutable_base=False,
+            sign_image=False,
+        )
+
+    # 2. Unpinned base image MUST be rejected unless explicitly allowed for dry-run.
+    with pytest.raises(ValueError, match="Release-Pin-02"):
+        pub.validate_publish_inputs(
+            repo_root=_REPO_ROOT,
+            engine="zstep",
+            backend="sm120",
+            tag="v1.6.2",
+            registry="ghcr.io/example",
+            base_image="vllm/vllm-openai:v0.31.0",
+            mirror_registry="",
+            soc_version="",
+            push=False,
+            confirm_publish=False,
+            allow_dirty=True,
+            allow_mutable_base=False,
+            sign_image=False,
+        )
+
+    # 3. --push without --confirm-publish MUST fail closed.
+    with pytest.raises(ValueError, match="Release-Auth-01"):
+        pub.validate_publish_inputs(
+            repo_root=_REPO_ROOT,
+            engine="zstep",
+            backend="sail-overlay",
+            tag="v1.6.2",
+            registry="ghcr.io/example",
+            base_image="",
+            mirror_registry="",
+            soc_version="",
+            push=True,
+            confirm_publish=False,
+            allow_dirty=True,
+            allow_mutable_base=False,
+            sign_image=True,
+        )
+
+    # 4. Valid sail-overlay plan with mirror + cosign produces deterministic commands.
+    plan = pub.validate_publish_inputs(
+        repo_root=_REPO_ROOT,
+        engine="xengine",
+        backend="sail-overlay",
+        tag="v1.6.2",
+        registry="ghcr.io/example",
+        base_image="",
+        mirror_registry="registry.example.cn/public",
+        soc_version="",
+        push=True,
+        confirm_publish=True,
+        allow_dirty=True,
+        allow_mutable_base=False,
+        sign_image=True,
+    )
+    assert plan.image_ref == "ghcr.io/example/xengine:v1.6.2-sail-overlay"
+    assert plan.mirror_cmd[:3] == ["skopeo", "copy", "--all"]
+    assert plan.sign_cmd[:2] == ["cosign", "sign"]
+
+    # 5. Privacy scanner catches RFC1918 private IPs and workstation paths.
+    leaky = tmp_path / "leaky.txt"
+    ip_str = ".".join(["10", "8", "141", "36"])
+    leaky.write_text(f"ssh root@{ip_str}\n", encoding="utf-8")
+    hits = pub.scan_files_for_privacy_leaks(tmp_path, ["leaky.txt"])
+    assert any("private_ipv4" in h for h in hits)
