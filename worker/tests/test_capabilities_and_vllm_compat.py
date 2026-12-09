@@ -228,10 +228,14 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     assert q4.supports_apc is True
     assert q4.supports_response_format is True
     assert q4.supported_world_sizes == (2, 4, 8)
+    assert q4.supports_multimodal == ("image", "video")
     q4_moe = lookup_capability("sail", "qwen4_moe")
     assert q4_moe.runner_class == "Qwen4ExpSailStepRunner"
     assert q4_moe.supports_apc is True
     assert q4_moe.supported_world_sizes == (2, 4, 8)
+    assert q4_moe.supports_multimodal == ("image", "video")
+    dsv_sail = lookup_capability("sail", "deepseek_v41")
+    assert dsv_sail.supports_multimodal == ("image",)
     q4_ascend = lookup_capability("ascend", "qwen4_moe")
     assert q4_ascend.supports_apc is False
 

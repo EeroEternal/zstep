@@ -35,13 +35,15 @@ use zs_kv::{
 };
 use zs_wire::{
     DECODE_GRAPH_BUCKETS, KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, LOGIT_MASK_WORDS,
-    MAX_DECODE_GRAPH_SEQS, STEP_FLAG_DECODE_ONLY, STEP_FLAG_DEVICE_TOKENS, STEP_FLAG_LOGIT_MASK,
-    STEP_FLAG_NEXT_PREPUBLISHED, STEP_FLAG_PENALTY, STEP_FLAG_SAMPLING, StepHeader, StepOpcode,
+    MAX_DECODE_GRAPH_SEQS, MM_MANIFEST_PATH_BYTES, STEP_FLAG_DECODE_ONLY, STEP_FLAG_DEVICE_TOKENS,
+    STEP_FLAG_LOGIT_MASK, STEP_FLAG_MULTIMODAL, STEP_FLAG_NEXT_PREPUBLISHED, STEP_FLAG_PENALTY,
+    STEP_FLAG_SAMPLING, StepHeader, StepOpcode,
 };
 
 use crate::coordinator::{
     EngineConfig, EngineError, Result, SpeculativeConfig, SpeculativeMethod, WorkerCoordinator,
 };
+use crate::multimodal::MultimodalRequestPayload;
 use crate::select_graph_bucket;
 
 struct SlotPoolInner {
@@ -330,11 +332,24 @@ pub trait TokenConstraint: Send {
 struct PendingRequest {
     request_id: usize,
     prompt_tokens: Vec<i32>,
+    /// Optional APC prefix-cache key tokens (salted with negative IDs on multimodal spans).
+    cache_key_tokens: Option<Vec<i32>>,
+    /// Optional RAII-managed staged multimodal payload for vision-enabled models.
+    multimodal: Option<MultimodalRequestPayload>,
     target_output_len: usize,
     sampling: SamplingParams,
     constraint: Option<Box<dyn TokenConstraint>>,
     permit_time: Instant,
     submit_time: Instant,
+}
+
+impl PendingRequest {
+    #[inline]
+    fn apc_key_tokens(&self) -> &[i32] {
+        self.cache_key_tokens
+            .as_deref()
+            .unwrap_or(&self.prompt_tokens)
+    }
 }
 
 struct ActiveSequence {
@@ -346,6 +361,10 @@ struct ActiveSequence {
     kv_leases: Vec<BlockLease>,
     page_ids: Vec<i32>,
     prompt_tokens: Vec<i32>,
+    /// Optional APC prefix-cache key tokens (salted with negative IDs on multimodal spans).
+    cache_key_tokens: Option<Vec<i32>>,
+    /// Active staged multimodal payload retained until prompt prefill completes.
+    multimodal: Option<MultimodalRequestPayload>,
     prefilled_tokens: usize,
     /// Prompt tokens whose GPU prefill step has completed (`<= prefilled_tokens`).
     computed_prompt_tokens: usize,
@@ -414,6 +433,13 @@ fn allocate_kv_pages_with_eviction(
 }
 
 impl ActiveSequence {
+    #[inline]
+    fn apc_key_tokens(&self) -> &[i32] {
+        self.cache_key_tokens
+            .as_deref()
+            .unwrap_or(&self.prompt_tokens)
+    }
+
     #[cfg(test)]
     fn ensure_kv_pages(
         &mut self,
@@ -702,6 +728,7 @@ struct DriveMetricsOut<'a> {
 pub struct ServingEngine {
     coordinator: WorkerCoordinator,
     slot_pool: SlotPool,
+    slot_mm_dirty: Vec<bool>,
     kv_pool: BlockPool,
     pub(crate) ledger: ZsLedger,
     inflight_step_fences: [Option<(u64, SlotToken)>; 2],
@@ -867,7 +894,7 @@ fn admit_request_into_sequence(
         *queries_tokens += req.prompt_tokens.len() as u64;
         let node_tokens = tree.block_tokens() as usize;
         let max_reusable_nodes = req.prompt_tokens.len().saturating_sub(1) / node_tokens;
-        let lease = tree.match_prefix_bounded(&req.prompt_tokens, max_reusable_nodes);
+        let lease = tree.match_prefix_bounded(req.apc_key_tokens(), max_reusable_nodes);
         cached_tokens = lease.matched_tokens() as usize;
         *hits_tokens += cached_tokens as u64;
         if cached_tokens > 0 {
@@ -914,6 +941,8 @@ fn admit_request_into_sequence(
         kv_leases: Vec::new(),
         page_ids,
         prompt_tokens: req.prompt_tokens,
+        cache_key_tokens: req.cache_key_tokens,
+        multimodal: req.multimodal,
         prefilled_tokens: cached_tokens,
         computed_prompt_tokens: cached_tokens,
         cached_prefix_tokens: cached_tokens,
@@ -1040,7 +1069,7 @@ fn promote_completed_prefixes_in_batch(
         let new_prefix_lease = tree
             .extend_prefix_with_aux(
                 existing_lease,
-                &seq.prompt_tokens[start_tokens..target_tokens],
+                &seq.apc_key_tokens()[start_tokens..target_tokens],
                 node_kv_leases,
                 new_aux,
             )
@@ -1208,10 +1237,16 @@ fn preempt_active_sequence_for_recompute(
     let emitted = victim.generated_tokens.len();
     let mut resumed_prompt = std::mem::take(&mut victim.prompt_tokens);
     resumed_prompt.extend_from_slice(&victim.generated_tokens);
+    let resumed_cache_keys = victim.cache_key_tokens.take().map(|mut keys| {
+        keys.extend_from_slice(&victim.generated_tokens);
+        keys
+    });
     let remaining_target = victim.target_output_len.saturating_sub(emitted).max(1);
     let pending = PendingRequest {
         request_id: victim.request_id,
         prompt_tokens: resumed_prompt,
+        cache_key_tokens: resumed_cache_keys,
+        multimodal: victim.multimodal.take(),
         target_output_len: remaining_target,
         sampling: victim.sampling,
         constraint: victim.constraint.take(),
@@ -1296,7 +1331,7 @@ fn estimate_prefill_backlog_tokens(
     }
     for req in waiting_permitted {
         let (_, cached_tokens, _, _) = peek_request_admission_with_mode(
-            &req.prompt_tokens,
+            req.apc_key_tokens(),
             req.target_output_len,
             page_block_tokens,
             kv_pool,
@@ -1387,7 +1422,7 @@ fn select_next_waiting_candidate(
         let front = waiting_permitted.front()?;
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
             peek_request_admission_with_mode(
-                &front.prompt_tokens,
+                front.apc_key_tokens(),
                 front.target_output_len,
                 page_block_tokens,
                 kv_pool,
@@ -1418,7 +1453,7 @@ fn select_next_waiting_candidate(
         if let Some((idx, req)) = oldest_starved {
             let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
                 peek_request_admission_with_mode(
-                    &req.prompt_tokens,
+                    req.apc_key_tokens(),
                     req.target_output_len,
                     page_block_tokens,
                     kv_pool,
@@ -1444,7 +1479,7 @@ fn select_next_waiting_candidate(
     for (idx, req) in waiting_permitted.iter().enumerate() {
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
             peek_request_admission_with_mode(
-                &req.prompt_tokens,
+                req.apc_key_tokens(),
                 req.target_output_len,
                 page_block_tokens,
                 kv_pool,
@@ -1585,6 +1620,7 @@ impl ServingEngine {
         Ok(Self {
             coordinator,
             slot_pool: SlotPool::new(geometry.max_seqs),
+            slot_mm_dirty: vec![false; geometry.max_seqs as usize],
             kv_pool: BlockPool::new(CacheGroupKind::GlobalAndIndex, num_kv_pages),
             ledger,
             inflight_step_fences: [None, None],
@@ -1822,6 +1858,144 @@ impl ServingEngine {
         self.dram_cache
             .as_ref()
             .map_or(0, DramPrefixCache::loading_area_pages)
+    }
+
+    /// Publish and await one [`StepOpcode::EncodeMultimodal`] micro-step across all workers
+    /// so every rank runs the Vision Tower (or records the mRoPE delta on APC hit) for `req_slot`
+    /// before its prefill chunk is scheduled.
+    fn execute_encode_multimodal(
+        &mut self,
+        req_slot: u32,
+        manifest_path: &str,
+        cached_prefix_tokens: usize,
+    ) -> Result<()> {
+        let path_bytes = manifest_path.as_bytes();
+        if path_bytes.len() > MM_MANIFEST_PATH_BYTES {
+            return Err(EngineError::Protocol(format!(
+                "multimodal manifest path length {} exceeds maximum {}",
+                path_bytes.len(),
+                MM_MANIFEST_PATH_BYTES
+            )));
+        }
+        self.step_cursor += 1;
+        let encode_sid = self.step_cursor;
+        {
+            let mut plan = self.coordinator.plan_slot_mut(encode_sid)?;
+            let dst = plan.mm_manifest_path_mut()?;
+            if !path_bytes.is_empty() {
+                dst[..path_bytes.len()].copy_from_slice(path_bytes);
+            }
+            if path_bytes.len() < dst.len() {
+                dst[path_bytes.len()..].fill(0);
+            }
+            *plan.header_mut()? = StepHeader {
+                step_id: AtomicU64::new(0),
+                opcode: StepOpcode::EncodeMultimodal as u32,
+                num_seqs: req_slot,
+                num_encoder_tokens: path_bytes.len() as u32,
+                encoder_graph_bucket: 0,
+                num_decoder_rows: cached_prefix_tokens as u32,
+                decoder_graph_bucket: 0,
+                num_sample_rows: 0,
+                is_dspark_verify: 0,
+                flags: STEP_FLAG_MULTIMODAL,
+                _reserved: [0; 3],
+            };
+        }
+        let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+        self.coordinator.publish_step(encode_sid)?;
+        if let Err(err) = self.coordinator.wait_step_completed(encode_sid) {
+            self.ledger
+                .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+            return Err(err);
+        }
+        self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+        let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
+        Ok(())
+    }
+
+    /// Admit admissible waiting multimodal requests and run [`Self::execute_encode_multimodal`]
+    /// synchronously before allocating the next `NormalStep` `step_id`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors stage_prefill_step admission arguments"
+    )]
+    fn prepare_admissible_multimodal_requests(
+        &mut self,
+        active: &mut Vec<ActiveSequence>,
+        slot_to_active: &mut [usize],
+        waiting_permitted: &mut VecDeque<PendingRequest>,
+        max_seqs: usize,
+        page_block_tokens: usize,
+        max_pages_per_seq: usize,
+        now: Instant,
+    ) -> Result<()> {
+        // Release worker-side GPU multimodal tensors and mRoPE deltas for any slot whose
+        // multimodal sequence has finished, cancelled, or been preempted.
+        let dirty_len = self.slot_mm_dirty.len().min(slot_to_active.len());
+        for slot_id in 0..dirty_len {
+            if self.slot_mm_dirty[slot_id] && slot_to_active[slot_id] == usize::MAX {
+                self.execute_encode_multimodal(slot_id as u32, "", 0)?;
+                self.slot_mm_dirty[slot_id] = false;
+            }
+        }
+        if !waiting_permitted.iter().any(|r| r.multimodal.is_some()) {
+            return Ok(());
+        }
+        while active.len() < max_seqs {
+            let Some(sel) = select_next_waiting_candidate(
+                active,
+                waiting_permitted,
+                &self.slot_pool,
+                &self.kv_pool,
+                self.prefix_tree.as_ref(),
+                max_seqs,
+                page_block_tokens,
+                self.loading_area_pages(),
+                self.prefill_chunk_align,
+                self.prefill_policy,
+                self.optimistic_kv_admission,
+                now,
+                None,
+            ) else {
+                break;
+            };
+            if waiting_permitted[sel.index].multimodal.is_none() {
+                break;
+            }
+            let req = waiting_permitted.remove(sel.index).ok_or_else(|| {
+                EngineError::Protocol("waiting queue unexpectedly empty".to_owned())
+            })?;
+            let slot_lease = self.slot_pool.allocate().ok_or_else(|| {
+                EngineError::Protocol("SlotPool unexpectedly exhausted".to_owned())
+            })?;
+            let slot_id = slot_lease.id() as usize;
+            let seq = admit_request_into_sequence(
+                req,
+                slot_lease,
+                sel.demand_pages,
+                max_pages_per_seq,
+                self.prefix_tree.as_mut(),
+                self.recurrent_pool.is_some(),
+                &mut self.prefix_cache_queries_tokens,
+                &mut self.prefix_cache_hits_tokens,
+                &mut self.shadow_page_table,
+                &mut self.dirty_pt_slots,
+            )?;
+            if let Some(mm) = seq.multimodal.as_ref()
+                && mm.needs_worker_dispatch(seq.cached_prefix_tokens)
+            {
+                let path = mm.manifest_path_str().to_owned();
+                let cached = seq.cached_prefix_tokens;
+                self.execute_encode_multimodal(slot_id as u32, &path, cached)?;
+                if let Some(dirty) = self.slot_mm_dirty.get_mut(slot_id) {
+                    *dirty = true;
+                }
+            }
+            slot_to_active[slot_id] = active.len();
+            active.push(seq);
+        }
+        Ok(())
     }
 
     /// Publish and await one or more [`StepOpcode::KvTransfer`] micro-steps across all workers.
@@ -2085,7 +2259,7 @@ impl ServingEngine {
             now,
             None,
         ) {
-            let prompt = waiting_permitted[sel.index].prompt_tokens.clone();
+            let prompt = waiting_permitted[sel.index].apc_key_tokens().to_vec();
             let target_output_len = waiting_permitted[sel.index].target_output_len;
             let _ = self.reload_dram_prefix_into_hbm(&prompt)?;
             let (_, _, extra_demand, _) = peek_request_admission_with_mode(
@@ -2483,6 +2657,8 @@ impl ServingEngine {
             .map(|(idx, (prompt, &target_output_len))| PendingRequest {
                 request_id: idx,
                 prompt_tokens: prompt.clone(),
+                cache_key_tokens: None,
+                multimodal: None,
                 target_output_len,
                 sampling: SamplingParams::default(),
                 constraint: None,
@@ -2562,6 +2738,8 @@ impl ServingEngine {
                 waiting_permitted.push_back(PendingRequest {
                     request_id: req_id,
                     prompt_tokens: prompt,
+                    cache_key_tokens: None,
+                    multimodal: None,
                     target_output_len: spec.output_len,
                     sampling: SamplingParams::default(),
                     constraint: None,
@@ -2707,6 +2885,15 @@ impl ServingEngine {
                     waiting_permitted,
                     step_tokens_per_seq,
                     max_step_tokens,
+                )?;
+                self.prepare_admissible_multimodal_requests(
+                    &mut active,
+                    &mut slot_to_active,
+                    waiting_permitted,
+                    max_seqs,
+                    page_block_tokens,
+                    max_pages_per_seq,
+                    step_now,
                 )?;
                 let waiting_admissible = self.front_request_admissible(
                     &active,
@@ -3091,6 +3278,8 @@ impl ServingEngine {
                         waiting_permitted.push_back(PendingRequest {
                             request_id: req_id,
                             prompt_tokens: prompt,
+                            cache_key_tokens: None,
+                            multimodal: None,
                             target_output_len: target_out,
                             sampling: SamplingParams::default(),
                             constraint: None,
@@ -3139,6 +3328,7 @@ impl ServingEngine {
         let mut any_sampling = false;
         let mut any_penalty = false;
         let mut any_logit_mask = false;
+        let mut any_multimodal = false;
 
         let partial_indices = ordered_partial_prefill_indices(active, self.prefill_policy, now);
         for active_idx in partial_indices {
@@ -3152,6 +3342,9 @@ impl ServingEngine {
             ) else {
                 continue;
             };
+            if seq.multimodal.is_some() {
+                any_multimodal = true;
+            }
             let sample_row_index = (chunk_end == seq.prompt_tokens.len()).then(|| {
                 let row = num_sample_rows;
                 num_sample_rows += 1;
@@ -3199,6 +3392,9 @@ impl ServingEngine {
                 break;
             };
             let prompt_len = waiting_permitted[sel.index].prompt_tokens.len();
+            if waiting_permitted[sel.index].multimodal.is_some() {
+                break;
+            }
             if prompt_len == 0 {
                 return Err(EngineError::Protocol(
                     "prompt length must be positive".to_owned(),
@@ -3286,6 +3482,9 @@ impl ServingEngine {
         }
         if any_logit_mask {
             flags |= STEP_FLAG_LOGIT_MASK;
+        }
+        if any_multimodal {
+            flags |= STEP_FLAG_MULTIMODAL;
         }
         *plan.header_mut()? = StepHeader {
             step_id: AtomicU64::new(0),
@@ -3414,6 +3613,7 @@ impl ServingEngine {
         let mut any_sampling = false;
         let mut any_penalty = false;
         let mut any_logit_mask = false;
+        let mut any_multimodal = false;
         let mut any_spec_drafts = false;
         let has_recurrent_pool = self.recurrent_pool.is_some();
 
@@ -3555,6 +3755,9 @@ impl ServingEngine {
                 continue;
             }
             let seq = &mut active[active_idx];
+            if seq.multimodal.is_some() {
+                any_multimodal = true;
+            }
             let sample_row_index = (chunk_end == prompt_len).then(|| {
                 let row = num_sample_rows;
                 num_sample_rows += 1;
@@ -3605,6 +3808,9 @@ impl ServingEngine {
                 break;
             };
             let prompt_len = waiting_permitted[sel.index].prompt_tokens.len();
+            if waiting_permitted[sel.index].multimodal.is_some() {
+                break;
+            }
             if prompt_len == 0 {
                 return Err(EngineError::Protocol(
                     "prompt length must be positive".to_owned(),
@@ -3695,6 +3901,9 @@ impl ServingEngine {
         }
         if any_logit_mask {
             flags |= STEP_FLAG_LOGIT_MASK;
+        }
+        if any_multimodal {
+            flags |= STEP_FLAG_MULTIMODAL;
         }
 
         let mut plan = self.coordinator.plan_slot_mut(step_id)?;

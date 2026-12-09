@@ -26,11 +26,15 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod coordinator;
+pub mod multimodal;
 mod serving;
 
 pub use coordinator::{
     CoordinatorMetrics, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineError, SpeculativeConfig,
     SpeculativeMethod, WorkerCoordinator, WorkerLaunchConfig,
+};
+pub use multimodal::{
+    MultimodalRequestPayload, StagedMmItemSpec, StagedMmManifestSpec, stage_multimodal_payload,
 };
 pub use serving::{
     AggregateMetric, BENCHMARK_RANDOM_SEED, BenchmarkProvenance, BenchmarkTierResult,

@@ -21,10 +21,10 @@
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use zs_wire::{
-    LOGIT_MASK_WORDS, MAX_DECODE_GRAPH_SEQS, MAX_WORKERS, SHM_SUPERBLOCK_REGION_BYTES,
-    SUPERBLOCK_ABORT_OFFSET, SeqStepOutput, ShmGeometry, ShmSuperblock, StepHeader, StepPlanLayout,
-    StepResultHeader, WORKER_STATES_OFFSET, WORKER_STATES_REGION_BYTES, WorkerSlotState,
-    ZSTEP_PROTOCOL_VERSION, ZSTEP_SHM_MAGIC,
+    LOGIT_MASK_WORDS, MAX_DECODE_GRAPH_SEQS, MAX_WORKERS, MM_MANIFEST_PATH_BYTES,
+    SHM_SUPERBLOCK_REGION_BYTES, SUPERBLOCK_ABORT_OFFSET, SeqStepOutput, ShmGeometry,
+    ShmSuperblock, StepHeader, StepPlanLayout, StepResultHeader, WORKER_STATES_OFFSET,
+    WORKER_STATES_REGION_BYTES, WorkerSlotState, ZSTEP_PROTOCOL_VERSION, ZSTEP_SHM_MAGIC,
 };
 
 use crate::{Result, SharedMemoryArena, ShmError};
@@ -456,6 +456,13 @@ impl StepPlanSlotMut<'_> {
         logit_mask_bits_offset,
         u32,
         |g: ShmGeometry| g.max_seqs as usize * LOGIT_MASK_WORDS
+    );
+    plan_accessors!(
+        mm_manifest_path,
+        mm_manifest_path_mut,
+        mm_manifest_path_offset,
+        u8,
+        |_g: ShmGeometry| MM_MANIFEST_PATH_BYTES
     );
 
     /// Release-publish the step ID after all header fields and payload arrays are complete.

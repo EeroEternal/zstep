@@ -1743,6 +1743,7 @@ def _qwen4_attn_prologue_with_idx_decode_kernel(
     cos_ptr,
     sin_ptr,
     positions_ptr,
+    rope_positions_ptr,
     req_slots_ptr,
     slot_mapping_ptr,
     q_out_ptr,
@@ -1772,6 +1773,7 @@ def _qwen4_attn_prologue_with_idx_decode_kernel(
         return
 
     pos = tl.load(positions_ptr + row).to(tl.int64)
+    rope_pos = tl.load(rope_positions_ptr + row).to(tl.int64)
     half_d = tl.arange(0, 32)
 
     if item < N_Q_HEADS:
@@ -1789,10 +1791,10 @@ def _qwen4_attn_prologue_with_idx_decode_kernel(
 
         q0 = tl.load(out_base + half_d).to(tl.float32)
         q1 = tl.load(out_base + 32 + half_d).to(tl.float32)
-        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
-        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
-        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
-        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        c0 = tl.load(cos_ptr + rope_pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + rope_pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + rope_pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + rope_pos * 64 + 32 + half_d).to(tl.float32)
         tl.store(out_base + half_d, (q0 * c0 - q1 * s0).to(tl.bfloat16))
         tl.store(out_base + 32 + half_d, (q1 * c1 + q0 * s1).to(tl.bfloat16))
     elif item == N_Q_HEADS:
@@ -1817,10 +1819,10 @@ def _qwen4_attn_prologue_with_idx_decode_kernel(
 
         k0 = tl.load(k_dst + half_d).to(tl.float32)
         k1 = tl.load(k_dst + 32 + half_d).to(tl.float32)
-        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
-        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
-        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
-        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        c0 = tl.load(cos_ptr + rope_pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + rope_pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + rope_pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + rope_pos * 64 + 32 + half_d).to(tl.float32)
         tl.store(k_dst + half_d, (k0 * c0 - k1 * s0).to(tl.bfloat16))
         tl.store(k_dst + 32 + half_d, (k1 * c1 + k0 * s1).to(tl.bfloat16))
     elif item == N_Q_HEADS + 1:
@@ -1867,7 +1869,7 @@ def _qwen4_attn_prologue_with_idx_decode_kernel(
             k1 = m1 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 32 + half_d).to(tl.float32))
             k_hi = m_hi * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 64 + d64).to(tl.float32))
 
-            first_pos = pos - 3
+            first_pos = tl.maximum(rope_pos - 3, 0)
             c0 = tl.load(cos_ptr + first_pos * 64 + half_d).to(tl.float32)
             s0 = tl.load(sin_ptr + first_pos * 64 + half_d).to(tl.float32)
             c1 = tl.load(cos_ptr + first_pos * 64 + 32 + half_d).to(tl.float32)
@@ -1898,10 +1900,10 @@ def _qwen4_attn_prologue_with_idx_decode_kernel(
         q1 = q1_raw * inv_rms * (1.0 + tl.load(idx_q_norm_w_ptr + 32 + half_d).to(tl.float32))
         q_hi = q_hi_raw * inv_rms * (1.0 + tl.load(idx_q_norm_w_ptr + 64 + d64).to(tl.float32))
 
-        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
-        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
-        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
-        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        c0 = tl.load(cos_ptr + rope_pos * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + rope_pos * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + rope_pos * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + rope_pos * 64 + 32 + half_d).to(tl.float32)
 
         q_dst = idx_q_out_ptr + (row * 4 + qh) * 128
         tl.store(q_dst + half_d, (q0 * c0 - q1 * s0).to(tl.bfloat16))
@@ -1928,6 +1930,7 @@ def _qwen4_qsa_idx_compress_prefill_kernel(
     stride_tail_seq,
     eps,
     K_IDX_OFF: tl.constexpr = 2560,
+    USE_ROW_COS_SIN: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     blk_slot = tl.program_id(1).to(tl.int64)
@@ -1980,10 +1983,11 @@ def _qwen4_qsa_idx_compress_prefill_kernel(
         k1 = m1 * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 32 + half_d).to(tl.float32))
         k_hi = m_hi * inv_rms * (1.0 + tl.load(idx_k_norm_w_ptr + 64 + d64).to(tl.float32))
 
-        c0 = tl.load(cos_ptr + b_pos * 64 + half_d).to(tl.float32)
-        s0 = tl.load(sin_ptr + b_pos * 64 + half_d).to(tl.float32)
-        c1 = tl.load(cos_ptr + b_pos * 64 + 32 + half_d).to(tl.float32)
-        s1 = tl.load(sin_ptr + b_pos * 64 + 32 + half_d).to(tl.float32)
+        cos_idx = tl.maximum(q_start, q_start + (b_pos - start_pos)) if USE_ROW_COS_SIN else b_pos
+        c0 = tl.load(cos_ptr + cos_idx * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + cos_idx * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_idx * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + cos_idx * 64 + 32 + half_d).to(tl.float32)
 
         p_idx = b // 4
         b_off = b % 4
@@ -2418,9 +2422,11 @@ def qwen4_attn_prologue_with_idx_decode(
     page_size: int = 16,
     eps: float = 1e-6,
     n_q_heads: int = 3,
+    rope_positions: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     rows = qkv_idx.shape[0]
     n_items = (n_q_heads + 6) if write_idx_q else (n_q_heads + 2)
+    eff_rope_positions = positions if rope_positions is None else rope_positions
     _qwen4_attn_prologue_with_idx_decode_kernel[(rows, n_items)](
         qkv_idx,
         q_norm_w,
@@ -2430,6 +2436,7 @@ def qwen4_attn_prologue_with_idx_decode(
         cos,
         sin,
         positions,
+        eff_rope_positions,
         req_slots,
         slot_mapping,
         q_out,
@@ -2470,6 +2477,7 @@ def qwen4_qsa_idx_compress_prefill(
     max_seq_len: int,
     eps: float = 1e-6,
     n_q_heads: int = 3,
+    use_row_cos_sin: bool = False,
 ) -> None:
     max_blks = max(1, (max_seq_len + 3) // 4 + 1)
     _qwen4_qsa_idx_compress_prefill_kernel[(num_seqs, max_blks)](
@@ -2490,6 +2498,7 @@ def qwen4_qsa_idx_compress_prefill(
         idx_k_raw_tail.stride(0),
         eps,
         K_IDX_OFF=n_q_heads * 512 + 1024,
+        USE_ROW_COS_SIN=use_row_cos_sin,
         num_warps=4,
     )
 
@@ -3085,6 +3094,7 @@ def _qwen4_qsa_idx_tile_q_prefill_kernel(
     max_q_blks,
     BLOCK_M: tl.constexpr,
     Q_IDX_OFF: tl.constexpr = 2048,
+    USE_ROW_COS_SIN: tl.constexpr = False,
 ):
     """Compute mean normed+RoPE indexer Q [4, 128] per BLOCK_M prefill query tile."""
     seq_idx = tl.program_id(0).to(tl.int64)
@@ -3109,7 +3119,7 @@ def _qwen4_qsa_idx_tile_q_prefill_kernel(
     acc1 = tl.zeros([32], dtype=tl.float32)
     acc_hi = tl.zeros([64], dtype=tl.float32)
     for r in range(m_start, m_end):
-        pos = tl.load(positions_ptr + r).to(tl.int64)
+        cos_idx = r if USE_ROW_COS_SIN else tl.load(positions_ptr + r).to(tl.int64)
         base = qkv_idx_ptr + r * stride_qkv_row + Q_IDX_OFF + qh * 128
         r0 = tl.load(base + half_d).to(tl.float32)
         r1 = tl.load(base + 32 + half_d).to(tl.float32)
@@ -3119,10 +3129,10 @@ def _qwen4_qsa_idx_tile_q_prefill_kernel(
         q0 = r0 * inv_rms * qw0
         q1 = r1 * inv_rms * qw1
         q_hi = r_hi * inv_rms * qw_hi
-        c0 = tl.load(cos_ptr + pos * 64 + half_d).to(tl.float32)
-        s0 = tl.load(sin_ptr + pos * 64 + half_d).to(tl.float32)
-        c1 = tl.load(cos_ptr + pos * 64 + 32 + half_d).to(tl.float32)
-        s1 = tl.load(sin_ptr + pos * 64 + 32 + half_d).to(tl.float32)
+        c0 = tl.load(cos_ptr + cos_idx * 64 + half_d).to(tl.float32)
+        s0 = tl.load(sin_ptr + cos_idx * 64 + half_d).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_idx * 64 + 32 + half_d).to(tl.float32)
+        s1 = tl.load(sin_ptr + cos_idx * 64 + 32 + half_d).to(tl.float32)
         acc0 += q0 * c0 - q1 * s0
         acc1 += q1 * c1 + q0 * s1
         acc_hi += q_hi
@@ -3409,6 +3419,7 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
     budget: int = 2048,
     page_size: int = 16,
     n_q_heads: int = 3,
+    use_row_cos_sin: bool = False,
 ) -> torch.Tensor:
     """Long-context (>2048) Block-4 Top-512 sparse tiled FlashAttention-2 prefill."""
     rows = q.shape[0]
@@ -3432,6 +3443,7 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
         max_q_blks,
         BLOCK_M=block_m,
         Q_IDX_OFF=n_q_heads * 512 + 512,
+        USE_ROW_COS_SIN=use_row_cos_sin,
         num_warps=4,
     )
     score_cols = max(topk_blocks, triton.cdiv((max_kv_pos + 1) // 4, 64) * 64)

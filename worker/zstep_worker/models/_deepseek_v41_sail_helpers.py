@@ -468,6 +468,7 @@ class _LayerWeights:
     hc_attn_fn_ozaki_bf16: torch.Tensor | None = None
     hc_ffn_fn_ozaki_bf16: torch.Tensor | None = None
     gate_weight_ozaki_bf16: torch.Tensor | None = None
+    gate_bias_vl_f32: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)

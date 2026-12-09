@@ -48,6 +48,7 @@ class BackendCapability:
     supports_tool_calling: bool
     requires_vllm: bool
     required_page_block_tokens: int | None = None
+    supports_multimodal: tuple[str, ...] = ()
     verified_evidence: str = ""
     notes: str = ""
 
@@ -140,6 +141,7 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
+        supports_multimodal=("image",),
         verified_evidence="8x PPU-ZW810E TP8 (`docs/14`, `#106` SAIL E2E @ `06ecec0`)",
         notes="Standalone SAIL/Triton runner; optional vLLM import only for custom op registration.",
     ),
@@ -157,6 +159,7 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
+        supports_multimodal=("image", "video"),
         verified_evidence="8x PPU-ZW810E TP2/TP4/TP8 (`docs/24`, APC + MTP-3 verified)",
         notes="TP=2/4/8 SAIL runner (Qwen3.8-Flash-Next & Qwen4-35B-A3B) with GDN + PLE recurrent checkpoint APC and MTP-3.",
     ),
@@ -205,10 +208,10 @@ def render_support_matrix_markdown() -> str:
 
     header = (
         "| Backend | Hardware Target | `model_type` (`config.json`) | Runner | Precisions "
-        "| World / PP | Page Block | CUDA Graph | APC | Spec Decode | `response_format` "
+        "| World / PP | Page Block | CUDA Graph | APC | Spec Decode | Multimodal | `response_format` "
         "| Tool Calling | Requires `vllm` | Verified Evidence |"
     )
-    sep = "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    sep = "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     rows = [header, sep]
     for cap in CAPABILITY_MATRIX:
         models = ", ".join(f"`{mt}`" for mt in cap.model_types)
@@ -221,6 +224,7 @@ def render_support_matrix_markdown() -> str:
             else "runner-defined"
         )
         specs = ", ".join(f"`{s}`" for s in cap.supports_spec_methods)
+        mm = ", ".join(f"`{m}`" for m in cap.supports_multimodal) if cap.supports_multimodal else "text-only"
         apc = "Yes" if cap.supports_apc else "No (auto-disabled)"
         rf = "Yes" if cap.supports_response_format else "No"
         tc = "Yes" if cap.supports_tool_calling else "No"
@@ -230,7 +234,7 @@ def render_support_matrix_markdown() -> str:
         rows.append(
             f"| `{cap.backend}` | {cap.hardware_target} | {models} | `{cap.runner_class}` "
             f"| {precs} | `{worlds}` / `PP={pps}` | {page_blk} | {cg} | {apc} | {specs} "
-            f"| {rf} | {tc} | {vllm_req} | {evidence} |"
+            f"| {mm} | {rf} | {tc} | {vllm_req} | {evidence} |"
         )
     return "\n".join(rows)
 
