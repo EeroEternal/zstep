@@ -381,18 +381,27 @@ def _paged_gqa_decode_reduce_gated_kernel(
     stride_acc_split,
     num_active_seqs,
     SPLIT_K: tl.constexpr,
+    N_Q_LOCAL: tl.constexpr = 2,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1).to(tl.int64)
     d = tl.arange(0, 256)
+    row_stride = N_Q_LOCAL * 256
 
     if seq_idx >= num_active_seqs:
-        tl.store(out_ptr + seq_idx * 512 + head_idx * 256 + d, tl.zeros([256], dtype=tl.bfloat16))
+        tl.store(
+            out_ptr + seq_idx * row_stride + head_idx * 256 + d,
+            tl.zeros([256], dtype=tl.bfloat16),
+        )
         return
 
     splits = tl.arange(0, SPLIT_K)
-    m_vals = tl.load(partial_m_ptr + seq_idx * SPLIT_K * 2 + splits * 2 + head_idx)
-    l_vals = tl.load(partial_l_ptr + seq_idx * SPLIT_K * 2 + splits * 2 + head_idx)
+    m_vals = tl.load(
+        partial_m_ptr + seq_idx * SPLIT_K * N_Q_LOCAL + splits * N_Q_LOCAL + head_idx
+    )
+    l_vals = tl.load(
+        partial_l_ptr + seq_idx * SPLIT_K * N_Q_LOCAL + splits * N_Q_LOCAL + head_idx
+    )
     m_max = tl.max(m_vals, axis=0)
     has_any = l_vals > 0.0
     scales = tl.where(has_any, tl.exp(m_vals - m_max), 0.0)
@@ -400,20 +409,26 @@ def _paged_gqa_decode_reduce_gated_kernel(
 
     acc = tl.zeros([256], dtype=tl.float32)
     for s in range(SPLIT_K):
-        l_s = tl.load(partial_l_ptr + seq_idx * SPLIT_K * 2 + s * 2 + head_idx)
+        l_s = tl.load(partial_l_ptr + seq_idx * SPLIT_K * N_Q_LOCAL + s * N_Q_LOCAL + head_idx)
         if l_s > 0.0:
-            m_s = tl.load(partial_m_ptr + seq_idx * SPLIT_K * 2 + s * 2 + head_idx)
+            m_s = tl.load(
+                partial_m_ptr + seq_idx * SPLIT_K * N_Q_LOCAL + s * N_Q_LOCAL + head_idx
+            )
             w_s = tl.exp(m_s - m_max)
             part = tl.load(
-                partial_acc_ptr + seq_idx * stride_acc_seq + s * stride_acc_split + head_idx * 256 + d
+                partial_acc_ptr
+                + seq_idx * stride_acc_seq
+                + s * stride_acc_split
+                + head_idx * 256
+                + d
             )
             acc += part * w_s
 
     inv_l = tl.where(l_sum > 0.0, 1.0 / l_sum, 0.0)
     attn_bf16 = (acc * inv_l).to(tl.bfloat16)
-    gate = tl.load(gate_ptr + seq_idx * 512 + head_idx * 256 + d).to(tl.float32)
+    gate = tl.load(gate_ptr + seq_idx * row_stride + head_idx * 256 + d).to(tl.float32)
     gated = (attn_bf16.to(tl.float32) * tl.sigmoid(gate)).to(tl.bfloat16)
-    tl.store(out_ptr + seq_idx * 512 + head_idx * 256 + d, gated)
+    tl.store(out_ptr + seq_idx * row_stride + head_idx * 256 + d, gated)
 
 
 @triton.jit
@@ -1932,22 +1947,26 @@ def _router_softmax256_topk8_and_shared_act_kernel(
     shared_inter_ptr,
     stride_rs_row,
     num_active_rows,
+    INTER_LOCAL: tl.constexpr = 64,
 ):
-    # router_shared row (392 cols):
-    # [0:256]   router logits
-    # [256]     shared_expert_gate logit (padded to [256:264])
-    # [264:328] shared_expert gate_proj (64 cols)
-    # [328:392] shared_expert up_proj   (64 cols)
+    # router_shared row (264 + 2 * INTER_LOCAL cols):
+    # [0:256]                                  router logits
+    # [256]                                    shared_expert_gate logit (padded to [256:264])
+    # [264 : 264 + INTER_LOCAL]                shared_expert gate_proj
+    # [264 + INTER_LOCAL : 264 + 2*INTER_LOCAL] shared_expert up_proj
     row = tl.program_id(0).to(tl.int64)
     e = tl.arange(0, 256)
-    c64 = tl.arange(0, 64)
+    c_inter = tl.arange(0, INTER_LOCAL)
 
     if row >= num_active_rows:
         for k in tl.static_range(0, 8):
             tl.store(topk_ids_ptr + row * 8 + k, 256)
             tl.store(topk_weights_ptr + row * 8 + k, tl.zeros([], dtype=tl.bfloat16))
         tl.store(shared_gate_scale_ptr + row, 0.0)
-        tl.store(shared_inter_ptr + row * 64 + c64, tl.zeros([64], dtype=tl.bfloat16))
+        tl.store(
+            shared_inter_ptr + row * INTER_LOCAL + c_inter,
+            tl.zeros([INTER_LOCAL], dtype=tl.bfloat16),
+        )
         return
 
     base = router_shared_ptr + row * stride_rs_row
@@ -1978,10 +1997,10 @@ def _router_softmax256_topk8_and_shared_act_kernel(
     sg_logit = tl.load(base + 256).to(tl.float32)
     tl.store(shared_gate_scale_ptr + row, tl.sigmoid(sg_logit))
 
-    sh_gate = tl.load(base + 264 + c64).to(tl.float32)
-    sh_up = tl.load(base + 328 + c64).to(tl.float32)
+    sh_gate = tl.load(base + 264 + c_inter).to(tl.float32)
+    sh_up = tl.load(base + 264 + INTER_LOCAL + c_inter).to(tl.float32)
     sh_act = (sh_gate * tl.sigmoid(sh_gate)) * sh_up
-    tl.store(shared_inter_ptr + row * 64 + c64, sh_act.to(tl.bfloat16))
+    tl.store(shared_inter_ptr + row * INTER_LOCAL + c_inter, sh_act.to(tl.bfloat16))
 
 
 @triton.jit
@@ -1998,6 +2017,7 @@ def _fused_moe_gate_up_silu_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 64,
 ):
     tile_id = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
@@ -2026,13 +2046,15 @@ def _fused_moe_gate_up_silu_kernel(
             other=0.0,
         )
         wg_tile = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :])
-        wu_tile = tl.load(w_expert_base + (64 + offs_n[:, None]) * stride_wn + offs_k[None, :])
+        wu_tile = tl.load(
+            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
+        )
         acc_gate += tl.dot(x_tile, tl.trans(wg_tile))
         acc_up += tl.dot(x_tile, tl.trans(wu_tile))
 
     act = (acc_gate * tl.sigmoid(acc_gate)) * acc_up
     tl.store(
-        moe_inter_ptr + pair_ids[:, None] * 64 + offs_n[None, :],
+        moe_inter_ptr + pair_ids[:, None] * INTER_LOCAL + offs_n[None, :],
         act.to(tl.bfloat16),
         mask=valid_m[:, None],
     )
@@ -2051,6 +2073,7 @@ def _fused_moe_down_kernel(
     stride_wn,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 64,
 ):
     tile_id = tl.program_id(0).to(tl.int64)
     n_blk = tl.program_id(1).to(tl.int64)
@@ -2065,20 +2088,22 @@ def _fused_moe_down_kernel(
     valid_m = pair_ids >= 0
     safe_pairs = tl.where(valid_m, pair_ids, 0)
 
-    offs_k = tl.arange(0, 64)
     offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k_off in range(0, INTER_LOCAL, 64):
+        offs_k = k_off + tl.arange(0, 64)
+        inter_tile = tl.load(
+            moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wd_tile = tl.load(
+            w_down_ptr + expert_id * stride_we + offs_n[:, None] * stride_wn + offs_k[None, :]
+        )
+        acc += tl.dot(inter_tile, tl.trans(wd_tile))
 
-    inter_tile = tl.load(
-        moe_inter_ptr + safe_pairs[:, None] * 64 + offs_k[None, :],
-        mask=valid_m[:, None],
-        other=0.0,
-    )
-    wd_tile = tl.load(
-        w_down_ptr + expert_id * stride_we + offs_n[:, None] * stride_wn + offs_k[None, :]
-    )
     weights = tl.load(topk_weights_ptr + safe_pairs, mask=valid_m, other=0.0).to(tl.float32)
-
-    out_tile = tl.dot(inter_tile, tl.trans(wd_tile)) * weights[:, None]
+    out_tile = acc * weights[:, None]
     tl.store(
         pair_out_ptr + safe_pairs[:, None] * 2048 + offs_n[None, :],
         out_tile.to(tl.bfloat16),
@@ -2125,6 +2150,7 @@ def _moe_gate_up_silu_gemv_kernel(
     stride_wn,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 64,
 ):
     pair = tl.program_id(0).to(tl.int64)
     n_blk = tl.program_id(1).to(tl.int64)
@@ -2134,7 +2160,10 @@ def _moe_gate_up_silu_gemv_kernel(
 
     # Inactive rows carry the sentinel expert id 256 from the router kernel.
     if expert_id >= 256:
-        tl.store(moe_inter_ptr + pair * 64 + offs_n, tl.zeros([BLOCK_N], dtype=tl.bfloat16))
+        tl.store(
+            moe_inter_ptr + pair * INTER_LOCAL + offs_n,
+            tl.zeros([BLOCK_N], dtype=tl.bfloat16),
+        )
         return
 
     w_expert_base = w_gate_up_ptr + expert_id * stride_we
@@ -2144,15 +2173,15 @@ def _moe_gate_up_silu_gemv_kernel(
         offs_k = k_off + tl.arange(0, BLOCK_K)
         x = tl.load(x_ptr + tok * stride_x_row + offs_k).to(tl.float32)
         wg = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :]).to(tl.float32)
-        wu = tl.load(w_expert_base + (64 + offs_n[:, None]) * stride_wn + offs_k[None, :]).to(
-            tl.float32
-        )
+        wu = tl.load(
+            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
+        ).to(tl.float32)
         acc_gate += wg * x[None, :]
         acc_up += wu * x[None, :]
     gate = tl.sum(acc_gate, 1)
     up = tl.sum(acc_up, 1)
     act = (gate * tl.sigmoid(gate)) * up
-    tl.store(moe_inter_ptr + pair * 64 + offs_n, act.to(tl.bfloat16))
+    tl.store(moe_inter_ptr + pair * INTER_LOCAL + offs_n, act.to(tl.bfloat16))
 
 
 @triton.jit
@@ -2168,6 +2197,7 @@ def _moe_down_combine_gemv_kernel(
     stride_wn,
     num_active_rows,
     BLOCK_N: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 64,
 ):
     row = tl.program_id(0).to(tl.int64)
     n_blk = tl.program_id(1).to(tl.int64)
@@ -2177,7 +2207,6 @@ def _moe_down_combine_gemv_kernel(
         tl.store(out_ptr + row * 2048 + offs_n, tl.zeros([BLOCK_N], dtype=tl.bfloat16))
         return
 
-    offs_k = tl.arange(0, 64)
     acc = tl.zeros([BLOCK_N], dtype=tl.float32)
     for k in tl.static_range(0, 8):
         pair = row * 8 + k
@@ -2185,11 +2214,18 @@ def _moe_down_combine_gemv_kernel(
         valid = expert_id < 256
         safe_expert = tl.where(valid, expert_id, 0)
         weight = tl.where(valid, tl.load(topk_weights_ptr + pair).to(tl.float32), 0.0)
-        inter = tl.load(moe_inter_ptr + pair * 64 + offs_k).to(tl.float32)
-        wd = tl.load(
-            w_down_ptr + safe_expert * stride_we + offs_n[:, None] * stride_wn + offs_k[None, :]
-        ).to(tl.float32)
-        acc += weight * tl.sum(wd * inter[None, :], 1)
+        pair_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for k_off in range(0, INTER_LOCAL, 64):
+            offs_k = k_off + tl.arange(0, 64)
+            inter = tl.load(moe_inter_ptr + pair * INTER_LOCAL + offs_k).to(tl.float32)
+            wd = tl.load(
+                w_down_ptr
+                + safe_expert * stride_we
+                + offs_n[:, None] * stride_wn
+                + offs_k[None, :]
+            ).to(tl.float32)
+            pair_acc += tl.sum(wd * inter[None, :], 1)
+        acc += weight * pair_acc
 
     sh_scale = tl.load(shared_gate_scale_ptr + row).to(tl.float32)
     sh_val = tl.load(shared_out_ptr + row * 2048 + offs_n).to(tl.float32)
@@ -2298,9 +2334,11 @@ def sparse_moe_tp8_forward(
     moe_out_buf: torch.Tensor,
     num_active_rows: int,
 ) -> torch.Tensor:
-    """Execute Qwen3_5MoeSparseMoeBlock local TP=8 shard (CUDA-Graph-safe, zero CPU sync)."""
+    """Execute Qwen3_5 / Qwen4 SparseMoeBlock local TP shard (TP in {1,2,4,8}, CUDA-Graph-safe)."""
     rows = normed_x.shape[0]
-    # cuBLAS is already near-optimal for this N=392 projection except at small multi-row buckets.
+    inter_local = int(w_shared_down.shape[1])
+    if inter_local not in (64, 128, 256, 512):
+        raise ValueError(f"Unsupported local MoE intermediate width: {inter_local}")
     if 2 <= rows <= MOE_GEMV_MAX_ROWS:
         skinny_linear(normed_x, w_router_shared_gu, out=router_shared_buf[:rows])
     else:
@@ -2313,6 +2351,7 @@ def sparse_moe_tp8_forward(
         shared_inter_buf,
         router_shared_buf.stride(0),
         num_active_rows,
+        INTER_LOCAL=inter_local,
         num_warps=4,
     )
     torch.matmul(shared_inter_buf[:rows], w_shared_down.t(), out=shared_out_buf[:rows])
@@ -2321,7 +2360,7 @@ def sparse_moe_tp8_forward(
         # With <= 32 routed pairs every 16-row expert tile holds ~1 valid row, so the tiled
         # path wastes most of each tile and launches too few CTAs; per-pair GEMVs skip the
         # align pass and fuse down-projection with the top-8 + shared-expert combine.
-        _moe_gate_up_silu_gemv_kernel[(rows * 8, 64 // 4)](
+        _moe_gate_up_silu_gemv_kernel[(rows * 8, inter_local // 4)](
             normed_x,
             w_experts_gate_up,
             topk_ids_buf,
@@ -2331,6 +2370,7 @@ def sparse_moe_tp8_forward(
             w_experts_gate_up.stride(1),
             BLOCK_N=4,
             BLOCK_K=512,
+            INTER_LOCAL=inter_local,
             num_warps=4,
         )
         _moe_down_combine_gemv_kernel[(rows, 2048 // 32)](
@@ -2345,6 +2385,7 @@ def sparse_moe_tp8_forward(
             w_experts_down.stride(1),
             num_active_rows,
             BLOCK_N=32,
+            INTER_LOCAL=inter_local,
             num_warps=2,
         )
         return moe_out_buf[:rows]
@@ -2360,7 +2401,7 @@ def sparse_moe_tp8_forward(
         rows * 8,
         stream_handle,
     )
-    _fused_moe_gate_up_silu_kernel[(max_tiles, 64 // 16)](
+    _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // 16)](
         normed_x,
         w_experts_gate_up,
         sorted_pair_ids_buf,
@@ -2373,6 +2414,7 @@ def sparse_moe_tp8_forward(
         BLOCK_M=16,
         BLOCK_N=16,
         BLOCK_K=64,
+        INTER_LOCAL=inter_local,
         num_warps=4,
     )
     _fused_moe_down_kernel[(max_tiles, 2048 // 64)](
@@ -2387,6 +2429,7 @@ def sparse_moe_tp8_forward(
         w_experts_down.stride(1),
         BLOCK_M=16,
         BLOCK_N=64,
+        INTER_LOCAL=inter_local,
         num_warps=4,
     )
     _moe_combine_top8_and_shared_kernel[(rows, 2048 // 256)](

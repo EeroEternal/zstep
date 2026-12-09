@@ -40,6 +40,7 @@ def test_supported_model_backends_matches_capability_matrix() -> None:
     assert lookup_capability("sm120", "qwen35_moe").requires_vllm is False
     assert lookup_capability("sm120", "qwen4_moe").requires_vllm is False
     assert lookup_capability("sm120", "qwen4_moe").runner_class == "Qwen4StepRunner"
+    assert lookup_capability("sm120", "qwen4_moe").supported_world_sizes == (1, 2, 4, 8)
     assert lookup_capability("sail", "deepseek_v41").requires_vllm is False
     assert lookup_capability("sail", "qwen4_exp").requires_vllm is False
 

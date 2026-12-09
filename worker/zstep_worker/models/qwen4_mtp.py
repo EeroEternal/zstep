@@ -21,7 +21,6 @@ from typing import Any
 
 import numpy as np
 import torch
-import torch.distributed as dist
 
 from zstep_worker.kernels_sm120.qwen35_ops import (
     skinny_linear,
@@ -51,7 +50,7 @@ from zstep_worker.spec_decode import VerifiedSequence
 
 
 class Qwen4MtpDrafter:
-    """CUDA-Graphed TP=8 in-checkpoint MTP drafter for `Qwen4StepRunner`."""
+    """CUDA-Graphed TP=1/2/4/8 in-checkpoint MTP drafter for `Qwen4StepRunner`."""
 
     def __init__(self, runner: Any) -> None:
         self.runner = runner
@@ -62,7 +61,9 @@ class Qwen4MtpDrafter:
         total_slots = runner.max_seqs + 1
 
         self.k_cache = torch.zeros(
-            (runner.num_kv_pages + 1, 16, 256), dtype=torch.bfloat16, device=self.device
+            (runner.num_kv_pages + 1, 16, runner.n_kv_local, 256),
+            dtype=torch.bfloat16,
+            device=self.device,
         )
         self.v_cache = torch.zeros_like(self.k_cache)
         self.idx_k_comp_cache = torch.zeros(
@@ -96,11 +97,11 @@ class Qwen4MtpDrafter:
         self.inj = torch.empty((mt, 4), dtype=torch.bfloat16, device=self.device)
         self.proj = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
         self.output_2048 = torch.empty((mt, 2048), dtype=torch.bfloat16, device=self.device)
-        self.qkv_idx = torch.empty((mt, 2176), dtype=torch.bfloat16, device=self.device)
-        self.q = torch.empty((mt, 512), dtype=torch.bfloat16, device=self.device)
-        self.gate = torch.empty((mt, 512), dtype=torch.bfloat16, device=self.device)
+        self.qkv_idx = torch.empty((mt, runner.qkv_idx_cols), dtype=torch.bfloat16, device=self.device)
+        self.q = torch.empty((mt, runner.q_attn_cols), dtype=torch.bfloat16, device=self.device)
+        self.gate = torch.empty((mt, runner.q_attn_cols), dtype=torch.bfloat16, device=self.device)
         self.idx_q = torch.empty((mt, 512), dtype=torch.bfloat16, device=self.device)
-        self.attn = torch.empty((mt, 512), dtype=torch.bfloat16, device=self.device)
+        self.attn = torch.empty((mt, runner.q_attn_cols), dtype=torch.bfloat16, device=self.device)
 
         self.tokens_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
         self.positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
@@ -166,7 +167,7 @@ class Qwen4MtpDrafter:
             .contiguous()
         )
         self.layer = load_qwen4_qsa_layer_weights(
-            reader, "mtp.layers.0.", runner.rank, 0, self.device
+            reader, "mtp.layers.0.", runner.rank, runner.world_size, 0, self.device
         )
         self.final_hc = load_qwen4_hc_weights(
             reader, "mtp.hyper_connection_mixer.", self.device, has_inject=False
@@ -267,6 +268,8 @@ class Qwen4MtpDrafter:
                 idx_k_comp_cache=self.idx_k_comp_cache,
                 num_active_rows=1,
                 eps=self.eps,
+                n_q_local=runner.n_q_local,
+                n_kv_local=runner.n_kv_local,
             )
             paged_qsa_decode_gated(
                 q,
@@ -287,6 +290,8 @@ class Qwen4MtpDrafter:
                 out=attn,
                 num_active_seqs=1,
                 sm_scale=self.sm_scale,
+                n_q_local=runner.n_q_local,
+                n_kv_local=runner.n_kv_local,
             )
             torch.matmul(attn, self.layer.w_o_proj.t(), out=proj)
             runner._all_reduce_decode(proj, output=reduced)
@@ -312,6 +317,8 @@ class Qwen4MtpDrafter:
                 idx_k_comp_cache=self.idx_k_comp_cache,
                 num_seqs=1,
                 eps=self.eps,
+                n_q_local=runner.n_q_local,
+                n_kv_local=runner.n_kv_local,
             )
             paged_qsa_prefill_varlen_gated(
                 q,
@@ -330,6 +337,8 @@ class Qwen4MtpDrafter:
                 num_seqs=1,
                 max_q_len=rows,
                 sm_scale=self.sm_scale,
+                n_q_local=runner.n_q_local,
+                n_kv_local=runner.n_kv_local,
             )
             torch.matmul(attn, self.layer.w_o_proj.t(), out=proj)
             runner._all_reduce_prefill(proj, output=reduced)
@@ -474,7 +483,7 @@ class Qwen4MtpDrafter:
                 rows=warm_m,
             )
             torch.cuda.synchronize(self.device)
-            dist.barrier(group=runner.exchange_group)
+            runner._barrier()
 
         for m in range(1, k + 2):
             if m > runner.max_step_tokens:
@@ -496,13 +505,13 @@ class Qwen4MtpDrafter:
                 for _ in range(2):
                     self._run_verify_draft_chain(m)
             capture_stream.synchronize()
-            dist.barrier(group=runner.exchange_group)
+            runner._barrier()
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
                 self._run_verify_draft_chain(m)
             capture_stream.synchronize()
-            dist.barrier(group=runner.exchange_group)
+            runner._barrier()
             self.mtp_graphs[m] = g
 
         if k > 1:
@@ -516,13 +525,13 @@ class Qwen4MtpDrafter:
                 for _ in range(2):
                     self._run_autoregressive_tail(self.tail_hidden_buf)
             capture_stream.synchronize()
-            dist.barrier(group=runner.exchange_group)
+            runner._barrier()
 
             tail_g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(tail_g, pool=graph_pool, stream=capture_stream):
                 self._run_autoregressive_tail(self.tail_hidden_buf)
             capture_stream.synchronize()
-            dist.barrier(group=runner.exchange_group)
+            runner._barrier()
             self.mtp_tail_graph = tail_g
 
         self.reset_caches()
