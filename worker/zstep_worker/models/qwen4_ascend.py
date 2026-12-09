@@ -329,6 +329,20 @@ class _Qwen4AscendLaunchedStep:
     q_start_np: np.ndarray | None
     sample_rows_np: np.ndarray | None
     pt_np: np.ndarray | None
+    restored_seq_indices: frozenset[int] = frozenset()
+
+
+@dataclass
+class _ApcStepPlan:
+    ckpt_dst_i64: torch.Tensor
+    ple_tok_fast: bool
+    ple_tok_src_i64: torch.Tensor | None
+    ple_conv_fast: bool
+    ple_conv_src_i64: torch.Tensor | None
+    gdn_conv_fast: bool
+    gdn_conv_src_i64: torch.Tensor | None
+    seq_entries: list[tuple[int, int, int, int, list[int], list[int]]]
+    gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]]
 
 
 class Qwen4AscendStepRunner:
@@ -379,12 +393,7 @@ class Qwen4AscendStepRunner:
             raise ValueError(
                 f"Qwen4AscendStepRunner requires page_block_tokens=16 (got {self.page_block_tokens})"
             )
-        if self.runtime_config.num_recurrent_checkpoints > 0:
-            raise ValueError(
-                "Qwen4AscendStepRunner does not yet support --enable-prefix-caching "
-                f"(num_recurrent_checkpoints={self.runtime_config.num_recurrent_checkpoints}); "
-                "pass --no-enable-prefix-caching"
-            )
+        self.num_recurrent_checkpoints = int(self.runtime_config.num_recurrent_checkpoints)
         if self.world_size not in (2, 4, 8, 16):
             raise ValueError(
                 f"Qwen4AscendStepRunner requires world_size in (2, 4, 8, 16) (got {self.world_size})"
@@ -1146,6 +1155,44 @@ class Qwen4AscendStepRunner:
             (save_slots, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
         )
 
+        # Hybrid APC recurrent checkpoint pools (GDN conv/SSM, PLE conv/tok_hist, QSA idx_k_tails)
+        self._apc_gdn_ssm_states: torch.Tensor | None = None
+        self._apc_gdn_conv_states: torch.Tensor | None = None
+        self._apc_idx_k_tails: torch.Tensor | None = None
+        self._apc_ple_conv_state: torch.Tensor | None = None
+        self._apc_ple_tok_hist: torch.Tensor | None = None
+        self._apc_restore_src_cpu: torch.Tensor | None = None
+        self._apc_restore_src_npu: torch.Tensor | None = None
+        self._apc_restore_dst_cpu: torch.Tensor | None = None
+        self._apc_restore_dst_npu: torch.Tensor | None = None
+        if self.num_recurrent_checkpoints > 0:
+            n_ckpt = self.num_recurrent_checkpoints
+            self._apc_gdn_ssm_states = torch.zeros(
+                (self.num_gdn_layers, n_ckpt, self.n_v_local, 128, 128),
+                dtype=torch.float32,
+                device=dev,
+            )
+            self._apc_gdn_conv_states = torch.zeros(
+                (self.num_gdn_layers, n_ckpt, 3, self.gdn_conv_dim),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            self._apc_idx_k_tails = torch.zeros(
+                (self.num_qsa_layers, n_ckpt, 3, self.cfg.indexer_head_dim),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            self._apc_ple_conv_state = torch.zeros(
+                (n_ckpt, 9, hc_h), dtype=torch.bfloat16, device=dev
+            )
+            self._apc_ple_tok_hist = torch.full(
+                (n_ckpt, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+            )
+            self._apc_restore_src_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+            self._apc_restore_src_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+            self._apc_restore_dst_cpu = torch.zeros(max_b, dtype=torch.int32, pin_memory=True)
+            self._apc_restore_dst_npu = torch.zeros(max_b, dtype=torch.int32, device=dev)
+
         # Staging buffers (pinned host + NPU)
         self.token_ids_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
         self.positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
@@ -1202,6 +1249,9 @@ class Qwen4AscendStepRunner:
         self.gdn_out_buf = torch.empty(
             (mt, self.n_v_local, self.cfg.linear_value_head_dim), dtype=torch.bfloat16, device=dev
         )
+        self.gdn_y_chunk_buf = torch.empty(
+            (mt, self.n_v_local, self.cfg.linear_value_head_dim), dtype=torch.bfloat16, device=dev
+        )
         self.gdn_prefill_q: torch.Tensor | None = (
             torch.empty((mt, self.n_k_local, 128), dtype=torch.bfloat16, device=dev)
             if self.has_chunk_gdn
@@ -1256,7 +1306,7 @@ class Qwen4AscendStepRunner:
         self.sparse_kv_stride = self.topk_blocks * self.cfg.indexer_compress_ratio + (
             self.cfg.indexer_compress_ratio - 1
         )
-        lc_max_rows = min(max(max_b, self.sample_capacity), 32)
+        lc_max_rows = min(max(max_b, self.sample_capacity), 64)
         self.sparse_k_buf = torch.empty(
             (lc_max_rows, self.sparse_kv_stride, 1, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
         )
@@ -1533,6 +1583,91 @@ class Qwen4AscendStepRunner:
         mixed = self.ops.hc_up_mix_mean(up, h_norm, self.hc_mixed_buf[:rows])
         return mixed, inj
 
+    def _build_apc_step_plan(
+        self,
+        *,
+        apc_save_ids_np: np.ndarray,
+        req_slots_list: list[int],
+        q_lens_list: list[int],
+        start_pos_list: list[int],
+    ) -> _ApcStepPlan:
+        dst_list: list[int] = []
+        ple_tok_src: list[int] = []
+        ple_conv_src: list[int] = []
+        gdn_conv_src: list[int] = []
+        ple_tok_fast = True
+        ple_conv_fast = True
+        gdn_conv_fast = True
+        seq_entries: list[tuple[int, int, int, int, list[int], list[int]]] = []
+        gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]] = []
+        len_cache: dict[int, torch.Tensor] = {}
+
+        def _len_t(n: int) -> torch.Tensor:
+            t = len_cache.get(n)
+            if t is None:
+                t = torch.tensor([n], dtype=torch.int32, device=self.device)
+                len_cache[n] = t
+            return t
+
+        beg = 0
+        for slot, ql, spos in zip(req_slots_list, q_lens_list, start_pos_list, strict=True):
+            end = beg + ql
+            seq_saves = apc_save_ids_np[beg:end]
+            rel_idx = np.flatnonzero(seq_saves >= 0)
+            rel_rows = [int(r) for r in rel_idx]
+            ckpt_ids = [int(seq_saves[r]) for r in rel_rows]
+            segs: list[tuple[int, int, int, torch.Tensor]] = []
+            cur = beg
+            for rel, cid in zip(rel_rows, ckpt_ids, strict=True):
+                abs_row = beg + rel
+                seg_end = abs_row + 1
+                segs.append((cur, seg_end, cid, _len_t(seg_end - cur)))
+                cur = seg_end
+                dst_list.append(cid)
+                if rel >= 1:
+                    ple_tok_src.extend((abs_row - 1, abs_row))
+                else:
+                    ple_tok_fast = False
+                if rel >= 2:
+                    gdn_conv_src.extend((abs_row - 2, abs_row - 1, abs_row))
+                else:
+                    gdn_conv_fast = False
+                if rel >= 8:
+                    ple_conv_src.extend(range(abs_row - 8, abs_row + 1))
+                else:
+                    ple_conv_fast = False
+            if cur < end:
+                segs.append((cur, end, -1, _len_t(end - cur)))
+            if rel_rows:
+                seq_entries.append((int(slot), beg, end, int(spos), rel_rows, ckpt_ids))
+            gdn_segments.append((int(slot), int(spos), segs))
+            beg = end
+
+        ckpt_dst_i64 = torch.tensor(dst_list, dtype=torch.int64, device=self.device)
+        return _ApcStepPlan(
+            ckpt_dst_i64=ckpt_dst_i64,
+            ple_tok_fast=ple_tok_fast,
+            ple_tok_src_i64=(
+                torch.tensor(ple_tok_src, dtype=torch.int64, device=self.device)
+                if ple_tok_fast
+                else None
+            ),
+            ple_conv_fast=ple_conv_fast,
+            ple_conv_src_i64=(
+                torch.tensor(ple_conv_src, dtype=torch.int64, device=self.device)
+                if ple_conv_fast
+                else None
+            ),
+            gdn_conv_fast=gdn_conv_fast,
+            gdn_conv_src_i64=(
+                torch.tensor(gdn_conv_src, dtype=torch.int64, device=self.device)
+                if gdn_conv_fast
+                else None
+            ),
+            seq_entries=seq_entries,
+            gdn_segments=gdn_segments,
+        )
+
     def _forward_backbone(
         self,
         *,
@@ -1564,9 +1699,23 @@ class Qwen4AscendStepRunner:
         fia_verify_kv_len: int = 0,
         fia_sparse_ws: torch.Tensor | None = None,
         fia_sparse_tasks: list[Any] | None = None,
+        apc_save_ids_np: np.ndarray | None = None,
     ) -> torch.Tensor:
         ops = self.ops
         comm = self.comm
+        apc_plan: _ApcStepPlan | None = None
+        if (
+            apc_save_ids_np is not None
+            and req_slots_list is not None
+            and q_lens_list is not None
+            and start_pos_list is not None
+        ):
+            apc_plan = self._build_apc_step_plan(
+                apc_save_ids_np=apc_save_ids_np,
+                req_slots_list=req_slots_list,
+                q_lens_list=q_lens_list,
+                start_pos_list=start_pos_list,
+            )
         use_chunk_gdn = (
             self.has_chunk_gdn
             and not is_decode
@@ -1574,7 +1723,7 @@ class Qwen4AscendStepRunner:
             and req_slots_list is not None
             and q_lens_list is not None
             and start_pos_list is not None
-            and rows >= 64
+            and (rows >= 64 or apc_plan is not None)
         )
         gdn_seq_lens_npu: torch.Tensor | None = (
             torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=self.device)
@@ -1657,6 +1806,31 @@ class Qwen4AscendStepRunner:
             # Layer 1 PLE runs before Layer 1 attn_hc norm (Layer 0 MLP left hyper un-normed!)
             if i == self.cfg.ple_layer_idx and self.ple is not None:
                 ple = self.ple
+                if apc_plan is not None and self._apc_ple_tok_hist is not None:
+                    if apc_plan.ple_tok_fast and apc_plan.ple_tok_src_i64 is not None:
+                        saved_pairs = tokens_npu.index_select(0, apc_plan.ple_tok_src_i64).view(
+                            -1, 2
+                        )
+                        self._apc_ple_tok_hist.index_copy_(0, apc_plan.ckpt_dst_i64, saved_pairs)
+                    else:
+                        eos_ctx = torch.full(
+                            (2,), self.cfg.eos_token_id, dtype=torch.int64, device=self.device
+                        )
+                        for slot, beg, end, spos, rel_rows, ckpt_ids in apc_plan.seq_entries:
+                            prev_ctx = eos_ctx if spos == 0 else self.ple_tok_hist[slot]
+                            full_tok = torch.cat([prev_ctx, tokens_npu[beg:end]], dim=0)
+                            dst_t = torch.tensor(ckpt_ids, dtype=torch.int64, device=self.device)
+                            i1 = torch.tensor(
+                                [r + 1 for r in rel_rows], dtype=torch.int64, device=self.device
+                            )
+                            i2 = torch.tensor(
+                                [r + 2 for r in rel_rows], dtype=torch.int64, device=self.device
+                            )
+                            pairs = torch.stack(
+                                [full_tok.index_select(0, i1), full_tok.index_select(0, i2)],
+                                dim=-1,
+                            )
+                            self._apc_ple_tok_hist.index_copy_(0, dst_t, pairs)
                 ple_emb = ops.ple_ngram_lookup(
                     tokens_npu,
                     positions_npu,
@@ -1694,6 +1868,21 @@ class Qwen4AscendStepRunner:
                     gvn,
                     eps=self.eps,
                 )
+                if apc_plan is not None and self._apc_ple_conv_state is not None:
+                    if apc_plan.ple_conv_fast and apc_plan.ple_conv_src_i64 is not None:
+                        ple_snaps = gvn.index_select(0, apc_plan.ple_conv_src_i64).view(
+                            -1, 9, self.cfg.hc_hidden
+                        )
+                        self._apc_ple_conv_state.index_copy_(0, apc_plan.ckpt_dst_i64, ple_snaps)
+                    else:
+                        zero_ple = torch.zeros(
+                            (9, self.cfg.hc_hidden), dtype=torch.bfloat16, device=self.device
+                        )
+                        for slot, beg, end, spos, rel_rows, ckpt_ids in apc_plan.seq_entries:
+                            prev_ple = zero_ple if spos == 0 else self.ple_conv_state[slot]
+                            full_gvn = torch.cat([prev_ple, gvn[beg:end]], dim=0)
+                            for rel, cid in zip(rel_rows, ckpt_ids, strict=True):
+                                self._apc_ple_conv_state[cid].copy_(full_gvn[rel + 1 : rel + 10])
                 ops.ple_dilated_conv1d_add(
                     gv,
                     gvn,
@@ -2034,6 +2223,27 @@ class Qwen4AscendStepRunner:
                 gdn = lyr.gdn
                 gl = gdn.gdn_idx
                 qkvzba = dense_bf16_gemm(ax, gdn.w_qkvzba_t)
+                if apc_plan is not None and self._apc_gdn_conv_states is not None:
+                    if apc_plan.gdn_conv_fast and apc_plan.gdn_conv_src_i64 is not None:
+                        gdn_snaps = (
+                            qkvzba[:, : self.gdn_conv_dim]
+                            .index_select(0, apc_plan.gdn_conv_src_i64)
+                            .view(-1, 3, self.gdn_conv_dim)
+                        )
+                        self._apc_gdn_conv_states[gl].index_copy_(
+                            0, apc_plan.ckpt_dst_i64, gdn_snaps
+                        )
+                    else:
+                        zero_gdn = torch.zeros(
+                            (3, self.gdn_conv_dim), dtype=torch.bfloat16, device=self.device
+                        )
+                        for slot, beg, end, spos, rel_rows, ckpt_ids in apc_plan.seq_entries:
+                            prev_gdn = zero_gdn if spos == 0 else self.gdn_conv_states[gl, slot]
+                            full_qkv = torch.cat(
+                                [prev_gdn, qkvzba[beg:end, : self.gdn_conv_dim]], dim=0
+                            )
+                            for rel, cid in zip(rel_rows, ckpt_ids, strict=True):
+                                self._apc_gdn_conv_states[gl, cid].copy_(full_qkv[rel + 1 : rel + 4])
                 qkv_conv = ops.gdn_conv1d(
                     qkvzba,
                     gdn.conv_w,
@@ -2077,6 +2287,13 @@ class Qwen4AscendStepRunner:
                         g_buf=self.gdn_prefill_g,
                         init_states_buf=self.gdn_prefill_init_s,
                         out_buf=self.gdn_out_buf,
+                        y_chunk_buf=self.gdn_y_chunk_buf,
+                        apc_gdn_segments=apc_plan.gdn_segments if apc_plan is not None else None,
+                        apc_save_ssm_states=(
+                            self._apc_gdn_ssm_states[gl]
+                            if (apc_plan is not None and self._apc_gdn_ssm_states is not None)
+                            else None
+                        ),
                     )
                 else:
                     gdn_out = ops.gdn_delta_recurrence_gated_norm(
@@ -2261,7 +2478,7 @@ class Qwen4AscendStepRunner:
         # Capture tiered long-context decode NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
         lc_buckets = [
             b
-            for b in (1, 2, 4, 8, 16, 32)
+            for b in (1, 2, 4, 8, 16, 32, 64)
             if b <= self.max_seqs and b <= self.sparse_k_buf.shape[0]
         ]
         for b in lc_buckets:
@@ -2428,7 +2645,7 @@ class Qwen4AscendStepRunner:
         # Capture tiered long-context verify NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
         lc_vbuckets = [
             b
-            for b in (1, 2, 4, 8)
+            for b in (1, 2, 4, 8, 16)
             if b <= max_b
             and b * width <= self.sample_capacity
             and b * width <= self.sparse_k_buf.shape[0]
@@ -2636,6 +2853,53 @@ class Qwen4AscendStepRunner:
             int(getattr(header, "is_dspark_verify", 0)) != 0
             or (self.mtp_drafter is not None and num_sample == 0)
         )
+        restored_seq_indices: frozenset[int] = frozenset()
+        apc_save_ids_np: np.ndarray | None = None
+        if self.num_recurrent_checkpoints > 0 and not bool(flags & STEP_FLAG_DECODE_ONLY):
+            restore_np = plan.compressor_slot_ids(num_seqs)
+            restored_indices = np.flatnonzero(restore_np >= 0)
+            if len(restored_indices) > 0:
+                restored_seq_indices = frozenset(int(i) for i in restored_indices)
+                assert (
+                    self._apc_gdn_ssm_states is not None
+                    and self._apc_gdn_conv_states is not None
+                    and self._apc_idx_k_tails is not None
+                    and self._apc_ple_conv_state is not None
+                    and self._apc_ple_tok_hist is not None
+                    and self._apc_restore_src_cpu is not None
+                    and self._apc_restore_src_npu is not None
+                    and self._apc_restore_dst_cpu is not None
+                    and self._apc_restore_dst_npu is not None
+                )
+                n_rest = len(restored_indices)
+                src_slots_np = restore_np[restored_indices].astype(np.int32, copy=False)
+                dst_slots_np = slot_np[q_start_np[restored_indices]].astype(np.int32, copy=False)
+                self._apc_restore_src_cpu[:n_rest].numpy()[:] = src_slots_np
+                self._apc_restore_dst_cpu[:n_rest].numpy()[:] = dst_slots_np
+                self._apc_restore_src_npu[:n_rest].copy_(
+                    self._apc_restore_src_cpu[:n_rest], non_blocking=True
+                )
+                self._apc_restore_dst_npu[:n_rest].copy_(
+                    self._apc_restore_dst_cpu[:n_rest], non_blocking=True
+                )
+                self.ops.batch_rollback_states(
+                    self.gdn_ssm_states,
+                    self._apc_gdn_ssm_states,
+                    self.gdn_conv_states,
+                    self._apc_gdn_conv_states,
+                    self.idx_k_tails,
+                    self._apc_idx_k_tails,
+                    self.ple_conv_state,
+                    self._apc_ple_conv_state,
+                    self.ple_tok_hist,
+                    self._apc_ple_tok_hist,
+                    self._apc_restore_dst_npu,
+                    self._apc_restore_src_npu,
+                    num_rb=n_rest,
+                )
+            raw_save = plan.replay_mask(total_tokens)
+            if bool(np.any(raw_save != 0xFF)):
+                apc_save_ids_np = np.where(raw_save == 0xFF, -1, raw_save.astype(np.int32))
         max_kv_len = int(seq_lens_np.max()) if num_seqs > 0 else 1
         is_longctx = (not self.disable_sparse_indexer) and (
             max_kv_len > self.cfg.indexer_budget + 3
@@ -2645,7 +2909,12 @@ class Qwen4AscendStepRunner:
         )
         bucket = select_qwen4_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
         decode_graph: torch.npu.NPUGraph | None = None
-        if is_decode and self.enable_npugraph and num_sample == num_seqs:
+        if (
+            is_decode
+            and self.enable_npugraph
+            and num_sample == num_seqs
+            and apc_save_ids_np is None
+        ):
             if not is_longctx:
                 if (not self.use_fia_decode_graph) or (max_kv_len <= self._fia_decode_max_kv):
                     decode_graph = self.decode_graphs.get(bucket)
@@ -2653,7 +2922,7 @@ class Qwen4AscendStepRunner:
                 lc_b = next(
                     (
                         b
-                        for b in (1, 2, 4, 8, 16, 32)
+                        for b in (1, 2, 4, 8, 16, 32, 64)
                         if b >= num_seqs and (lc_tier, b) in self.longctx_decode_graphs
                     ),
                     0,
@@ -2808,6 +3077,7 @@ class Qwen4AscendStepRunner:
             if (
                 is_spec_verify
                 and not need_stochastic_path
+                and apc_save_ids_np is None
                 and is_qwen4_verify_graph_eligible(q_lens, width)
             ):
                 if not is_longctx:
@@ -2819,7 +3089,7 @@ class Qwen4AscendStepRunner:
                     lc_vb = next(
                         (
                             b
-                            for b in (1, 2, 4, 8)
+                            for b in (1, 2, 4, 8, 16)
                             if b >= num_seqs and (lc_tier, b) in self.longctx_verify_graphs
                         ),
                         0,
@@ -2993,6 +3263,7 @@ class Qwen4AscendStepRunner:
                     start_pos_list=start_pos_list,
                     cu_q_lens_list=cu_q_lens_list,
                     kv_lens_list=kv_lens_list,
+                    apc_save_ids_np=apc_save_ids_np,
                 )
 
                 num_out = num_sample
@@ -3068,6 +3339,7 @@ class Qwen4AscendStepRunner:
             q_start_np=q_start_np.copy() if is_speculative else None,
             sample_rows_np=sample_rows_np.copy() if is_speculative else None,
             pt_np=pt_np.copy() if is_speculative else None,
+            restored_seq_indices=restored_seq_indices,
         )
 
     def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
@@ -3141,6 +3413,7 @@ class Qwen4AscendStepRunner:
                     query_start_loc=step.q_start_np,
                     page_table_np=step.pt_np,
                     target_multi_hidden=self.target_multi_hidden_buf,
+                    apc_restored_seq_indices=step.restored_seq_indices,
                 )
             self.end_events[p].record()
             self.end_events[p].synchronize()

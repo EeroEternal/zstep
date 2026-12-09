@@ -1450,6 +1450,9 @@ def qwen4_gdn_chunk_prefill_npu(
     g_buf: torch.Tensor | None = None,
     init_states_buf: torch.Tensor | None = None,
     out_buf: torch.Tensor | None = None,
+    y_chunk_buf: torch.Tensor | None = None,
+    apc_gdn_segments: list[tuple[int, int, list[tuple[int, int, int, torch.Tensor]]]] | None = None,
+    apc_save_ssm_states: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector) with Ascend C prep/norm."""
     import torch_npu
@@ -1496,38 +1499,71 @@ def qwen4_gdn_chunk_prefill_npu(
         conv_dim=conv_dim,
     )
     # `ssm_states` is stored native V-major `[S, n_v, Dv=128, Dk=128]`, matching CANN chunk GDN.
-    num_seqs = len(req_slots_list)
-    init_states = (
-        init_states_buf[:num_seqs]
-        if init_states_buf is not None and init_states_buf.shape[0] >= num_seqs
-        else torch.empty((num_seqs, n_v, 128, 128), dtype=torch.bfloat16, device=device)
-    )
-    if all(int(spos) == 0 for spos in start_pos_list):
-        init_states.zero_()
-    else:
-        for s_idx, (slot, spos) in enumerate(zip(req_slots_list, start_pos_list, strict=True)):
-            if int(spos) == 0:
-                init_states[s_idx].zero_()
+    if apc_gdn_segments is not None and apc_save_ssm_states is not None:
+        y_chunk = (
+            y_chunk_buf[:total_tokens]
+            if y_chunk_buf is not None and y_chunk_buf.shape[0] >= total_tokens
+            else torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
+        )
+        init_1 = (
+            init_states_buf[:1]
+            if init_states_buf is not None and init_states_buf.shape[0] >= 1
+            else torch.empty((1, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+        )
+        for slot, spos, segments in apc_gdn_segments:
+            if spos == 0:
+                init_1.zero_()
             else:
-                init_states[s_idx].copy_(ssm_states[int(slot)].to(torch.bfloat16))
-    # CANN `npu_chunk_gated_delta_rule` takes per-sequence lengths (not cumulative offsets).
-    actual_seq_lengths = (
-        actual_seq_lengths_npu
-        if actual_seq_lengths_npu is not None
-        else torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=device)
-    )
-    y_chunk, final_s = torch_npu.npu_chunk_gated_delta_rule(
-        q_l2,
-        k_l2,
-        v_in,
-        beta=beta,
-        initial_state=init_states,
-        actual_seq_lengths=actual_seq_lengths,
-        scale=128.0**-0.5,
-        g=g,
-    )
-    for s_idx, slot in enumerate(req_slots_list):
-        ssm_states[int(slot)].copy_(final_s[s_idx].to(torch.float32))
+                init_1[0].copy_(ssm_states[slot])
+            cur_s = init_1
+            for seg_beg, seg_end, ckpt_id, seg_len_t in segments:
+                y_seg, cur_s = torch_npu.npu_chunk_gated_delta_rule(
+                    q_l2[seg_beg:seg_end],
+                    k_l2[seg_beg:seg_end],
+                    v_in[seg_beg:seg_end],
+                    beta=beta[seg_beg:seg_end],
+                    initial_state=cur_s,
+                    actual_seq_lengths=seg_len_t,
+                    scale=128.0**-0.5,
+                    g=g[seg_beg:seg_end],
+                )
+                y_chunk[seg_beg:seg_end].copy_(y_seg)
+                if ckpt_id >= 0:
+                    apc_save_ssm_states[ckpt_id].copy_(cur_s[0])
+            ssm_states[slot].copy_(cur_s[0])
+    else:
+        num_seqs = len(req_slots_list)
+        init_states = (
+            init_states_buf[:num_seqs]
+            if init_states_buf is not None and init_states_buf.shape[0] >= num_seqs
+            else torch.empty((num_seqs, n_v, 128, 128), dtype=torch.bfloat16, device=device)
+        )
+        if all(int(spos) == 0 for spos in start_pos_list):
+            init_states.zero_()
+        else:
+            for s_idx, (slot, spos) in enumerate(zip(req_slots_list, start_pos_list, strict=True)):
+                if int(spos) == 0:
+                    init_states[s_idx].zero_()
+                else:
+                    init_states[s_idx].copy_(ssm_states[int(slot)])
+        # CANN `npu_chunk_gated_delta_rule` takes per-sequence lengths (not cumulative offsets).
+        actual_seq_lengths = (
+            actual_seq_lengths_npu
+            if actual_seq_lengths_npu is not None
+            else torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=device)
+        )
+        y_chunk, final_s = torch_npu.npu_chunk_gated_delta_rule(
+            q_l2,
+            k_l2,
+            v_in,
+            beta=beta,
+            initial_state=init_states,
+            actual_seq_lengths=actual_seq_lengths,
+            scale=128.0**-0.5,
+            g=g,
+        )
+        for s_idx, slot in enumerate(req_slots_list):
+            ssm_states[int(slot)].copy_(final_s[s_idx])
     out = out_buf[:total_tokens] if out_buf is not None else torch.empty_like(y_chunk)
     ops.gdn_rmsnorm_gated(
         y_chunk,

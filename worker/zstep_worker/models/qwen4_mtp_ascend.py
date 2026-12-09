@@ -486,7 +486,7 @@ class Qwen4MtpAscendDrafter:
             self.mtp_full_graphs[b] = g_short
 
             # Warmup + capture tiered long-ctx MTP full graphs
-            if b <= 8:
+            if b <= 16:
                 for tier in r.longctx_tiers:
                     self.positions_npu[:rows].fill_(self.cfg.indexer_budget + 8)
                     self.tail_positions_npu[: max(1, k - 1), :b].fill_(
@@ -577,6 +577,7 @@ class Qwen4MtpAscendDrafter:
         query_start_loc: np.ndarray,
         page_table_np: np.ndarray,
         target_multi_hidden: torch.Tensor,
+        apc_restored_seq_indices: set[int] | frozenset[int] | None = None,
     ) -> dict[int, list[int]]:
         """Update MTP KV cache for accepted tokens and draft K future tokens per sequence."""
         r = self.runner
@@ -584,6 +585,7 @@ class Qwen4MtpAscendDrafter:
         if k <= 0:
             return {}
         by_seq = {seq.batch_index: seq for seq in verified}
+        restored_seqs = apc_restored_seq_indices or ()
         max_ctx = min(
             int(r.max_model_len),
             int(r.max_pages_per_seq * r.page_block_tokens),
@@ -591,13 +593,17 @@ class Qwen4MtpAscendDrafter:
 
         step_slots: list[int] = []
         step_start_pos: list[int] = []
+        restored_slots: list[int] = []
         for seq_idx in range(len(query_start_loc) - 1):
             begin = int(query_start_loc[seq_idx])
             end = int(query_start_loc[seq_idx + 1])
             if end <= begin:
                 continue
-            step_slots.append(int(req_slot_ids[begin]))
+            slot_i = int(req_slot_ids[begin])
+            step_slots.append(slot_i)
             step_start_pos.append(int(positions[begin]))
+            if seq_idx in restored_seqs:
+                restored_slots.append(slot_i)
 
         step_bypassed = update_qwen4_mtp_bypass_slots(
             step_slots=step_slots,
@@ -605,6 +611,7 @@ class Qwen4MtpAscendDrafter:
             verified_slots=(seq.req_slot for seq in verified),
             bypassed_slots=self._bypassed_slots,
             max_batch_size=self.max_batch_size,
+            restored_slots=restored_slots,
         )
         for bypassed_slot in step_bypassed:
             self._pending_chunk_tail.pop(bypassed_slot, None)
@@ -626,8 +633,10 @@ class Qwen4MtpAscendDrafter:
                 continue
             pt_row = page_table_np[req_slot]
             start_pos = int(positions[begin])
-            is_continuing_prefill = start_pos > 0 and (
-                sequence is None or len(sequence.rows) == 1
+            is_continuing_prefill = (
+                start_pos > 0
+                and seq_idx not in restored_seqs
+                and (sequence is None or len(sequence.rows) == 1)
             )
 
             if sequence is None:
