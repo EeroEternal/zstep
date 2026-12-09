@@ -425,10 +425,19 @@ impl ServeArgs {
                 .get("--enable-prefix-caching")
                 .is_none_or(|raw| raw == "true")
         };
+        let default_apc_gdn_node_tokens: u32 = if max_model_len > 131_072 {
+            1024
+        } else if max_model_len > 65_536 {
+            512
+        } else if max_model_len > 32_768 {
+            256
+        } else {
+            zs_kv::GDN_FINE_GRAINED_TOKENS
+        };
         let apc_gdn_node_tokens: u32 = parse_map_number(
             &values,
             "--apc-gdn-node-tokens",
-            zs_kv::GDN_FINE_GRAINED_TOKENS,
+            default_apc_gdn_node_tokens,
         )?;
         if !matches!(apc_gdn_node_tokens, 64 | 128 | 256 | 512 | 1024) {
             return Err(format!(

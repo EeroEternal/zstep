@@ -303,6 +303,8 @@ def test_sail_runtime_config_single_source_of_truth() -> None:
         "ZSTEP_SAIL_MHC_BACKEND": "vec_1pass_ozaki",
         "ZSTEP_SAIL_LONGCTX_GRAPHS": "1",
         "ZSTEP_SAIL_AR_ALGO": "ring4_icn",
+        "ZSTEP_SAIL_GDN_STATE_DTYPE": "bf16",
+        "ZSTEP_QWEN4_PLE_OFFLOAD": "1",
     }
     cfg = WorkerRuntimeConfig.from_env(env)
     assert cfg.sail == SailRuntimeConfig.from_env(env)
@@ -310,13 +312,17 @@ def test_sail_runtime_config_single_source_of_truth() -> None:
     assert cfg.sail_engram_indexer_backend == "fused_hggc_ozaki_tc"
     assert cfg.sail_longctx_graphs == 1
     assert cfg.sail_ar_algo == "ring4_icn"
+    assert cfg.sail_gdn_state_dtype == "bf16"
+    assert cfg.qwen4_ple_offload == "on"
     assert "sail_v5=(lcg=1,ar_algo=ring4_icn)" in cfg.format_log_line()
+    assert "gdn_dt=bf16" in cfg.format_log_line()
     policy_map = SailRuntimeConfig.policy_env_map()
     assert policy_map["ar_blocks"] == "ZSTEP_SAIL_AR_BLOCKS"
     assert policy_map["ar_fuse_mhc_post"] == "ZSTEP_SAIL_AR_FUSE_MHC_POST"
     assert policy_map["moe_router_mode"] == "ZSTEP_SAIL_MOE_ROUTER_MODE"
     assert policy_map["mhc_backend"] == "ZSTEP_SAIL_MHC_BACKEND"
     assert policy_map["longctx_graphs"] == "ZSTEP_SAIL_LONGCTX_GRAPHS"
+    assert policy_map["gdn_state_dtype"] == "ZSTEP_SAIL_GDN_STATE_DTYPE"
     assert "policy_path" not in policy_map
     assert "observe_path" not in policy_map
 
