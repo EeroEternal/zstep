@@ -1091,3 +1091,11 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
     assert "for b in (1, 2, 4, 8, 16, 32, 64)" in runner_src
     assert "apc_restored_seq_indices" in mtp_src
     assert "if b <= 16:" in mtp_src
+
+    # 3. Single-launch T=4096 MIX W8A8 MoE prefill capacity contract
+    csrc_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "kernels_ascend" / "csrc"
+    mix_src = (csrc_dir / "qwen4_mix_kernels.cpp").read_text(encoding="utf-8")
+    assert "Q4_MIX_MAX_SLOTS           = 768;" in mix_src
+    assert "Q4_MIX_MAX_PER_EXP         = 1024;" in mix_src
+    assert "XSC_CACHE_CAP = 4096;" in mix_src
+    assert "max_tokens=4096" in runner_src

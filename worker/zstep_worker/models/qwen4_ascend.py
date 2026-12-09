@@ -1323,10 +1323,10 @@ class Qwen4AscendStepRunner:
         self.moe_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.mix_moe_ws: Qwen4MixMoeWorkspace | None = (
             Qwen4MixMoeWorkspace(
-                max_tokens=1024 if not self.use_hybrid_w8a8_gmm_prefill else 256,
+                max_tokens=4096 if not self.use_hybrid_w8a8_gmm_prefill else 256,
                 hidden_size=h,
                 inter_size=self.cfg.moe_intermediate_size,
-                max_slots=256,
+                max_slots=768,
                 device=dev,
             )
             if self.use_mix_w8a8_moe
