@@ -1,0 +1,72 @@
+# Production Docker image for zstep on Huawei Ascend 910C (Atlas A3) / 950DT (A5)
+# Compatible with Nebula (`nebula-node --zstep-docker-image <image>`).
+#
+# Build (always pin BASE_IMAGE / RUST_IMAGE by @sha256: digest for public releases):
+#   docker buildx build --platform linux/arm64 \
+#     -f deploy/docker/Dockerfile.ascend \
+#     --build-arg BASE_IMAGE=quay.io/ascend/vllm-ascend@sha256:<digest> \
+#     --build-arg SOC_VERSION=Ascend910_9392 \
+#     --build-arg ZSTEP_GIT_REV=$(git rev-parse HEAD) \
+#     -t ghcr.io/<org>/zstep:vX.Y.Z-ascend910c .
+
+ARG RUST_IMAGE=rust:1.85-bookworm
+ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:latest
+ARG SOC_VERSION=Ascend910_9392
+ARG BUILD_AOT_OPS=1
+ARG ZSTEP_GIT_REV=unknown
+
+FROM ${RUST_IMAGE} AS rust-builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p zs-server && \
+    strip target/release/zs-server target/release/zstep
+
+FROM ${BASE_IMAGE} AS runtime
+ARG BASE_IMAGE
+ARG SOC_VERSION
+ARG BUILD_AOT_OPS
+ARG ZSTEP_GIT_REV
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/zstep" \
+      org.opencontainers.image.revision="${ZSTEP_GIT_REV}" \
+      org.opencontainers.image.licenses="MIT" \
+      zstep.backend="ascend" \
+      zstep.soc_version="${SOC_VERSION}" \
+      zstep.base_image="${BASE_IMAGE}"
+
+COPY --from=rust-builder /src/target/release/zs-server /usr/local/bin/zs-server
+COPY --from=rust-builder /src/target/release/zstep /usr/local/bin/zstep
+COPY worker /opt/zstep/worker
+COPY scripts/build_ascend_aot.sh /opt/zstep/scripts/build_ascend_aot.sh
+COPY LICENSE /opt/zstep/LICENSE
+
+# Install zstep_worker without replacing the container's torch / torch_npu / CANN stack.
+RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/zstep/worker
+
+# Pre-build and ELF-audit pure C-ABI Ascend C AOT ops (`libzstep_ascend_ops_<soc>.so`)
+# on CPU when the CANN toolkit is available inside BASE_IMAGE.
+RUN if [ "${BUILD_AOT_OPS}" = "1" ] && { [ -d /usr/local/Ascend/cann ] || [ -d /usr/local/Ascend/ascend-toolkit/latest ]; }; then \
+      chmod +x /opt/zstep/scripts/build_ascend_aot.sh && \
+      /opt/zstep/scripts/build_ascend_aot.sh \
+        --soc "${SOC_VERSION}" \
+        --build-dir /tmp/zstep-ascend-aot-build \
+        --install-prebuilt && \
+      rm -rf /tmp/zstep-ascend-aot-build; \
+    fi
+
+# Layered read-only precompiled cache mount point alongside writable /tmp / /model caches.
+RUN mkdir -p /opt/zstep-jit-cache
+
+ENV ZSTEP_BACKEND=ascend \
+    ZSTEP_WORKER_ROOT=/opt/zstep/worker \
+    PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+    TASK_QUEUE_ENABLE=1 \
+    HF_HOME=/model/.cache/huggingface \
+    XDG_CACHE_HOME=/model/.cache \
+    ASCEND_CACHE_PATH=/model/.cache/ascend \
+    TORCH_EXTENSIONS_DIR=/model/.cache/torch_extensions
+
+WORKDIR /opt/zstep
+ENTRYPOINT ["zs-server"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000"]

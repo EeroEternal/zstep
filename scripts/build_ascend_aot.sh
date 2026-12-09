@@ -164,12 +164,40 @@ if command -v readelf >/dev/null 2>&1; then
     NEEDED="$(readelf -d "${SO_PATH}" | grep '(NEEDED)' || true)"
     echo "[zstep-aot] ELF DT_NEEDED audit:"
     echo "${NEEDED}"
-    FORBIDDEN_RE='libopapi\.so|libnnopbase\.so|libhccl\.so|libtorch|libtorch_npu|libcann_ops'
+    FORBIDDEN_RE='libopapi\.so|libnnopbase\.so|libhccl\.so|libtorch|libtorch_npu|libcann_ops|liboptiling\.so'
     if echo "${NEEDED}" | grep -Eq "${FORBIDDEN_RE}"; then
         echo "ERROR: forbidden high-level dependency detected in ${SO_PATH}!" >&2
         exit 1
     fi
-    echo "[zstep-aot] ELF hygiene PASS (zero aclnn/opapi/hccl/torch_npu linkage)"
+    RPATHS="$(readelf -d "${SO_PATH}" | grep -E '\((RPATH|RUNPATH)\)' || true)"
+    if echo "${RPATHS}" | grep -Eq '\[/'; then
+        echo "ERROR: absolute RPATH/RUNPATH detected in ${SO_PATH}: ${RPATHS}" >&2
+        exit 1
+    fi
+    MAX_GLIBC="${MAX_GLIBC:-2.34}"
+    MAX_GLIBCXX="${MAX_GLIBCXX:-3.4.29}"
+    if readelf -V "${SO_PATH}" >/dev/null 2>&1; then
+        "${PYTHON_BIN}" - "${SO_PATH}" "${MAX_GLIBC}" "${MAX_GLIBCXX}" <<'PYEOF'
+import re, subprocess, sys
+
+so_path, max_glibc_s, max_glibcxx_s = sys.argv[1], sys.argv[2], sys.argv[3]
+parse_v = lambda s: tuple(int(p) for p in s.split("."))
+max_glibc = parse_v(max_glibc_s)
+max_glibcxx = parse_v(max_glibcxx_s)
+out = subprocess.check_output(["readelf", "-V", so_path], text=True, errors="replace")
+errors = []
+for v in set(re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)):
+    if parse_v(v) > max_glibc:
+        errors.append(f"GLIBC_{v} > {max_glibc_s}")
+for v in set(re.findall(r"GLIBCXX_(\d+\.\d+(?:\.\d+)?)", out)):
+    if parse_v(v) > max_glibcxx:
+        errors.append(f"GLIBCXX_{v} > {max_glibcxx_s}")
+if errors:
+    print(f"ERROR: ELF symbol version gate failed for {so_path}: {', '.join(sorted(errors))}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+    fi
+    echo "[zstep-aot] ELF hygiene PASS (zero aclnn/opapi/hccl/torch_npu/optiling, no absolute RPATH, GLIBC<=${MAX_GLIBC}, GLIBCXX<=${MAX_GLIBCXX})"
 fi
 
 if [[ "${INSTALL_PREBUILT}" -eq 1 ]]; then
