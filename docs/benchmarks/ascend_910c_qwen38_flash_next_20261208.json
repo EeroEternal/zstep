@@ -1,0 +1,41 @@
+{
+  "date": "2026-12-08",
+  "hardware": "Huawei Ascend 910C (Ascend910_9392, CANN 9.3.0-beta.1)",
+  "model": "Qwen3.8-Flash-Next",
+  "zstep_pr": "EeroEternal/zstep#207",
+  "evolith_profile": "profiles/ascend_910c_qwen38_flash_next_zstep.json",
+  "tp8_head_to_head": {
+    "vllm_ascend_0_34_0": {
+      "startup_s": 232.0,
+      "hbm_usage_pct": 91,
+      "smoke": {"out_tps": 16.6, "ttft_ms": 1606.3, "tpot_ms": 60.22},
+      "c1": {"out_tps": 68.8, "per_user_tps": 87.5, "med_ttft_ms": 405.8, "mean_tpot_ms": 11.43, "max_p99_itl_ms": 28.6},
+      "c8": {"out_tps": 76.1, "per_user_tps": 14.1, "med_ttft_ms": 1832.3, "mean_tpot_ms": 70.87, "max_p99_itl_ms": 275.2},
+      "c32": {"out_tps": 644.7, "per_user_tps": 31.4, "med_ttft_ms": 1397.3, "mean_tpot_ms": 31.89, "max_p99_itl_ms": 449.5},
+      "c64": {"out_tps": 878.3, "per_user_tps": 21.5, "med_ttft_ms": 2752.6, "mean_tpot_ms": 46.43, "max_p99_itl_ms": 465.3}
+    },
+    "zstep_baseline0_w8a8_gmm": {
+      "startup_s": 25.0,
+      "hbm_usage_pct": 92,
+      "smoke": {"out_tps": 166.0, "ttft_ms": 85.7, "tpot_ms": 6.03},
+      "c1": {"out_tps": 125.7, "per_user_tps": 140.2, "med_ttft_ms": 111.4, "mean_tpot_ms": 7.13, "max_p99_itl_ms": 46.6},
+      "c8": {"out_tps": 488.8, "per_user_tps": 86.8, "med_ttft_ms": 587.0, "mean_tpot_ms": 11.52, "max_p99_itl_ms": 49.3},
+      "c32": {"out_tps": 947.5, "per_user_tps": 43.1, "med_ttft_ms": 1152.7, "mean_tpot_ms": 23.18, "max_p99_itl_ms": 381.5},
+      "c64": {"out_tps": 1200.4, "per_user_tps": 29.4, "med_ttft_ms": 1938.7, "mean_tpot_ms": 34.07, "max_p99_itl_ms": 386.4}
+    },
+    "zstep_mix_w8a8_p2p_1024": {
+      "startup_s": 22.2,
+      "hbm_usage_pct": 81,
+      "smoke": {"out_tps": 202.6, "ttft_ms": 63.6, "tpot_ms": 4.94},
+      "c1": {"out_tps": 144.9, "per_user_tps": 162.1, "med_ttft_ms": 98.6, "mean_tpot_ms": 6.17, "max_p99_itl_ms": 14.7},
+      "c8": {"out_tps": 489.3, "per_user_tps": 93.6, "med_ttft_ms": 596.9, "mean_tpot_ms": 10.69, "max_p99_itl_ms": 45.2},
+      "c32": {"out_tps": 975.5, "per_user_tps": 44.7, "med_ttft_ms": 1195.8, "mean_tpot_ms": 22.36, "max_p99_itl_ms": 393.6},
+      "c64": {"out_tps": 1160.5, "per_user_tps": 29.0, "med_ttft_ms": 2128.6, "mean_tpot_ms": 34.52, "max_p99_itl_ms": 410.3}
+    }
+  },
+  "full_16die_2xtp8_zstep": {
+    "c16": {"agg_out_tps": 1190.6, "per_user_tps": 96.1, "med_ttft_ms": 222.9, "mean_tpot_ms": 10.41, "max_p99_itl_ms": 47.2},
+    "c64": {"agg_out_tps": 2608.1, "per_user_tps": 52.6, "med_ttft_ms": 360.0, "mean_tpot_ms": 19.02, "max_p99_itl_ms": 212.4},
+    "c128": {"agg_out_tps": 3692.4, "per_user_tps": 39.5, "med_ttft_ms": 494.3, "mean_tpot_ms": 25.33, "max_p99_itl_ms": 255.7}
+  }
+}

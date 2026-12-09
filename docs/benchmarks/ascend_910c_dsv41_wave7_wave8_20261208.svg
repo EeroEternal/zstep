@@ -1,0 +1,257 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 960" width="1480" height="960" role="img" aria-label="16x Ascend 910C DeepSeek-V4.1-Flash Wave-5 to Wave-8 Benchmark">
+  <defs>
+    <linearGradient id="xinfer-hdr-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EEF4FD"/>
+      <stop offset="65%" stop-color="#F6F9FE"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 800; fill: #1A1F2C; }
+      .sub { font-size: 12px; font-weight: 500; fill: #526074; }
+      .ptitle { font-size: 14.5px; font-weight: 800; fill: #1A1F2C; }
+      .psub { font-size: 11px; font-weight: 500; fill: #8A96A8; }
+      .tick { font-size: 10.5px; font-weight: 600; fill: #8A96A8; }
+      .ax { font-size: 11px; font-weight: 600; fill: #526074; }
+      .val-base { font-size: 10px; font-weight: 600; fill: #64748B; }
+      .val-b { font-size: 10.5px; font-weight: 700; fill: #2454C6; }
+      .val-g { font-size: 10.5px; font-weight: 700; fill: #047857; }
+      .val-gold { font-size: 10.5px; font-weight: 700; fill: #B87500; }
+      .badge-g { font-size: 10px; font-weight: 800; fill: #B87500; }
+      .badge-em { font-size: 10px; font-weight: 800; fill: #047857; }
+      .badge-b { font-size: 10px; font-weight: 800; fill: #2454C6; }
+      .leg { font-size: 11.5px; font-weight: 600; fill: #1A1F2C; }
+      .foot { font-size: 10.5px; font-weight: 500; fill: #8A96A8; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1480" height="960" rx="16" fill="#FFFFFF" stroke="#E5ECF6" stroke-width="1.5"/>
+  <path d="M16,0 H1464 Q1480,0 1480,16 V92 H0 V16 Q0,0 16,0 Z" fill="url(#xinfer-hdr-bg)"/>
+  <line x1="32" y1="92" x2="1448" y2="92" stroke="#E5ECF6" stroke-width="1"/>
+  <rect x="32" y="18" width="28" height="4" rx="2" fill="#F5B43B"/>
+  <text x="32" y="47" class="sans title">16× Huawei Ascend 910C — DeepSeek-V4.1-Flash Wave-5 → Wave-8 实测演进</text>
+  <text x="32" y="70" class="sans sub">zstep @ ed80185 (PR #190–#197) · CANN 9.3.0-beta.1 · MegaMoE W4A8 + FRACTAL_NZ + DSpark K=4 + MIX_AIC_1_2 MLA + 纯 AIV FP32 Indexer TopK</text>
+  <rect x="934.8" y="24" width="513.2" height="34" rx="8" fill="#FFFFFF" stroke="#E5ECF6"/>
+  <rect x="948.8" y="35" width="12" height="12" rx="3" fill="#B8C4D8"/>
+  <text x="965.8" y="45" class="sans leg">Wave-5/6</text>
+  <rect x="1038.4" y="35" width="12" height="12" rx="3" fill="#6088E6"/>
+  <text x="1055.4" y="45" class="sans leg">Wave-7 (PR#194)</text>
+  <rect x="1178.4" y="35" width="12" height="12" rx="3" fill="#2454C6"/>
+  <text x="1195.4" y="45" class="sans leg">Wave-8 DP2/TP8</text>
+  <rect x="1311.2" y="35" width="12" height="12" rx="3" fill="#059669"/>
+  <text x="1328.2" y="45" class="sans leg">Wave-8 DP4/TP4</text>
+  <rect x="32" y="108" width="696" height="398" rx="12" fill="#F7F9FD" stroke="#E5ECF6" stroke-width="1.2"/>
+  <rect x="50" y="124" width="22" height="3.5" rx="1.75" fill="#F5B43B"/>
+  <text x="50" y="147" class="sans ptitle">A. 长上下文吞吐与首字延迟跃迁（DP=2 / TP=8 / EP=16）</text>
+  <text x="50" y="165" class="sans psub">l4k (c=4): Wave-5 32.9 → Wave-6 43.4 → Wave-7 165.5 → Wave-8 192.4 tok/s (4.44× vs W6) · l8k +16.4% · l16k +21.0%</text>
+  <line x1="96" y1="450.0" x2="704" y2="450.0" stroke="#D5DFEE" stroke-width="1"/>
+  <text x="88" y="454.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="96" y1="392.7" x2="704" y2="392.7" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="396.7" text-anchor="end" class="mono tick">50</text>
+  <line x1="96" y1="335.5" x2="704" y2="335.5" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="339.5" text-anchor="end" class="mono tick">100</text>
+  <line x1="96" y1="278.2" x2="704" y2="278.2" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="282.2" text-anchor="end" class="mono tick">150</text>
+  <line x1="96" y1="220.9" x2="704" y2="220.9" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="224.9" text-anchor="end" class="mono tick">200</text>
+  <text x="54" y="324.0" text-anchor="middle" transform="rotate(-90 54 324.0)" class="sans ax">输出吞吐 (tok/s ↑)</text>
+  <rect x="136.0" y="412.3" width="32" height="37.7" rx="4" fill="#B8C4D8"/>
+  <text x="152.0" y="407.3" text-anchor="middle" class="mono val-base">32.9</text>
+  <text x="152.0" y="466" text-anchor="middle" class="mono tick">W5</text>
+  <rect x="176.0" y="400.3" width="32" height="49.7" rx="4" fill="#94A3B8"/>
+  <text x="192.0" y="395.3" text-anchor="middle" class="mono val-base">43.4</text>
+  <text x="192.0" y="466" text-anchor="middle" class="mono tick">W6</text>
+  <rect x="216.0" y="260.4" width="32" height="189.6" rx="4" fill="#6088E6"/>
+  <text x="232.0" y="255.4" text-anchor="middle" class="mono val-b">165.5</text>
+  <text x="232.0" y="466" text-anchor="middle" class="mono tick">W7</text>
+  <rect x="256.0" y="229.6" width="32" height="220.4" rx="4" fill="#2454C6"/>
+  <text x="272.0" y="224.6" text-anchor="middle" class="mono val-b">192.4</text>
+  <text x="272.0" y="466" text-anchor="middle" class="mono tick">W8</text>
+  <rect x="238.0" y="191.6" width="68.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="272.0" y="204.1" text-anchor="middle" class="mono badge-g">4.44× W6</text>
+  <text x="212.0" y="484" text-anchor="middle" class="sans ax">l4k (in=3746, c=4)</text>
+  <text x="212.0" y="498" text-anchor="middle" class="mono tick">TTFT: 3809→557ms</text>
+  <rect x="382.0" y="366.8" width="32" height="83.2" rx="4" fill="#6088E6"/>
+  <text x="398.0" y="361.8" text-anchor="middle" class="mono val-b">72.6</text>
+  <text x="398.0" y="466" text-anchor="middle" class="mono tick">W7</text>
+  <rect x="426.0" y="353.2" width="32" height="96.8" rx="4" fill="#2454C6"/>
+  <text x="442.0" y="348.2" text-anchor="middle" class="mono val-b">84.5</text>
+  <text x="442.0" y="466" text-anchor="middle" class="mono tick">W8</text>
+  <rect x="391.0" y="315.2" width="58.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="420.0" y="327.7" text-anchor="middle" class="mono badge-em">+16.4%</text>
+  <text x="420.0" y="484" text-anchor="middle" class="sans ax">l8k (in=7451, c=2)</text>
+  <text x="420.0" y="498" text-anchor="middle" class="mono tick">TTFT: 1006→795ms</text>
+  <rect x="548.0" y="395.8" width="32" height="54.2" rx="4" fill="#6088E6"/>
+  <text x="564.0" y="390.8" text-anchor="middle" class="mono val-b">47.4</text>
+  <text x="564.0" y="466" text-anchor="middle" class="mono tick">W7</text>
+  <rect x="592.0" y="384.4" width="32" height="65.6" rx="4" fill="#2454C6"/>
+  <text x="608.0" y="379.4" text-anchor="middle" class="mono val-b">57.3</text>
+  <text x="608.0" y="466" text-anchor="middle" class="mono tick">W8</text>
+  <rect x="557.0" y="346.4" width="58.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="586.0" y="358.9" text-anchor="middle" class="mono badge-em">+21.0%</text>
+  <text x="586.0" y="484" text-anchor="middle" class="sans ax">l16k (in=14892, c=2)</text>
+  <text x="586.0" y="498" text-anchor="middle" class="mono tick">TTFT: 1890→1507ms</text>
+  <rect x="752" y="108" width="696" height="398" rx="12" fill="#F7F9FD" stroke="#E5ECF6" stroke-width="1.2"/>
+  <rect x="770" y="124" width="22" height="3.5" rx="1.75" fill="#F5B43B"/>
+  <text x="770" y="147" class="sans ptitle">B. 16-Die 全并发扩展（DP=2/TP=8 vs DP=4/TP=4，Wave-5 → Wave-8）</text>
+  <text x="770" y="165" class="sans psub">短上下文 in=134：单流 b1 达 112.4 tok/s，c64 峰值达 2,745.9 tok/s (DP=4/TP=4 W7) / 2,653.2 (W8)</text>
+  <line x1="824" y1="450.0" x2="1424" y2="450.0" stroke="#D5DFEE" stroke-width="1"/>
+  <text x="816" y="454.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="824" y1="408.0" x2="1424" y2="408.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="816" y="412.0" text-anchor="end" class="mono tick">500</text>
+  <line x1="824" y1="366.0" x2="1424" y2="366.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="816" y="370.0" text-anchor="end" class="mono tick">1,000</text>
+  <line x1="824" y1="324.0" x2="1424" y2="324.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="816" y="328.0" text-anchor="end" class="mono tick">1,500</text>
+  <line x1="824" y1="282.0" x2="1424" y2="282.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="816" y="286.0" text-anchor="end" class="mono tick">2,000</text>
+  <line x1="824" y1="240.0" x2="1424" y2="240.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="816" y="244.0" text-anchor="end" class="mono tick">2,500</text>
+  <line x1="824" y1="198.0" x2="1424" y2="198.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="816" y="202.0" text-anchor="end" class="mono tick">3,000</text>
+  <rect x="843.5" y="441.6" width="24" height="8.4" rx="3.5" fill="#B8C4D8"/>
+  <text x="855.5" y="436.6" text-anchor="middle" class="mono val-base">99.7</text>
+  <rect x="872.5" y="440.6" width="24" height="9.4" rx="3.5" fill="#6088E6"/>
+  <rect x="901.5" y="440.6" width="24" height="9.4" rx="3.5" fill="#2454C6"/>
+  <text x="913.5" y="426.6" text-anchor="middle" class="mono val-b">112.3</text>
+  <rect x="930.5" y="441.9" width="24" height="8.1" rx="3.5" fill="#059669"/>
+  <text x="942.5" y="436.9" text-anchor="middle" class="mono val-g">96.0</text>
+  <text x="899.0" y="470" text-anchor="middle" class="mono ax">b1 (c=1)</text>
+  <rect x="993.5" y="398.7" width="24" height="51.3" rx="3.5" fill="#B8C4D8"/>
+  <text x="1005.5" y="393.7" text-anchor="middle" class="mono val-base">610.3</text>
+  <rect x="1022.5" y="391.0" width="24" height="59.0" rx="3.5" fill="#6088E6"/>
+  <rect x="1051.5" y="392.8" width="24" height="57.2" rx="3.5" fill="#2454C6"/>
+  <text x="1063.5" y="376.8" text-anchor="middle" class="mono val-b">680.8</text>
+  <rect x="1080.5" y="393.4" width="24" height="56.6" rx="3.5" fill="#059669"/>
+  <text x="1092.5" y="388.4" text-anchor="middle" class="mono val-g">674.2</text>
+  <text x="1049.0" y="470" text-anchor="middle" class="mono ax">c10</text>
+  <rect x="1143.5" y="334.9" width="24" height="115.1" rx="3.5" fill="#B8C4D8"/>
+  <text x="1155.5" y="329.9" text-anchor="middle" class="mono val-base">1,371</text>
+  <rect x="1172.5" y="319.5" width="24" height="130.5" rx="3.5" fill="#6088E6"/>
+  <rect x="1201.5" y="314.9" width="24" height="135.1" rx="3.5" fill="#2454C6"/>
+  <text x="1213.5" y="298.9" text-anchor="middle" class="mono val-b">1,609</text>
+  <rect x="1230.5" y="312.3" width="24" height="137.7" rx="3.5" fill="#059669"/>
+  <text x="1242.5" y="307.3" text-anchor="middle" class="mono val-g">1,639</text>
+  <text x="1199.0" y="470" text-anchor="middle" class="mono ax">c32</text>
+  <rect x="1293.5" y="283.7" width="24" height="166.3" rx="3.5" fill="#B8C4D8"/>
+  <text x="1305.5" y="278.7" text-anchor="middle" class="mono val-base">1,980</text>
+  <rect x="1322.5" y="240.0" width="24" height="210.0" rx="3.5" fill="#6088E6"/>
+  <rect x="1351.5" y="247.7" width="24" height="202.3" rx="3.5" fill="#2454C6"/>
+  <text x="1363.5" y="231.7" text-anchor="middle" class="mono val-b">2,408</text>
+  <rect x="1380.5" y="227.1" width="24" height="222.9" rx="3.5" fill="#059669"/>
+  <text x="1392.5" y="222.1" text-anchor="middle" class="mono val-g">2,653</text>
+  <text x="1349.0" y="470" text-anchor="middle" class="mono ax">c64</text>
+  <rect x="1327.0" y="191.1" width="76.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="1365.0" y="203.6" text-anchor="middle" class="mono badge-em">W7峰 2,746</text>
+  <text x="899.0" y="486" text-anchor="middle" class="mono tick">DP2 +12.5%</text>
+  <text x="1049.0" y="486" text-anchor="middle" class="mono tick">vs vllm 280</text>
+  <text x="1199.0" y="486" text-anchor="middle" class="mono tick">DP4 1,639</text>
+  <text x="1349.0" y="486" text-anchor="middle" class="mono tick">DP4 2,653</text>
+  <rect x="32" y="526" width="696" height="396" rx="12" fill="#F7F9FD" stroke="#E5ECF6" stroke-width="1.2"/>
+  <rect x="50" y="542" width="22" height="3.5" rx="1.75" fill="#F5B43B"/>
+  <text x="50" y="565" class="sans ptitle">C. 16-Die 设备步时拆解（DP=2/TP=8 同构建 A/B：Wave-6 → Wave-7 → Wave-8）</text>
+  <text x="50" y="583" class="sans psub">eager:prefill -21.1% (-51.4ms/chunk) · eager:mixed -30.8% · 4K/8K/16K graph:verify 稳降 10.6%–12.0%</text>
+  <line x1="92" y1="862.0" x2="360" y2="862.0" stroke="#D5DFEE" stroke-width="1"/>
+  <text x="86" y="866.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="92" y1="802.0" x2="360" y2="802.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="86" y="806.0" text-anchor="end" class="mono tick">300</text>
+  <line x1="92" y1="742.0" x2="360" y2="742.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="86" y="746.0" text-anchor="end" class="mono tick">600</text>
+  <line x1="92" y1="682.0" x2="360" y2="682.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="86" y="686.0" text-anchor="end" class="mono tick">900</text>
+  <line x1="92" y1="622.0" x2="360" y2="622.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="86" y="626.0" text-anchor="end" class="mono tick">1200</text>
+  <text x="50" y="742.0" text-anchor="middle" transform="rotate(-90 50 742.0)" class="sans ax">单步延迟 (ms ↓)</text>
+  <rect x="116.0" y="662.1" width="26" height="199.9" rx="3.5" fill="#B8C4D8"/>
+  <text x="129.0" y="657.1" text-anchor="middle" class="mono val-base">1000</text>
+  <rect x="148.0" y="813.4" width="26" height="48.6" rx="3.5" fill="#6088E6"/>
+  <text x="161.0" y="808.4" text-anchor="middle" class="mono val-b">243</text>
+  <rect x="180.0" y="823.6" width="26" height="38.4" rx="3.5" fill="#2454C6"/>
+  <text x="193.0" y="818.6" text-anchor="middle" class="mono val-b">192</text>
+  <rect x="153.0" y="777.4" width="54.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="180.0" y="789.9" text-anchor="middle" class="mono badge-em">-21.1%</text>
+  <text x="161.0" y="880" text-anchor="middle" class="mono ax">eager:prefill</text>
+  <rect x="246.0" y="622.0" width="26" height="240.0" rx="3.5" fill="#B8C4D8"/>
+  <text x="259.0" y="617.0" text-anchor="middle" class="mono val-base">2,161*</text>
+  <rect x="278.0" y="809.0" width="26" height="53.0" rx="3.5" fill="#6088E6"/>
+  <text x="291.0" y="804.0" text-anchor="middle" class="mono val-b">265</text>
+  <rect x="310.0" y="825.3" width="26" height="36.7" rx="3.5" fill="#2454C6"/>
+  <text x="323.0" y="820.3" text-anchor="middle" class="mono val-b">183</text>
+  <rect x="283.0" y="773.0" width="54.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="310.0" y="785.5" text-anchor="middle" class="mono badge-em">-30.8%</text>
+  <text x="291.0" y="880" text-anchor="middle" class="mono ax">eager:mixed*</text>
+  <text x="226.0" y="898" text-anchor="middle" class="sans tick">*Wave-6 mixed=2,160.8ms (截断显示)</text>
+  <line x1="428" y1="862.0" x2="704" y2="862.0" stroke="#D5DFEE" stroke-width="1"/>
+  <text x="422" y="866.0" text-anchor="end" class="mono tick">0ms</text>
+  <line x1="428" y1="782.0" x2="704" y2="782.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="422" y="786.0" text-anchor="end" class="mono tick">10ms</text>
+  <line x1="428" y1="702.0" x2="704" y2="702.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="422" y="706.0" text-anchor="end" class="mono tick">20ms</text>
+  <line x1="428" y1="622.0" x2="704" y2="622.0" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="422" y="626.0" text-anchor="end" class="mono tick">30ms</text>
+  <rect x="446.0" y="663.6" width="24" height="198.4" rx="3.5" fill="#6088E6"/>
+  <text x="458.0" y="658.6" text-anchor="middle" class="mono val-b">24.8</text>
+  <rect x="476.0" y="687.4" width="24" height="174.6" rx="3.5" fill="#2454C6"/>
+  <text x="488.0" y="682.4" text-anchor="middle" class="mono val-b">21.8</text>
+  <rect x="448.0" y="627.6" width="52.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="474.0" y="640.1" text-anchor="middle" class="mono badge-em">-12.0%</text>
+  <text x="474.0" y="880" text-anchor="middle" class="mono ax">t4096:b2</text>
+  <rect x="538.0" y="673.8" width="24" height="188.2" rx="3.5" fill="#6088E6"/>
+  <text x="550.0" y="668.8" text-anchor="middle" class="mono val-b">23.5</text>
+  <rect x="568.0" y="693.8" width="24" height="168.2" rx="3.5" fill="#2454C6"/>
+  <text x="580.0" y="688.8" text-anchor="middle" class="mono val-b">21.0</text>
+  <rect x="540.0" y="637.8" width="52.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="566.0" y="650.3" text-anchor="middle" class="mono badge-em">-10.6%</text>
+  <text x="566.0" y="880" text-anchor="middle" class="mono ax">t8192:b1</text>
+  <rect x="630.0" y="671.8" width="24" height="190.2" rx="3.5" fill="#6088E6"/>
+  <text x="642.0" y="666.8" text-anchor="middle" class="mono val-b">23.8</text>
+  <rect x="660.0" y="694.7" width="24" height="167.3" rx="3.5" fill="#2454C6"/>
+  <text x="672.0" y="689.7" text-anchor="middle" class="mono val-b">20.9</text>
+  <rect x="632.0" y="635.8" width="52.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="658.0" y="648.3" text-anchor="middle" class="mono badge-em">-12.0%</text>
+  <text x="658.0" y="880" text-anchor="middle" class="mono ax">t16384:b1</text>
+  <text x="566.0" y="898" text-anchor="middle" class="sans tick">NPUGraph Verify (Wave-7 vs Wave-8)</text>
+  <rect x="752" y="526" width="696" height="396" rx="12" fill="#F7F9FD" stroke="#E5ECF6" stroke-width="1.2"/>
+  <rect x="770" y="542" width="22" height="3.5" rx="1.75" fill="#F5B43B"/>
+  <text x="770" y="565" class="sans ptitle">D. Die-0 纯设备侧微基准加速比（torch.npu.Event 真时，Wave-8 Ascend C）</text>
+  <text x="770" y="583" class="sans psub">彻底消除 CANN 9.3 FP32 标量比较 AiCPU 悬崖 (2,722 µs → 纯 AIV CompareScalar)，TopK &amp; ReLU 最高 11.41×</text>
+  <line x1="982.0" y1="600" x2="982.0" y2="876" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="982.0" y="892" text-anchor="middle" class="mono tick">0×</text>
+  <line x1="1069.1" y1="600" x2="1069.1" y2="876" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="1069.1" y="892" text-anchor="middle" class="mono tick">3×</text>
+  <line x1="1156.2" y1="600" x2="1156.2" y2="876" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="1156.2" y="892" text-anchor="middle" class="mono tick">6×</text>
+  <line x1="1243.4" y1="600" x2="1243.4" y2="876" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="1243.4" y="892" text-anchor="middle" class="mono tick">9×</text>
+  <line x1="1330.5" y1="600" x2="1330.5" y2="876" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="1330.5" y="892" text-anchor="middle" class="mono tick">12×</text>
+  <text x="972" y="623" text-anchor="end" class="mono ax">TopK Causal 1698×1873 (p64)</text>
+  <rect x="982" y="611" width="331.4" height="16" rx="4" fill="#2454C6"/>
+  <text x="1320.4" y="623" class="mono val-b">11.41× (3745→328µs)</text>
+  <text x="972" y="653" text-anchor="end" class="mono ax">ReLU WSum 3746×3746 (H=4)</text>
+  <rect x="982" y="641" width="300.3" height="16" rx="4" fill="#059669"/>
+  <text x="1289.3" y="653" class="mono val-b">10.34× (1112→108µs)</text>
+  <text x="972" y="683" text-anchor="end" class="mono ax">TopK Causal 2048×1024 (p64)</text>
+  <rect x="982" y="671" width="298.8" height="16" rx="4" fill="#2454C6"/>
+  <text x="1287.8" y="683" class="mono val-b">10.29× (4424→430µs)</text>
+  <text x="972" y="713" text-anchor="end" class="mono ax">TopK Decode 64×3746 (p128)</text>
+  <rect x="982" y="701" width="274.5" height="16" rx="4" fill="#2454C6"/>
+  <text x="1263.5" y="713" class="mono val-b">9.45× (538→57µs)</text>
+  <text x="972" y="743" text-anchor="end" class="mono ax">ReLU WSum 3746×3746 (H=8)</text>
+  <rect x="982" y="731" width="263.4" height="16" rx="4" fill="#059669"/>
+  <text x="1252.4" y="743" class="mono val-b">9.07× (2322→256µs)</text>
+  <text x="972" y="773" text-anchor="end" class="mono ax">TopK Decode 5×3746 (p128)</text>
+  <rect x="982" y="761" width="208.5" height="16" rx="4" fill="#2454C6"/>
+  <text x="1197.5" y="773" class="mono val-b">7.18× (410→57µs)</text>
+  <text x="972" y="803" text-anchor="end" class="mono ax">TopK Decode 64×16384 (p128)</text>
+  <rect x="982" y="791" width="204.1" height="16" rx="4" fill="#2454C6"/>
+  <text x="1193.1" y="803" class="mono val-b">7.03× (581→83µs)</text>
+  <text x="972" y="833" text-anchor="end" class="mono ax">TopK Causal 2048×8192 (p128)</text>
+  <rect x="982" y="821" width="150.1" height="16" rx="4" fill="#6088E6"/>
+  <text x="1139.1" y="833" class="mono val-b">5.17× (4962→960µs)</text>
+  <text x="972" y="863" text-anchor="end" class="mono ax">TopK Causal 3746×3746 (p128)</text>
+  <rect x="982" y="851" width="146.6" height="16" rx="4" fill="#6088E6"/>
+  <text x="1135.6" y="863" class="mono val-b">5.05× (7742→1534µs)</text>
+  <text x="32" y="946" class="sans foot">数据源：docs/benchmarks/ascend_910c_dsv41_wave7_wave8_20261208/ascend_910c_dsv41_wave7_wave8_20261208.json · 4 项贪心 Parity 100% 逐 token 一致 · 2026-12-08</text>
+</svg>

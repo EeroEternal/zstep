@@ -1,0 +1,150 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1480 560" width="1480" height="560" role="img" aria-label="8x RTX 6000D SM120 Multi-Model Benchmark Summary 2026-12-08">
+  <defs>
+    <linearGradient id="xinfer-hdr-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#EEF4FD"/>
+      <stop offset="65%" stop-color="#F6F9FE"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 21px; font-weight: 800; fill: #1A1F2C; }
+      .sub { font-size: 12px; font-weight: 500; fill: #526074; }
+      .ptitle { font-size: 14.5px; font-weight: 800; fill: #1A1F2C; }
+      .psub { font-size: 11px; font-weight: 500; fill: #8A96A8; }
+      .tick { font-size: 10.5px; font-weight: 600; fill: #8A96A8; }
+      .ax { font-size: 11px; font-weight: 600; fill: #526074; }
+      .val-base { font-size: 10px; font-weight: 600; fill: #64748B; }
+      .val-b { font-size: 10.5px; font-weight: 700; fill: #2454C6; }
+      .val-g { font-size: 10.5px; font-weight: 700; fill: #047857; }
+      .val-gold { font-size: 10.5px; font-weight: 700; fill: #B87500; }
+      .badge-g { font-size: 10px; font-weight: 800; fill: #B87500; }
+      .badge-em { font-size: 10px; font-weight: 800; fill: #047857; }
+      .badge-b { font-size: 10px; font-weight: 800; fill: #2454C6; }
+      .leg { font-size: 11.5px; font-weight: 600; fill: #1A1F2C; }
+      .foot { font-size: 10.5px; font-weight: 500; fill: #8A96A8; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="1480" height="560" rx="16" fill="#FFFFFF" stroke="#E5ECF6" stroke-width="1.5"/>
+  <path d="M16,0 H1464 Q1480,0 1480,16 V92 H0 V16 Q0,0 16,0 Z" fill="url(#xinfer-hdr-bg)"/>
+  <line x1="32" y1="92" x2="1448" y2="92" stroke="#E5ECF6" stroke-width="1"/>
+  <rect x="32" y="18" width="28" height="4" rx="2" fill="#F5B43B"/>
+  <text x="32" y="47" class="sans title">8× NVIDIA RTX 6000D (SM120) — 全模型最新实测矩阵（v1.6.0 &amp; 多模型）</text>
+  <text x="32" y="70" class="sans sub">DeepSeek-V4.1-Flash (476B) · Hy4-flash-FP8 (267B) · Qwen4-35B-A3B · Qwen3.5-35B-A3B（对比 vLLM 0.31.0 / 0.34）</text>
+  <rect x="923.6" y="24" width="524.4" height="34" rx="8" fill="#FFFFFF" stroke="#E5ECF6"/>
+  <rect x="937.6" y="35" width="12" height="12" rx="3" fill="#B8C4D8"/>
+  <text x="954.6" y="45" class="sans leg">vLLM 基线</text>
+  <rect x="1029.6" y="35" width="12" height="12" rx="3" fill="#2454C6"/>
+  <text x="1046.6" y="45" class="sans leg">zstep 无投机</text>
+  <rect x="1140.8" y="35" width="12" height="12" rx="3" fill="#059669"/>
+  <text x="1157.8" y="45" class="sans leg">zstep + 投机解码 (DSpark / DFly2 / MTP)</text>
+  <rect x="32" y="108" width="690" height="408" rx="12" fill="#F7F9FD" stroke="#E5ECF6" stroke-width="1.2"/>
+  <rect x="50" y="124" width="22" height="3.5" rx="1.75" fill="#F5B43B"/>
+  <text x="50" y="147" class="sans ptitle">A. 单流交互解码速率（c=1，投机解码真实任务峰值）</text>
+  <text x="50" y="165" class="sans psub">DSV4.1 代码 571.6 tok/s (6.19× vLLM) · Hy4 JSON 265.3 tok/s (6.93× vLLM 0.34) · Qwen3.5 MTP 762.5 tok/s</text>
+  <line x1="96" y1="458.0" x2="700" y2="458.0" stroke="#D5DFEE" stroke-width="1"/>
+  <text x="88" y="462.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="96" y1="396.6" x2="700" y2="396.6" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="400.6" text-anchor="end" class="mono tick">200</text>
+  <line x1="96" y1="335.1" x2="700" y2="335.1" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="339.1" text-anchor="end" class="mono tick">400</text>
+  <line x1="96" y1="273.7" x2="700" y2="273.7" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="277.7" text-anchor="end" class="mono tick">600</text>
+  <line x1="96" y1="212.3" x2="700" y2="212.3" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="88" y="216.3" text-anchor="end" class="mono tick">800</text>
+  <rect x="112.4" y="429.6" width="26" height="28.4" rx="3.5" fill="#B8C4D8"/>
+  <text x="125.4" y="424.6" text-anchor="middle" class="mono val-base">92</text>
+  <rect x="143.4" y="400.1" width="26" height="57.9" rx="3.5" fill="#2454C6"/>
+  <text x="156.4" y="395.1" text-anchor="middle" class="mono val-b">189</text>
+  <rect x="174.4" y="282.4" width="26" height="175.6" rx="3.5" fill="#059669"/>
+  <text x="187.4" y="277.4" text-anchor="middle" class="mono val-g">572</text>
+  <rect x="128.4" y="246.4" width="56.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="156.4" y="258.9" text-anchor="middle" class="mono badge-g">6.19×</text>
+  <text x="156.4" y="476" text-anchor="middle" class="sans ax">DSV4.1 Code</text>
+  <rect x="233.2" y="429.6" width="26" height="28.4" rx="3.5" fill="#B8C4D8"/>
+  <text x="246.2" y="424.6" text-anchor="middle" class="mono val-base">92</text>
+  <rect x="264.2" y="400.6" width="26" height="57.4" rx="3.5" fill="#2454C6"/>
+  <text x="277.2" y="395.6" text-anchor="middle" class="mono val-b">187</text>
+  <rect x="295.2" y="285.2" width="26" height="172.8" rx="3.5" fill="#059669"/>
+  <text x="308.2" y="280.2" text-anchor="middle" class="mono val-g">562</text>
+  <rect x="249.2" y="249.2" width="56.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="277.2" y="261.7" text-anchor="middle" class="mono badge-g">6.09×</text>
+  <text x="277.2" y="476" text-anchor="middle" class="sans ax">DSV4.1 JSON</text>
+  <rect x="354.0" y="446.2" width="26" height="11.8" rx="3.5" fill="#B8C4D8"/>
+  <text x="367.0" y="441.2" text-anchor="middle" class="mono val-base">38</text>
+  <rect x="385.0" y="430.7" width="26" height="27.3" rx="3.5" fill="#2454C6"/>
+  <text x="398.0" y="425.7" text-anchor="middle" class="mono val-b">89</text>
+  <rect x="416.0" y="376.5" width="26" height="81.5" rx="3.5" fill="#059669"/>
+  <text x="429.0" y="371.5" text-anchor="middle" class="mono val-g">265</text>
+  <rect x="370.0" y="340.5" width="56.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="398.0" y="353.0" text-anchor="middle" class="mono badge-g">6.93×</text>
+  <text x="398.0" y="476" text-anchor="middle" class="sans ax">Hy4-267B JSON</text>
+  <rect x="505.8" y="358.2" width="26" height="99.8" rx="3.5" fill="#059669"/>
+  <text x="518.8" y="353.2" text-anchor="middle" class="mono val-g">325</text>
+  <rect x="490.8" y="322.2" width="56.0" height="18" rx="9" fill="#EEF4FD" stroke="#BFDBFE"/>
+  <text x="518.8" y="334.7" text-anchor="middle" class="mono badge-b">MTP k=3</text>
+  <text x="518.8" y="476" text-anchor="middle" class="sans ax">Qwen4-35B</text>
+  <rect x="611.1" y="341.3" width="26" height="116.7" rx="3.5" fill="#2454C6"/>
+  <text x="624.1" y="336.3" text-anchor="middle" class="mono val-b">380</text>
+  <rect x="642.1" y="223.8" width="26" height="234.2" rx="3.5" fill="#059669"/>
+  <text x="655.1" y="218.8" text-anchor="middle" class="mono val-g">762</text>
+  <rect x="611.6" y="187.8" width="56.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="639.6" y="200.3" text-anchor="middle" class="mono badge-g">2.45×</text>
+  <text x="639.6" y="476" text-anchor="middle" class="sans ax">Qwen3.5-35B</text>
+  <rect x="742" y="108" width="706" height="408" rx="12" fill="#F7F9FD" stroke="#E5ECF6" stroke-width="1.2"/>
+  <rect x="760" y="124" width="22" height="3.5" rx="1.75" fill="#F5B43B"/>
+  <text x="760" y="147" class="sans ptitle">B. 高并发峰值输出吞吐（8× RTX 6000D TP=8）</text>
+  <text x="760" y="165" class="sans psub">DSV4.1 2,719 tok/s (2.54× vLLM) · Hy4-267B 1,233 tok/s (+24.9% vs vLLM#70147) · Qwen3.5 5,877 tok/s (+80.3%)</text>
+  <line x1="812" y1="458.0" x2="1424" y2="458.0" stroke="#D5DFEE" stroke-width="1"/>
+  <text x="804" y="462.0" text-anchor="end" class="mono tick">0</text>
+  <line x1="812" y1="398.5" x2="1424" y2="398.5" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="804" y="402.5" text-anchor="end" class="mono tick">1,500</text>
+  <line x1="812" y1="338.9" x2="1424" y2="338.9" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="804" y="342.9" text-anchor="end" class="mono tick">3,000</text>
+  <line x1="812" y1="279.4" x2="1424" y2="279.4" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="804" y="283.4" text-anchor="end" class="mono tick">4,500</text>
+  <line x1="812" y1="219.8" x2="1424" y2="219.8" stroke="#EEF2F8" stroke-width="1"/>
+  <text x="804" y="223.8" text-anchor="end" class="mono tick">6,000</text>
+  <rect x="844.2" y="415.5" width="24" height="42.5" rx="3.5" fill="#B8C4D8"/>
+  <text x="854.2" y="410.5" text-anchor="middle" class="mono val-base">1,072</text>
+  <rect x="878.2" y="350.1" width="24" height="107.9" rx="3.5" fill="#2454C6"/>
+  <text x="892.2" y="345.1" text-anchor="middle" class="mono val-b">2,719</text>
+  <rect x="846.2" y="314.1" width="54.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="873.2" y="326.6" text-anchor="middle" class="mono badge-g">2.54×</text>
+  <text x="873.2" y="476" text-anchor="middle" class="sans ax">DSV4.1 c=128</text>
+  <text x="873.2" y="492" text-anchor="middle" class="mono tick">1K→512</text>
+  <rect x="966.6" y="423.7" width="24" height="34.3" rx="3.5" fill="#B8C4D8"/>
+  <text x="976.6" y="418.7" text-anchor="middle" class="mono val-base">865</text>
+  <rect x="1000.6" y="372.6" width="24" height="85.4" rx="3.5" fill="#2454C6"/>
+  <text x="1014.6" y="367.6" text-anchor="middle" class="mono val-b">2,152</text>
+  <rect x="968.6" y="336.6" width="54.0" height="18" rx="9" fill="#FFF7E6" stroke="#FBD997"/>
+  <text x="995.6" y="349.1" text-anchor="middle" class="mono badge-g">2.49×</text>
+  <text x="995.6" y="476" text-anchor="middle" class="sans ax">DSV4.1 v1.6 c=128</text>
+  <text x="995.6" y="492" text-anchor="middle" class="mono tick">P99 50.0ms</text>
+  <rect x="1089.0" y="418.8" width="24" height="39.2" rx="3.5" fill="#B8C4D8"/>
+  <text x="1099.0" y="413.8" text-anchor="middle" class="mono val-base">986</text>
+  <rect x="1123.0" y="409.1" width="24" height="48.9" rx="3.5" fill="#2454C6"/>
+  <text x="1137.0" y="404.1" text-anchor="middle" class="mono val-b">1,233</text>
+  <rect x="1091.0" y="373.1" width="54.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="1118.0" y="385.6" text-anchor="middle" class="mono badge-em">+24.9%</text>
+  <text x="1118.0" y="476" text-anchor="middle" class="sans ax">Hy4-267B c=64</text>
+  <text x="1118.0" y="492" text-anchor="middle" class="mono tick">P99 48.3ms</text>
+  <rect x="1211.4" y="410.2" width="24" height="47.8" rx="3.5" fill="#B8C4D8"/>
+  <text x="1221.4" y="405.2" text-anchor="middle" class="mono val-base">1,203</text>
+  <rect x="1245.4" y="408.8" width="24" height="49.2" rx="3.5" fill="#2454C6"/>
+  <text x="1259.4" y="403.8" text-anchor="middle" class="mono val-b">1,241</text>
+  <rect x="1213.4" y="372.8" width="54.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="1240.4" y="385.3" text-anchor="middle" class="mono badge-em">+3.1%</text>
+  <text x="1240.4" y="476" text-anchor="middle" class="sans ax">Qwen4-35B c=32</text>
+  <text x="1240.4" y="492" text-anchor="middle" class="mono tick">MTP k=3</text>
+  <rect x="1333.8" y="328.6" width="24" height="129.4" rx="3.5" fill="#B8C4D8"/>
+  <text x="1343.8" y="323.6" text-anchor="middle" class="mono val-base">3,260</text>
+  <rect x="1367.8" y="224.7" width="24" height="233.3" rx="3.5" fill="#2454C6"/>
+  <text x="1381.8" y="219.7" text-anchor="middle" class="mono val-b">5,877</text>
+  <rect x="1335.8" y="188.7" width="54.0" height="18" rx="9" fill="#ECFDF5" stroke="#6EE7B7"/>
+  <text x="1362.8" y="201.2" text-anchor="middle" class="mono badge-em">+80.3%</text>
+  <text x="1362.8" y="476" text-anchor="middle" class="sans ax">Qwen3.5-35B 峰值</text>
+  <text x="1362.8" y="492" text-anchor="middle" class="mono tick">总 17.6K/s</text>
+  <text x="32" y="546" class="sans foot">数据源：docs/benchmarks/sm120_6000d_dsv41_v160_20261207/ · sm120_6000d_hy4_flash_20261206/ · sm120_6000d_qwen4_20261206/ · summary_20261206/ · 2026-12-08</text>
+</svg>
