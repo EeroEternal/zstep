@@ -91,10 +91,12 @@ def update_qwen4_mtp_bypass_slots(
     verified_slots: Iterable[int],
     bypassed_slots: set[int],
     max_batch_size: int = DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
+    restored_slots: Iterable[int] = (),
 ) -> set[int]:
     """Track per-slot MTP bypass state safely so bypassed sequences never corrupt MTP KV."""
+    restored_set = {int(s) for s in restored_slots}
     for slot, spos in zip(step_slots, start_positions, strict=True):
-        if int(spos) == 0:
+        if int(spos) == 0 or int(slot) in restored_set:
             bypassed_slots.discard(int(slot))
     cap = max(int(max_batch_size), 1)
     active_count = len(step_slots)

@@ -1060,3 +1060,34 @@ def test_qwen38_flash_next_gdn_conv1d_and_mix_moe_npu() -> None:
                 ref[ti] += float(tw[ti, ki].item()) * (act @ w_dn[eid].float().T)
     cos = F.cosine_similarity(y_mix.float().flatten(), ref.flatten(), dim=0).item()
     assert cos >= 0.998, f"Qwen3.8-Flash-Next MIX W8A8 MoE cosine too low: {cos:.5f}"
+
+
+def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
+    """Ratchet: Hybrid APC MTP bypass clearing + Ascend long-context verify/decode graph contracts."""
+    from pathlib import Path
+
+    from zstep_worker.models._qwen4_common import update_qwen4_mtp_bypass_slots
+
+    # 1. APC-restored slots (start_pos > 0) must clear stale bypass marks so MTP stays active
+    bypassed: set[int] = {1, 2}
+    step_bypassed = update_qwen4_mtp_bypass_slots(
+        step_slots=[1, 2],
+        start_positions=[8192, 4096],
+        verified_slots=[1, 2],
+        bypassed_slots=bypassed,
+        max_batch_size=64,
+        restored_slots=[1],
+    )
+    assert 1 not in bypassed and 1 not in step_bypassed
+    assert 2 in bypassed and 2 in step_bypassed
+
+    # 2. Qwen4AscendStepRunner supports num_recurrent_checkpoints > 0 and c=16 longctx verify graphs
+    models_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "models"
+    runner_src = (models_dir / "qwen4_ascend.py").read_text(encoding="utf-8")
+    mtp_src = (models_dir / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
+    assert "does not yet support --enable-prefix-caching" not in runner_src
+    assert "_build_apc_step_plan" in runner_src
+    assert "for b in (1, 2, 4, 8, 16)" in runner_src
+    assert "for b in (1, 2, 4, 8, 16, 32, 64)" in runner_src
+    assert "apc_restored_seq_indices" in mtp_src
+    assert "if b <= 16:" in mtp_src

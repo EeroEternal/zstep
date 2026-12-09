@@ -430,9 +430,9 @@ impl ServeArgs {
             "--apc-gdn-node-tokens",
             zs_kv::GDN_FINE_GRAINED_TOKENS,
         )?;
-        if !matches!(apc_gdn_node_tokens, 64 | 128) {
+        if !matches!(apc_gdn_node_tokens, 64 | 128 | 256 | 512 | 1024) {
             return Err(format!(
-                "--apc-gdn-node-tokens must be 64 or 128 (got {apc_gdn_node_tokens})"
+                "--apc-gdn-node-tokens must be one of 64, 128, 256, 512, 1024 (got {apc_gdn_node_tokens})"
             ));
         }
         let kv_events_endpoint = values

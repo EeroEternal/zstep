@@ -165,6 +165,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     let apc_64 = parse(&["--model-dir", "/tmp/qwen35", "--apc-gdn-node-tokens", "64"])
         .expect("64-token hybrid GDN APC");
     assert_eq!(apc_64.resolved_apc_geometry().expect("apc64"), (4, 255));
+    let apc_512 = parse(&["--model-dir", "/tmp/qwen35", "--apc-gdn-node-tokens", "512"])
+        .expect("512-token hybrid GDN APC");
+    assert_eq!(apc_512.resolved_apc_geometry().expect("apc512"), (32, 255));
     let with_kv_events = parse(&[
         "--model-dir",
         "/tmp/qwen35",
