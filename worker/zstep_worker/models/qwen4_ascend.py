@@ -1306,7 +1306,7 @@ class Qwen4AscendStepRunner:
         self.sparse_kv_stride = self.topk_blocks * self.cfg.indexer_compress_ratio + (
             self.cfg.indexer_compress_ratio - 1
         )
-        lc_max_rows = min(max(max_b, self.sample_capacity), 64)
+        lc_max_rows = min(max(max_b, self.sample_capacity), 128)
         self.sparse_k_buf = torch.empty(
             (lc_max_rows, self.sparse_kv_stride, 1, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
         )
@@ -2478,7 +2478,7 @@ class Qwen4AscendStepRunner:
         # Capture tiered long-context decode NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
         lc_buckets = [
             b
-            for b in (1, 2, 4, 8, 16, 32, 64)
+            for b in (1, 2, 4, 8, 16, 32, 64, 128)
             if b <= self.max_seqs and b <= self.sparse_k_buf.shape[0]
         ]
         for b in lc_buckets:
@@ -2645,7 +2645,7 @@ class Qwen4AscendStepRunner:
         # Capture tiered long-context verify NPUGraphs (Block-4 sparse indexer + Gather + Cube FIA)
         lc_vbuckets = [
             b
-            for b in (1, 2, 4, 8, 16)
+            for b in (1, 2, 4, 8, 16, 32)
             if b <= max_b
             and b * width <= self.sample_capacity
             and b * width <= self.sparse_k_buf.shape[0]
@@ -2922,7 +2922,7 @@ class Qwen4AscendStepRunner:
                 lc_b = next(
                     (
                         b
-                        for b in (1, 2, 4, 8, 16, 32, 64)
+                        for b in (1, 2, 4, 8, 16, 32, 64, 128)
                         if b >= num_seqs and (lc_tier, b) in self.longctx_decode_graphs
                     ),
                     0,
@@ -3089,7 +3089,7 @@ class Qwen4AscendStepRunner:
                     lc_vb = next(
                         (
                             b
-                            for b in (1, 2, 4, 8, 16)
+                            for b in (1, 2, 4, 8, 16, 32)
                             if b >= num_seqs and (lc_tier, b) in self.longctx_verify_graphs
                         ),
                         0,

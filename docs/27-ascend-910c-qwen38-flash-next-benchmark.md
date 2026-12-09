@@ -74,7 +74,10 @@ Added **Hybrid APC** (`--enable-prefix-caching`, `--apc-gdn-node-tokens 256|512|
 | **8k 4-Turn Agent — Turn 2..4 Avg TTFT** | `704.3 ms` | **`134.6 ms`** (`node=512`) / **`140.5 ms`** (`node=256`) | **`5.0× – 5.2×` faster** |
 | **8k 4-Turn Agent — 4-Turn Total E2E** | `4,686.1 ms` | **`2,821.5 ms`** (`node=256`) | **`-39.8%` E2E** |
 | **16k 4-Turn Agent — Turn 2..4 Avg TTFT** | `1,591.8 ms` (Turn 1) | **`181.0 ms`** (`node=256`) | **`8.8×` faster TTFT** |
-| **8k Shared-Prefix Concurrent Agents (`c=16`)** | `~11,500 ms` med TTFT | **`576.9 ms`** med TTFT, **`508.1 tok/s`** agg | **`~20×` faster TTFT** |
+| **8k Shared-Prefix Concurrent Agents (`c=16`, 8-Die)** | `~11,500 ms` med TTFT | **`576.9 ms`** med TTFT, **`508.1 tok/s`** agg | **`~20×` faster TTFT** |
+| **16-Die `c=64` (`2×32`) 8k Shared-Prefix Agents** | Eager (`c=128`: `481.3 tok/s`) | **`1,543.1 tok/s`** agg, **`945.2 ms`** med TTFT, `32.4 tok/s/user` | **`3.2×` vs eager** |
+| **16-Die `c=32` (`2×16`) 16k Shared-Prefix Agents** | 512k active ctx | **`1,028.0 tok/s`** agg, **`561.7 ms`** med TTFT, `42.9 tok/s/user` | `3.97s` wall (`16384` KV pages/inst) |
+| **16-Die `c=16` (`2×8`) 4-Turn 8k Multi-Turn Agents** | 64 total turns | **`429.3 tok/s`** agg, **`288.0 ms`** med Turn 2..4 TTFT | `7.58s` total wall |
 
 ## 7. Key Engineering Wins (`zstep#207`, `#210`, `#211`, `T=4096` MIX MoE)
 

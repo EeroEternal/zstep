@@ -486,7 +486,7 @@ class Qwen4MtpAscendDrafter:
             self.mtp_full_graphs[b] = g_short
 
             # Warmup + capture tiered long-ctx MTP full graphs
-            if b <= 16:
+            if b <= 32:
                 for tier in r.longctx_tiers:
                     self.positions_npu[:rows].fill_(self.cfg.indexer_budget + 8)
                     self.tail_positions_npu[: max(1, k - 1), :b].fill_(
