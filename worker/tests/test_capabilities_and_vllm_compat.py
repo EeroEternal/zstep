@@ -40,6 +40,7 @@ def test_supported_model_backends_matches_capability_matrix() -> None:
     assert lookup_capability("sm120", "qwen35_moe").requires_vllm is False
     assert lookup_capability("sm120", "qwen4_moe").requires_vllm is False
     assert lookup_capability("sm120", "qwen4_moe").runner_class == "Qwen4StepRunner"
+    assert lookup_capability("sm120", "qwen4_moe").supported_world_sizes == (1, 2, 4, 8)
     assert lookup_capability("sail", "deepseek_v41").requires_vllm is False
     assert lookup_capability("sail", "qwen4_exp").requires_vllm is False
 
@@ -237,7 +238,8 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     dsv_sail = lookup_capability("sail", "deepseek_v41")
     assert dsv_sail.supports_multimodal == ("image",)
     q4_ascend = lookup_capability("ascend", "qwen4_moe")
-    assert q4_ascend.supports_apc is False
+    assert q4_ascend.supports_apc is True
+    assert q4_ascend.supported_world_sizes == (1, 2, 4, 8, 16)
 
     # Guard against TP4 false-pass regression on Qwen35MoeStepRunner.
     q35 = lookup_capability("sm120", "qwen35_moe")

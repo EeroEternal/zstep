@@ -314,6 +314,8 @@ class Qwen4AscendOps:
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int32,
             ctypes.c_float,
             ctypes.c_int32,
             ctypes.c_int32,
@@ -870,10 +872,12 @@ class Qwen4AscendOps:
         *,
         num_seqs: int,
         n_q: int,
+        n_kv: int = 1,
         eps: float = 1.0e-6,
         is_decode: bool = True,
         save_idx_k_tails: torch.Tensor | None = None,
     ) -> None:
+        kv_head_stride = int(k_cache[0].numel()) if (int(n_kv) > 1 and k_cache.ndim == 4) else 0
         self._lib.zstep_launch_qwen4_qsa_prologue(
             qkv_idx.data_ptr(),
             q_norm_w.data_ptr(),
@@ -896,6 +900,8 @@ class Qwen4AscendOps:
             int(num_seqs),
             int(qkv_idx.shape[0]),
             int(n_q),
+            int(n_kv),
+            kv_head_stride,
             int(qkv_idx.shape[1]),
             float(eps),
             1 if is_decode else 0,
@@ -971,6 +977,31 @@ class Qwen4AscendOps:
         num_splits: int = 1,
         sm_scale: float = 0.0625,
     ) -> torch.Tensor:
+        if k_cache.ndim == 4:
+            n_kv = int(k_cache.shape[0])
+            g_q = int(q.shape[1]) // n_kv
+            for kh in range(n_kv):
+                q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
+                g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
+                o_sub = torch.empty_like(q_sub)
+                self.qsa_paged_gqa_gated(
+                    q_sub,
+                    g_sub,
+                    k_cache[kh],
+                    v_cache[kh],
+                    block_table,
+                    positions,
+                    tok_to_seq,
+                    o_sub,
+                    sparse_blks=sparse_blks,
+                    part_o=part_o,
+                    part_m=part_m,
+                    part_l=part_l,
+                    num_splits=num_splits,
+                    sm_scale=sm_scale,
+                )
+                out[:, kh * g_q : (kh + 1) * g_q].copy_(o_sub)
+            return out
         num_rows = int(q.shape[0])
         hq = int(q.shape[1])
         max_pages = int(block_table.shape[1])
@@ -1539,14 +1570,26 @@ def qwen4_gdn_chunk_prefill_npu(
             if init_states_buf is not None and init_states_buf.shape[0] >= num_seqs
             else torch.empty((num_seqs, n_v, 128, 128), dtype=torch.bfloat16, device=device)
         )
+        slots_i64 = (
+            torch.tensor([int(s) for s in req_slots_list], dtype=torch.int64, device=device)
+            if num_seqs > 1
+            else None
+        )
         if all(int(spos) == 0 for spos in start_pos_list):
             init_states.zero_()
+        elif num_seqs == 1:
+            init_states[0].copy_(ssm_states[int(req_slots_list[0])])
         else:
-            for s_idx, (slot, spos) in enumerate(zip(req_slots_list, start_pos_list, strict=True)):
-                if int(spos) == 0:
-                    init_states[s_idx].zero_()
-                else:
-                    init_states[s_idx].copy_(ssm_states[int(slot)])
+            assert slots_i64 is not None
+            gathered = torch.index_select(ssm_states, 0, slots_i64).to(init_states.dtype)
+            if any(int(spos) == 0 for spos in start_pos_list):
+                nz_mask = torch.tensor(
+                    [1 if int(spos) > 0 else 0 for spos in start_pos_list],
+                    dtype=init_states.dtype,
+                    device=device,
+                ).view(num_seqs, 1, 1, 1)
+                gathered = gathered * nz_mask
+            init_states.copy_(gathered)
         # CANN `npu_chunk_gated_delta_rule` takes per-sequence lengths (not cumulative offsets).
         actual_seq_lengths = (
             actual_seq_lengths_npu
@@ -1563,8 +1606,11 @@ def qwen4_gdn_chunk_prefill_npu(
             scale=128.0**-0.5,
             g=g,
         )
-        for s_idx, slot in enumerate(req_slots_list):
-            ssm_states[int(slot)].copy_(final_s[s_idx])
+        if num_seqs == 1:
+            ssm_states[int(req_slots_list[0])].copy_(final_s[0])
+        elif num_seqs > 1:
+            assert slots_i64 is not None
+            ssm_states.index_copy_(0, slots_i64, final_s.to(ssm_states.dtype))
     out = out_buf[:total_tokens] if out_buf is not None else torch.empty_like(y_chunk)
     ops.gdn_rmsnorm_gated(
         y_chunk,
@@ -1597,6 +1643,32 @@ def qwen4_qsa_prefill_dense_fia(
 ) -> torch.Tensor:
     """Dense QSA prefill (`max_kv <= 2051`) via CANN FIA TND on Cube cores + Ascend C gate."""
     import torch_npu
+
+    if k_cache.ndim == 4:
+        n_kv = int(k_cache.shape[0])
+        g_q = int(num_heads) // n_kv
+        out = torch.empty_like(q)
+        for kh in range(n_kv):
+            q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            out[:, kh * g_q : (kh + 1) * g_q].copy_(
+                qwen4_qsa_prefill_dense_fia(
+                    ops,
+                    q_sub,
+                    g_sub,
+                    k_cache[kh],
+                    v_cache[kh],
+                    block_table,
+                    cu_q_lens,
+                    kv_lens,
+                    atten_mask,
+                    num_heads=g_q,
+                    num_kv_heads=1,
+                    block_size=block_size,
+                    sm_scale=sm_scale,
+                )
+            )
+        return out
 
     k_3d = k_cache.view(k_cache.shape[0], block_size, num_kv_heads * 256)
     v_3d = v_cache.view(v_cache.shape[0], block_size, num_kv_heads * 256)
@@ -1649,6 +1721,36 @@ def qwen4_qsa_prefill_sparse_fia(
     FIA (`BSND`, `sparse_mode=3` right-down causal) in a single batched launch for 4k chunks.
     """
     import torch_npu
+
+    if k_cache.ndim == 4:
+        n_kv = int(k_cache.shape[0])
+        g_q = int(num_heads) // n_kv
+        out = torch.empty_like(q)
+        for kh in range(n_kv):
+            q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            out[:, kh * g_q : (kh + 1) * g_q].copy_(
+                qwen4_qsa_prefill_sparse_fia(
+                    ops,
+                    q_sub,
+                    g_sub,
+                    idx_q,
+                    k_cache[kh],
+                    v_cache[kh],
+                    idx_k_comp_cache,
+                    block_table,
+                    q_lens_list,
+                    start_pos_list,
+                    atten_mask,
+                    sparse_k_buf,
+                    sparse_v_buf,
+                    num_heads=g_q,
+                    sm_scale=sm_scale,
+                    topk_blocks=topk_blocks,
+                    tile_m=tile_m,
+                )
+            )
+        return out
 
     device = q.device
     num_pages_cap = int(idx_k_comp_cache.shape[0]) - 1
@@ -1762,29 +1864,71 @@ def qwen4_qsa_prefill_sparse_fia(
             r_beg = spans_c[0][0]
             r_end = spans_c[-1][0] + tile_m
             q_4d = q[r_beg:r_end].view(b_c, tile_m, num_heads, 256)
-        else:
-            max_cnt = max(q_lens_c)
-            q_4d = torch.zeros((b_c, max_cnt, num_heads, 256), dtype=q.dtype, device=device)
-            for j, (tb, cnt) in enumerate(spans_c):
-                q_4d[j, :cnt].copy_(q[tb : tb + cnt])
-        attn_c, _ = torch_npu.npu_fused_infer_attention_score(
-            q_4d,
-            k_sp,
-            v_sp,
-            num_heads=num_heads,
-            num_key_value_heads=1,
-            input_layout="BSND",
-            scale=sm_scale,
-            actual_seq_lengths=q_lens_c,
-            actual_seq_lengths_kv=kv_lens_c,
-            atten_mask=atten_mask,
-            sparse_mode=3,
-        )
-        if all_full:
+            attn_c, _ = torch_npu.npu_fused_infer_attention_score(
+                q_4d,
+                k_sp,
+                v_sp,
+                num_heads=num_heads,
+                num_key_value_heads=1,
+                input_layout="BSND",
+                scale=sm_scale,
+                actual_seq_lengths=q_lens_c,
+                actual_seq_lengths_kv=kv_lens_c,
+                atten_mask=atten_mask,
+                sparse_mode=3,
+            )
             out[r_beg:r_end].copy_(attn_c.view(-1, num_heads, 256))
         else:
+            # Fast split for mixed prefill+decode steps: run contiguous full-tile prefix
+            # with zero-copy `.view()` and pad only the few tail/decode tiles.
+            n_lead_full = 0
             for j, (tb, cnt) in enumerate(spans_c):
-                out[tb : tb + cnt].copy_(attn_c[j, :cnt])
+                if cnt == tile_m and (j == 0 or tb == spans_c[j - 1][0] + tile_m):
+                    n_lead_full += 1
+                else:
+                    break
+            if n_lead_full > 0:
+                r_beg = spans_c[0][0]
+                r_end = r_beg + n_lead_full * tile_m
+                q_full = q[r_beg:r_end].view(n_lead_full, tile_m, num_heads, 256)
+                attn_full, _ = torch_npu.npu_fused_infer_attention_score(
+                    q_full,
+                    k_sp[:n_lead_full],
+                    v_sp[:n_lead_full],
+                    num_heads=num_heads,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=sm_scale,
+                    actual_seq_lengths=q_lens_c[:n_lead_full],
+                    actual_seq_lengths_kv=kv_lens_c[:n_lead_full],
+                    atten_mask=atten_mask,
+                    sparse_mode=3,
+                )
+                out[r_beg:r_end].copy_(attn_full.view(-1, num_heads, 256))
+            rem_spans = spans_c[n_lead_full:]
+            if rem_spans:
+                rem_q = q_lens_c[n_lead_full:]
+                rem_kv = kv_lens_c[n_lead_full:]
+                b_rem = len(rem_spans)
+                max_cnt = max(rem_q)
+                q_4d = torch.zeros((b_rem, max_cnt, num_heads, 256), dtype=q.dtype, device=device)
+                for j, (tb, cnt) in enumerate(rem_spans):
+                    q_4d[j, :cnt].copy_(q[tb : tb + cnt])
+                attn_rem, _ = torch_npu.npu_fused_infer_attention_score(
+                    q_4d,
+                    k_sp[n_lead_full:b_c],
+                    v_sp[n_lead_full:b_c],
+                    num_heads=num_heads,
+                    num_key_value_heads=1,
+                    input_layout="BSND",
+                    scale=sm_scale,
+                    actual_seq_lengths=rem_q,
+                    actual_seq_lengths_kv=rem_kv,
+                    atten_mask=atten_mask,
+                    sparse_mode=3,
+                )
+                for j, (tb, cnt) in enumerate(rem_spans):
+                    out[tb : tb + cnt].copy_(attn_rem[j, :cnt])
 
     ops.qsa_sigmoid_gate_mul(out, gate, out)
     return out

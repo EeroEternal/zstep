@@ -31,7 +31,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from zstep_worker.env_config import WorkerRuntimeConfig, env_flag, resolve_sail_allreduce_grid
+from zstep_worker.env_config import WorkerRuntimeConfig, resolve_sail_allreduce_grid
 from zstep_worker.exec_audit import ExecutionPathAuditor
 from zstep_worker.kernels_sail.ppu_collectives import (
     PpuIcnCollectives,
@@ -66,8 +66,13 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     are_qwen4_save_slots_chunk_aligned,
     compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
+    estimate_qwen4_sail_kv_bytes_per_page,
     is_qwen4_verify_graph_eligible,
     resolve_qwen4_mtp_max_batch_size,
+    resolve_qwen4_verify_scratch_stride,
+    resolve_sail_gdn_state_dtype_name,
+    resolve_sail_ple_offload,
+    resolve_sail_sp_hc_min_rows,
     select_qwen4_verify_bucket,
 )
 from zstep_worker.multimodal import (
@@ -458,6 +463,16 @@ class Qwen4ExpSailStepRunner:
         )
 
         # Initialize APC recurrent checkpoint & speculative state holders before allocation
+        self.ssm_state_dtype_name: str = resolve_sail_gdn_state_dtype_name(
+            self.runtime_config.sail_gdn_state_dtype,
+            world_size=self.world_size,
+        )
+        self.ssm_state_dtype: torch.dtype = (
+            torch.bfloat16 if self.ssm_state_dtype_name == "bf16" else torch.float32
+        )
+        self._verify_scratch_stride: int = resolve_qwen4_verify_scratch_stride(
+            self.num_spec_tokens
+        )
         self.num_recurrent_checkpoints: int = int(self.runtime_config.num_recurrent_checkpoints)
         self._apc_conv_states: torch.Tensor | None = None
         self._apc_ssm_states: torch.Tensor | None = None
@@ -540,7 +555,7 @@ class Qwen4ExpSailStepRunner:
         if self.spec_method == "mtp" and self.num_spec_tokens > 0:
             from zstep_worker.models.qwen4_mtp_sail import Qwen4MtpSailDrafter
 
-            max_scratch = self.max_seqs * 8
+            max_scratch = self.max_seqs * self._verify_scratch_stride
             self._verify_conv_scratch = torch.empty(
                 (
                     self.num_linear_layers,
@@ -559,7 +574,7 @@ class Qwen4ExpSailStepRunner:
                     128,
                     128,
                 ),
-                dtype=torch.float32,
+                dtype=self.ssm_state_dtype,
                 device=self.device,
             )
             if self.ple is not None:
@@ -628,9 +643,20 @@ class Qwen4ExpSailStepRunner:
         dist.barrier(group=self.exchange_group)
         if self.rank == 0:
             free_b, tot_b = torch.cuda.mem_get_info(self.device)
+            kv_bpp = estimate_qwen4_sail_kv_bytes_per_page(
+                num_full_layers=self.num_full_layers,
+                has_mtp=self.mtp_drafter is not None,
+                page_block_tokens=self.page_block_tokens,
+                head_dim=self.cfg.head_dim,
+                indexer_head_dim=self.cfg.indexer_head_dim,
+                indexer_compress_ratio=self.cfg.indexer_compress_ratio,
+            )
+            headroom_pages = int(max(0, free_b - 2 * (1024**3)) // max(1, kv_bpp))
             print(
                 f"Qwen4ExpSailStepRunner ready in {time.monotonic() - t0:.2f}s "
-                f"(free_hbm={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB, "
+                f"(tp={self.world_size}, free_hbm={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB, "
+                f"kv_pages={self.num_kv_pages}, est_max_kv_pages~{self.num_kv_pages + headroom_pages}, "
+                f"ssm_dtype={self.ssm_state_dtype_name}, ple_offload={int(self._ple_offload)}, "
                 f"ar={self.icn_comm.blocks}x{self.icn_comm.threads}, "
                 f"decode_graphs={sorted(self.decode_graphs.keys())})",
                 flush=True,
@@ -701,7 +727,7 @@ class Qwen4ExpSailStepRunner:
         self.final_hc = load_hc("model.language_model.hyper_connection_mixer", use_combine=False)
 
         # Load PLE layer (1-indexed `ple_layer_ids`, e.g. [2] -> layer_idx=1)
-        self._ple_offload: bool = env_flag("ZSTEP_QWEN4_PLE_OFFLOAD", default=False)
+        self._ple_offload: bool = False
         self.ple: _PleWeights | None = None
         if self.cfg.ple_layer_ids:
             ple_lidx = self.cfg.ple_layer_ids[0] - 1
@@ -716,6 +742,12 @@ class Qwen4ExpSailStepRunner:
             row_start = sum(shard_shapes[s][0] for s in range(shard_beg))
             local_rows = sum(shard_shapes[s][0] for s in range(shard_beg, shard_end))
             head_dim = shard_shapes[0][1]
+            local_ple_bytes = local_rows * head_dim * 2
+            self._ple_offload = resolve_sail_ple_offload(
+                self.runtime_config.qwen4_ple_offload,
+                world_size=self.world_size,
+                local_ple_bytes=local_ple_bytes,
+            )
             if self._ple_offload:
                 ngram_shard = torch.empty(
                     (local_rows, head_dim), dtype=torch.bfloat16, pin_memory=True
@@ -912,7 +944,7 @@ class Qwen4ExpSailStepRunner:
         )
         self.ssm_states = torch.zeros(
             (self.num_linear_layers, state_slots, self.n_v_heads_local, 128, 128),
-            dtype=torch.float32,
+            dtype=self.ssm_state_dtype,
             device=dev,
         )
 
@@ -991,7 +1023,7 @@ class Qwen4ExpSailStepRunner:
             )
             self._apc_ssm_states = torch.zeros(
                 (self.num_linear_layers, n_apc, self.n_v_heads_local, 128, 128),
-                dtype=torch.float32,
+                dtype=self.ssm_state_dtype,
                 device=dev,
             )
             if self.ple is not None:
@@ -1637,7 +1669,7 @@ class Qwen4ExpSailStepRunner:
             and (verify_width == 0)
             and (deepstack_buf is None)
             and self.world_size > 1
-            and rows >= 128
+            and rows >= resolve_sail_sp_hc_min_rows(self.world_size)
             and (self.pccl_group is not None)
         )
         rows_pad = ((rows + self.world_size - 1) // self.world_size) * self.world_size
@@ -2709,7 +2741,7 @@ class Qwen4ExpSailStepRunner:
                 save_slots = torch.full((rows,), -1, dtype=torch.int32, device=self.device)
                 for s_i in range(b):
                     for j in range(width - 1):
-                        save_slots[s_i * width + j] = s_i * 8 + j
+                        save_slots[s_i * width + j] = s_i * self._verify_scratch_stride + j
                 self._verify_save_slot_ids_gpu[:rows].copy_(save_slots)
 
                 with torch.cuda.stream(capture_stream):
@@ -3392,7 +3424,7 @@ class Qwen4ExpSailStepRunner:
                     beg = int(q_start_np[seq_idx])
                     end = int(q_start_np[seq_idx + 1])
                     for row in range(beg, end - 1):
-                        save_np[row] = seq_idx * 8 + (row - beg)
+                        save_np[row] = seq_idx * self._verify_scratch_stride + (row - beg)
                 self._verify_save_slot_ids_gpu[:copy_rows].copy_(
                     self._verify_save_slot_ids_cpu[:copy_rows], non_blocking=True
                 )
@@ -3565,7 +3597,7 @@ class Qwen4ExpSailStepRunner:
             if num_drafts <= 0 or num_accepted > num_drafts:
                 continue
             dst_np[num_rb] = sequence.req_slot
-            src_np[num_rb] = sequence.batch_index * 8 + num_accepted - 1
+            src_np[num_rb] = sequence.batch_index * self._verify_scratch_stride + num_accepted - 1
             if t0_np is not None and t1_np is not None and sf_np is not None:
                 r0 = sequence.rows[0]
                 if num_accepted >= 2:

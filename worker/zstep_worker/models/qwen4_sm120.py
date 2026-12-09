@@ -1,9 +1,9 @@
 # Copyright (c) 2026 zstep Contributors
 # SPDX-License-Identifier: MIT
 
-"""Explicit TP=8 BF16 SM120 runner for Qwen/Qwen4-35B-A3B (`qwen4_moe`) in zstep.
+"""Explicit TP=1/2/4/8 BF16 SM120 runner for Qwen/Qwen4-35B-A3B (`qwen4_moe`) in zstep.
 
-Architecture (`Qwen4MoeForConditionalGeneration` text backbone, `TP=8`, `sm_120`):
+Architecture (`Qwen4MoeForConditionalGeneration` text backbone, `TP in {1,2,4,8}`, `sm_120`):
 - 40 layers: 10 x (3 x GatedDeltaNet with `output_gate_type="sigmoid"` + 1 x Qwen Sparse
   Attention (`QSA`, Block-4 compressed-K indexer, Top-512 block budget)), each with 256-expert
   Top-8 BF16 MoE + sigmoid-gated shared expert
@@ -11,8 +11,9 @@ Architecture (`Qwen4MoeForConditionalGeneration` text backbone, `TP=8`, `sm_120`
   post-combine BF16 rounding before the next `GroupedGemmaRMSNorm`, plus final
   `hyper_connection_mixer` (`[T, 8192] -> [T, 2048]`, no `model.norm`)
 - Layer-1 Per-Layer Embedding (`PLE`, `ple_layer_ids=[2]`): 16 SplitMix64 n-gram heads across
-  128 pre-sharded embedding tables (`16` shards/rank, `~4.8 GiB/GPU`), signed-sqrt sigmoid
-  gating, and 9-frame dilated (`k=4, d=3`) depthwise causal conv1d
+  128 pre-sharded embedding tables (`128 / TP` shards/rank; auto-offloaded to zero-copy UVA
+  pinned host DRAM at `TP=1` so full BF16 weights fit inside one 84 GiB RTX 6000D), signed-sqrt
+  sigmoid gating, and 9-frame dilated (`k=4, d=3`) depthwise causal conv1d
 - Full-40-layer CUDA Graphs across decode buckets and speculative verify buckets (`W = k + 1`),
   preserving pre-mixer `hyper_buf [T, 8192]` for `Qwen4MtpDrafter`
 """
@@ -42,6 +43,7 @@ from zstep_worker.kernels_sm120.qwen35_ops import (
     sparse_moe_tp8_forward,
 )
 from zstep_worker.kernels_sm120.qwen4_ops import (
+    gather_gdn_group_outputs,
     grouped_zero_centered_rmsnorm,
     hc_combine,
     hc_combine_and_grouped_rmsnorm,
@@ -201,7 +203,7 @@ class Qwen4MoeTextConfig:
             or cfg.vocab_size % 8 != 0
             or len(cfg.ple_layer_ids) > 1
         ):
-            raise ValueError(f"Unsupported Qwen4 MoE TP=8 SM120 shape profile: {cfg}")
+            raise ValueError(f"Unsupported Qwen4 MoE SM120 shape profile: {cfg}")
         return cfg
 
 
@@ -332,12 +334,51 @@ def load_qwen4_hc_weights(
     )
 
 
-def load_qwen4_moe_tp8_weights(
+class _SingleGpuArgmaxChannel:
+    """Zero-IPC single-GPU Top-2 argmax adapter matching `_Tp8ArgmaxShmChannel`."""
+
+    def __init__(self, *, device: torch.device) -> None:
+        self.device = device
+        self._qwen_ext = get_qwen35_cuda_ext()
+
+    def gather_argmax(
+        self,
+        logits: torch.Tensor,
+        *,
+        local_top2_vals: torch.Tensor,
+        local_top2_ids: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprob_bits: torch.Tensor,
+        vocab_per_rank: int,
+    ) -> None:
+        del local_top2_vals, local_top2_ids, vocab_per_rank
+        rows = logits.shape[0]
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
+        self._qwen_ext.launch_local_top2_bf16(
+            logits,
+            out_logprob_bits.view(torch.float32),
+            out_tokens,
+            rows,
+            stream_handle,
+        )
+
+    def signal_abort(self) -> None:
+        pass
+
+    def close(self, *, abort: bool = False) -> None:
+        del abort
+
+
+def load_qwen4_moe_weights(
     reader: _Qwen4SafetensorReader,
     mlp_prefix: str,
     rank: int,
+    world_size: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    inter_local = 512 // world_size
+    c0 = rank * inter_local
+    c1 = (rank + 1) * inter_local
     router_w = reader.get_slice(f"{mlp_prefix}gate.weight")[:].to(
         device=device, dtype=torch.bfloat16, non_blocking=True
     )
@@ -346,18 +387,16 @@ def load_qwen4_moe_tp8_weights(
     )
     sh_gate_pad = torch.zeros((8, 2048), dtype=torch.bfloat16, device=device)
     sh_gate_pad[0:1].copy_(sh_gate_w)
-    sh_gp = reader.get_slice(f"{mlp_prefix}shared_expert.gate_proj.weight")[
-        rank * 64 : (rank + 1) * 64, :
-    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
-    sh_up = reader.get_slice(f"{mlp_prefix}shared_expert.up_proj.weight")[
-        rank * 64 : (rank + 1) * 64, :
-    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    sh_gp = reader.get_slice(f"{mlp_prefix}shared_expert.gate_proj.weight")[c0:c1, :].to(
+        device=device, dtype=torch.bfloat16, non_blocking=True
+    )
+    sh_up = reader.get_slice(f"{mlp_prefix}shared_expert.up_proj.weight")[c0:c1, :].to(
+        device=device, dtype=torch.bfloat16, non_blocking=True
+    )
     w_router_shared_gu = torch.cat([router_w, sh_gate_pad, sh_gp, sh_up], dim=0).contiguous()
 
     w_shared_down = (
-        reader.get_slice(f"{mlp_prefix}shared_expert.down_proj.weight")[
-            :, rank * 64 : (rank + 1) * 64
-        ]
+        reader.get_slice(f"{mlp_prefix}shared_expert.down_proj.weight")[:, c0:c1]
         .to(device=device, dtype=torch.bfloat16, non_blocking=True)
         .contiguous()
     )
@@ -365,18 +404,14 @@ def load_qwen4_moe_tp8_weights(
     gu_key = f"{mlp_prefix}experts.gate_up_proj"
     if gu_key in reader.weight_map:
         gu_sl = reader.get_slice(gu_key)
-        eg = gu_sl[:, rank * 64 : (rank + 1) * 64, :].to(
-            device=device, dtype=torch.bfloat16, non_blocking=True
-        )
-        eu = gu_sl[:, 512 + rank * 64 : 512 + (rank + 1) * 64, :].to(
+        eg = gu_sl[:, c0:c1, :].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        eu = gu_sl[:, 512 + c0 : 512 + c1, :].to(
             device=device, dtype=torch.bfloat16, non_blocking=True
         )
         w_experts_gate_up = torch.cat([eg, eu], dim=1).contiguous()
         del eg, eu
         w_experts_down = (
-            reader.get_slice(f"{mlp_prefix}experts.down_proj")[
-                :, :, rank * 64 : (rank + 1) * 64
-            ]
+            reader.get_slice(f"{mlp_prefix}experts.down_proj")[:, :, c0:c1]
             .to(device=device, dtype=torch.bfloat16, non_blocking=True)
             .contiguous()
         )
@@ -385,15 +420,15 @@ def load_qwen4_moe_tp8_weights(
         down_parts = []
         for e_idx in range(256):
             ep = f"{mlp_prefix}experts.{e_idx}."
-            eg = reader.get_slice(f"{ep}gate_proj.weight")[rank * 64 : (rank + 1) * 64, :].to(
+            eg = reader.get_slice(f"{ep}gate_proj.weight")[c0:c1, :].to(
                 device=device, dtype=torch.bfloat16, non_blocking=True
             )
-            eu = reader.get_slice(f"{ep}up_proj.weight")[rank * 64 : (rank + 1) * 64, :].to(
+            eu = reader.get_slice(f"{ep}up_proj.weight")[c0:c1, :].to(
                 device=device, dtype=torch.bfloat16, non_blocking=True
             )
             gu_parts.append(torch.cat([eg, eu], dim=0))
             down_parts.append(
-                reader.get_slice(f"{ep}down_proj.weight")[:, rank * 64 : (rank + 1) * 64].to(
+                reader.get_slice(f"{ep}down_proj.weight")[:, c0:c1].to(
                     device=device, dtype=torch.bfloat16, non_blocking=True
                 )
             )
@@ -407,6 +442,7 @@ def load_qwen4_qsa_layer_weights(
     reader: _Qwen4SafetensorReader,
     layer_prefix: str,
     rank: int,
+    world_size: int,
     kv_layer_idx: int,
     device: torch.device,
 ) -> Qwen4QsaLayerWeights:
@@ -421,18 +457,28 @@ def load_qwen4_qsa_layer_weights(
         w_shared_down,
         w_experts_gate_up,
         w_experts_down,
-    ) = load_qwen4_moe_tp8_weights(reader, f"{layer_prefix}mlp.", rank, device)
+    ) = load_qwen4_moe_weights(reader, f"{layer_prefix}mlp.", rank, world_size, device)
 
-    kv_head = rank // 4
+    n_q_local = 16 // world_size
+    q_rows = n_q_local * 512
     qp = reader.get_slice(f"{layer_prefix}self_attn.q_proj.weight")[
-        rank * 1024 : (rank + 1) * 1024, :
+        rank * q_rows : (rank + 1) * q_rows, :
     ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
-    kp = reader.get_slice(f"{layer_prefix}self_attn.k_proj.weight")[
-        kv_head * 256 : (kv_head + 1) * 256, :
-    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
-    vp = reader.get_slice(f"{layer_prefix}self_attn.v_proj.weight")[
-        kv_head * 256 : (kv_head + 1) * 256, :
-    ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+    if world_size == 1:
+        kp = reader.get_slice(f"{layer_prefix}self_attn.k_proj.weight")[0:512, :].to(
+            device=device, dtype=torch.bfloat16, non_blocking=True
+        )
+        vp = reader.get_slice(f"{layer_prefix}self_attn.v_proj.weight")[0:512, :].to(
+            device=device, dtype=torch.bfloat16, non_blocking=True
+        )
+    else:
+        kv_head = rank // max(1, world_size // 2)
+        kp = reader.get_slice(f"{layer_prefix}self_attn.k_proj.weight")[
+            kv_head * 256 : (kv_head + 1) * 256, :
+        ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+        vp = reader.get_slice(f"{layer_prefix}self_attn.v_proj.weight")[
+            kv_head * 256 : (kv_head + 1) * 256, :
+        ].to(device=device, dtype=torch.bfloat16, non_blocking=True)
     idx_qk = reader.get_slice(f"{layer_prefix}self_attn.indexer.index_qk_proj.weight")[:].to(
         device=device, dtype=torch.bfloat16, non_blocking=True
     )
@@ -458,9 +504,10 @@ def load_qwen4_qsa_layer_weights(
         .to(device=device, dtype=torch.bfloat16, non_blocking=True)
         .contiguous()
     )
+    o_cols = n_q_local * 256
     wo = (
         reader.get_slice(f"{layer_prefix}self_attn.o_proj.weight")[
-            :, rank * 512 : (rank + 1) * 512
+            :, rank * o_cols : (rank + 1) * o_cols
         ]
         .to(device=device, dtype=torch.bfloat16, non_blocking=True)
         .contiguous()
@@ -483,7 +530,7 @@ def load_qwen4_qsa_layer_weights(
 
 
 class Qwen4StepRunner:
-    """Explicit GPU step runner for Qwen/Qwen4-35B-A3B (`TP=8`, `bfloat16`, `sm_120`)."""
+    """Explicit GPU step runner for Qwen/Qwen4-35B-A3B (`TP in {1,2,4,8}`, `bfloat16`, `sm_120`)."""
 
     def __init__(
         self,
@@ -503,8 +550,10 @@ class Qwen4StepRunner:
         self.bridge: ShmBridge = bridge
         self.geometry = bridge.superblock.geometry
         self.world_size: int = self.geometry.world_size
-        if self.world_size != 8:
-            raise ValueError(f"Qwen4StepRunner requires TP=8, got world_size={self.world_size}")
+        if self.world_size not in (1, 2, 4, 8):
+            raise ValueError(
+                f"Qwen4StepRunner requires world_size in (1, 2, 4, 8), got world_size={self.world_size}"
+            )
         if self.geometry.page_block_tokens != 16:
             raise ValueError(
                 f"Qwen4StepRunner requires page_block_tokens=16, got {self.geometry.page_block_tokens}"
@@ -513,7 +562,14 @@ class Qwen4StepRunner:
         torch.cuda.set_device(rank)
         self.device: torch.device = torch.device("cuda", rank)
         self.config: Qwen4MoeTextConfig = Qwen4MoeTextConfig.from_model_dir(model_dir)
-        self.vocab_per_rank: int = self.config.vocab_size // 8
+        self.vocab_per_rank: int = self.config.vocab_size // self.world_size
+        self.n_gdn_groups: int = 8 // self.world_size
+        self.n_q_local: int = self.config.num_attention_heads // self.world_size
+        self.n_kv_local: int = max(1, self.config.num_key_value_heads // self.world_size)
+        self.inter_local: int = self.config.moe_intermediate_size // self.world_size
+        self.qkv_idx_cols: int = self.n_q_local * 512 + self.n_kv_local * 512 + 640
+        self.q_attn_cols: int = self.n_q_local * 256
+        self.router_shared_cols: int = 264 + 2 * self.inter_local
         self.max_seqs: int = self.geometry.max_seqs
         self.dummy_slot: int = self.max_seqs
         self.max_step_tokens: int = self.geometry.max_step_tokens
@@ -524,6 +580,10 @@ class Qwen4StepRunner:
 
         self.runtime_config: WorkerRuntimeConfig = (
             runtime_config if runtime_config is not None else WorkerRuntimeConfig.from_env()
+        )
+        ple_mode = self.runtime_config.qwen4_ple_offload
+        self.ple_host_offload: bool = (
+            self.world_size == 1 if ple_mode == "auto" else ple_mode == "on"
         )
         self.max_model_len: int = min(
             int(self.runtime_config.max_model_len),
@@ -542,55 +602,64 @@ class Qwen4StepRunner:
             raise ValueError(f"Qwen4StepRunner does not support speculative method {self.spec_method}")
         self.mtp_drafter: Any = None
 
-        self.p2p_report: P2pTopologyReport = configure_adaptive_p2p_env(
-            rank=rank,
-            world_size=self.world_size,
-            device_index=rank,
-            dist_init_file=dist_init_file,
-        )
-        dist.init_process_group(
-            backend="gloo",
-            init_method=f"file://{dist_init_file}",
-            rank=rank,
-            world_size=self.world_size,
-            timeout=timedelta(seconds=300),
-        )
-        self.exchange_group = dist.group.WORLD
-        self.nccl_group: dist.ProcessGroup | None = (
-            dist.new_group(backend="nccl") if dist.is_nccl_available() else None
-        )
+        self.p2p_report: P2pTopologyReport | None = None
+        self.exchange_group: dist.ProcessGroup | None = None
+        self.nccl_group: dist.ProcessGroup | None = None
+        self.communicator: HostMappedShmAllReduce | None = None
         self.shm_ar_calls: int = 0
         self.nccl_eager_large_calls: int = 0
-        self.communicator: HostMappedShmAllReduce = HostMappedShmAllReduce(
-            name=allreduce_name,
-            rank=rank,
-            world_size=self.world_size,
-            capacity_elements=self.max_step_tokens * self.config.hidden_size,
-            blocks=allreduce_blocks,
-            threads=allreduce_threads,
-            exchange_group=self.exchange_group,
-            enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
-            enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
-        )
-        default_ar_rows = 2048 if self.communicator.pxb_enabled else 384
-        self.shm_max_ar_numel: int = self.runtime_config.effective_shm_max_ar_numel(
-            default_ar_rows * self.config.hidden_size
-        )
-        self.argmax_channel: _Tp8ArgmaxShmChannel = _Tp8ArgmaxShmChannel(
-            name=f"{allreduce_name}_argmax",
-            rank=rank,
-            world_size=self.world_size,
-            device=self.device,
-            exchange_group=self.exchange_group,
-            max_rows_per_step=max(512, self.max_step_tokens, self.max_seqs),
-        )
+        self.shm_max_ar_numel: int = 0
+        self.argmax_channel: _Tp8ArgmaxShmChannel | _SingleGpuArgmaxChannel
+        if self.world_size > 1:
+            self.p2p_report = configure_adaptive_p2p_env(
+                rank=rank,
+                world_size=self.world_size,
+                device_index=rank,
+                dist_init_file=dist_init_file,
+            )
+            dist.init_process_group(
+                backend="gloo",
+                init_method=f"file://{dist_init_file}",
+                rank=rank,
+                world_size=self.world_size,
+                timeout=timedelta(seconds=300),
+            )
+            self.exchange_group = dist.group.WORLD
+            self.nccl_group = (
+                dist.new_group(backend="nccl") if dist.is_nccl_available() else None
+            )
+            self.communicator = HostMappedShmAllReduce(
+                name=allreduce_name,
+                rank=rank,
+                world_size=self.world_size,
+                capacity_elements=self.max_step_tokens * self.config.hidden_size,
+                blocks=allreduce_blocks,
+                threads=allreduce_threads,
+                exchange_group=self.exchange_group,
+                enable_pxb_p2p=self.p2p_report.pxb_shm_enabled,
+                enable_pxb_bfp=self.runtime_config.shm_pxb_bfp_mode,
+            )
+            default_ar_rows = 2048 if self.communicator.pxb_enabled else 384
+            self.shm_max_ar_numel = self.runtime_config.effective_shm_max_ar_numel(
+                default_ar_rows * self.config.hidden_size
+            )
+            self.argmax_channel = _Tp8ArgmaxShmChannel(
+                name=f"{allreduce_name}_argmax",
+                rank=rank,
+                world_size=self.world_size,
+                device=self.device,
+                exchange_group=self.exchange_group,
+                max_rows_per_step=max(512, self.max_step_tokens, self.max_seqs),
+            )
+        else:
+            self.argmax_channel = _SingleGpuArgmaxChannel(device=self.device)
 
         self.embed_weight: torch.Tensor
         self.final_hc: Qwen4HcWeights
         self.lm_head_weight: torch.Tensor
         self.ple: Qwen4PleWeights | None = None
         self.layers: list[Qwen4LinearLayerWeights | Qwen4QsaLayerWeights] = []
-        self._load_tp8_weights()
+        self._load_weights()
 
         self.num_linear_layers: int = sum(
             1 for lw in self.layers if isinstance(lw, Qwen4LinearLayerWeights)
@@ -610,6 +679,7 @@ class Qwen4StepRunner:
         total_slots = self.max_seqs + 1
         n_lin = max(1, self.num_linear_layers)
         n_qsa = max(1, self.num_qsa_layers)
+        g = self.n_gdn_groups
 
         self.ssm_state_dtype: torch.dtype = (
             torch.bfloat16
@@ -617,10 +687,10 @@ class Qwen4StepRunner:
             else torch.float32
         )
         self.conv_states: torch.Tensor = torch.zeros(
-            (n_lin, total_slots, 1024, 3), dtype=torch.bfloat16, device=self.device
+            (n_lin, g, total_slots, 1024, 3), dtype=torch.bfloat16, device=self.device
         )
         self.ssm_states: torch.Tensor = torch.zeros(
-            (n_lin, total_slots, 4, 128, 128), dtype=self.ssm_state_dtype, device=self.device
+            (n_lin, g, total_slots, 4, 128, 128), dtype=self.ssm_state_dtype, device=self.device
         )
         self.ple_tok_hist: torch.Tensor = torch.full(
             (total_slots, 2), self.config.eos_token_id, dtype=torch.int64, device=self.device
@@ -633,18 +703,19 @@ class Qwen4StepRunner:
         )
 
         self.num_recurrent_checkpoints: int = self.runtime_config.num_recurrent_checkpoints
+        self.spec_slots_per_seq: int = max(1, self.num_spec_tokens)
         self.num_cached_recurrent_slots: int = self.num_recurrent_checkpoints + (
-            self.max_seqs * 8 if self.spec_method != "none" else 0
+            self.max_seqs * self.spec_slots_per_seq if self.spec_method != "none" else 0
         )
         n_ckpt = self.num_cached_recurrent_slots
         self.cached_conv_states: torch.Tensor | None = (
-            torch.zeros((n_lin, n_ckpt, 1024, 3), dtype=torch.bfloat16, device=self.device)
+            torch.zeros((n_lin, g, n_ckpt, 1024, 3), dtype=torch.bfloat16, device=self.device)
             if n_ckpt > 0
             else None
         )
         self.cached_ssm_states: torch.Tensor | None = (
             torch.zeros(
-                (n_lin, n_ckpt, 4, 128, 128), dtype=self.ssm_state_dtype, device=self.device
+                (n_lin, g, n_ckpt, 4, 128, 128), dtype=self.ssm_state_dtype, device=self.device
             )
             if n_ckpt > 0
             else None
@@ -667,10 +738,14 @@ class Qwen4StepRunner:
 
         # Paged QSA KV caches (+1 dummy page) and Block-4 compressed-K cache (4 blocks per 16-tok page)
         self.k_caches: torch.Tensor = torch.zeros(
-            (n_qsa, self.num_kv_pages + 1, 16, 256), dtype=torch.bfloat16, device=self.device
+            (n_qsa, self.num_kv_pages + 1, 16, self.n_kv_local, 256),
+            dtype=torch.bfloat16,
+            device=self.device,
         )
         self.v_caches: torch.Tensor = torch.zeros(
-            (n_qsa, self.num_kv_pages + 1, 16, 256), dtype=torch.bfloat16, device=self.device
+            (n_qsa, self.num_kv_pages + 1, 16, self.n_kv_local, 256),
+            dtype=torch.bfloat16,
+            device=self.device,
         )
         self.idx_k_comp_caches: torch.Tensor = torch.zeros(
             (n_qsa, self.num_kv_pages + 1, 4, 128), dtype=torch.bfloat16, device=self.device
@@ -826,7 +901,7 @@ class Qwen4StepRunner:
 
         # GDN scratch
         self.qkvzba_buf: torch.Tensor = torch.empty(
-            (mt, 1544), dtype=torch.bfloat16, device=self.device
+            (mt, g * 1544), dtype=torch.bfloat16, device=self.device
         )
         self.qkv_conv_buf: torch.Tensor = torch.empty(
             (mt, 1024), dtype=torch.bfloat16, device=self.device
@@ -834,31 +909,36 @@ class Qwen4StepRunner:
         self.lin_raw_out_buf: torch.Tensor = torch.empty(
             (mt, 512), dtype=torch.bfloat16, device=self.device
         )
-        self.lin_gated_out_buf: torch.Tensor = torch.empty(
-            (mt, 512), dtype=torch.bfloat16, device=self.device
+        self.lin_group_gated_out_buf: torch.Tensor = torch.empty(
+            (g, mt, 512), dtype=torch.bfloat16, device=self.device
+        )
+        self.lin_gated_out_buf: torch.Tensor = (
+            self.lin_group_gated_out_buf[0]
+            if g == 1
+            else torch.empty((mt, g * 512), dtype=torch.bfloat16, device=self.device)
         )
         self.lin_qk_norm_buf: torch.Tensor = torch.empty(
             (mt, 512), dtype=torch.float32, device=self.device
         )
         self._gdn_prefill_ws: dict[str, torch.Tensor] = {}
-        self._pending_tree_commits: dict[int, dict[str, Any]] = {}
+        self._pending_tree_commits: dict[tuple[int, int], dict[str, Any]] = {}
 
         # QSA scratch
         max_blocks_per_seq = max(1, self.max_pages_per_seq * 4)
         self.qkv_idx_buf: torch.Tensor = torch.empty(
-            (mt, 2176), dtype=torch.bfloat16, device=self.device
+            (mt, self.qkv_idx_cols), dtype=torch.bfloat16, device=self.device
         )
         self.q_attn_buf: torch.Tensor = torch.empty(
-            (mt, 512), dtype=torch.bfloat16, device=self.device
+            (mt, self.q_attn_cols), dtype=torch.bfloat16, device=self.device
         )
         self.gate_attn_buf: torch.Tensor = torch.empty(
-            (mt, 512), dtype=torch.bfloat16, device=self.device
+            (mt, self.q_attn_cols), dtype=torch.bfloat16, device=self.device
         )
         self.idx_q_buf: torch.Tensor = torch.empty(
             (mt, 512), dtype=torch.bfloat16, device=self.device
         )
         self.attn_out_buf: torch.Tensor = torch.empty(
-            (mt, 512), dtype=torch.bfloat16, device=self.device
+            (mt, self.q_attn_cols), dtype=torch.bfloat16, device=self.device
         )
         self.qsa_scores_buf: torch.Tensor = torch.empty(
             (mt, max_blocks_per_seq), dtype=torch.float32, device=self.device
@@ -867,18 +947,18 @@ class Qwen4StepRunner:
             (mt, self.max_pages_per_seq), dtype=torch.uint8, device=self.device
         )
         self.partial_acc_buf: torch.Tensor = torch.empty(
-            (ms, 16, 512), dtype=torch.float32, device=self.device
+            (ms, 16, self.q_attn_cols), dtype=torch.float32, device=self.device
         )
         self.partial_m_buf: torch.Tensor = torch.empty(
-            (ms, 16, 2), dtype=torch.float32, device=self.device
+            (ms, 16, self.n_q_local), dtype=torch.float32, device=self.device
         )
         self.partial_l_buf: torch.Tensor = torch.empty(
-            (ms, 16, 2), dtype=torch.float32, device=self.device
+            (ms, 16, self.n_q_local), dtype=torch.float32, device=self.device
         )
 
         # MoE scratch
         self.router_shared_buf: torch.Tensor = torch.empty(
-            (mt, 392), dtype=torch.bfloat16, device=self.device
+            (mt, self.router_shared_cols), dtype=torch.bfloat16, device=self.device
         )
         self.topk_ids_buf: torch.Tensor = torch.empty(
             mt * 8, dtype=torch.int32, device=self.device
@@ -890,7 +970,7 @@ class Qwen4StepRunner:
             mt, dtype=torch.float32, device=self.device
         )
         self.shared_inter_buf: torch.Tensor = torch.empty(
-            (mt, 64), dtype=torch.bfloat16, device=self.device
+            (mt, self.inter_local), dtype=torch.bfloat16, device=self.device
         )
         self.shared_out_buf: torch.Tensor = torch.empty(
             (mt, 2048), dtype=torch.bfloat16, device=self.device
@@ -905,7 +985,7 @@ class Qwen4StepRunner:
             1, dtype=torch.int32, device=self.device
         )
         self.moe_inter_buf: torch.Tensor = torch.empty(
-            (mt * 8, 64), dtype=torch.bfloat16, device=self.device
+            (mt * 8, self.inter_local), dtype=torch.bfloat16, device=self.device
         )
         self.pair_out_buf: torch.Tensor = torch.empty(
             (mt * 8, 2048), dtype=torch.bfloat16, device=self.device
@@ -1043,8 +1123,10 @@ class Qwen4StepRunner:
         self._warmup_and_capture_decode_graphs()
         self._register_static_audit_routes()
 
-    def _load_tp8_weights(self) -> None:
+    def _load_weights(self) -> None:
         r = self.rank
+        ws = self.world_size
+        g = self.n_gdn_groups
         reader = _Qwen4SafetensorReader(self.model_dir)
         pfx = reader.prefix
 
@@ -1084,55 +1166,60 @@ class Qwen4StepRunner:
                     w_shared_down,
                     w_experts_gate_up,
                     w_experts_down,
-                ) = load_qwen4_moe_tp8_weights(reader, f"{lp}mlp.", r, self.device)
+                ) = load_qwen4_moe_weights(reader, f"{lp}mlp.", r, ws, self.device)
 
                 qkv_sl = reader.get_slice(f"{lp}linear_attn.in_proj_qkv.weight")
-                lq = qkv_sl[r * 256 : (r + 1) * 256, :].to(self.device, dtype=torch.bfloat16)
-                lk = qkv_sl[2048 + r * 256 : 2048 + (r + 1) * 256, :].to(
-                    self.device, dtype=torch.bfloat16
-                )
-                lv = qkv_sl[4096 + r * 512 : 4096 + (r + 1) * 512, :].to(
-                    self.device, dtype=torch.bfloat16
-                )
-                lz = reader.get_slice(f"{lp}linear_attn.in_proj_z.weight")[
-                    r * 512 : (r + 1) * 512, :
-                ].to(self.device, dtype=torch.bfloat16)
-                lb = reader.get_slice(f"{lp}linear_attn.in_proj_b.weight")[
-                    r * 4 : (r + 1) * 4, :
-                ].to(self.device, dtype=torch.bfloat16)
-                la = reader.get_slice(f"{lp}linear_attn.in_proj_a.weight")[
-                    r * 4 : (r + 1) * 4, :
-                ].to(self.device, dtype=torch.bfloat16)
-                w_qkvzba = torch.cat([lq, lk, lv, lz, lb, la], dim=0).contiguous()
-
+                z_sl = reader.get_slice(f"{lp}linear_attn.in_proj_z.weight")
+                b_sl = reader.get_slice(f"{lp}linear_attn.in_proj_b.weight")
+                a_sl = reader.get_slice(f"{lp}linear_attn.in_proj_a.weight")
                 cw_sl = reader.get_slice(f"{lp}linear_attn.conv1d.weight")
-                cq = cw_sl[r * 256 : (r + 1) * 256, 0, :].to(self.device, dtype=torch.bfloat16)
-                ck = cw_sl[2048 + r * 256 : 2048 + (r + 1) * 256, 0, :].to(
-                    self.device, dtype=torch.bfloat16
-                )
-                cv = cw_sl[4096 + r * 512 : 4096 + (r + 1) * 512, 0, :].to(
-                    self.device, dtype=torch.bfloat16
-                )
-                conv_w = torch.cat([cq, ck, cv], dim=0).contiguous()
+                alog_sl = reader.get_slice(f"{lp}linear_attn.A_log")
+                dt_sl = reader.get_slice(f"{lp}linear_attn.dt_bias")
 
-                a_log = (
-                    reader.get_slice(f"{lp}linear_attn.A_log")[r * 4 : (r + 1) * 4]
-                    .to(self.device, dtype=torch.float32)
-                    .contiguous()
-                )
-                dt_bias = (
-                    reader.get_slice(f"{lp}linear_attn.dt_bias")[r * 4 : (r + 1) * 4]
-                    .to(self.device, dtype=torch.bfloat16)
-                    .contiguous()
-                )
+                qkvzba_groups = []
+                conv_groups = []
+                alog_groups = []
+                dt_groups = []
+                for gi in range(g):
+                    sr = r * g + gi
+                    lq = qkv_sl[sr * 256 : (sr + 1) * 256, :].to(self.device, dtype=torch.bfloat16)
+                    lk = qkv_sl[2048 + sr * 256 : 2048 + (sr + 1) * 256, :].to(
+                        self.device, dtype=torch.bfloat16
+                    )
+                    lv = qkv_sl[4096 + sr * 512 : 4096 + (sr + 1) * 512, :].to(
+                        self.device, dtype=torch.bfloat16
+                    )
+                    lz = z_sl[sr * 512 : (sr + 1) * 512, :].to(self.device, dtype=torch.bfloat16)
+                    lb = b_sl[sr * 4 : (sr + 1) * 4, :].to(self.device, dtype=torch.bfloat16)
+                    la = a_sl[sr * 4 : (sr + 1) * 4, :].to(self.device, dtype=torch.bfloat16)
+                    qkvzba_groups.append(torch.cat([lq, lk, lv, lz, lb, la], dim=0))
+
+                    cq = cw_sl[sr * 256 : (sr + 1) * 256, 0, :].to(
+                        self.device, dtype=torch.bfloat16
+                    )
+                    ck = cw_sl[2048 + sr * 256 : 2048 + (sr + 1) * 256, 0, :].to(
+                        self.device, dtype=torch.bfloat16
+                    )
+                    cv = cw_sl[4096 + sr * 512 : 4096 + (sr + 1) * 512, 0, :].to(
+                        self.device, dtype=torch.bfloat16
+                    )
+                    conv_groups.append(torch.cat([cq, ck, cv], dim=0))
+                    alog_groups.append(alog_sl[sr * 4 : (sr + 1) * 4].to(self.device, dtype=torch.float32))
+                    dt_groups.append(dt_sl[sr * 4 : (sr + 1) * 4].to(self.device, dtype=torch.bfloat16))
+
+                w_qkvzba = torch.cat(qkvzba_groups, dim=0).contiguous()
+                conv_w = torch.stack(conv_groups, dim=0).contiguous()
+                a_log = torch.stack(alog_groups, dim=0).contiguous()
+                dt_bias = torch.stack(dt_groups, dim=0).contiguous()
                 gated_norm_w = (
                     reader.get_slice(f"{lp}linear_attn.norm.weight")[:]
                     .to(self.device, dtype=torch.float32)
                     .contiguous()
                 )
+                out_cols = g * 512
                 w_out = (
                     reader.get_slice(f"{lp}linear_attn.out_proj.weight")[
-                        :, r * 512 : (r + 1) * 512
+                        :, r * out_cols : (r + 1) * out_cols
                     ]
                     .to(self.device, dtype=torch.bfloat16)
                     .contiguous()
@@ -1157,7 +1244,7 @@ class Qwen4StepRunner:
                 lin_idx += 1
             else:
                 self.layers.append(
-                    load_qwen4_qsa_layer_weights(reader, lp, r, kv_idx, self.device)
+                    load_qwen4_qsa_layer_weights(reader, lp, r, ws, kv_idx, self.device)
                 )
                 kv_idx += 1
 
@@ -1172,9 +1259,11 @@ class Qwen4StepRunner:
     ) -> Qwen4PleWeights:
         r = self.rank
         total_shards = self.config.split_ngram_parts
-        if total_shards % 8 != 0:
-            raise ValueError(f"split_ngram_parts={total_shards} must be divisible by 8")
-        per_rank = total_shards // 8
+        if total_shards % self.world_size != 0:
+            raise ValueError(
+                f"split_ngram_parts={total_shards} must be divisible by world_size={self.world_size}"
+            )
+        per_rank = total_shards // self.world_size
         start_shard = r * per_rank
         end_shard = (r + 1) * per_rank
 
@@ -1183,17 +1272,32 @@ class Qwen4StepRunner:
             s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
             row_start += int(reader.get_slice(s_key).get_shape()[0])
 
-        shard_tensors = []
+        shard_rows: list[int] = []
         for s_idx in range(start_shard, end_shard):
             s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
-            shard_tensors.append(
-                reader.get_slice(s_key)[:].to(
-                    device=self.device, dtype=torch.bfloat16, non_blocking=True
-                )
+            shard_rows.append(int(reader.get_slice(s_key).get_shape()[0]))
+        total_local_rows = sum(shard_rows)
+        if self.ple_host_offload:
+            ngram_shard = torch.empty(
+                (total_local_rows, 128), dtype=torch.bfloat16, pin_memory=True
             )
-        ngram_shard = torch.cat(shard_tensors, dim=0).contiguous()
-        del shard_tensors
-        row_end = row_start + int(ngram_shard.shape[0])
+        else:
+            ngram_shard = torch.empty(
+                (total_local_rows, 128), dtype=torch.bfloat16, device=self.device
+            )
+        cursor = 0
+        for offset_i, s_idx in enumerate(range(start_shard, end_shard)):
+            s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
+            n_rows = shard_rows[offset_i]
+            chunk = reader.get_slice(s_key)[:]
+            if self.ple_host_offload:
+                ngram_shard[cursor : cursor + n_rows].copy_(chunk)
+            else:
+                ngram_shard[cursor : cursor + n_rows].copy_(
+                    chunk.to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
+                )
+            cursor += n_rows
+        row_end = row_start + total_local_rows
 
         multipliers = (
             reader.get_slice(f"{ple_prefix}ple_embedding.layer_multipliers")[:]
@@ -1258,10 +1362,22 @@ class Qwen4StepRunner:
             conv_w=conv_w,
         )
 
+    def _barrier(self) -> None:
+        if self.world_size > 1 and self.exchange_group is not None:
+            dist.barrier(group=self.exchange_group)
+
     def _all_reduce_decode(self, input_: torch.Tensor, *, output: torch.Tensor) -> None:
+        if self.world_size == 1 or self.communicator is None:
+            if output.data_ptr() != input_.data_ptr():
+                output.copy_(input_)
+            return
         self.communicator.all_reduce(input_, output=output)
 
     def _all_reduce_prefill(self, input_: torch.Tensor, *, output: torch.Tensor) -> None:
+        if self.world_size == 1 or self.communicator is None:
+            if output.data_ptr() != input_.data_ptr():
+                output.copy_(input_)
+            return
         if (
             self.nccl_group is not None
             and not torch.cuda.is_current_stream_capturing()
@@ -1274,6 +1390,137 @@ class Qwen4StepRunner:
             return
         self.communicator.all_reduce(input_, output=output)
         self.shm_ar_calls += 1
+
+    def _run_gdn_decode(
+        self,
+        lw: Qwen4LinearLayerWeights,
+        qkvzba: torch.Tensor,
+        *,
+        bucket: int,
+        eps: float,
+        sig_gate: bool,
+    ) -> torch.Tensor:
+        g = self.n_gdn_groups
+        for gi in range(g):
+            qkvzba_g = qkvzba[:, gi * 1544 : (gi + 1) * 1544]
+            linear_attn_decode_step(
+                qkvzba_g,
+                self.conv_states[lw.state_layer_idx, gi],
+                lw.conv_w[gi],
+                lw.a_log[gi],
+                lw.dt_bias[gi],
+                self.ssm_states[lw.state_layer_idx, gi],
+                lw.gated_norm_w,
+                self.dec_positions_gpu[:bucket],
+                self.dec_req_slot_ids_gpu[:bucket],
+                qkv_conv_buf=self.qkv_conv_buf[:bucket],
+                raw_out_buf=self.lin_raw_out_buf[:bucket],
+                gated_out_buf=self.lin_group_gated_out_buf[gi, :bucket],
+                num_active_rows=bucket,
+                eps=eps,
+                qk_norm_buf=self.lin_qk_norm_buf[:bucket],
+                use_sigmoid_gate=sig_gate,
+            )
+        if g == 1:
+            return self.lin_group_gated_out_buf[0, :bucket]
+        return gather_gdn_group_outputs(
+            self.lin_group_gated_out_buf, out=self.lin_gated_out_buf, rows=bucket
+        )
+
+    def _run_gdn_varlen(
+        self,
+        lw: Qwen4LinearLayerWeights,
+        qkvzba: torch.Tensor,
+        *,
+        total_tokens: int,
+        num_seqs: int,
+        max_q_len: int,
+        qsl: torch.Tensor,
+        restore_ids: torch.Tensor | None,
+        save_ids: torch.Tensor | None,
+        eps: float,
+        sig_gate: bool,
+        is_spec_verify: bool,
+        save_chunk_aligned: bool,
+        has_save_slots: bool | None,
+        use_tree_wy: bool,
+    ) -> torch.Tensor:
+        g = self.n_gdn_groups
+        for gi in range(g):
+            qkvzba_g = qkvzba[:, gi * 1544 : (gi + 1) * 1544]
+            cached_conv = (
+                self.cached_conv_states[lw.state_layer_idx, gi]
+                if self.cached_conv_states is not None
+                else None
+            )
+            cached_ssm = (
+                self.cached_ssm_states[lw.state_layer_idx, gi]
+                if self.cached_ssm_states is not None
+                else None
+            )
+            if is_spec_verify:
+                tree_out: dict[str, Any] | None = {} if use_tree_wy else None
+                linear_attn_spec_verify(
+                    qkvzba_g,
+                    self.conv_states[lw.state_layer_idx, gi],
+                    lw.conv_w[gi],
+                    lw.a_log[gi],
+                    lw.dt_bias[gi],
+                    self.ssm_states[lw.state_layer_idx, gi],
+                    lw.gated_norm_w,
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
+                    raw_out_buf=self.lin_raw_out_buf[:total_tokens],
+                    gated_out_buf=self.lin_group_gated_out_buf[gi, :total_tokens],
+                    num_seqs=num_seqs,
+                    max_q_len=max_q_len,
+                    eps=eps,
+                    qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
+                    cached_conv_state=cached_conv,
+                    cached_ssm_state=cached_ssm,
+                    restore_slot_ids=restore_ids,
+                    save_slot_ids=save_ids,
+                    use_sigmoid_gate=sig_gate,
+                    use_tree_wy=use_tree_wy,
+                    tree_commit_out=tree_out,
+                )
+                if tree_out is not None and "batch" in tree_out:
+                    self._pending_tree_commits[(lw.state_layer_idx, gi)] = tree_out["batch"]
+            else:
+                linear_attn_prefill_varlen(
+                    qkvzba_g,
+                    self.conv_states[lw.state_layer_idx, gi],
+                    lw.conv_w[gi],
+                    lw.a_log[gi],
+                    lw.dt_bias[gi],
+                    self.ssm_states[lw.state_layer_idx, gi],
+                    lw.gated_norm_w,
+                    qsl,
+                    self.positions_gpu[:total_tokens],
+                    self.req_slot_ids_gpu[:total_tokens],
+                    qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
+                    raw_out_buf=self.lin_raw_out_buf[:total_tokens],
+                    gated_out_buf=self.lin_group_gated_out_buf[gi, :total_tokens],
+                    num_seqs=num_seqs,
+                    eps=eps,
+                    qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
+                    cached_conv_state=cached_conv,
+                    cached_ssm_state=cached_ssm,
+                    restore_slot_ids=restore_ids,
+                    save_slot_ids=save_ids,
+                    use_sigmoid_gate=sig_gate,
+                    max_seq_len=max_q_len,
+                    save_chunk_aligned=save_chunk_aligned,
+                    has_save_slots=has_save_slots,
+                    prefill_ws=self._gdn_prefill_ws,
+                )
+        if g == 1:
+            return self.lin_group_gated_out_buf[0, :total_tokens]
+        return gather_gdn_group_outputs(
+            self.lin_group_gated_out_buf, out=self.lin_gated_out_buf, rows=total_tokens
+        )
 
     def _run_decode_bucket_forward(self, bucket: int) -> None:
         eps = self.config.rms_norm_eps
@@ -1312,6 +1559,7 @@ class Qwen4StepRunner:
 
         for idx, lw in enumerate(self.layers):
             if idx == ple_layer_idx and self.ple is not None:
+                ple_dst = reduced if self.world_size == 1 else proj_local
                 ple_ngram_lookup_decode(
                     self.dec_token_ids_gpu[:bucket],
                     self.dec_positions_gpu[:bucket],
@@ -1321,13 +1569,14 @@ class Qwen4StepRunner:
                     self.ple.head_vocab_sizes,
                     self.ple.head_offsets,
                     self.ple.ngram_shard,
-                    local_embed_out=proj_local,
+                    local_embed_out=ple_dst,
                     row_start=self.ple.row_start,
                     row_end=self.ple.row_end,
                     eos_token_id=self.config.eos_token_id,
                     num_active_rows=bucket,
                 )
-                self._all_reduce_decode(proj_local, output=reduced)
+                if self.world_size > 1:
+                    self._all_reduce_decode(proj_local, output=reduced)
                 ple_gate_and_conv_decode(
                     reduced,
                     hyper,
@@ -1362,28 +1611,14 @@ class Qwen4StepRunner:
                 inj_out=inj,
             )
 
+            attn_proj_dst = reduced if self.world_size == 1 else proj_local
             if isinstance(lw, Qwen4LinearLayerWeights):
                 qkvzba = self.qkvzba_buf[:bucket]
                 skinny_linear(mixed, lw.w_qkvzba, out=qkvzba)
-                gated = linear_attn_decode_step(
-                    qkvzba,
-                    self.conv_states[lw.state_layer_idx],
-                    lw.conv_w,
-                    lw.a_log,
-                    lw.dt_bias,
-                    self.ssm_states[lw.state_layer_idx],
-                    lw.gated_norm_w,
-                    self.dec_positions_gpu[:bucket],
-                    self.dec_req_slot_ids_gpu[:bucket],
-                    qkv_conv_buf=self.qkv_conv_buf[:bucket],
-                    raw_out_buf=self.lin_raw_out_buf[:bucket],
-                    gated_out_buf=self.lin_gated_out_buf[:bucket],
-                    num_active_rows=bucket,
-                    eps=eps,
-                    qk_norm_buf=self.lin_qk_norm_buf[:bucket],
-                    use_sigmoid_gate=sig_gate,
+                gated = self._run_gdn_decode(
+                    lw, qkvzba, bucket=bucket, eps=eps, sig_gate=sig_gate
                 )
-                torch.matmul(gated, lw.w_out_proj.t(), out=proj_local)
+                torch.matmul(gated, lw.w_out_proj.t(), out=attn_proj_dst)
             else:
                 qkv_idx = self.qkv_idx_buf[:bucket]
                 q_out = self.q_attn_buf[:bucket]
@@ -1411,6 +1646,8 @@ class Qwen4StepRunner:
                     idx_k_comp_cache=self.idx_k_comp_caches[lw.kv_layer_idx],
                     num_active_rows=bucket,
                     eps=eps,
+                    n_q_local=self.n_q_local,
+                    n_kv_local=self.n_kv_local,
                 )
                 paged_qsa_decode_gated(
                     q_out,
@@ -1431,10 +1668,13 @@ class Qwen4StepRunner:
                     out=attn_out,
                     num_active_seqs=bucket,
                     sm_scale=sm_scale,
+                    n_q_local=self.n_q_local,
+                    n_kv_local=self.n_kv_local,
                 )
-                torch.matmul(attn_out, lw.w_o_proj.t(), out=proj_local)
+                torch.matmul(attn_out, lw.w_o_proj.t(), out=attn_proj_dst)
 
-            self._all_reduce_decode(proj_local, output=reduced)
+            if self.world_size > 1:
+                self._all_reduce_decode(proj_local, output=reduced)
             hc_combine_and_grouped_rmsnorm(
                 reduced,
                 hyper,
@@ -1474,12 +1714,14 @@ class Qwen4StepRunner:
                 moe_out_buf=self.moe_out_buf,
                 num_active_rows=bucket,
             )
-            self._all_reduce_decode(moe_local, output=reduced)
+            moe_reduced = moe_local if self.world_size == 1 else reduced
+            if self.world_size > 1:
+                self._all_reduce_decode(moe_local, output=reduced)
 
             # Layer `ple_layer_idx - 1` must NOT fuse next `attn_hc.hc_norm` because PLE mutates
             # `hyper` first; all other layers fuse `next_layer.attn_hc.hc_norm` or `final_hc.hc_norm`.
             if idx + 1 == ple_layer_idx:
-                hc_combine(reduced, hyper, inj)
+                hc_combine(moe_reduced, hyper, inj)
             else:
                 next_hc_norm_w = (
                     self.layers[idx + 1].attn_hc.hc_norm_w
@@ -1487,7 +1729,7 @@ class Qwen4StepRunner:
                     else self.final_hc.hc_norm_w
                 )
                 hc_combine_and_grouped_rmsnorm(
-                    reduced,
+                    moe_reduced,
                     hyper,
                     inj,
                     next_hc_norm_w,
@@ -1574,6 +1816,7 @@ class Qwen4StepRunner:
 
         for idx, lw in enumerate(self.layers):
             if idx == ple_layer_idx and self.ple is not None:
+                ple_dst = reduced if self.world_size == 1 else proj_local
                 ple_ngram_lookup_varlen(
                     self.token_ids_gpu[:total_tokens],
                     qsl,
@@ -1584,7 +1827,7 @@ class Qwen4StepRunner:
                     self.ple.head_vocab_sizes,
                     self.ple.head_offsets,
                     self.ple.ngram_shard,
-                    local_embed_out=proj_local,
+                    local_embed_out=ple_dst,
                     row_start=self.ple.row_start,
                     row_end=self.ple.row_end,
                     eos_token_id=self.config.eos_token_id,
@@ -1593,7 +1836,8 @@ class Qwen4StepRunner:
                     restore_slot_ids=restore_ids,
                     save_slot_ids=save_ids,
                 )
-                self._all_reduce_prefill(proj_local, output=reduced)
+                if self.world_size > 1:
+                    self._all_reduce_prefill(proj_local, output=reduced)
                 ple_gate_and_conv_varlen(
                     reduced,
                     hyper,
@@ -1632,84 +1876,27 @@ class Qwen4StepRunner:
                 inj_out=inj,
             )
 
+            attn_proj_dst = reduced if self.world_size == 1 else proj_local
             if isinstance(lw, Qwen4LinearLayerWeights):
                 qkvzba = self.qkvzba_buf[:total_tokens]
                 skinny_linear(mixed, lw.w_qkvzba, out=qkvzba)
-                if is_spec_verify:
-                    tree_out: dict[str, Any] | None = {} if use_tree_wy else None
-                    gated = linear_attn_spec_verify(
-                        qkvzba,
-                        self.conv_states[lw.state_layer_idx],
-                        lw.conv_w,
-                        lw.a_log,
-                        lw.dt_bias,
-                        self.ssm_states[lw.state_layer_idx],
-                        lw.gated_norm_w,
-                        qsl,
-                        self.positions_gpu[:total_tokens],
-                        self.req_slot_ids_gpu[:total_tokens],
-                        qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
-                        raw_out_buf=self.lin_raw_out_buf[:total_tokens],
-                        gated_out_buf=self.lin_gated_out_buf[:total_tokens],
-                        num_seqs=num_seqs,
-                        max_q_len=max_q_len,
-                        eps=eps,
-                        qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
-                        cached_conv_state=(
-                            self.cached_conv_states[lw.state_layer_idx]
-                            if self.cached_conv_states is not None
-                            else None
-                        ),
-                        cached_ssm_state=(
-                            self.cached_ssm_states[lw.state_layer_idx]
-                            if self.cached_ssm_states is not None
-                            else None
-                        ),
-                        restore_slot_ids=restore_ids,
-                        save_slot_ids=save_ids,
-                        use_sigmoid_gate=sig_gate,
-                        use_tree_wy=use_tree_wy,
-                        tree_commit_out=tree_out,
-                    )
-                    if tree_out is not None and "batch" in tree_out:
-                        self._pending_tree_commits[lw.state_layer_idx] = tree_out["batch"]
-                else:
-                    gated = linear_attn_prefill_varlen(
-                        qkvzba,
-                        self.conv_states[lw.state_layer_idx],
-                        lw.conv_w,
-                        lw.a_log,
-                        lw.dt_bias,
-                        self.ssm_states[lw.state_layer_idx],
-                        lw.gated_norm_w,
-                        qsl,
-                        self.positions_gpu[:total_tokens],
-                        self.req_slot_ids_gpu[:total_tokens],
-                        qkv_conv_buf=self.qkv_conv_buf[:total_tokens],
-                        raw_out_buf=self.lin_raw_out_buf[:total_tokens],
-                        gated_out_buf=self.lin_gated_out_buf[:total_tokens],
-                        num_seqs=num_seqs,
-                        eps=eps,
-                        qk_norm_buf=self.lin_qk_norm_buf[:total_tokens],
-                        cached_conv_state=(
-                            self.cached_conv_states[lw.state_layer_idx]
-                            if self.cached_conv_states is not None
-                            else None
-                        ),
-                        cached_ssm_state=(
-                            self.cached_ssm_states[lw.state_layer_idx]
-                            if self.cached_ssm_states is not None
-                            else None
-                        ),
-                        restore_slot_ids=restore_ids,
-                        save_slot_ids=save_ids,
-                        use_sigmoid_gate=sig_gate,
-                        max_seq_len=max_q_len,
-                        save_chunk_aligned=save_chunk_aligned,
-                        has_save_slots=has_save_slots,
-                        prefill_ws=self._gdn_prefill_ws,
-                    )
-                torch.matmul(gated, lw.w_out_proj.t(), out=proj_local)
+                gated = self._run_gdn_varlen(
+                    lw,
+                    qkvzba,
+                    total_tokens=total_tokens,
+                    num_seqs=num_seqs,
+                    max_q_len=max_q_len,
+                    qsl=qsl,
+                    restore_ids=restore_ids,
+                    save_ids=save_ids,
+                    eps=eps,
+                    sig_gate=sig_gate,
+                    is_spec_verify=is_spec_verify,
+                    save_chunk_aligned=save_chunk_aligned,
+                    has_save_slots=has_save_slots,
+                    use_tree_wy=use_tree_wy,
+                )
+                torch.matmul(gated, lw.w_out_proj.t(), out=attn_proj_dst)
             else:
                 qkv_idx = self.qkv_idx_buf[:total_tokens]
                 q_out = self.q_attn_buf[:total_tokens]
@@ -1745,6 +1932,8 @@ class Qwen4StepRunner:
                     ),
                     restore_slot_ids=restore_ids,
                     save_slot_ids=save_ids,
+                    n_q_local=self.n_q_local,
+                    n_kv_local=self.n_kv_local,
                 )
                 paged_qsa_prefill_varlen_gated(
                     q_out,
@@ -1763,10 +1952,13 @@ class Qwen4StepRunner:
                     num_seqs=num_seqs,
                     max_q_len=max_q_len,
                     sm_scale=sm_scale,
+                    n_q_local=self.n_q_local,
+                    n_kv_local=self.n_kv_local,
                 )
-                torch.matmul(attn_out, lw.w_o_proj.t(), out=proj_local)
+                torch.matmul(attn_out, lw.w_o_proj.t(), out=attn_proj_dst)
 
-            self._all_reduce_prefill(proj_local, output=reduced)
+            if self.world_size > 1:
+                self._all_reduce_prefill(proj_local, output=reduced)
             hc_combine_and_grouped_rmsnorm(
                 reduced,
                 hyper,
@@ -1806,10 +1998,12 @@ class Qwen4StepRunner:
                 moe_out_buf=self.moe_out_buf,
                 num_active_rows=total_tokens,
             )
-            self._all_reduce_prefill(moe_local, output=reduced)
+            moe_reduced = moe_local if self.world_size == 1 else reduced
+            if self.world_size > 1:
+                self._all_reduce_prefill(moe_local, output=reduced)
 
             if idx + 1 == ple_layer_idx:
-                hc_combine(reduced, hyper, inj)
+                hc_combine(moe_reduced, hyper, inj)
             else:
                 next_hc_norm_w = (
                     self.layers[idx + 1].attn_hc.hc_norm_w
@@ -1817,7 +2011,7 @@ class Qwen4StepRunner:
                     else self.final_hc.hc_norm_w
                 )
                 hc_combine_and_grouped_rmsnorm(
-                    reduced,
+                    moe_reduced,
                     hyper,
                     inj,
                     next_hc_norm_w,
@@ -1907,13 +2101,13 @@ class Qwen4StepRunner:
                 max_q_len=warm_tokens,
             )
             torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.exchange_group)
+            self._barrier()
 
         if self.nccl_group is not None:
             self.reduced_buf[:1].zero_()
             dist.all_reduce(self.reduced_buf[:1], group=self.nccl_group)
             torch.cuda.synchronize(self.device)
-            dist.barrier(group=self.exchange_group)
+            self._barrier()
 
         buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
         if not buckets or buckets[-1] != self.max_graph_bucket:
@@ -1930,13 +2124,13 @@ class Qwen4StepRunner:
                 for _ in range(2):
                     self._run_decode_bucket_forward(b)
             capture_stream.synchronize()
-            dist.barrier(group=self.exchange_group)
+            self._barrier()
 
             g = torch.cuda.CUDAGraph()
             with torch.cuda.graph(g, pool=graph_pool, stream=capture_stream):
                 self._run_decode_bucket_forward(b)
             capture_stream.synchronize()
-            dist.barrier(group=self.exchange_group)
+            self._barrier()
             self.decode_graphs[b] = g
 
         if self.verify_buckets and not self.runtime_config.disable_verify_graphs:
@@ -1966,7 +2160,7 @@ class Qwen4StepRunner:
                             is_spec_verify=True,
                         )
                 capture_stream.synchronize()
-                dist.barrier(group=self.exchange_group)
+                self._barrier()
 
                 vg = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(vg, pool=graph_pool, stream=capture_stream):
@@ -1980,7 +2174,7 @@ class Qwen4StepRunner:
                         is_spec_verify=True,
                     )
                 capture_stream.synchronize()
-                dist.barrier(group=self.exchange_group)
+                self._barrier()
                 self.verify_graphs[b] = vg
 
         if self.mtp_drafter is not None:
@@ -1988,7 +2182,7 @@ class Qwen4StepRunner:
 
         self._reset_runtime_states()
         torch.cuda.synchronize(self.device)
-        dist.barrier(group=self.exchange_group)
+        self._barrier()
 
     def _copy_out_io_to_host(self, rows: int, parity: int) -> None:
         n = self.out_tokens_gpu.numel() + 2 * rows
@@ -2137,10 +2331,14 @@ class Qwen4StepRunner:
                     bucket=bucket,
                     used_graph=True,
                 )
-                ar_algo = "shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5"
+                ar_algo = (
+                    "local_tp1"
+                    if self.communicator is None
+                    else ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
+                )
                 self.exec_auditor.record_collective(
                     op_name="all_reduce_decode",
-                    algo_configured="shm_v5_pxb",
+                    algo_configured="local_tp1" if self.world_size == 1 else "shm_v5_pxb",
                     algo_executed=ar_algo,
                     payload_bytes=bucket * self.config.hidden_size * 2,
                     is_fallback=False,
@@ -2222,7 +2420,9 @@ class Qwen4StepRunner:
                         begin = seq_idx * width
                         for rel in range(width - 1):
                             save_dest[begin + rel] = (
-                                self.num_recurrent_checkpoints + seq_idx * 8 + rel
+                                self.num_recurrent_checkpoints
+                                + seq_idx * self.spec_slots_per_seq
+                                + rel
                             )
                     self.restore_slot_ids_gpu[:v_bucket].copy_(
                         self.restore_slot_ids_cpu[parity, :v_bucket], non_blocking=True
@@ -2238,10 +2438,14 @@ class Qwen4StepRunner:
                         bucket=v_bucket,
                         used_graph=True,
                     )
-                    ar_algo = "shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5"
+                    ar_algo = (
+                        "local_tp1"
+                        if self.communicator is None
+                        else ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
+                    )
                     self.exec_auditor.record_collective(
                         op_name="all_reduce_verify",
-                        algo_configured="shm_v5_pxb",
+                        algo_configured="local_tp1" if self.world_size == 1 else "shm_v5_pxb",
                         algo_executed=ar_algo,
                         payload_bytes=rows * self.config.hidden_size * 2,
                         is_fallback=False,
@@ -2302,7 +2506,10 @@ class Qwen4StepRunner:
                             end = int(q_start_np[seq_idx + 1])
                             for row in range(begin, end - 1):
                                 save_dest[row] = (
-                                    self.num_recurrent_checkpoints + seq_idx * 8 + row - begin
+                                    self.num_recurrent_checkpoints
+                                    + seq_idx * self.spec_slots_per_seq
+                                    + row
+                                    - begin
                                 )
                         has_any_save = True
                     elif self.num_recurrent_checkpoints > 0:
@@ -2350,14 +2557,17 @@ class Qwen4StepRunner:
                     )
                     step_numel = total_tokens * self.config.hidden_size
                     used_shm = step_numel <= self.shm_max_ar_numel
-                    ar_algo = (
-                        ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
-                        if used_shm
-                        else "nccl"
-                    )
+                    if self.communicator is None:
+                        ar_algo = "local_tp1"
+                    else:
+                        ar_algo = (
+                            ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
+                            if used_shm
+                            else "nccl"
+                        )
                     self.exec_auditor.record_collective(
                         op_name="all_reduce_prefill",
-                        algo_configured="shm_v5_pxb",
+                        algo_configured="local_tp1" if self.world_size == 1 else "shm_v5_pxb",
                         algo_executed=ar_algo,
                         payload_bytes=step_numel * 2,
                         is_fallback=False,
@@ -2412,10 +2622,10 @@ class Qwen4StepRunner:
                     commit_lengths[bi] = n_acc
                     for k in range(n_acc):
                         accepted_paths[bi, k] = k
-            for layer_idx, batch_commit in self._pending_tree_commits.items():
+            for (layer_idx, gi), batch_commit in self._pending_tree_commits.items():
                 linear_attn_tree_commit(
-                    conv_state=self.conv_states[layer_idx],
-                    ssm_state=self.ssm_states[layer_idx],
+                    conv_state=self.conv_states[layer_idx, gi],
+                    ssm_state=self.ssm_states[layer_idx, gi],
                     batch_commit=batch_commit,
                     accepted_paths=accepted_paths,
                     commit_lengths=commit_lengths,
@@ -2428,7 +2638,7 @@ class Qwen4StepRunner:
                     continue
                 scratch_slot = (
                     self.num_recurrent_checkpoints
-                    + sequence.batch_index * 8
+                    + sequence.batch_index * self.spec_slots_per_seq
                     + num_accepted
                     - 1
                 )
@@ -2458,15 +2668,15 @@ class Qwen4StepRunner:
                 continue
             scratch_slot = (
                 self.num_recurrent_checkpoints
-                + sequence.batch_index * 8
+                + sequence.batch_index * self.spec_slots_per_seq
                 + num_accepted
                 - 1
             )
-            self.conv_states[:, sequence.req_slot].copy_(
-                self.cached_conv_states[:, scratch_slot]
+            self.conv_states[:, :, sequence.req_slot].copy_(
+                self.cached_conv_states[:, :, scratch_slot]
             )
-            self.ssm_states[:, sequence.req_slot].copy_(
-                self.cached_ssm_states[:, scratch_slot]
+            self.ssm_states[:, :, sequence.req_slot].copy_(
+                self.cached_ssm_states[:, :, scratch_slot]
             )
             self.idx_k_tails[:, sequence.req_slot].copy_(
                 self.cached_idx_k_tails[:, scratch_slot]
@@ -2538,7 +2748,8 @@ class Qwen4StepRunner:
 
     def signal_abort(self) -> None:
         self.argmax_channel.signal_abort()
-        self.communicator.signal_abort()
+        if self.communicator is not None:
+            self.communicator.signal_abort()
 
     def _register_static_audit_routes(self) -> None:
         if not self.exec_auditor.enabled:
@@ -2574,7 +2785,8 @@ class Qwen4StepRunner:
             self.mtp_drafter.close()
             self.mtp_drafter = None
         self.argmax_channel.close(abort=abort)
-        self.communicator.close(abort=abort)
+        if self.communicator is not None:
+            self.communicator.close(abort=abort)
         self.nccl_group = None
         if not abort and dist.is_initialized():
             dist.destroy_process_group()

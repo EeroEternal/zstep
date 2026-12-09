@@ -168,6 +168,34 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     let apc_512 = parse(&["--model-dir", "/tmp/qwen35", "--apc-gdn-node-tokens", "512"])
         .expect("512-token hybrid GDN APC");
     assert_eq!(apc_512.resolved_apc_geometry().expect("apc512"), (32, 255));
+    let apc_64k = parse(&["--model-dir", "/tmp/qwen35", "--max-model-len", "65536"])
+        .expect("64k auto apc node tokens");
+    assert_eq!(apc_64k.apc_gdn_node_tokens, 256);
+    assert_eq!(apc_64k.resolved_apc_geometry().expect("apc64k"), (16, 255));
+    let apc_128k = parse(&["--model-dir", "/tmp/qwen35", "--max-model-len", "131072"])
+        .expect("128k auto apc node tokens");
+    assert_eq!(apc_128k.apc_gdn_node_tokens, 512);
+    assert_eq!(
+        apc_128k.resolved_apc_geometry().expect("apc128k"),
+        (32, 255)
+    );
+    let apc_256k = parse(&["--model-dir", "/tmp/qwen35", "--max-model-len", "262144"])
+        .expect("256k auto apc node tokens");
+    assert_eq!(apc_256k.apc_gdn_node_tokens, 1024);
+    assert_eq!(
+        apc_256k.resolved_apc_geometry().expect("apc256k"),
+        (64, 255)
+    );
+    let apc_128k_explicit = parse(&[
+        "--model-dir",
+        "/tmp/qwen35",
+        "--max-model-len",
+        "131072",
+        "--apc-gdn-node-tokens",
+        "128",
+    ])
+    .expect("128k explicit apc node tokens");
+    assert_eq!(apc_128k_explicit.apc_gdn_node_tokens, 128);
     let with_kv_events = parse(&[
         "--model-dir",
         "/tmp/qwen35",
@@ -363,6 +391,35 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
             .launch
             .num_recurrent_checkpoints,
         255
+    );
+    let qwen4_tp1 = parse(&[
+        "--model-dir",
+        qwen4_path,
+        "--world-size",
+        "1",
+        "--enable-prefix-caching",
+    ])
+    .expect("qwen4 tp1 ok");
+    assert_eq!(
+        qwen4_tp1.resolved_apc_geometry().expect("qwen4 tp1 apc"),
+        (8, 63)
+    );
+    assert_eq!(qwen4_tp1.resolved_num_kv_pages(), 4_096);
+    let qwen4_tp2_128k = parse(&[
+        "--model-dir",
+        qwen4_path,
+        "--world-size",
+        "2",
+        "--max-model-len",
+        "131072",
+        "--enable-prefix-caching",
+    ])
+    .expect("qwen4 tp2 128k ok");
+    assert_eq!(
+        qwen4_tp2_128k
+            .resolved_apc_geometry()
+            .expect("qwen4 tp2 128k apc"),
+        (32, 255)
     );
     let qwen4_no_apc =
         parse(&["--model-dir", qwen4_path, "--no-enable-prefix-caching"]).expect("qwen4 no-apc");

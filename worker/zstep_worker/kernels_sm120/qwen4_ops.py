@@ -327,7 +327,7 @@ def _ple_ngram_lookup_decode_kernel(
     num_active_rows,
 ):
     row = tl.program_id(0).to(tl.int64)
-    d128 = tl.arange(0, 128)
+    d128 = tl.arange(0, 128).to(tl.int64)
     if row >= num_active_rows:
         for h in tl.static_range(0, 16):
             tl.store(
@@ -370,7 +370,7 @@ def _ple_ngram_lookup_decode_kernel(
         mix = mix2 if h < 8 else mix3
         gid = (mix % vh) + off_h
         in_shard = (gid >= rs) & (gid < re)
-        local_row = tl.where(in_shard, gid - rs, 0)
+        local_row = tl.where(in_shard, gid - rs, tl.zeros([], dtype=tl.int64)).to(tl.int64)
         vec = tl.load(
             ngram_shard_ptr + local_row * 128 + d128,
             mask=in_shard,
@@ -430,7 +430,7 @@ def _ple_ngram_lookup_varlen_kernel(
     m2 = tl.load(multipliers_ptr + 2).to(tl.int64)
     rs = row_start.to(tl.int64)
     re = row_end.to(tl.int64)
-    d128 = tl.arange(0, 128)
+    d128 = tl.arange(0, 128).to(tl.int64)
 
     for row in range(q_start, q_end):
         t0 = tl.load(tokens_ptr + row).to(tl.int64)
@@ -444,7 +444,7 @@ def _ple_ngram_lookup_varlen_kernel(
             mix = mix2 if h < 8 else mix3
             gid = (mix % vh) + off_h
             in_shard = (gid >= rs) & (gid < re)
-            local_row = tl.where(in_shard, gid - rs, 0)
+            local_row = tl.where(in_shard, gid - rs, tl.zeros([], dtype=tl.int64)).to(tl.int64)
             vec = tl.load(
                 ngram_shard_ptr + local_row * 128 + d128,
                 mask=in_shard,
@@ -971,13 +971,15 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     stride_kv_page,
     eps,
     PAGE_SIZE: tl.constexpr,
+    N_Q_LOCAL: tl.constexpr = 2,
+    N_KV_LOCAL: tl.constexpr = 1,
 ):
-    # qkv_idx row layout (2176 cols):
-    # [0:256]     Q0, [256:512]   Gate0
-    # [512:768]   Q1, [768:1024]  Gate1
-    # [1024:1280] K0, [1280:1536] V0
-    # [1536:2048] idx_q (4 heads * 128)
-    # [2048:2176] idx_k_raw (128)
+    # qkv_idx row layout (`N_Q_LOCAL * 512 + N_KV_LOCAL * 512 + 640` cols):
+    # [0 : N_Q_LOCAL*512]                         interleaved (Q_h [256], Gate_h [256])
+    # [N_Q_LOCAL*512 : +N_KV_LOCAL*256]           K_0 .. K_{N_KV_LOCAL-1}
+    # [N_Q_LOCAL*512+N_KV_LOCAL*256 : +256*KV]    V_0 .. V_{N_KV_LOCAL-1}
+    # [idx_q_off : idx_q_off + 512]               idx_q (4 heads * 128)
+    # [idx_q_off + 512 : idx_q_off + 640]         idx_k_raw (128)
     row = tl.program_id(0).to(tl.int64)
     pos = tl.load(positions_ptr + row).to(tl.int64)
     slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
@@ -993,57 +995,44 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     sin_h = tl.load(sin_cache_ptr + pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
 
     base = qkv_idx_ptr + row * stride_in_row
-    g0 = tl.load(base + 256 + d_full)
-    g1 = tl.load(base + 768 + d_full)
-    tl.store(gate_out_ptr + row * 512 + d_full, g0)
-    tl.store(gate_out_ptr + row * 512 + 256 + d_full, g1)
+    q_row_stride = N_Q_LOCAL * 256
+    for qh in tl.static_range(0, N_Q_LOCAL):
+        g_h = tl.load(base + qh * 512 + 256 + d_full)
+        tl.store(gate_out_ptr + row * q_row_stride + qh * 256 + d_full, g_h)
+        q_h = tl.load(base + qh * 512 + d_full).to(tl.float32)
+        q_inv = tl.rsqrt(tl.sum(q_h * q_h, axis=0) * (1.0 / 256.0) + eps)
+        q_dst = q_out_ptr + row * q_row_stride + qh * 256
+        tl.store(q_dst + d_full, (q_h * q_inv * qw).to(tl.bfloat16))
+        q_lo = tl.load(q_dst + d_half).to(tl.float32)
+        q_hi = tl.load(q_dst + 32 + d_half).to(tl.float32)
+        tl.store(q_dst + d_half, (q_lo * cos_h - q_hi * sin_h).to(tl.bfloat16))
+        tl.store(q_dst + 32 + d_half, (q_hi * cos_h + q_lo * sin_h).to(tl.bfloat16))
 
-    # Q0 + partial RoPE
-    q0 = tl.load(base + d_full).to(tl.float32)
-    q0_inv = tl.rsqrt(tl.sum(q0 * q0, axis=0) * (1.0 / 256.0) + eps)
-    tl.store(q_out_ptr + row * 512 + d_full, (q0 * q0_inv * qw).to(tl.bfloat16))
-    q0_lo = tl.load(q_out_ptr + row * 512 + d_half).to(tl.float32)
-    q0_hi = tl.load(q_out_ptr + row * 512 + 32 + d_half).to(tl.float32)
-    tl.store(q_out_ptr + row * 512 + d_half, (q0_lo * cos_h - q0_hi * sin_h).to(tl.bfloat16))
-    tl.store(
-        q_out_ptr + row * 512 + 32 + d_half, (q0_hi * cos_h + q0_lo * sin_h).to(tl.bfloat16)
-    )
-
-    # Q1 + partial RoPE
-    q1 = tl.load(base + 512 + d_full).to(tl.float32)
-    q1_inv = tl.rsqrt(tl.sum(q1 * q1, axis=0) * (1.0 / 256.0) + eps)
-    tl.store(q_out_ptr + row * 512 + 256 + d_full, (q1 * q1_inv * qw).to(tl.bfloat16))
-    q1_lo = tl.load(q_out_ptr + row * 512 + 256 + d_half).to(tl.float32)
-    q1_hi = tl.load(q_out_ptr + row * 512 + 288 + d_half).to(tl.float32)
-    tl.store(
-        q_out_ptr + row * 512 + 256 + d_half, (q1_lo * cos_h - q1_hi * sin_h).to(tl.bfloat16)
-    )
-    tl.store(
-        q_out_ptr + row * 512 + 288 + d_half, (q1_hi * cos_h + q1_lo * sin_h).to(tl.bfloat16)
-    )
-
-    # K0 + partial RoPE + V0 write to paged cache
+    # K + partial RoPE + V write to paged cache (`[num_pages, 16, N_KV_LOCAL, 256]`)
     page_idx = pos // PAGE_SIZE
     page_off = pos % PAGE_SIZE
     phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
-    kv_dst_off = phys_page * stride_kv_page + page_off * 256
-
-    k0 = tl.load(base + 1024 + d_full).to(tl.float32)
-    k0_inv = tl.rsqrt(tl.sum(k0 * k0, axis=0) * (1.0 / 256.0) + eps)
-    tl.store(k_cache_ptr + kv_dst_off + d_full, (k0 * k0_inv * kw).to(tl.bfloat16))
-    k0_lo = tl.load(k_cache_ptr + kv_dst_off + d_half).to(tl.float32)
-    k0_hi = tl.load(k_cache_ptr + kv_dst_off + 32 + d_half).to(tl.float32)
-    tl.store(k_cache_ptr + kv_dst_off + d_half, (k0_lo * cos_h - k0_hi * sin_h).to(tl.bfloat16))
-    tl.store(
-        k_cache_ptr + kv_dst_off + 32 + d_half, (k0_hi * cos_h + k0_lo * sin_h).to(tl.bfloat16)
-    )
-    v0 = tl.load(base + 1280 + d_full)
-    tl.store(v_cache_ptr + kv_dst_off + d_full, v0)
+    k_in_off = N_Q_LOCAL * 512
+    v_in_off = k_in_off + N_KV_LOCAL * 256
+    for kvh in tl.static_range(0, N_KV_LOCAL):
+        kv_dst_off = phys_page * stride_kv_page + page_off * (N_KV_LOCAL * 256) + kvh * 256
+        k_h = tl.load(base + k_in_off + kvh * 256 + d_full).to(tl.float32)
+        k_inv = tl.rsqrt(tl.sum(k_h * k_h, axis=0) * (1.0 / 256.0) + eps)
+        tl.store(k_cache_ptr + kv_dst_off + d_full, (k_h * k_inv * kw).to(tl.bfloat16))
+        k_lo = tl.load(k_cache_ptr + kv_dst_off + d_half).to(tl.float32)
+        k_hi = tl.load(k_cache_ptr + kv_dst_off + 32 + d_half).to(tl.float32)
+        tl.store(k_cache_ptr + kv_dst_off + d_half, (k_lo * cos_h - k_hi * sin_h).to(tl.bfloat16))
+        tl.store(
+            k_cache_ptr + kv_dst_off + 32 + d_half, (k_hi * cos_h + k_lo * sin_h).to(tl.bfloat16)
+        )
+        v_h = tl.load(base + v_in_off + kvh * 256 + d_full)
+        tl.store(v_cache_ptr + kv_dst_off + d_full, v_h)
 
     # 4-head indexer Q: GemmaRMSNorm(128) + partial NeoX RoPE(64)
+    idx_q_off = N_Q_LOCAL * 512 + N_KV_LOCAL * 512
     iq_out_base = idx_q_out_ptr + row * 512
     for ih in tl.static_range(0, 4):
-        iq = tl.load(base + 1536 + ih * 128 + d128).to(tl.float32)
+        iq = tl.load(base + idx_q_off + ih * 128 + d128).to(tl.float32)
         iq_inv = tl.rsqrt(tl.sum(iq * iq, axis=0) * (1.0 / 128.0) + eps)
         tl.store(iq_out_base + ih * 128 + d128, (iq * iq_inv * iqw).to(tl.bfloat16))
         iq_lo = tl.load(iq_out_base + ih * 128 + d_half).to(tl.float32)
@@ -1074,6 +1063,7 @@ def _qwen4_qsa_idxk_decode_kernel(
     stride_comp_page,
     eps,
     num_active_rows,
+    IDX_K_OFFSET: tl.constexpr = 2048,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= num_active_rows:
@@ -1083,7 +1073,7 @@ def _qwen4_qsa_idxk_decode_kernel(
     d128 = tl.arange(0, 128)
     d_half = tl.arange(0, 32)
 
-    k_raw = tl.load(qkv_idx_ptr + row * stride_in_row + 2048 + d128)
+    k_raw = tl.load(qkv_idx_ptr + row * stride_in_row + IDX_K_OFFSET + d128)
     tail_base = idx_k_tail_ptr + slot * stride_tail_slot
     rem = pos % 4
     if pos == 0:
@@ -1142,6 +1132,7 @@ def _qwen4_qsa_idxk_varlen_kernel(
     eps,
     num_cached_slots,
     HAS_CKPT: tl.constexpr,
+    IDX_K_OFFSET: tl.constexpr = 2048,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
@@ -1175,7 +1166,7 @@ def _qwen4_qsa_idxk_varlen_kernel(
 
     for row in range(q_start, q_end):
         pos = tl.load(positions_ptr + row).to(tl.int64)
-        k_raw = tl.load(qkv_idx_ptr + row * stride_in_row + 2048 + d128)
+        k_raw = tl.load(qkv_idx_ptr + row * stride_in_row + IDX_K_OFFSET + d128)
         rem = pos % 4
         if rem == 0:
             t0 = k_raw
@@ -1237,10 +1228,13 @@ def qwen4_qsa_prologue_decode(
     idx_k_comp_cache: torch.Tensor,
     num_active_rows: int,
     eps: float,
+    n_q_local: int = 2,
+    n_kv_local: int = 1,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0:
         return
+    idx_k_offset = n_q_local * 512 + n_kv_local * 512 + 512
     _qwen4_qsa_qkv_and_idxq_prologue_kernel[(rows,)](
         qkv_idx,
         positions,
@@ -1261,6 +1255,8 @@ def qwen4_qsa_prologue_decode(
         k_cache.stride(0),
         eps,
         PAGE_SIZE=16,
+        N_Q_LOCAL=n_q_local,
+        N_KV_LOCAL=n_kv_local,
         num_warps=4,
     )
     _qwen4_qsa_idxk_decode_kernel[(rows,)](
@@ -1279,6 +1275,7 @@ def qwen4_qsa_prologue_decode(
         idx_k_comp_cache.stride(0),
         eps,
         num_active_rows,
+        IDX_K_OFFSET=idx_k_offset,
         num_warps=4,
     )
 
@@ -1308,10 +1305,13 @@ def qwen4_qsa_prologue_varlen(
     cached_idx_k_tail: torch.Tensor | None = None,
     restore_slot_ids: torch.Tensor | None = None,
     save_slot_ids: torch.Tensor | None = None,
+    n_q_local: int = 2,
+    n_kv_local: int = 1,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0 or num_seqs == 0:
         return
+    idx_k_offset = n_q_local * 512 + n_kv_local * 512 + 512
     _qwen4_qsa_qkv_and_idxq_prologue_kernel[(rows,)](
         qkv_idx,
         positions,
@@ -1332,6 +1332,8 @@ def qwen4_qsa_prologue_varlen(
         k_cache.stride(0),
         eps,
         PAGE_SIZE=16,
+        N_Q_LOCAL=n_q_local,
+        N_KV_LOCAL=n_kv_local,
         num_warps=4,
     )
     has_ckpt = (
@@ -1362,6 +1364,7 @@ def qwen4_qsa_prologue_varlen(
         eps,
         cached_idx_k_tail.shape[0] if has_ckpt else 0,
         HAS_CKPT=has_ckpt,
+        IDX_K_OFFSET=idx_k_offset,
         num_warps=4,
     )
 
@@ -1490,12 +1493,16 @@ def _qwen4_paged_qsa_decode_splitk_kernel(
     num_active_seqs,
     NUM_SPLITS: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    N_Q_LOCAL: tl.constexpr = 2,
+    N_KV_LOCAL: tl.constexpr = 1,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     q_head = tl.program_id(1).to(tl.int64)
     split_id = tl.program_id(2).to(tl.int64)
+    q_per_kv: tl.constexpr = N_Q_LOCAL // N_KV_LOCAL
+    kv_head = q_head // q_per_kv
 
-    p_meta_idx = seq_idx * NUM_SPLITS * 2 + split_id * 2 + q_head
+    p_meta_idx = seq_idx * NUM_SPLITS * N_Q_LOCAL + split_id * N_Q_LOCAL + q_head
     d = tl.arange(0, 256)
     p_acc_base = (
         partial_acc_ptr + seq_idx * stride_acc_seq + split_id * stride_acc_split + q_head * 256
@@ -1540,14 +1547,14 @@ def _qwen4_paged_qsa_decode_splitk_kernel(
             ).to(tl.int32)
         if (nybble != 0) | (page_idx == num_pages - 1):
             phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
-            kv_base = phys_page * stride_kv_page
+            kv_base = phys_page * stride_kv_page + kv_head * 256
             blk_sel = ((nybble >> sub_blk) & 1) != 0
             valid_t = (tok_pos < seq_len) & (
                 tl.where(is_sparse, blk_sel | has_tail, True)
             )
             if tl.sum(valid_t.to(tl.int32), axis=0) > 0:
                 k_tile = tl.load(
-                    k_cache_ptr + kv_base + offs_t[:, None] * 256 + d[None, :],
+                    k_cache_ptr + kv_base + offs_t[:, None] * (N_KV_LOCAL * 256) + d[None, :],
                     mask=valid_t[:, None],
                     other=0.0,
                 ).to(tl.float32)
@@ -1561,7 +1568,7 @@ def _qwen4_paged_qsa_decode_splitk_kernel(
                 l_i = l_i * alpha + tl.sum(p, axis=0)
 
                 v_tile = tl.load(
-                    v_cache_ptr + kv_base + offs_t[:, None] * 256 + d[None, :],
+                    v_cache_ptr + kv_base + offs_t[:, None] * (N_KV_LOCAL * 256) + d[None, :],
                     mask=valid_t[:, None],
                     other=0.0,
                 ).to(tl.float32)
@@ -1593,10 +1600,14 @@ def _qwen4_paged_qsa_prefill_varlen_gated_kernel(
     stride_out_row,
     sm_scale,
     BLOCK_N: tl.constexpr,
+    N_Q_LOCAL: tl.constexpr = 2,
+    N_KV_LOCAL: tl.constexpr = 1,
 ):
     q_blk = tl.program_id(0).to(tl.int64)
     seq_idx = tl.program_id(1).to(tl.int64)
     q_head = tl.program_id(2).to(tl.int64)
+    q_per_kv: tl.constexpr = N_Q_LOCAL // N_KV_LOCAL
+    kv_head = q_head // q_per_kv
 
     q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
     q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
@@ -1662,7 +1673,7 @@ def _qwen4_paged_qsa_prefill_varlen_gated_kernel(
         if not skip_page:
             phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
             valid_n = kv_pos < max_vis_len
-            kv_offs = phys_page * stride_kv_page + offs_n * 256
+            kv_offs = phys_page * stride_kv_page + offs_n * (N_KV_LOCAL * 256) + kv_head * 256
 
             k_lo = tl.load(
                 k_cache_ptr + kv_offs[:, None] + d_lo[None, :],
@@ -1752,6 +1763,8 @@ def paged_qsa_decode_gated(
     out: torch.Tensor,
     num_active_seqs: int,
     sm_scale: float,
+    n_q_local: int = 2,
+    n_kv_local: int = 1,
 ) -> torch.Tensor:
     """CUDA-Graph-safe QSA decode attention (exact dense <=2051, Block-4 Top-512 >2051)."""
     from zstep_worker.kernels_sm120.qwen35_ops import (
@@ -1778,7 +1791,7 @@ def paged_qsa_decode_gated(
         num_active_seqs,
         num_warps=4,
     )
-    _qwen4_paged_qsa_decode_splitk_kernel[(batch_rows, 2, split_k)](
+    _qwen4_paged_qsa_decode_splitk_kernel[(batch_rows, n_q_local, split_k)](
         q,
         k_cache,
         v_cache,
@@ -1799,9 +1812,11 @@ def paged_qsa_decode_gated(
         num_active_seqs,
         NUM_SPLITS=split_k,
         PAGE_SIZE=16,
+        N_Q_LOCAL=n_q_local,
+        N_KV_LOCAL=n_kv_local,
         num_warps=4,
     )
-    _paged_gqa_decode_reduce_gated_kernel[(batch_rows, 2)](
+    _paged_gqa_decode_reduce_gated_kernel[(batch_rows, n_q_local)](
         partial_acc,
         partial_m,
         partial_l,
@@ -1811,6 +1826,7 @@ def paged_qsa_decode_gated(
         partial_acc.stride(1),
         num_active_seqs,
         SPLIT_K=split_k,
+        N_Q_LOCAL=n_q_local,
         num_warps=4,
     )
     return out
@@ -1834,6 +1850,8 @@ def paged_qsa_prefill_varlen_gated(
     num_seqs: int,
     max_q_len: int,
     sm_scale: float,
+    n_q_local: int = 2,
+    n_kv_local: int = 1,
 ) -> torch.Tensor:
     """Varlen causal QSA prefill & speculative verify attention (CUDA-Graph-safe)."""
     rows = q.shape[0]
@@ -1855,7 +1873,7 @@ def paged_qsa_prefill_varlen_gated(
         rows,
         num_warps=4,
     )
-    grid = (triton.cdiv(max_q_len, 16), num_seqs, 2)
+    grid = (triton.cdiv(max_q_len, 16), num_seqs, n_q_local)
     _qwen4_paged_qsa_prefill_varlen_gated_kernel[grid](
         q,
         gate,
@@ -1875,6 +1893,46 @@ def paged_qsa_prefill_varlen_gated(
         out.stride(0),
         sm_scale,
         BLOCK_N=16,
+        N_Q_LOCAL=n_q_local,
+        N_KV_LOCAL=n_kv_local,
         num_warps=4,
     )
     return out
+
+
+@triton.jit
+def _gather_gdn_groups_kernel(
+    src_ptr,
+    dst_ptr,
+    stride_src_group,
+    stride_src_row,
+    stride_dst_row,
+    N_GROUPS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    g = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, 512)
+    val = tl.load(src_ptr + g * stride_src_group + row * stride_src_row + cols)
+    tl.store(dst_ptr + row * stride_dst_row + g * 512 + cols, val)
+
+
+def gather_gdn_group_outputs(
+    group_outs: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    rows: int,
+) -> torch.Tensor:
+    """Pack `[N_GROUPS, >=rows, 512]` GDN group outputs into `[rows, N_GROUPS*512]` in 1 launch."""
+    n_groups = int(group_outs.shape[0])
+    if rows == 0:
+        return out[:0]
+    _gather_gdn_groups_kernel[(rows, n_groups)](
+        group_outs,
+        out,
+        group_outs.stride(0),
+        group_outs.stride(1),
+        out.stride(0),
+        N_GROUPS=n_groups,
+        num_warps=4,
+    )
+    return out[:rows]

@@ -163,6 +163,7 @@ def watched_sm120_triton_kernels(
                         "q4_qsa_prefill_varlen",
                         qwen4_ops._qwen4_paged_qsa_prefill_varlen_gated_kernel,
                     ),
+                    ("q4_gather_gdn_groups", qwen4_ops._gather_gdn_groups_kernel),
                 ]
             )
         if model_type in {"hy_v4_flash", "hy_v4_flash_text", "hy4_flash"}:

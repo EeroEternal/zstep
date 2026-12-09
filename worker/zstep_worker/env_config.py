@@ -27,6 +27,7 @@ from zstep_worker.policy_artifact import (
 from zstep_worker.sail_config import (
     VALID_SAIL_BACKENDS as VALID_SAIL_BACKENDS,
     VALID_SAIL_ENGRAM_INDEXER_BACKENDS as VALID_SAIL_ENGRAM_INDEXER_BACKENDS,
+    VALID_SAIL_GDN_STATE_DTYPES as VALID_SAIL_GDN_STATE_DTYPES,
     VALID_SAIL_LM_HEAD_DTYPES as VALID_SAIL_LM_HEAD_DTYPES,
     VALID_SAIL_MHC_BACKENDS as VALID_SAIL_MHC_BACKENDS,
     VALID_SAIL_MOE_PREFILL_BACKENDS as VALID_SAIL_MOE_PREFILL_BACKENDS,
@@ -131,6 +132,24 @@ def parse_pxb_bfp_mode(environ: Mapping[str, str] | None = None) -> int:
     )
 
 
+def _parse_qwen4_ple_offload(environ: Mapping[str, str] | None = None) -> str:
+    """Parse `ZSTEP_QWEN4_PLE_OFFLOAD` (`auto`, `on`, or `off`)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("ZSTEP_QWEN4_PLE_OFFLOAD")
+    if raw is None or not raw.strip():
+        return "auto"
+    token = raw.strip().lower()
+    if token == "auto":
+        return "auto"
+    if token in ("1", "true", "yes", "on"):
+        return "on"
+    if token in ("0", "false", "no", "off"):
+        return "off"
+    raise ValueError(
+        f"Unsupported ZSTEP_QWEN4_PLE_OFFLOAD={raw!r}; expected auto, 0/false/off, or 1/true/on"
+    )
+
+
 @dataclass(frozen=True)
 class WorkerRuntimeConfig:
     """Typed snapshot of effective `ZSTEP_*` worker runtime configuration."""
@@ -219,9 +238,11 @@ class WorkerRuntimeConfig:
     sail_longctx_graphs: int = 0
     sail_ar_algo: str = "flat"
     sail_indexer_candidate_sparse: int = 0
+    sail_gdn_state_dtype: str = "auto"
     sail_observe_path: str = ""
     qwen4_disable_sparse_indexer: bool = False
     qwen4_mtp_max_batch_size: int = 0
+    qwen4_ple_offload: str = "auto"
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -500,11 +521,13 @@ class WorkerRuntimeConfig:
             sail_longctx_graphs=sail.longctx_graphs,
             sail_ar_algo=sail.ar_algo,
             sail_indexer_candidate_sparse=sail.indexer_candidate_sparse,
+            sail_gdn_state_dtype=sail.gdn_state_dtype,
             sail_observe_path=sail.observe_path,
             qwen4_disable_sparse_indexer=env_flag(
                 "ZSTEP_QWEN4_DISABLE_SPARSE_INDEXER", default=False, environ=env
             ),
             qwen4_mtp_max_batch_size=qwen4_mtp_max_batch_size,
+            qwen4_ple_offload=_parse_qwen4_ple_offload(env),
             hy4_engram_host_offload=env_flag(
                 "ZSTEP_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
@@ -602,6 +625,7 @@ class WorkerRuntimeConfig:
             longctx_graphs=self.sail_longctx_graphs,
             ar_algo=self.sail_ar_algo,
             indexer_candidate_sparse=self.sail_indexer_candidate_sparse,
+            gdn_state_dtype=self.sail_gdn_state_dtype,
             observe_path=self.sail_observe_path,
             policy_load_result=self.sail_policy_load_result,
         )

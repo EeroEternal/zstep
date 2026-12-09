@@ -38,6 +38,7 @@ VALID_SAIL_LM_HEAD_DTYPES = frozenset({"fp32", "bf16"})
 VALID_SAIL_MOE_ROUTER_MODES = frozenset({"fp32", "ozaki_bf16", "ozaki_fast_fp4"})
 VALID_SAIL_MHC_BACKENDS = frozenset({"legacy_2pass", "vec_1pass_ozaki"})
 VALID_SAIL_AR_ALGOS = frozenset({"flat", "ring4_icn"})
+VALID_SAIL_GDN_STATE_DTYPES = frozenset({"auto", "bf16", "fp32"})
 
 _NON_POLICY_FIELDS = frozenset({"policy_path", "observe_path", "policy_load_result"})
 VALID_SAIL_AR_THREADS = (64, 128, 256, 512)
@@ -110,6 +111,7 @@ class SailRuntimeConfig:
     longctx_graphs: int = 0
     ar_algo: str = "flat"
     indexer_candidate_sparse: int = 0
+    gdn_state_dtype: str = "auto"
     observe_path: str = ""
     policy_load_result: PolicyLoadResult | None = None
 
@@ -266,6 +268,14 @@ class SailRuntimeConfig:
         )
         if indexer_candidate_sparse not in (0, 1):
             raise ValueError("sail_indexer_candidate_sparse must be 0 or 1")
+        gdn_state_dtype = _sail_str(
+            "ZSTEP_SAIL_GDN_STATE_DTYPE", "gdn_state_dtype", "auto"
+        ).lower()
+        if gdn_state_dtype not in VALID_SAIL_GDN_STATE_DTYPES:
+            raise ValueError(
+                f"Unsupported ZSTEP_SAIL_GDN_STATE_DTYPE={gdn_state_dtype!r}; "
+                f"expected one of {sorted(VALID_SAIL_GDN_STATE_DTYPES)}"
+            )
         observe_path = env.get("ZSTEP_SAIL_OBSERVE_PATH", "").strip()
 
         return cls(
@@ -291,6 +301,7 @@ class SailRuntimeConfig:
             longctx_graphs=longctx_graphs,
             ar_algo=ar_algo,
             indexer_candidate_sparse=indexer_candidate_sparse,
+            gdn_state_dtype=gdn_state_dtype,
             observe_path=observe_path,
             policy_load_result=policy_load_result,
         )
@@ -309,5 +320,5 @@ class SailRuntimeConfig:
             f"rtr={self.moe_router_mode},"
             f"mhc_bk={self.mhc_backend}) "
             f"sail_v5=(lcg={self.longctx_graphs},ar_algo={self.ar_algo}) "
-            f"sail_v6=(ics={self.indexer_candidate_sparse})"
+            f"sail_v6=(ics={self.indexer_candidate_sparse},gdn_dt={self.gdn_state_dtype})"
         )
