@@ -23,8 +23,8 @@ constexpr int64_t Q4_MIX_P2P_FLAG_SLOT_BYTES = 2048;
 constexpr int64_t Q4_MIX_P2P_DATA_BASE_OFF   = 8192;
 constexpr int64_t Q4_MIX_P2P_DATA_SLOT_BYTES = 8 * 1024 * 1024;
 constexpr int32_t Q4_MIX_MAX_E_LOC           = 128;
-constexpr int32_t Q4_MIX_MAX_SLOTS           = 256;
-constexpr int32_t Q4_MIX_MAX_PER_EXP         = 512;
+constexpr int32_t Q4_MIX_MAX_SLOTS           = 768;
+constexpr int32_t Q4_MIX_MAX_PER_EXP         = 1024;
 
 template <typename T>
 __aicore__ inline AscendC::LocalTensor<T> Q4MixUbAlloc(
@@ -700,7 +700,7 @@ extern "C" __global__ __aicore__ void qwen4_mix_w8a8_moe(
         // Stage 1d: route_scatter (for le = v_id; le < E_loc; le += v_num)
         // --------------------------------------------------------------------
         {
-            constexpr int32_t XSC_CACHE_CAP = 1024;
+            constexpr int32_t XSC_CACHE_CAP = 4096;
             uint32_t off = 0;
             auto metaBuf = Q4MixUbAlloc<int32_t>(ub, 2 * Q4_MIX_MAX_E_LOC, off);
             auto xScAll = Q4MixUbAlloc<float>(ub, XSC_CACHE_CAP, off);

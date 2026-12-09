@@ -1224,25 +1224,26 @@ class Qwen4MixMoeWorkspace:
         max_tokens: int = 256,
         hidden_size: int = 2048,
         inter_size: int = 512,
-        max_slots: int = 256,
+        max_slots: int = 768,
         device: torch.device,
     ) -> None:
         self.max_tokens = int(max_tokens)
-        self.max_slots = int(max_slots)
+        self.max_slots = max(int(max_slots), 768)
+        eff_slots = self.max_slots
         self.x_i8 = torch.empty((max_tokens, hidden_size), dtype=torch.int8, device=device)
         self.x_sc = torch.empty((max_tokens,), dtype=torch.float32, device=device)
-        self.slot_eid = torch.empty((2 * max_slots,), dtype=torch.int32, device=device)
-        self.slot_cnt = torch.empty((max_slots,), dtype=torch.int32, device=device)
-        self.slot_tok = torch.empty((max_slots, 16), dtype=torch.int32, device=device)
-        self.slot_xsc = torch.empty((max_slots, 16), dtype=torch.float32, device=device)
+        self.slot_eid = torch.empty((2 * eff_slots,), dtype=torch.int32, device=device)
+        self.slot_cnt = torch.empty((eff_slots,), dtype=torch.int32, device=device)
+        self.slot_tok = torch.empty((eff_slots, 16), dtype=torch.int32, device=device)
+        self.slot_xsc = torch.empty((eff_slots, 16), dtype=torch.float32, device=device)
         self.tok_map = torch.empty((max_tokens, 16), dtype=torch.int32, device=device)
         self.num_act = torch.empty((8,), dtype=torch.int32, device=device)
-        self.route_ws = torch.empty((256 + 128 * 512,), dtype=torch.int32, device=device)
-        self.a13_zz = torch.empty((max_slots, 16, hidden_size), dtype=torch.int8, device=device)
-        self.c13_i32 = torch.empty((max_slots, 2 * inter_size, 16), dtype=torch.int32, device=device)
-        self.a2_zz = torch.empty((max_slots, 16, inter_size), dtype=torch.int8, device=device)
-        self.a2_sc = torch.empty((max_slots, 16), dtype=torch.float32, device=device)
-        self.c2_i32 = torch.empty((max_slots, hidden_size, 16), dtype=torch.int32, device=device)
+        self.route_ws = torch.empty((256 + 128 * 1024,), dtype=torch.int32, device=device)
+        self.a13_zz = torch.empty((eff_slots, 16, hidden_size), dtype=torch.int8, device=device)
+        self.c13_i32 = torch.empty((eff_slots, 2 * inter_size, 16), dtype=torch.int32, device=device)
+        self.a2_zz = torch.empty((eff_slots, 16, inter_size), dtype=torch.int8, device=device)
+        self.a2_sc = torch.empty((eff_slots, 16), dtype=torch.float32, device=device)
+        self.c2_i32 = torch.empty((eff_slots, hidden_size, 16), dtype=torch.int32, device=device)
         self.y_local = torch.empty((max_tokens, hidden_size), dtype=torch.bfloat16, device=device)
 
 

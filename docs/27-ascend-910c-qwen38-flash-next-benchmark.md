@@ -52,8 +52,33 @@
 | 512 | `528.5` | `579.7` | **`1.10×`** |
 | 1024 | `761.6` | `787.4` | **`1.03×`** |
 
-## 5. Key Engineering Wins (`EeroEternal/zstep#207`)
+## 5. High-Concurrency Scaling (`EeroEternal/zstep#210`)
+
+Extended decode NPUGraph buckets (`96, 128, 192, 256`), verify NPUGraph buckets (`96, 128`), compact `save_stride=4` (reclaiming ~7.25 GiB/die HBM), and default `mtp_max_batch_size=128`:
+
+| Topology & Concurrency | Aggregate Output (`agg_out_tps`) | Per-User (`tok/s`) | Notes |
+| :--- | ---: | ---: | :--- |
+| **8-Die TP=8 `c=256`** | **`3,316.8 tok/s`** | `13.0 tok/s` | Full NPUGraph decode (`86%` HBM/die) |
+| **16-Die `2 × TP=8` `c=512`** | **`6,714.7 tok/s`** | `13.1 tok/s` | Linear 2× scaling across 16 dies |
+
+## 6. Long-Context, Multi-Turn Agent & `T=4096` Prefill (`#211` + `T=4096` MIX MoE)
+
+Added **Hybrid APC** (`--enable-prefix-caching`, `--apc-gdn-node-tokens 256|512|1024`, MTP-3 APC continuity), `c=16` long-context verify/MTP + `c=64` long-context decode NPUGraphs, and **single-launch `T=4096` MIX W8A8 MoE** (`Q4_MIX_MAX_SLOTS=768`, `Q4_MIX_MAX_PER_EXP=1024`, `XSC_CACHE_CAP=4096`, `cos=1.000000`, `max_abs=0.00000` vs `4×1024`):
+
+| Workload | Baseline (`4×1024`, APC OFF) | Optimized (`T=4096` / Hybrid APC) | Improvement |
+| :--- | ---: | ---: | :--- |
+| **8k Cold Prefill (`c=1`)** | `727.4 ms` (`11,262 pf_tok/s`) | **`644.7 ms`** (**`12,706 pf_tok/s`**) | **`+12.8%` pf_tok/s** |
+| **16k Cold Prefill (`c=1`)** | `1,439.6 ms` (`11,381 pf_tok/s`) | **`1,280.3 ms`** (**`12,797 pf_tok/s`**) | **`+12.4%` pf_tok/s** |
+| **24k Cold Prefill + Decode (`c=1`)** | `2,145.2 ms` (`191.2 dec_tok/s`) | **`1,962.2 ms`** (**`197.7 dec_tok/s`**) | **`+9.3%` pf**, `198 tok/s` dec |
+| **8k Unique-Prefix `c=4`** | `118.9 tok/s` agg, `2,259.8 ms` med TTFT | **`132.9 tok/s`** agg, **`2,048.2 ms`** med TTFT | **`+11.8%` agg**, **`-9.4%` TTFT** |
+| **8k 4-Turn Agent — Turn 2..4 Avg TTFT** | `704.3 ms` | **`134.6 ms`** (`node=512`) / **`140.5 ms`** (`node=256`) | **`5.0× – 5.2×` faster** |
+| **8k 4-Turn Agent — 4-Turn Total E2E** | `4,686.1 ms` | **`2,821.5 ms`** (`node=256`) | **`-39.8%` E2E** |
+| **16k 4-Turn Agent — Turn 2..4 Avg TTFT** | `1,591.8 ms` (Turn 1) | **`181.0 ms`** (`node=256`) | **`8.8×` faster TTFT** |
+| **8k Shared-Prefix Concurrent Agents (`c=16`)** | `~11,500 ms` med TTFT | **`576.9 ms`** med TTFT, **`508.1 tok/s`** agg | **`~20×` faster TTFT** |
+
+## 7. Key Engineering Wins (`zstep#207`, `#210`, `#211`, `T=4096` MIX MoE)
 
 1. **GDN `conv1d` `CHUNK=256` fix**: Resolved silent truncation of channels `1024..1279` when `conv_dim=1280` (`1280 / 512 = 2`), restoring full greedy parity with `vllm-ascend` BF16 and doubling decode AIV parallelism.
-2. **Single-kernel MIX W8A8 MoE + in-kernel HCCS P2P AllReduce (`KT=128/256`, `max_tokens=1024`)**: Generalized `qwen4_mix_w8a8_moe` to `H=2560, I=640, top_k=10` and extended single-launch prefill capacity to `T=1024` (4× lower expert weight read amplification with zero weight duplication).
-3. **MTP `save_slots` HBM trim**: Reduced `save_slots` from `max_seqs * 8` to `min(max_seqs, mtp_max_batch_size) * 8`, reclaiming ~7 GiB/die HBM (`92% -> 81%`).
+2. **Single-kernel MIX W8A8 MoE (`T=4096`, `slots=768`, `XSC=4096`)**: Eliminated 4× HBM weight read amplification during 4096-token prefill chunks (MoE `146.2ms -> 108.2ms` per 48L chunk, bit-exact `max_abs=0.00000` vs `4×1024`), lifting 8-Die cold prefill to `12.8k pf_tok/s`.
+3. **Compact `save_stride=4` + High-Concurrency NPUGraphs (`#210`)**: Reclaimed ~7.25 GiB/die HBM and extended NPUGraphs to `c=256` decode / `c=128` verify, reaching `6,714.7 tok/s` on 16-Die (`c=512`).
+4. **Hybrid APC + Long-Context Concurrent Agent NPUGraphs (`#211`)**: Enabled full 5-state recurrent prefix caching with MTP-3 continuity and expanded long-context verify/MTP NPUGraphs to `c=16` (`c=64` decode).
