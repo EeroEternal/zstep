@@ -1087,10 +1087,10 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
     mtp_src = (models_dir / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     assert "does not yet support --enable-prefix-caching" not in runner_src
     assert "_build_apc_step_plan" in runner_src
-    assert "for b in (1, 2, 4, 8, 16)" in runner_src
-    assert "for b in (1, 2, 4, 8, 16, 32, 64)" in runner_src
+    assert "for b in (1, 2, 4, 8, 16, 32)" in runner_src
+    assert "for b in (1, 2, 4, 8, 16, 32, 64, 128)" in runner_src
     assert "apc_restored_seq_indices" in mtp_src
-    assert "if b <= 16:" in mtp_src
+    assert "if b <= 32:" in mtp_src
 
     # 3. Single-launch T=4096 MIX W8A8 MoE prefill capacity contract
     csrc_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "kernels_ascend" / "csrc"
