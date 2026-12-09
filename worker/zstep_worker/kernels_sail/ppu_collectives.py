@@ -67,7 +67,7 @@ def get_sail_ops_extension():
     global _SAIL_EXT
     if _SAIL_EXT is None:
         _SAIL_EXT = load_inline(
-            name="zstep_sail_ops_v14_ext",
+            name="zstep_sail_ops_v15_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -207,12 +207,17 @@ class PpuIcnCollectives:
         self.pccl_ar_calls: int = 0
 
         # Compute non-overlapping region offsets inside each rank's HBM IPC allocation:
-        # In `ring4_icn` mode, large BF16/FP32 regions only need 5x / 3x inbox stride (14 disjoint
-        # per-block ring buffers), saving > 2 GiB HBM/PPU while isolating small/med/large rings!
+        # - `ring4_icn` (TP=8): 5x BF16 / 3x FP32 inbox stride across 14 disjoint per-block rings.
+        # - `world_size == 2`: 1-hop direct peer push needs only 1x BF16 inbox per slot (16x
+        #   smaller than legacy `2 * MAX_RANKS`, saving > 3.7 GiB HBM/PPU on TP=2).
+        # - General `flat` (TP=4/8): scales strictly with `world_size` instead of `MAX_RANKS`.
         bf16_inbox = _align_up(self.max_bf16_ar_elements * 2, 4096)
-        self.bf16_ar_slot_stride: int = (
-            5 * bf16_inbox if self.use_ring4_icn else 2 * MAX_RANKS * bf16_inbox
-        )
+        if self.use_ring4_icn:
+            self.bf16_ar_slot_stride = 5 * bf16_inbox
+        elif self.world_size == 2:
+            self.bf16_ar_slot_stride = bf16_inbox
+        else:
+            self.bf16_ar_slot_stride = 2 * self.world_size * bf16_inbox
         self.bf16_ar_region_off: int = 0
         bf16_ar_bytes = _align_up(
             IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.bf16_ar_slot_stride, 65536
@@ -220,7 +225,7 @@ class PpuIcnCollectives:
 
         f32_inbox = _align_up(self.max_f32_ar_elements * 4, 4096)
         self.f32_ar_slot_stride: int = (
-            3 * f32_inbox if self.use_ring4_icn else 2 * MAX_RANKS * f32_inbox
+            3 * f32_inbox if self.use_ring4_icn else 2 * self.world_size * f32_inbox
         )
         self.f32_ar_region_off: int = bf16_ar_bytes
         f32_ar_bytes = _align_up(
@@ -228,7 +233,7 @@ class PpuIcnCollectives:
         )
 
         ag_inbox = _align_up(self.max_bf16_ag_input_elements * 2, 4096)
-        self.bf16_ag_slot_stride: int = MAX_RANKS * ag_inbox
+        self.bf16_ag_slot_stride: int = self.world_size * ag_inbox
         self.bf16_ag_region_off: int = self.f32_ar_region_off + f32_ar_bytes
         bf16_ag_bytes = _align_up(
             IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.bf16_ag_slot_stride, 65536
@@ -243,7 +248,9 @@ class PpuIcnCollectives:
         # so `M <= 6` decode/verify avoids 64-block cross-PPU flag contention with zero slot hazard.
         self.small_ar_max_bytes: int = 65536
         small_inbox = _align_up(self.small_ar_max_bytes, 4096)
-        self.bf16_small_ar_slot_stride: int = 2 * MAX_RANKS * small_inbox
+        self.bf16_small_ar_slot_stride: int = (
+            small_inbox if self.world_size == 2 else 2 * self.world_size * small_inbox
+        )
         self.bf16_small_ar_region_off: int = self.top2_region_off + top2_bytes
         bf16_small_ar_bytes = _align_up(
             IPC_REGION_HEADER_BYTES + NUM_RING_SLOTS * self.bf16_small_ar_slot_stride, 65536
@@ -505,18 +512,19 @@ class PpuIcnCollectives:
                     )
             self.icn_bf16_ar_calls += 1
             return out
+        use_small_ring = nbytes <= self.small_ar_max_bytes and self.blocks > self.small_blocks
         self._ext.launch_icn_allreduce_bf16(
             input_,
             out,
-            self.bf16_ar_control,
-            self.bf16_ar_peer_ptrs,
+            self.bf16_small_ar_control if use_small_ring else self.bf16_ar_control,
+            self.bf16_small_ar_peer_ptrs if use_small_ring else self.bf16_ar_peer_ptrs,
             self._abort_dev_ptr,
-            self.bf16_ar_slot_stride,
-            self.oneshot_max_bytes,
+            self.bf16_small_ar_slot_stride if use_small_ring else self.bf16_ar_slot_stride,
+            self.small_ar_max_bytes if use_small_ring else self.oneshot_max_bytes,
             self.rank,
             self.world_size,
-            self.blocks,
-            self.threads,
+            self.small_blocks if use_small_ring else self.blocks,
+            self.small_threads if use_small_ring else self.threads,
             stream_handle,
         )
         self.icn_bf16_ar_calls += 1

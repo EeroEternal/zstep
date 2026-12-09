@@ -1,0 +1,52 @@
+# Publicly redistributable MIT-only artifact overlay for T-Head PPU-ZW810E (SAIL).
+#
+# IMPORTANT LICENSE BOUNDARY:
+#   T-Head SAIL SDK / HGGC / triton-for-sail / alixpu are proprietary vendor components
+#   and MUST NOT be pushed to public container registries. This image uses `FROM scratch`
+#   to publish ONLY MIT-licensed zstep binaries, Python worker sources, and approved
+#   policy JSON so licensed customers can layer them onto their internal SAIL base image:
+#
+#     FROM <your-licensed-intranet-sail-base>@sha256:<digest>
+#     COPY --from=ghcr.io/<org>/zstep:vX.Y.Z-sail-overlay /opt/zstep/bin/* /usr/local/bin/
+#     COPY --from=ghcr.io/<org>/zstep:vX.Y.Z-sail-overlay /opt/zstep/worker /opt/zstep/worker
+#     COPY --from=ghcr.io/<org>/zstep:vX.Y.Z-sail-overlay /etc/zstep/sail_approved_policy.json /etc/zstep/
+#     RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/zstep/worker
+#
+# Build:
+#   docker buildx build --platform linux/amd64 \
+#     -f deploy/docker/Dockerfile.sail-overlay \
+#     --build-arg ZSTEP_GIT_REV=$(git rev-parse HEAD) \
+#     -t ghcr.io/<org>/zstep:vX.Y.Z-sail-overlay .
+
+ARG RUST_IMAGE=rust:1.85-bookworm
+ARG POLICY_FILE=docs/benchmarks/sail_zw810e_dsv41_approved_policy.json
+ARG ZSTEP_GIT_REV=unknown
+
+FROM ${RUST_IMAGE} AS rust-builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && \
+    rm -rf /var/lib/apt/lists/* && \
+    rustup target add x86_64-unknown-linux-musl
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --target x86_64-unknown-linux-musl -p zs-server && \
+    strip target/x86_64-unknown-linux-musl/release/zs-server \
+          target/x86_64-unknown-linux-musl/release/zstep
+
+FROM scratch AS artifact-overlay
+ARG POLICY_FILE
+ARG ZSTEP_GIT_REV
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/zstep" \
+      org.opencontainers.image.revision="${ZSTEP_GIT_REV}" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.description="MIT-only zstep static binaries, worker, and policy overlay for T-Head PPU-ZW810E SAIL (no vendor SDK bundled)" \
+      zstep.backend="sail-overlay" \
+      zstep.policy_file="${POLICY_FILE}" \
+      zstep.redistribution="public-mit-overlay-only"
+
+COPY --from=rust-builder /src/target/x86_64-unknown-linux-musl/release/zs-server /opt/zstep/bin/zs-server
+COPY --from=rust-builder /src/target/x86_64-unknown-linux-musl/release/zstep /opt/zstep/bin/zstep
+COPY worker /opt/zstep/worker
+COPY ${POLICY_FILE} /etc/zstep/sail_approved_policy.json
+COPY LICENSE /opt/zstep/LICENSE

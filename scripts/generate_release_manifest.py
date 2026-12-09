@@ -69,7 +69,12 @@ THIRD_PARTY_LICENSE_BOUNDARIES: tuple[dict[str, str], ...] = (
     {
         "component": "T-Head SAIL SDK / HGGC / triton-for-sail / alixpu",
         "license": "Proprietary / Vendor SDK Agreement",
-        "redistribution": "Restricted by vendor agreement; build on customer/intranet base image, do not redistribute publicly.",
+        "redistribution": "Restricted by vendor agreement; build Dockerfile.sail on customer/intranet base image only. Publish MIT-only artifacts publicly via deploy/docker/Dockerfile.sail-overlay.",
+    },
+    {
+        "component": "Huawei CANN / Ascend runtime (Ascend 910C / 950DT container base)",
+        "license": "Huawei Ascend / CANN EULA",
+        "redistribution": "Subject to Huawei CANN redistribution terms; keep libzstep_ascend_ops_<soc>.so free of high-level aclnn/opapi/hccl/torch_npu linkage.",
     },
 )
 
@@ -135,7 +140,12 @@ def generate_release_manifest(repo_root: Path) -> dict[str, Any]:
     from zstep_worker.vllm_compat import TESTED_VLLM_VERSION, VLLM_DEPENDENCY_INVENTORY
 
     dockerfiles: dict[str, str] = {}
-    for rel in ("deploy/docker/Dockerfile.sm120", "deploy/docker/Dockerfile.sail"):
+    for rel in (
+        "deploy/docker/Dockerfile.sm120",
+        "deploy/docker/Dockerfile.ascend",
+        "deploy/docker/Dockerfile.sail",
+        "deploy/docker/Dockerfile.sail-overlay",
+    ):
         p = repo_root / rel
         if p.is_file():
             dockerfiles[rel] = _sha256_file(p)

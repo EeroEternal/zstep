@@ -19,8 +19,14 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     are_qwen4_save_slots_chunk_aligned,
     compute_qwen4_active_pages,
     compute_qwen4_sample_capacity,
+    compute_sail_ipc_buffer_bytes,
+    estimate_qwen4_sail_kv_bytes_per_page,
     is_qwen4_verify_graph_eligible,
     resolve_qwen4_mtp_max_batch_size,
+    resolve_qwen4_verify_scratch_stride,
+    resolve_sail_gdn_state_dtype_name,
+    resolve_sail_ple_offload,
+    resolve_sail_sp_hc_min_rows,
     select_qwen4_mtp_full_bucket,
     select_qwen4_mtp_tail_bucket,
     select_qwen4_verify_bucket,
@@ -77,7 +83,7 @@ def test_sample_capacity_covers_high_concurrency_spec_verify() -> None:
 
 
 def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
-    assert QWEN4_VERIFY_GRAPH_BUCKETS == (1, 2, 4, 8, 12, 16, 24, 32, 48, 64)
+    assert QWEN4_VERIFY_GRAPH_BUCKETS == (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64)
     assert QWEN4_MTP_TAIL_BUCKETS == QWEN4_VERIFY_GRAPH_BUCKETS
 
     captured = {b: object() for b in QWEN4_VERIFY_GRAPH_BUCKETS}
@@ -88,7 +94,7 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
         assert v_b >= num_seqs
         assert v_b in captured
 
-    # Exact & padded boundary checks (c=3, 5, 16, 17, 32, 33, 64, 65)
+    # Exact & padded boundary checks (c=3, 5, 16, 17, 32, 33, 34, 40, 41, 64, 65)
     assert select_qwen4_verify_bucket(0, captured) == 0
     assert select_qwen4_verify_bucket(-1, captured) == 0
     assert select_qwen4_verify_bucket(3, captured) == 4
@@ -97,7 +103,10 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
     assert select_qwen4_verify_bucket(16, captured) == 16
     assert select_qwen4_verify_bucket(17, captured) == 24
     assert select_qwen4_verify_bucket(32, captured) == 32
-    assert select_qwen4_verify_bucket(33, captured) == 48
+    assert select_qwen4_verify_bucket(33, captured) == 40
+    assert select_qwen4_verify_bucket(34, captured) == 40
+    assert select_qwen4_verify_bucket(40, captured) == 40
+    assert select_qwen4_verify_bucket(41, captured) == 48
     assert select_qwen4_verify_bucket(64, captured) == 64
     assert select_qwen4_verify_bucket(65, captured) == 0
 
@@ -409,3 +418,79 @@ def test_qwen4_apc_chunk_alignment_and_restored_bypass_reset() -> None:
     assert out == {7}
     assert 3 not in bypassed
     assert 7 in bypassed
+
+
+def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
+    # 1. Tight verify scratch stride scales with num_spec_tokens (3 vs legacy 8)
+    assert resolve_qwen4_verify_scratch_stride(3) == 3
+    assert resolve_qwen4_verify_scratch_stride(0) == 1
+
+    # 2. GDN state dtype auto-selects bf16 on TP<=4 and preserves fp32 on TP=8
+    assert resolve_sail_gdn_state_dtype_name("auto", world_size=2) == "bf16"
+    assert resolve_sail_gdn_state_dtype_name("auto", world_size=4) == "bf16"
+    assert resolve_sail_gdn_state_dtype_name("auto", world_size=8) == "fp32"
+    assert resolve_sail_gdn_state_dtype_name("fp32", world_size=2) == "fp32"
+    assert resolve_sail_gdn_state_dtype_name("bf16", world_size=8) == "bf16"
+    with pytest.raises(ValueError, match="sail_gdn_state_dtype"):
+        resolve_sail_gdn_state_dtype_name("fp16", world_size=2)
+
+    # 3. Auto PLE offload triggers on TP<=2 for large shards (>= 8 GiB) while keeping TP=8 on HBM
+    gib = 1024**3
+    assert resolve_sail_ple_offload("auto", world_size=2, local_ple_bytes=12 * gib) is True
+    assert resolve_sail_ple_offload("auto", world_size=2, local_ple_bytes=4 * gib) is False
+    assert resolve_sail_ple_offload("auto", world_size=8, local_ple_bytes=16 * gib) is False
+    assert resolve_sail_ple_offload("on", world_size=8, local_ple_bytes=1 * gib) is True
+    assert resolve_sail_ple_offload("off", world_size=2, local_ple_bytes=50 * gib) is False
+
+    # 4. Sequence-parallel HC minimum rows gates TP=2 small/medium prefills while preserving TP=4/8
+    assert resolve_sail_sp_hc_min_rows(2) == 1024
+    assert resolve_sail_sp_hc_min_rows(4) == 128
+    assert resolve_sail_sp_hc_min_rows(8) == 128
+
+    # 5. TP=2 PpuIcnCollectives IPC HBM stays under 1 GiB (vs ~6 GiB legacy 2*MAX_RANKS stride)
+    tp2_ipc = compute_sail_ipc_buffer_bytes(
+        world_size=2,
+        ar_algo="flat",
+        max_bf16_ar_elements=16384 * 2048,
+        max_f32_ar_elements=16384 * 16,
+        max_bf16_ag_input_elements=256 * (248320 // 2),
+        max_top2_rows=16384,
+    )
+    tp4_ipc = compute_sail_ipc_buffer_bytes(
+        world_size=4,
+        ar_algo="flat",
+        max_bf16_ar_elements=16384 * 2048,
+        max_f32_ar_elements=16384 * 16,
+        max_bf16_ag_input_elements=256 * (248320 // 4),
+        max_top2_rows=16384,
+    )
+    assert tp2_ipc < 1 * gib
+    assert tp4_ipc < 3 * gib
+
+    # 6. KV bytes/page estimate for Qwen4-35B-A3B (10 full + 1 MTP layer, page_block_tokens=16)
+    kv_bpp = estimate_qwen4_sail_kv_bytes_per_page(
+        num_full_layers=10,
+        has_mtp=True,
+        page_block_tokens=16,
+    )
+    assert kv_bpp == 11 * 16 * (512 + 32) * 2
+
+    # 7. Source ratchets for TP=2/TP=4 SAIL memory & kernel paths
+    kernels_sail_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "kernels_sail"
+    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
+    ops_src = (kernels_sail_dir / "qwen4_exp_ops.py").read_text(encoding="utf-8")
+    comm_src = (kernels_sail_dir / "ppu_collectives.py").read_text(encoding="utf-8")
+    icn_cu = (kernels_sail_dir / "csrc" / "kernels" / "10_icn_collectives.cu").read_text(
+        encoding="utf-8"
+    )
+    assert "max_scratch = self.max_seqs * self._verify_scratch_stride" in sail_src
+    assert "max_scratch = self.max_seqs * 8" not in sail_src
+    assert "dtype=self.ssm_state_dtype" in sail_src
+    assert "if (world_size == 2)" in icn_cu
+    assert "slot_stride_bytes / (2 * world_size)" in icn_cu
+    assert "slot_stride_bytes / world_size" in icn_cu
+    assert "use_small_ring = nbytes <= self.small_ar_max_bytes" in comm_src
+    assert "_qwen4_paged_gqa_decode_splitk_grouped_kernel" in ops_src
+    assert "_qwen4_paged_gqa_decode_sparse_splitk_grouped_kernel" in ops_src
+    assert "dn_bn, dn_warps, dn_stages = 512, 8, 2" in ops_src
+    assert "BLOCK_D=triton.next_power_of_2(head_dim)" in ops_src
