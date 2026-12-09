@@ -641,12 +641,27 @@ class Qwen4MtpAscendDrafter:
 
             if sequence is None:
                 prev_tail = self._pending_chunk_tail.pop(req_slot, None)
-                if (
+                has_prev = (
                     prev_tail is not None
                     and is_continuing_prefill
                     and prev_tail[0] + 1 == start_pos
                     and prev_tail[0] < max_ctx
-                ):
+                )
+                if has_prev and end - begin > 1:
+                    assert prev_tail is not None
+                    prev_pos, prev_h = prev_tail
+                    merged_pos = np.empty(end - begin, dtype=np.int32)
+                    merged_pos[0] = prev_pos
+                    merged_pos[1:] = positions[begin : end - 1]
+                    self._stage_and_run_seq(
+                        tokens=token_ids[begin:end],
+                        positions=merged_pos,
+                        req_slot=req_slot,
+                        page_table_row=pt_row,
+                        multi_hidden=torch.cat([prev_h, target_multi_hidden[begin : end - 1]], dim=0),
+                    )
+                elif has_prev:
+                    assert prev_tail is not None
                     prev_pos, prev_h = prev_tail
                     self._stage_and_run_seq(
                         tokens=np.array([token_ids[begin]], dtype=np.int64),
@@ -655,7 +670,7 @@ class Qwen4MtpAscendDrafter:
                         page_table_row=pt_row,
                         multi_hidden=prev_h,
                     )
-                if end - begin > 1:
+                elif end - begin > 1:
                     self._stage_and_run_seq(
                         tokens=token_ids[begin + 1 : end],
                         positions=positions[begin : end - 1],
@@ -670,12 +685,20 @@ class Qwen4MtpAscendDrafter:
                 continue
 
             prev_tail = self._pending_chunk_tail.pop(req_slot, None)
-            if (
+            has_prev = (
                 prev_tail is not None
                 and is_continuing_prefill
                 and prev_tail[0] + 1 == start_pos
                 and prev_tail[0] < max_ctx
-            ):
+            )
+            can_merge_final_prev = (
+                has_prev
+                and len(sequence.rows) == 1
+                and end - begin > max(1, k)
+                and (end - begin + 1) <= int(self.tokens_cpu.shape[0])
+            )
+            if has_prev and not can_merge_final_prev:
+                assert prev_tail is not None
                 prev_pos, prev_h = prev_tail
                 self._stage_and_run_seq(
                     tokens=np.array([token_ids[begin]], dtype=np.int64),
@@ -686,12 +709,25 @@ class Qwen4MtpAscendDrafter:
                 )
 
             if len(sequence.rows) == 1 and end - begin > 1:
-                mtp_tokens = np.empty(end - begin, dtype=np.int64)
-                mtp_tokens[:-1] = token_ids[begin + 1 : end]
-                mtp_tokens[-1] = sequence.accepted_tokens[0]
-                mtp_positions = positions[begin:end].astype(np.int32, copy=False)
-                mtp_hidden = target_multi_hidden[begin:end]
-                src_rows_np = np.arange(begin, end, dtype=np.int64)
+                if can_merge_final_prev:
+                    assert prev_tail is not None
+                    prev_pos, prev_h = prev_tail
+                    n_tok = end - begin + 1
+                    mtp_tokens = np.empty(n_tok, dtype=np.int64)
+                    mtp_tokens[:-1] = token_ids[begin:end]
+                    mtp_tokens[-1] = sequence.accepted_tokens[0]
+                    mtp_positions = np.empty(n_tok, dtype=np.int32)
+                    mtp_positions[0] = prev_pos
+                    mtp_positions[1:] = positions[begin:end]
+                    mtp_hidden = torch.cat([prev_h, target_multi_hidden[begin:end]], dim=0)
+                    src_rows_np = np.zeros(n_tok, dtype=np.int64)
+                else:
+                    mtp_tokens = np.empty(end - begin, dtype=np.int64)
+                    mtp_tokens[:-1] = token_ids[begin + 1 : end]
+                    mtp_tokens[-1] = sequence.accepted_tokens[0]
+                    mtp_positions = positions[begin:end].astype(np.int32, copy=False)
+                    mtp_hidden = target_multi_hidden[begin:end]
+                    src_rows_np = np.arange(begin, end, dtype=np.int64)
             else:
                 m_acc = len(sequence.accepted_tokens)
                 mtp_tokens = np.asarray(sequence.accepted_tokens, dtype=np.int64)
