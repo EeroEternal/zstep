@@ -456,9 +456,12 @@ class Qwen4AscendStepRunner:
             cfg_spec_k if cfg_spec_k > 0 else int(getattr(self.geometry, "num_spec_tokens", 0))
         )
         cfg_mtp_cap = int(self.runtime_config.qwen4_mtp_max_batch_size)
-        self.mtp_max_batch_size = (
-            cfg_mtp_cap if cfg_mtp_cap > 0 else DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE
+        default_mtp_cap = (
+            128
+            if (self.max_seqs >= 128 and 0 < self.num_spec_tokens <= 4)
+            else DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE
         )
+        self.mtp_max_batch_size = cfg_mtp_cap if cfg_mtp_cap > 0 else default_mtp_cap
         self.sample_capacity = compute_qwen4_sample_capacity(
             self.max_seqs, self.max_step_tokens, self.num_spec_tokens
         )
@@ -1045,7 +1048,7 @@ class Qwen4AscendStepRunner:
         num_pages = self.num_kv_pages + 1
         state_slots = self.max_seqs + 1
         save_slots = (
-            min(self.max_seqs, self.mtp_max_batch_size) * 8
+            min(self.max_seqs, self.mtp_max_batch_size) * 4
             if self.num_spec_tokens > 0
             else 1
         )
@@ -3075,7 +3078,7 @@ class Qwen4AscendStepRunner:
             n_acc = len(seq.accepted_tokens)
             if q_len > 1 and 1 <= n_acc < q_len:
                 dst_list.append(int(seq.req_slot))
-                src_list.append(int(seq.batch_index) * 8 + (n_acc - 1))
+                src_list.append(int(seq.batch_index) * 4 + (n_acc - 1))
         num_rb = len(dst_list)
         if num_rb == 0:
             return
