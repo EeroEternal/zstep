@@ -67,8 +67,14 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("workstation_home_path", re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+/")),
     ("private_host_storage_path", re.compile(r"/(?:data/models|fast\d+)/")),
-    ("internal_registry", re.compile(r"(?:egslingjun-registry|crpi-[a-z0-9]+)")),
-    ("credential_assignment", re.compile(r"(?:AIStack@|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("internal_registry", re.compile(r"(?:registry\.internal|harbor\.local|cr\.internal)")),
+    (
+        "credential_assignment",
+        re.compile(
+            r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+            r"(?:password|passwd|api_key)\s*[:=]\s*[^\s\"']{6,})"
+        ),
+    ),
 )
 
 

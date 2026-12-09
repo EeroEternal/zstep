@@ -532,7 +532,7 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
 
     # 5. Privacy scanner catches RFC1918 private IPs and workstation paths.
     leaky = tmp_path / "leaky.txt"
-    ip_str = ".".join(["10", "8", "141", "36"])
+    ip_str = ".".join(["10", "0", "0", "42"])
     leaky.write_text(f"ssh root@{ip_str}\n", encoding="utf-8")
     hits = pub.scan_files_for_privacy_leaks(tmp_path, ["leaky.txt"])
     assert any("private_ipv4" in h for h in hits)
