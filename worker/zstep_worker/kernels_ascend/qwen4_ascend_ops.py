@@ -314,6 +314,8 @@ class Qwen4AscendOps:
             ctypes.c_int32,
             ctypes.c_int32,
             ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int32,
             ctypes.c_float,
             ctypes.c_int32,
             ctypes.c_int32,
@@ -870,10 +872,12 @@ class Qwen4AscendOps:
         *,
         num_seqs: int,
         n_q: int,
+        n_kv: int = 1,
         eps: float = 1.0e-6,
         is_decode: bool = True,
         save_idx_k_tails: torch.Tensor | None = None,
     ) -> None:
+        kv_head_stride = int(k_cache[0].numel()) if (int(n_kv) > 1 and k_cache.ndim == 4) else 0
         self._lib.zstep_launch_qwen4_qsa_prologue(
             qkv_idx.data_ptr(),
             q_norm_w.data_ptr(),
@@ -896,6 +900,8 @@ class Qwen4AscendOps:
             int(num_seqs),
             int(qkv_idx.shape[0]),
             int(n_q),
+            int(n_kv),
+            kv_head_stride,
             int(qkv_idx.shape[1]),
             float(eps),
             1 if is_decode else 0,
@@ -971,6 +977,31 @@ class Qwen4AscendOps:
         num_splits: int = 1,
         sm_scale: float = 0.0625,
     ) -> torch.Tensor:
+        if k_cache.ndim == 4:
+            n_kv = int(k_cache.shape[0])
+            g_q = int(q.shape[1]) // n_kv
+            for kh in range(n_kv):
+                q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
+                g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
+                o_sub = torch.empty_like(q_sub)
+                self.qsa_paged_gqa_gated(
+                    q_sub,
+                    g_sub,
+                    k_cache[kh],
+                    v_cache[kh],
+                    block_table,
+                    positions,
+                    tok_to_seq,
+                    o_sub,
+                    sparse_blks=sparse_blks,
+                    part_o=part_o,
+                    part_m=part_m,
+                    part_l=part_l,
+                    num_splits=num_splits,
+                    sm_scale=sm_scale,
+                )
+                out[:, kh * g_q : (kh + 1) * g_q].copy_(o_sub)
+            return out
         num_rows = int(q.shape[0])
         hq = int(q.shape[1])
         max_pages = int(block_table.shape[1])
@@ -1598,6 +1629,32 @@ def qwen4_qsa_prefill_dense_fia(
     """Dense QSA prefill (`max_kv <= 2051`) via CANN FIA TND on Cube cores + Ascend C gate."""
     import torch_npu
 
+    if k_cache.ndim == 4:
+        n_kv = int(k_cache.shape[0])
+        g_q = int(num_heads) // n_kv
+        out = torch.empty_like(q)
+        for kh in range(n_kv):
+            q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            out[:, kh * g_q : (kh + 1) * g_q].copy_(
+                qwen4_qsa_prefill_dense_fia(
+                    ops,
+                    q_sub,
+                    g_sub,
+                    k_cache[kh],
+                    v_cache[kh],
+                    block_table,
+                    cu_q_lens,
+                    kv_lens,
+                    atten_mask,
+                    num_heads=g_q,
+                    num_kv_heads=1,
+                    block_size=block_size,
+                    sm_scale=sm_scale,
+                )
+            )
+        return out
+
     k_3d = k_cache.view(k_cache.shape[0], block_size, num_kv_heads * 256)
     v_3d = v_cache.view(v_cache.shape[0], block_size, num_kv_heads * 256)
     attn_out, _ = torch_npu.npu_fused_infer_attention_score(
@@ -1649,6 +1706,36 @@ def qwen4_qsa_prefill_sparse_fia(
     FIA (`BSND`, `sparse_mode=3` right-down causal) in a single batched launch for 4k chunks.
     """
     import torch_npu
+
+    if k_cache.ndim == 4:
+        n_kv = int(k_cache.shape[0])
+        g_q = int(num_heads) // n_kv
+        out = torch.empty_like(q)
+        for kh in range(n_kv):
+            q_sub = q[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            g_sub = gate[:, kh * g_q : (kh + 1) * g_q].contiguous()
+            out[:, kh * g_q : (kh + 1) * g_q].copy_(
+                qwen4_qsa_prefill_sparse_fia(
+                    ops,
+                    q_sub,
+                    g_sub,
+                    idx_q,
+                    k_cache[kh],
+                    v_cache[kh],
+                    idx_k_comp_cache,
+                    block_table,
+                    q_lens_list,
+                    start_pos_list,
+                    atten_mask,
+                    sparse_k_buf,
+                    sparse_v_buf,
+                    num_heads=g_q,
+                    sm_scale=sm_scale,
+                    topk_blocks=topk_blocks,
+                    tile_m=tile_m,
+                )
+            )
+        return out
 
     device = q.device
     num_pages_cap = int(idx_k_comp_cache.shape[0]) - 1

@@ -63,8 +63,13 @@ class Qwen4MtpAscendDrafter:
         hd = self.cfg.head_dim
         state_slots = runner.max_seqs + 1
 
-        self.k_cache = torch.zeros((num_pages, blk, hd), dtype=torch.bfloat16, device=self.device)
-        self.v_cache = torch.zeros((num_pages, blk, hd), dtype=torch.bfloat16, device=self.device)
+        kv_shape = (
+            (runner.n_kv_local, num_pages, blk, hd)
+            if runner.n_kv_local > 1
+            else (num_pages, blk, hd)
+        )
+        self.k_cache = torch.zeros(kv_shape, dtype=torch.bfloat16, device=self.device)
+        self.v_cache = torch.zeros(kv_shape, dtype=torch.bfloat16, device=self.device)
         self.idx_k_comp_cache = torch.zeros(
             (num_pages, blk // self.cfg.indexer_compress_ratio, self.cfg.indexer_head_dim),
             dtype=torch.bfloat16,
@@ -236,6 +241,7 @@ class Qwen4MtpAscendDrafter:
             self.idx_k_comp_cache,
             num_seqs=num_seqs,
             n_q=r.n_q_local,
+            n_kv=r.n_kv_local,
             eps=self.eps,
             is_decode=is_decode,
             save_idx_k_tails=None,
@@ -366,8 +372,8 @@ class Qwen4MtpAscendDrafter:
             return
 
         # Save clean caches before dummy capture
-        k_save = self.k_cache[self.dummy_kv_page : self.dummy_kv_page + 1].clone()
-        v_save = self.v_cache[self.dummy_kv_page : self.dummy_kv_page + 1].clone()
+        k_save = self.k_cache[..., self.dummy_kv_page : self.dummy_kv_page + 1, :, :].clone()
+        v_save = self.v_cache[..., self.dummy_kv_page : self.dummy_kv_page + 1, :, :].clone()
         ik_save = self.idx_k_comp_cache[self.dummy_kv_page : self.dummy_kv_page + 1].clone()
 
         for b in buckets:
@@ -500,8 +506,8 @@ class Qwen4MtpAscendDrafter:
                         _run_full_mtp(_is_lc=True, _max_kv=tier)
                     self.longctx_mtp_full_graphs[(tier, b)] = g_lc
 
-        self.k_cache[self.dummy_kv_page : self.dummy_kv_page + 1].copy_(k_save)
-        self.v_cache[self.dummy_kv_page : self.dummy_kv_page + 1].copy_(v_save)
+        self.k_cache[..., self.dummy_kv_page : self.dummy_kv_page + 1, :, :].copy_(k_save)
+        self.v_cache[..., self.dummy_kv_page : self.dummy_kv_page + 1, :, :].copy_(v_save)
         self.idx_k_comp_cache[self.dummy_kv_page : self.dummy_kv_page + 1].copy_(ik_save)
         self.idx_k_tails[self.dummy_slot].zero_()
         torch.npu.synchronize()

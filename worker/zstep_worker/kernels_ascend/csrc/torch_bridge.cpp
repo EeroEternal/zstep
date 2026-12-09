@@ -2107,6 +2107,8 @@ void zstep_launch_qwen4_qsa_prologue(
     int32_t num_seqs,
     int32_t num_rows,
     int32_t n_q,
+    int32_t n_kv,
+    int64_t kv_head_stride,
     int32_t qkv_idx_dim,
     float eps,
     int32_t is_decode,
@@ -2118,8 +2120,9 @@ void zstep_launch_qwen4_qsa_prologue(
     ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter)(
         zstep_clamp_block_dim(num_rows), s,
         qkv_idx, q_norm_w, k_norm_w, idx_q_norm_w, cos_sin, positions, slot_mapping,
-        q_out, gate_out, idx_q_out, k_cache, v_cache, num_rows, n_q, qkv_idx_dim, eps);
-    int32_t idx_k_col_off = n_q * 512 + 256 + 256 + 512;
+        q_out, gate_out, idx_q_out, k_cache, v_cache, num_rows, n_q, n_kv, kv_head_stride,
+        qkv_idx_dim, eps);
+    int32_t idx_k_col_off = n_q * 512 + n_kv * 512 + 512;
     if (!is_decode && !has_save && num_rows >= 32 && num_seqs <= 512) {
         int32_t n_tiles = (num_rows + 7) / 8;
         ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_fwd)(

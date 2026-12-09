@@ -29,7 +29,7 @@ constexpr int32_t Q4_QSA_D = 256;
 constexpr int32_t Q4_IDX_D = 128;
 constexpr int32_t Q4_GDN_D = 128;
 constexpr int32_t Q4_PAGE_TOK = 16;
-constexpr int32_t Q4_MAX_NQ = 8;
+constexpr int32_t Q4_MAX_NQ = 16;
 constexpr int32_t Q4_SCORE_STRIDE = 32;  // [0..15] scores, [16] m_old - m_new, [17..31] pad
 constexpr int32_t Q4_REDUCE_STRIDE = 64; // 16 tokens * 4 partial sums (256 / 64 = 4)
 
@@ -2984,6 +2984,8 @@ extern "C" __global__ __aicore__ void qwen4_qsa_qkv_norm_rope_scatter(
     GM_ADDR v_cache_gm,
     int32_t num_rows,
     int32_t n_q,
+    int32_t n_kv,
+    int64_t kv_head_stride,
     int32_t qkv_idx_dim,
     float eps)
 {
@@ -3052,8 +3054,8 @@ extern "C" __global__ __aicore__ void qwen4_qsa_qkv_norm_rope_scatter(
     AscendC::DataCopyPadExtParams<int64_t> pad64{false, 0, 0, 0};
 
     int32_t k_col = n_q * 512;
-    int32_t v_col = k_col + Q4_QSA_D;
-    int32_t iq_col = v_col + Q4_QSA_D;
+    int32_t v_col = k_col + n_kv * Q4_QSA_D;
+    int32_t iq_col = v_col + n_kv * Q4_QSA_D;
 
     for (int32_t r = bid; r < num_rows; r += nblocks) {
         int64_t row_off = static_cast<int64_t>(r) * qkv_idx_dim;
@@ -3098,31 +3100,33 @@ extern "C" __global__ __aicore__ void qwen4_qsa_qkv_norm_rope_scatter(
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
         }
 
-        // 2. K & V scatter to paged KV cache if kv_slot >= 0
+        // 2. K & V scatter to paged KV cache if kv_slot >= 0 (supports n_kv >= 1)
         if (kv_slot >= 0) {
-            int64_t kv_off = kv_slot * Q4_QSA_D;
-            AscendC::DataCopy(inBf16, inG[row_off + k_col], Q4_QSA_D);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
-            AscendC::Cast(xFp32, inBf16, AscendC::RoundMode::CAST_NONE, Q4_QSA_D);
-            AscendC::PipeBarrier<PIPE_V>();
-            GemmaRmsNormVec(xFp32, kwFp32, sqFp32, red, Q4_QSA_D, eps);
-            AscendC::Cast(outBf16, xFp32, AscendC::RoundMode::CAST_RINT, Q4_QSA_D);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Cast(xFp32, outBf16, AscendC::RoundMode::CAST_NONE, Q4_QSA_D);
-            AscendC::PipeBarrier<PIPE_V>();
-            ApplyNeoxRope64Inplace(xFp32, csFp32, rt0, rt1, rt2, rt3);
-            AscendC::Cast(outBf16, xFp32, AscendC::RoundMode::CAST_RINT, Q4_QSA_D);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            AscendC::DataCopy(kcG[kv_off], outBf16, Q4_QSA_D);
+            for (int32_t kh = 0; kh < n_kv; ++kh) {
+                int64_t kv_off = static_cast<int64_t>(kh) * kv_head_stride + kv_slot * Q4_QSA_D;
+                AscendC::DataCopy(inBf16, inG[row_off + k_col + kh * Q4_QSA_D], Q4_QSA_D);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
+                AscendC::Cast(xFp32, inBf16, AscendC::RoundMode::CAST_NONE, Q4_QSA_D);
+                AscendC::PipeBarrier<PIPE_V>();
+                GemmaRmsNormVec(xFp32, kwFp32, sqFp32, red, Q4_QSA_D, eps);
+                AscendC::Cast(outBf16, xFp32, AscendC::RoundMode::CAST_RINT, Q4_QSA_D);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Cast(xFp32, outBf16, AscendC::RoundMode::CAST_NONE, Q4_QSA_D);
+                AscendC::PipeBarrier<PIPE_V>();
+                ApplyNeoxRope64Inplace(xFp32, csFp32, rt0, rt1, rt2, rt3);
+                AscendC::Cast(outBf16, xFp32, AscendC::RoundMode::CAST_RINT, Q4_QSA_D);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
+                AscendC::DataCopy(kcG[kv_off], outBf16, Q4_QSA_D);
 
-            AscendC::DataCopy(inBf16, inG[row_off + v_col], Q4_QSA_D);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
-            AscendC::DataCopy(vcG[kv_off], inBf16, Q4_QSA_D);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::DataCopy(inBf16, inG[row_off + v_col + kh * Q4_QSA_D], Q4_QSA_D);
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID0);
+                AscendC::DataCopy(vcG[kv_off], inBf16, Q4_QSA_D);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
         }
 
         // 3. Indexer Q (4 heads x 128): GemmaRMSNorm + NeoX RoPE64
@@ -4010,7 +4014,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_fwd(
     constexpr int32_t BT_CACHE_CAP = 2048;
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 120 * 1024);
+    pipe.InitBuffer(ub, 144 * 1024);
     uint32_t off = 0;
     auto qBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
     auto gBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
@@ -4249,7 +4253,7 @@ extern "C" __global__ __aicore__ void qwen4_qsa_paged_gqa_splitk(
     constexpr int32_t BT_CACHE_CAP = 2048;
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 116 * 1024);
+    pipe.InitBuffer(ub, 132 * 1024);
     uint32_t off = 0;
     auto qBf16 = Q4UbAlloc<bfloat16_t>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
     auto qFp32 = Q4UbAlloc<float>(ub, Q4_MAX_NQ * Q4_QSA_D, off);
