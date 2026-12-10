@@ -87,7 +87,7 @@ def test_sample_capacity_covers_high_concurrency_spec_verify() -> None:
     )
 
 
-def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
+def test_verify_and_tail_bucket_selection_covers_1_to_128_without_gaps() -> None:
     assert QWEN4_VERIFY_GRAPH_BUCKETS == (
         1,
         2,
@@ -104,18 +104,22 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
         48,
         56,
         64,
+        80,
+        96,
+        112,
+        128,
     )
     assert QWEN4_MTP_TAIL_BUCKETS == QWEN4_VERIFY_GRAPH_BUCKETS
 
     captured = {b: object() for b in QWEN4_VERIFY_GRAPH_BUCKETS}
-    for num_seqs in range(1, 65):
+    for num_seqs in range(1, 129):
         v_b = select_qwen4_verify_bucket(num_seqs, captured)
         t_b = select_qwen4_mtp_tail_bucket(num_seqs, captured)
         assert v_b == t_b
         assert v_b >= num_seqs
         assert v_b in captured
 
-    # Exact & padded boundary checks (c=3, 5, 16, 17, 32, 33, 34, 40, 41, 64, 65)
+    # Exact & padded boundary checks (c=3, 5, 16, 17, 32, 33, 34, 40, 41, 64, 65, 128, 129)
     assert select_qwen4_verify_bucket(0, captured) == 0
     assert select_qwen4_verify_bucket(-1, captured) == 0
     assert select_qwen4_verify_bucket(3, captured) == 4
@@ -130,7 +134,10 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
     assert select_qwen4_verify_bucket(41, captured) == 48
     assert select_qwen4_verify_bucket(56, captured) == 56
     assert select_qwen4_verify_bucket(64, captured) == 64
-    assert select_qwen4_verify_bucket(65, captured) == 0
+    assert select_qwen4_verify_bucket(65, captured) == 80
+    assert select_qwen4_verify_bucket(96, captured) == 96
+    assert select_qwen4_verify_bucket(128, captured) == 128
+    assert select_qwen4_verify_bucket(129, captured) == 0
 
     # Partial captured subset (e.g., max_batch_size=16)
     partial = (1, 2, 4, 8, 12, 16)
@@ -141,12 +148,18 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
 
 def test_resolve_mtp_max_batch_size_defaults_and_overrides() -> None:
     # Auto mode caps at min(max_seqs, max_step_tokens // (1+K), DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE)
-    assert DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE == 64
+    assert DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE == 128
+    assert (
+        resolve_qwen4_mtp_max_batch_size(
+            max_seqs=256, max_step_tokens=16384, num_spec_tokens=3
+        )
+        == 128
+    )
     assert (
         resolve_qwen4_mtp_max_batch_size(
             max_seqs=128, max_step_tokens=16384, num_spec_tokens=3
         )
-        == 64
+        == 128
     )
     assert (
         resolve_qwen4_mtp_max_batch_size(
@@ -691,6 +704,12 @@ def test_qwen4_spec_mixed_step_verify_detection_and_dual_save_ratchet() -> None:
     assert "save_ple_tok_hist_slot_ids_gpu=" in sail_src
     assert "HAS_AUX_SAVE_STATES: tl.constexpr = False" in ops_src
     assert "aux_save_chunk_aligned: bool = False" in ops_src
+    # Ratchet: BM=16 verify MoE keeps occupancy-optimal BN=32 gate_up and BN=64 down
+    assert "gu_bn = 32" in ops_src
+    assert "dn_bn, dn_bk, dn_warps, dn_stages, dn_swiz, dn_evict = 64, 128, 2, 2, True, True" in ops_src
+    assert qwen4_longctx_tier_max_batch(16_384, 128) == 128
+    assert qwen4_longctx_tier_max_batch(147_456, 128) == 64
+    assert qwen4_longctx_tier_max_batch(1_048_576, 128) == 8
 
     # 5. Split-region mixed-batch detection
     assert find_qwen4_mixed_short_prefix_split([4] * 22 + [1280]) == (22, 4, 1280)
