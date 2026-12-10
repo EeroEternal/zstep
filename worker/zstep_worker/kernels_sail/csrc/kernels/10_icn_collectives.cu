@@ -700,36 +700,80 @@ __device__ __forceinline__ void merge_top2(Top2Acc& acc, const Top2Acc& other) {
     merge_candidate(acc, other.v2, other.i2);
 }
 
+__device__ __forceinline__ void warp_reduce_top2(Top2Acc& acc, int active_lanes = 32) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        if (off < active_lanes) {
+            Top2Acc other;
+            other.v1 = __shfl_xor_sync(0xFFFFFFFFU, acc.v1, off);
+            other.i1 = __shfl_xor_sync(0xFFFFFFFFU, acc.i1, off);
+            other.v2 = __shfl_xor_sync(0xFFFFFFFFU, acc.v2, off);
+            other.i2 = __shfl_xor_sync(0xFFFFFFFFU, acc.i2, off);
+            merge_top2(acc, other);
+        }
+    }
+}
+
 __global__ void local_top2_bf16_kernel(
     const __nv_bfloat16* __restrict__ logits,
     float* __restrict__ out_top2_vals,
     int32_t* __restrict__ out_top2_ids,
     int64_t stride_row,
     int vocab_per_rank) {
-    __shared__ Top2Acc s_acc[256];
+    __shared__ Top2Acc s_warp[16];
     const int64_t row = static_cast<int64_t>(blockIdx.x);
     const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const __nv_bfloat16* row_ptr = logits + row * stride_row;
 
     Top2Acc acc{-1.0e38f, -1, -1.0e38f, -1};
-    for (int col = tid; col < vocab_per_rank; col += 256) {
-        const float v = __bfloat162float(row_ptr[col]);
-        merge_candidate(acc, v, col);
+    const bool aligned16 = (reinterpret_cast<std::uintptr_t>(row_ptr) & 15U) == 0U;
+    if (aligned16) {
+        const int num_vecs = vocab_per_rank >> 3;
+        const uint4* vec_ptr = reinterpret_cast<const uint4*>(row_ptr);
+        for (int vidx = tid; vidx < num_vecs; vidx += 512) {
+            float vals[8];
+            unpack_bf16x8(vec_ptr[vidx], vals);
+            const int base_col = vidx << 3;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float v = vals[j];
+                if (acc.i2 < 0 || v >= acc.v2) {
+                    merge_candidate(acc, v, base_col + j);
+                }
+            }
+        }
+        for (int col = (num_vecs << 3) + tid; col < vocab_per_rank; col += 512) {
+            const float v = __bfloat162float(row_ptr[col]);
+            if (acc.i2 < 0 || v >= acc.v2) {
+                merge_candidate(acc, v, col);
+            }
+        }
+    } else {
+        for (int col = tid; col < vocab_per_rank; col += 512) {
+            const float v = __bfloat162float(row_ptr[col]);
+            if (acc.i2 < 0 || v >= acc.v2) {
+                merge_candidate(acc, v, col);
+            }
+        }
     }
-    s_acc[tid] = acc;
+
+    warp_reduce_top2(acc, 32);
+    if (lane == 0) {
+        s_warp[warp] = acc;
+    }
     __syncthreads();
 
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride) {
-            merge_top2(s_acc[tid], s_acc[tid + stride]);
+    if (warp == 0) {
+        Top2Acc w_acc = (lane < 16) ? s_warp[lane] : Top2Acc{-1.0e38f, -1, -1.0e38f, -1};
+        warp_reduce_top2(w_acc, 16);
+        if (lane == 0) {
+            out_top2_vals[row * 2 + 0] = w_acc.v1;
+            out_top2_vals[row * 2 + 1] = w_acc.v2;
+            out_top2_ids[row * 2 + 0] = w_acc.i1;
+            out_top2_ids[row * 2 + 1] = w_acc.i2;
         }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        out_top2_vals[row * 2 + 0] = s_acc[0].v1;
-        out_top2_vals[row * 2 + 1] = s_acc[0].v2;
-        out_top2_ids[row * 2 + 0] = s_acc[0].i1;
-        out_top2_ids[row * 2 + 1] = s_acc[0].i2;
     }
 }
 

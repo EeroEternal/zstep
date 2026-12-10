@@ -495,6 +495,21 @@ void launch_moe_align_block_size_cuda(
     int block_m,
     std::uintptr_t stream_handle);
 
+void launch_moe_ep_align_block_size_cuda(
+    const int32_t* topk_ids_ptr,
+    const int32_t* expert_to_local_ptr,
+    int32_t* sorted_pair_ids_ptr,
+    int32_t* expert_ids_per_tile_ptr,
+    int32_t* pair_to_slot_ptr,
+    int32_t* num_valid_tiles_ptr,
+    int64_t num_pairs,
+    int64_t max_padded_slots,
+    int64_t max_tiles,
+    int num_global_experts,
+    int num_local_experts,
+    int block_m,
+    std::uintptr_t stream_handle);
+
 void launch_engram_lookup_dequant_cuda(
     const int32_t* token_ids_ptr,
     const int32_t* prev_window_ptr,
@@ -1309,6 +1324,36 @@ void launch_moe_align_block_size(
         topk_ids.numel(),
         sorted_pair_ids.numel(),
         static_cast<int>(num_experts),
+        static_cast<int>(block_m),
+        stream_handle);
+}
+
+void launch_moe_ep_align_block_size(
+    torch::Tensor topk_ids,
+    torch::Tensor expert_to_local,
+    torch::Tensor sorted_pair_ids,
+    torch::Tensor expert_ids_per_tile,
+    torch::Tensor pair_to_slot,
+    torch::Tensor num_valid_tiles_out,
+    int64_t num_local_experts,
+    int64_t block_m,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(
+        num_local_experts > 0 && num_local_experts <= 512,
+        "launch_moe_ep_align_block_size supports 1..512 local experts");
+    TORCH_CHECK(block_m > 0, "block_m must be positive");
+    launch_moe_ep_align_block_size_cuda(
+        topk_ids.data_ptr<int32_t>(),
+        expert_to_local.data_ptr<int32_t>(),
+        sorted_pair_ids.data_ptr<int32_t>(),
+        expert_ids_per_tile.data_ptr<int32_t>(),
+        pair_to_slot.data_ptr<int32_t>(),
+        num_valid_tiles_out.data_ptr<int32_t>(),
+        topk_ids.numel(),
+        sorted_pair_ids.numel(),
+        expert_ids_per_tile.numel(),
+        static_cast<int>(expert_to_local.numel()),
+        static_cast<int>(num_local_experts),
         static_cast<int>(block_m),
         stream_handle);
 }

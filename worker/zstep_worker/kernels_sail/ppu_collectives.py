@@ -67,7 +67,7 @@ def get_sail_ops_extension():
     global _SAIL_EXT
     if _SAIL_EXT is None:
         _SAIL_EXT = load_inline(
-            name="zstep_sail_ops_v15_ext",
+            name="zstep_sail_ops_v16_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -115,6 +115,7 @@ def get_sail_ops_extension():
                 "launch_mxfp4_moe_gemv_gate_up",
                 "launch_mxfp4_moe_gemv_down_combine",
                 "launch_moe_align_block_size",
+                "launch_moe_ep_align_block_size",
                 "launch_moe_gather_tile_inputs_bf16",
                 "launch_dequant_mxfp4_tiles_bf16",
                 "launch_bmm_bf16_f32_nt",

@@ -1384,56 +1384,22 @@ class Qwen4ExpSailStepRunner:
         rows = tok_ids.shape[0]
         eos_id = self.cfg.eos_token_id
         num_seqs = len(q_start_np) - 1
-
-        # Build t0, t1, t2 per sequence respecting EOS boundaries & prior slot history
-        t1_list = []
-        t2_list = []
-        for s_i in range(num_seqs):
-            beg = int(q_start_np[s_i])
-            end = int(q_start_np[s_i + 1])
-            slot = int(slot_np[beg])
-            seq_toks = tok_ids[beg:end]
-            if int(pos_np[beg]) == 0:
-                prev_ctx = torch.full((2,), eos_id, dtype=torch.int64, device=self.device)
-            else:
-                prev_ctx = self.ple_tok_hist[slot]
-            full = torch.cat([prev_ctx, seq_toks], dim=0)  # [2 + L]
-            # Update history with last 2 tokens of full
-            self.ple_tok_hist[slot].copy_(full[-2:])
-            if save_ple_tok_hist is not None and save_slot_ids_np is not None:
-                seq_saves = save_slot_ids_np[beg:end]
-                saved_rel = np.flatnonzero(seq_saves >= 0)
-                if len(saved_rel) > 0:
-                    dst_slots = torch.as_tensor(
-                        seq_saves[saved_rel], dtype=torch.int64, device=self.device
-                    )
-                    idx1 = torch.as_tensor(saved_rel + 1, dtype=torch.int64, device=self.device)
-                    idx2 = torch.as_tensor(saved_rel + 2, dtype=torch.int64, device=self.device)
-                    saved_pairs = torch.stack(
-                        [full.index_select(0, idx1), full.index_select(0, idx2)], dim=-1
-                    )
-                    save_ple_tok_hist.index_copy_(0, dst_slots, saved_pairs)
-            L = end - beg
-            # Compute _shift_right_ignore_eos for shift=1 and shift=2
-            full_len = full.shape[0]
-            pos_idx = torch.arange(full_len, device=self.device, dtype=torch.int64)
-            eos_pos = torch.where(full == eos_id, pos_idx, -1)
-            prev_eos_inc = torch.cummax(eos_pos, dim=0).values
-            prev_eos = torch.cat(
-                [torch.tensor([-1], dtype=torch.int64, device=self.device), prev_eos_inc[:-1]]
-            )
-            seg_start = prev_eos + 1
-            pos_in_seg = pos_idx - seg_start
-            s1_src = (pos_idx - 1).clamp_min(0)
-            s2_src = (pos_idx - 2).clamp_min(0)
-            sh1 = torch.where((pos_in_seg >= 1) & (pos_idx >= 1), full[s1_src], eos_id)
-            sh2 = torch.where((pos_in_seg >= 2) & (pos_idx >= 2), full[s2_src], eos_id)
-            t1_list.append(sh1[-L:])
-            t2_list.append(sh2[-L:])
+        _ = (slot_np, pos_np, tok_np, save_slot_ids_np)
 
         t0 = tok_ids
-        t1 = torch.cat(t1_list, dim=0)
-        t2 = torch.cat(t2_list, dim=0)
+        t1, t2 = qwen4_ple_ngram_varlen(
+            tok_ids,
+            positions,
+            req_slots,
+            self.query_start_loc_gpu,
+            self.ple_tok_hist,
+            num_seqs=num_seqs,
+            eos_id=eos_id,
+            t1_out=self.ple_t1_buf,
+            t2_out=self.ple_t2_buf,
+            save_slot_ids=save_slot_ids_gpu if save_ple_tok_hist is not None else None,
+            save_ple_tok_hist=save_ple_tok_hist,
+        )
 
         m = ple.layer_multipliers
         mix2 = (t0 * m[0]) ^ (t1 * m[1])
@@ -2139,7 +2105,7 @@ class Qwen4ExpSailStepRunner:
         """Pre-compile Chunked WY GDN, acBLAS, and DeepGEMM BF16 MoE prefill kernels before live steps."""
         warmup_sizes = tuple(
             dict.fromkeys(
-                s for s in (256, 512, 1536) if 128 < s <= self.max_step_tokens
+                s for s in (256, 512, 1536, 4096) if 128 < s <= self.max_step_tokens
             )
         )
         if not warmup_sizes:
@@ -2436,6 +2402,19 @@ class Qwen4ExpSailStepRunner:
                     self.query_start_loc_gpu[1] = n_ple_w
                     self._apc_save_slot_ids_gpu[:n_ple_w].fill_(-1)
                     self._apc_save_slot_ids_gpu[n_ple_w - 1] = 0
+                    qwen4_ple_ngram_varlen(
+                        self.token_ids_gpu[:n_ple_w].zero_(),
+                        self.positions_gpu[:n_ple_w],
+                        self.req_slots_gpu[:n_ple_w],
+                        self.query_start_loc_gpu,
+                        self.ple_tok_hist,
+                        num_seqs=1,
+                        eos_id=self.cfg.eos_token_id,
+                        t1_out=self.ple_t1_buf,
+                        t2_out=self.ple_t2_buf,
+                        save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w],
+                        save_ple_tok_hist=self._apc_ple_tok_hist,
+                    )
                     qwen4_ple_dilated_conv(
                         self.hyper_buf[:n_ple_w].zero_(),
                         self.hc_norm_buf[:n_ple_w].zero_(),
@@ -3477,11 +3456,26 @@ class Qwen4ExpSailStepRunner:
             ):
                 save_np = self._verify_save_slot_ids_cpu[:copy_rows].numpy()
                 save_np.fill(-1)
-                for seq_idx in range(num_seqs):
-                    beg = int(q_start_np[seq_idx])
-                    end = int(q_start_np[seq_idx + 1])
-                    for row in range(beg, end - 1):
-                        save_np[row] = seq_idx * self._verify_scratch_stride + (row - beg)
+                q_lens_arr = np.diff(q_start_np)
+                if num_seqs > 0 and bool(np.all(q_lens_arr == q_lens_arr[0])):
+                    ql0 = int(q_lens_arr[0])
+                    if ql0 > 1:
+                        base_s = (
+                            np.arange(num_seqs, dtype=np.int32)[:, None]
+                            * self._verify_scratch_stride
+                        )
+                        offs_s = np.arange(ql0 - 1, dtype=np.int32)[None, :]
+                        save_np[: num_seqs * ql0].reshape(num_seqs, ql0)[:, :-1] = (
+                            base_s + offs_s
+                        )
+                else:
+                    for seq_idx in range(num_seqs):
+                        beg = int(q_start_np[seq_idx])
+                        end = int(q_start_np[seq_idx + 1])
+                        if end - beg > 1:
+                            save_np[beg : end - 1] = seq_idx * self._verify_scratch_stride + np.arange(
+                                end - beg - 1, dtype=np.int32
+                            )
                 self._verify_save_slot_ids_gpu[:copy_rows].copy_(
                     self._verify_save_slot_ids_cpu[:copy_rows], non_blocking=True
                 )

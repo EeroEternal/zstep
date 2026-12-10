@@ -305,6 +305,129 @@ __global__ void moe_align_block_size_kernel(
     }
 }
 
+// Single-CTA SMEM EP MoE metadata fusion for Qwen4 (replaces counts.zero_ + count + prefix_tiles +
+// fill_tiles + scatter_pairs with 1 kernel, cutting 4 CUDA Graph nodes per MoE layer = 172 nodes/step).
+__global__ void moe_ep_align_block_size_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const int32_t* __restrict__ expert_to_local,
+    int32_t* __restrict__ sorted_pair_ids,
+    int32_t* __restrict__ expert_ids_per_tile,
+    int32_t* __restrict__ pair_to_slot,
+    int32_t* __restrict__ num_valid_tiles_out,
+    int64_t num_pairs,
+    int64_t max_padded_slots,
+    int64_t max_tiles,
+    int num_global_experts,
+    int num_local_experts,
+    int block_m) {
+    __shared__ int s_counts[512];
+    __shared__ int s_warp_sums[16];
+    __shared__ int s_tile_offsets[513];
+    __shared__ int s_cursor[512];
+    __shared__ int s_e2l[512];
+
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const bool use_smem_e2l = num_global_experts <= 512;
+
+    s_counts[tid] = 0;
+    if (use_smem_e2l) {
+        s_e2l[tid] = (tid < num_global_experts) ? expert_to_local[tid] : -1;
+    }
+    __syncthreads();
+
+    for (int64_t i = tid; i < num_pairs; i += 512) {
+        const int eg = topk_ids[i];
+        int el = -1;
+        if (eg >= 0 && eg < num_global_experts) {
+            el = use_smem_e2l ? s_e2l[eg] : expert_to_local[eg];
+        }
+        if (el >= 0 && el < num_local_experts) {
+            atomicAdd(&s_counts[el], 1);
+        }
+    }
+    __syncthreads();
+
+    const int tiles = (tid < num_local_experts) ? ((s_counts[tid] + block_m - 1) / block_m) : 0;
+    int incl = tiles;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int up = __shfl_up_sync(0xFFFFFFFFU, incl, off);
+        if (lane >= off) incl += up;
+    }
+    if (lane == 31) s_warp_sums[warp] = incl;
+    __syncthreads();
+
+    if (warp == 0) {
+        int w = (lane < 16) ? s_warp_sums[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 16; off <<= 1) {
+            const int up = __shfl_up_sync(0xFFFFFFFFU, w, off);
+            if (lane >= off) w += up;
+        }
+        if (lane < 16) s_warp_sums[lane] = w;
+    }
+    __syncthreads();
+
+    const int excl = incl - tiles + (warp > 0 ? s_warp_sums[warp - 1] : 0);
+    if (tid < num_local_experts) {
+        s_tile_offsets[tid] = excl;
+    }
+    if (tid == 511) {
+        const int total_tiles = excl + tiles;
+        s_tile_offsets[num_local_experts] = total_tiles;
+        num_valid_tiles_out[0] = total_tiles;
+    }
+    __syncthreads();
+
+    const int total_tiles = s_tile_offsets[num_local_experts];
+    const int64_t clear_slots = min(max_padded_slots, static_cast<int64_t>(total_tiles) * block_m);
+    if ((reinterpret_cast<std::uintptr_t>(sorted_pair_ids) & 15U) == 0U) {
+        const int64_t clear_vecs = clear_slots >> 2;
+        int4* dst_v = reinterpret_cast<int4*>(sorted_pair_ids);
+        const int4 neg1 = make_int4(-1, -1, -1, -1);
+        for (int64_t v = tid; v < clear_vecs; v += 512) {
+            dst_v[v] = neg1;
+        }
+        for (int64_t idx = (clear_vecs << 2) + tid; idx < clear_slots; idx += 512) {
+            sorted_pair_ids[idx] = -1;
+        }
+    } else {
+        for (int64_t idx = tid; idx < clear_slots; idx += 512) {
+            sorted_pair_ids[idx] = -1;
+        }
+    }
+    if (tid < num_local_experts) {
+        const int t_lo = s_tile_offsets[tid];
+        const int t_hi = min(static_cast<int>(max_tiles), s_tile_offsets[tid + 1]);
+        for (int t = t_lo; t < t_hi; ++t) {
+            expert_ids_per_tile[t] = tid;
+        }
+        s_cursor[tid] = t_lo * block_m;
+    }
+    __syncthreads();
+
+    for (int64_t i = tid; i < num_pairs; i += 512) {
+        const int eg = topk_ids[i];
+        int el = -1;
+        if (eg >= 0 && eg < num_global_experts) {
+            el = use_smem_e2l ? s_e2l[eg] : expert_to_local[eg];
+        }
+        if (el >= 0 && el < num_local_experts) {
+            const int dst = atomicAdd(&s_cursor[el], 1);
+            if (dst < max_padded_slots) {
+                sorted_pair_ids[dst] = static_cast<int32_t>(i);
+                pair_to_slot[i] = dst;
+            } else {
+                pair_to_slot[i] = -1;
+            }
+        } else {
+            pair_to_slot[i] = -1;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Stateless Engram V2 4-Gram Hash + Sharded FP8+UE8M0 Lookup Kernel
 // ---------------------------------------------------------------------------

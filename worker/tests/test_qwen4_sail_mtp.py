@@ -86,7 +86,23 @@ def test_sample_capacity_covers_high_concurrency_spec_verify() -> None:
 
 
 def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
-    assert QWEN4_VERIFY_GRAPH_BUCKETS == (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64)
+    assert QWEN4_VERIFY_GRAPH_BUCKETS == (
+        1,
+        2,
+        4,
+        8,
+        12,
+        16,
+        20,
+        24,
+        28,
+        32,
+        36,
+        40,
+        48,
+        56,
+        64,
+    )
     assert QWEN4_MTP_TAIL_BUCKETS == QWEN4_VERIFY_GRAPH_BUCKETS
 
     captured = {b: object() for b in QWEN4_VERIFY_GRAPH_BUCKETS}
@@ -104,12 +120,13 @@ def test_verify_and_tail_bucket_selection_covers_1_to_64_without_gaps() -> None:
     assert select_qwen4_verify_bucket(5, captured) == 8
     assert select_qwen4_verify_bucket(9, captured) == 12
     assert select_qwen4_verify_bucket(16, captured) == 16
-    assert select_qwen4_verify_bucket(17, captured) == 24
+    assert select_qwen4_verify_bucket(17, captured) == 20
     assert select_qwen4_verify_bucket(32, captured) == 32
-    assert select_qwen4_verify_bucket(33, captured) == 40
-    assert select_qwen4_verify_bucket(34, captured) == 40
+    assert select_qwen4_verify_bucket(33, captured) == 36
+    assert select_qwen4_verify_bucket(34, captured) == 36
     assert select_qwen4_verify_bucket(40, captured) == 40
     assert select_qwen4_verify_bucket(41, captured) == 48
+    assert select_qwen4_verify_bucket(56, captured) == 56
     assert select_qwen4_verify_bucket(64, captured) == 64
     assert select_qwen4_verify_bucket(65, captured) == 0
 
@@ -446,7 +463,7 @@ def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
     assert resolve_sail_ple_offload("off", world_size=2, local_ple_bytes=50 * gib) is False
 
     # 4. Sequence-parallel HC minimum rows gates TP=2 small/medium prefills while preserving TP=4/8
-    assert resolve_sail_sp_hc_min_rows(2) == 1024
+    assert resolve_sail_sp_hc_min_rows(2) == 2048
     assert resolve_sail_sp_hc_min_rows(4) == 128
     assert resolve_sail_sp_hc_min_rows(8) == 128
 
@@ -486,16 +503,28 @@ def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
     icn_cu = (kernels_sail_dir / "csrc" / "kernels" / "10_icn_collectives.cu").read_text(
         encoding="utf-8"
     )
+    moe_cu = (kernels_sail_dir / "csrc" / "kernels" / "30_moe_engram_attn.cu").read_text(
+        encoding="utf-8"
+    )
     assert "max_scratch = self.max_seqs * self._verify_scratch_stride" in sail_src
     assert "max_scratch = self.max_seqs * 8" not in sail_src
     assert "dtype=self.ssm_state_dtype" in sail_src
     assert "if (world_size == 2)" in icn_cu
     assert "slot_stride_bytes / (2 * world_size)" in icn_cu
     assert "slot_stride_bytes / world_size" in icn_cu
+    assert "warp_reduce_top2" in icn_cu
+    assert "unpack_bf16x8(vec_ptr[vidx], vals)" in icn_cu
+    assert "moe_ep_align_block_size_kernel" in moe_cu
+    assert "launch_moe_ep_align_block_size" in comm_src
     assert "use_small_ring = nbytes <= self.small_ar_max_bytes" in comm_src
     assert "_qwen4_paged_gqa_decode_splitk_grouped_kernel" in ops_src
     assert "_qwen4_paged_gqa_decode_sparse_splitk_grouped_kernel" in ops_src
-    assert "dn_bn, dn_warps, dn_stages = 512, 8, 2" in ops_src
+    assert "SWIZZLE_N_FIRST=gu_swiz" in ops_src
+    assert "SWIZZLE_N_FIRST=dn_swiz" in ops_src
+    assert "ssm_tile, ssm_block, ssm_warps = 32768, 4096, 8" in ops_src
+    assert "launch_moe_ep_align_block_size" in ops_src
+    assert "HAS_SAVE: tl.constexpr = False" in ops_src
+    assert "save_ple_tok_hist=save_ple_tok_hist" in sail_src
 
     # 8. Source ratchets for multimodal + MTP-3 mRoPE alignment and --disable-vision
     mtp_src = (
@@ -562,3 +591,4 @@ def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
     assert "partial_out_buf=runner.gqa_partial_out," in mtp_src
     assert "resolve_qwen4_longctx_seq_tiers(" in mtp_src
     assert "select_qwen4_longctx_graph(" in mtp_src
+    assert "self._cpu_stage_event = torch.cuda.Event()" in mtp_src
