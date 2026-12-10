@@ -284,6 +284,7 @@ class Qwen4MtpDrafter:
                 slots_gpu,
                 qsa_scores_buf=runner.qsa_scores_buf[:1],
                 qsa_page_mask_buf=runner.qsa_page_mask_buf[:1],
+                qsa_top512_buf=runner.qsa_top512_buf[:1],
                 partial_acc=runner.partial_acc_buf[:1],
                 partial_m=runner.partial_m_buf[:1],
                 partial_l=runner.partial_l_buf[:1],

@@ -1581,6 +1581,468 @@ def _qwen4_paged_qsa_decode_splitk_kernel(
 
 
 @triton.jit
+def _qsa_score_decode_splitk_kernel(
+    idx_q_ptr,
+    idx_k_comp_cache_ptr,
+    page_table_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    scores_scratch_ptr,
+    stride_iq_row,
+    stride_comp_page,
+    stride_pt_slot,
+    stride_score_row,
+    num_active_rows,
+    NUM_SPLITS: tl.constexpr,
+):
+    # Parallel Block-4 indexer scoring for decode/verify: `(rows, NUM_SPLITS)` CTAs,
+    # 4 KV pages (= 16 compressed blocks) per loop iteration with bit-exact FP32 math.
+    row = tl.program_id(0).to(tl.int64)
+    split_id = tl.program_id(1).to(tl.int64)
+    if row >= num_active_rows:
+        return
+    q_pos = tl.load(positions_ptr + row).to(tl.int32)
+    vis_len = q_pos + 1
+    if vis_len <= 2051:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
+    num_blocks = vis_len // 4
+    num_pages = (num_blocks + 3) // 4
+    pages_per_split = (num_pages + NUM_SPLITS - 1) // NUM_SPLITS
+    p_start = split_id * pages_per_split
+    p_end = tl.minimum(p_start + pages_per_split, num_pages)
+    if p_start >= p_end:
+        return
+
+    d128 = tl.arange(0, 128)
+    iq_base = idx_q_ptr + row * stride_iq_row
+    q0 = tl.load(iq_base + 0 * 128 + d128).to(tl.float32)
+    q1 = tl.load(iq_base + 1 * 128 + d128).to(tl.float32)
+    q2 = tl.load(iq_base + 2 * 128 + d128).to(tl.float32)
+    q3 = tl.load(iq_base + 3 * 128 + d128).to(tl.float32)
+
+    score_base = scores_scratch_ptr + row * stride_score_row
+    offs_p4 = tl.arange(0, 4)
+    offs_sub = tl.arange(0, 4)
+    offs_b16 = tl.arange(0, 16)
+
+    for p_base in range(p_start, p_end, 4):
+        p_idx = p_base + offs_p4
+        p_valid = p_idx < p_end
+        phys_p = tl.load(
+            page_table_ptr + slot * stride_pt_slot + p_idx, mask=p_valid, other=0
+        ).to(tl.int64)
+        blk_ptrs = tl.reshape(
+            phys_p[:, None] * stride_comp_page + offs_sub[None, :] * 128, [16]
+        )
+        b_offs = p_base * 4 + offs_b16
+        b_valid = b_offs < num_blocks
+        kc = tl.load(
+            idx_k_comp_cache_ptr + blk_ptrs[:, None] + d128[None, :],
+            mask=b_valid[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        s0 = tl.maximum(tl.sum(kc * q0[None, :], axis=1), 0.0)
+        s1 = tl.maximum(tl.sum(kc * q1[None, :], axis=1), 0.0)
+        s2 = tl.maximum(tl.sum(kc * q2[None, :], axis=1), 0.0)
+        s3 = tl.maximum(tl.sum(kc * q3[None, :], axis=1), 0.0)
+        sc = (s0 + s1 + s2 + s3) * 0.08838834764831845  # 128 ** -0.5
+        tl.store(score_base + b_offs, sc, mask=b_valid)
+
+
+@triton.jit
+def _qsa_score_prefill_tiled_kernel(
+    idx_q_ptr,
+    idx_k_comp_cache_ptr,
+    page_table_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    scores_scratch_ptr,
+    stride_iq_row,
+    stride_comp_page,
+    stride_pt_slot,
+    stride_score_row,
+    NUM_SPLITS: tl.constexpr,
+):
+    # Tensor-Core-tiled Block-4 indexer scoring for prefill/verify:
+    # 16 query rows x 4 heads = [64, 128] x [128, 32] (8 KV pages = 32 blocks) per MMA,
+    # giving 16x K-cache HBM reuse + split-K parallelism across all SMs.
+    q_blk = tl.program_id(0).to(tl.int64)
+    seq_idx = tl.program_id(1).to(tl.int64)
+    split_id = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    q_len = q_end - q_start
+    if q_blk * 16 >= q_len:
+        return
+
+    offs_m = tl.arange(0, 16)
+    row_in_seq = q_blk * 16 + offs_m
+    valid_m = row_in_seq < q_len
+    global_rows = q_start + row_in_seq
+    safe_rows = tl.where(valid_m, global_rows, q_start)
+
+    q_pos = tl.load(positions_ptr + safe_rows, mask=valid_m, other=-1).to(tl.int32)
+    vis_lens = q_pos + 1
+    max_vis_len = tl.max(vis_lens, axis=0)
+    if max_vis_len <= 2051:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    row_num_blocks = vis_lens // 4
+    row_sparse = valid_m & (vis_lens > 2051)
+    max_num_blocks = max_vis_len // 4
+    max_num_pages = (max_num_blocks + 3) // 4
+    pages_per_split = (max_num_pages + NUM_SPLITS - 1) // NUM_SPLITS
+    p_start = split_id * pages_per_split
+    p_end = tl.minimum(p_start + pages_per_split, max_num_pages)
+    if p_start >= p_end:
+        return
+
+    d128 = tl.arange(0, 128)
+    r64 = tl.arange(0, 64)
+    r_m = r64 // 4
+    r_h = r64 % 4
+    v64 = (q_blk * 16 + r_m) < q_len
+    g64 = tl.where(v64, q_start + q_blk * 16 + r_m, q_start)
+    q_tile = tl.load(
+        idx_q_ptr + g64[:, None] * stride_iq_row + r_h[:, None] * 128 + d128[None, :],
+        mask=v64[:, None],
+        other=0.0,
+    )
+
+    offs_p8 = tl.arange(0, 8)
+    offs_sub = tl.arange(0, 4)
+    offs_b32 = tl.arange(0, 32)
+
+    for p_base in range(p_start, p_end, 8):
+        p_idx = p_base + offs_p8
+        p_valid = p_idx < p_end
+        phys_p = tl.load(
+            page_table_ptr + slot * stride_pt_slot + p_idx, mask=p_valid, other=0
+        ).to(tl.int64)
+        blk_ptrs = tl.reshape(
+            phys_p[:, None] * stride_comp_page + offs_sub[None, :] * 128, [32]
+        )
+        b_offs = p_base * 4 + offs_b32
+        b_any = b_offs < max_num_blocks
+        kc = tl.load(
+            idx_k_comp_cache_ptr + blk_ptrs[:, None] + d128[None, :],
+            mask=b_any[:, None],
+            other=0.0,
+        )
+        dots = tl.dot(q_tile, tl.trans(kc))
+        dots_pos = tl.maximum(dots, 0.0)
+        sc = tl.sum(tl.reshape(dots_pos, [16, 4, 32]), axis=1) * 0.08838834764831845
+        store_mask = row_sparse[:, None] & (b_offs[None, :] < row_num_blocks[:, None])
+        tl.store(
+            scores_scratch_ptr + safe_rows[:, None] * stride_score_row + b_offs[None, :],
+            sc,
+            mask=store_mask,
+        )
+
+
+@triton.jit
+def _qsa_select_top512_decode_kernel(
+    scores_scratch_ptr,
+    positions_ptr,
+    top512_out_ptr,
+    stride_score_row,
+    stride_top_row,
+    num_active_rows,
+):
+    # Integer-exact 4-pass 8-bit uint32 bit-radix Top-512 selection (all scores >= 0.0,
+    # so IEEE-754 uint32 bitcast is strictly order-preserving) -> compact int32[rows, 512].
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_active_rows:
+        return
+    q_pos = tl.load(positions_ptr + row).to(tl.int32)
+    vis_len = q_pos + 1
+    if vis_len <= 2051:
+        return
+
+    num_blocks = vis_len // 4
+    score_base = scores_scratch_ptr + row * stride_score_row
+    bins_idx = tl.arange(0, 256)
+    offs_chunk = tl.arange(0, 1024)
+
+    prefix = tl.zeros((), dtype=tl.uint32)
+    strict_above = tl.zeros((), dtype=tl.int32)
+
+    for pass_idx in tl.static_range(0, 4):
+        shift = 24 - pass_idx * 8
+        hist = tl.zeros([256], dtype=tl.int32)
+        for b_base in range(0, num_blocks, 1024):
+            offs = b_base + offs_chunk
+            m = offs < num_blocks
+            sv = tl.load(score_base + offs, mask=m, other=0.0)
+            u = tl.where(sv > 0.0, sv.to(tl.uint32, bitcast=True), tl.zeros((), dtype=tl.uint32))
+            if pass_idx == 0:
+                match = m
+            else:
+                upper_shift = shift + 8
+                match = m & ((u >> upper_shift) == (prefix >> upper_shift))
+            b_val = ((u >> shift) & 0xFF).to(tl.int32)
+            hist += tl.histogram(b_val, 256, mask=match)
+        total = tl.sum(hist, axis=0)
+        suffix = total - tl.cumsum(hist, axis=0) + hist
+        t_bin = tl.max(tl.where(strict_above + suffix >= 512, bins_idx, 0), axis=0)
+        strict_above += tl.sum(tl.where(bins_idx > t_bin, hist, 0), axis=0)
+        prefix = prefix | (t_bin.to(tl.uint32) << shift)
+
+    rem_ties = 512 - strict_above
+    out_base = top512_out_ptr + row * stride_top_row
+    write_cursor = tl.zeros((), dtype=tl.int32)
+
+    for b_base in range(0, num_blocks, 1024):
+        offs = b_base + offs_chunk
+        m = offs < num_blocks
+        sv = tl.load(score_base + offs, mask=m, other=0.0)
+        u = tl.where(sv > 0.0, sv.to(tl.uint32, bitcast=True), tl.zeros((), dtype=tl.uint32))
+        is_gt = m & (u > prefix)
+        is_eq = m & (u == prefix)
+        eq_rank = tl.cumsum(is_eq.to(tl.int32), axis=0)
+        take_eq = is_eq & (eq_rank <= rem_ties)
+        take = is_gt | take_eq
+        take_pos = write_cursor + tl.cumsum(take.to(tl.int32), axis=0) - 1
+        tl.store(out_base + take_pos, offs.to(tl.int32), mask=take)
+        write_cursor += tl.sum(take.to(tl.int32), axis=0)
+        rem_ties = tl.maximum(rem_ties - tl.sum(take_eq.to(tl.int32), axis=0), 0)
+
+
+@triton.jit
+def _qsa_select_top512_mask_kernel(
+    scores_scratch_ptr,
+    positions_ptr,
+    page_mask_out_ptr,
+    stride_score_row,
+    stride_mask_row,
+    num_active_rows,
+):
+    # Integer-exact 4-pass 8-bit uint32 bit-radix Top-512 selection -> vectorized
+    # 4-bit nybble page mask (`uint8[rows, max_pages_per_seq]`), 256 pages per store.
+    row = tl.program_id(0).to(tl.int64)
+    if row >= num_active_rows:
+        return
+    q_pos = tl.load(positions_ptr + row).to(tl.int32)
+    vis_len = q_pos + 1
+    if vis_len <= 2051:
+        return
+
+    num_blocks = vis_len // 4
+    num_pages = (num_blocks + 3) // 4
+    score_base = scores_scratch_ptr + row * stride_score_row
+    bins_idx = tl.arange(0, 256)
+    offs_chunk = tl.arange(0, 1024)
+
+    prefix = tl.zeros((), dtype=tl.uint32)
+    strict_above = tl.zeros((), dtype=tl.int32)
+
+    for pass_idx in tl.static_range(0, 4):
+        shift = 24 - pass_idx * 8
+        hist = tl.zeros([256], dtype=tl.int32)
+        for b_base in range(0, num_blocks, 1024):
+            offs = b_base + offs_chunk
+            m = offs < num_blocks
+            sv = tl.load(score_base + offs, mask=m, other=0.0)
+            u = tl.where(sv > 0.0, sv.to(tl.uint32, bitcast=True), tl.zeros((), dtype=tl.uint32))
+            if pass_idx == 0:
+                match = m
+            else:
+                upper_shift = shift + 8
+                match = m & ((u >> upper_shift) == (prefix >> upper_shift))
+            b_val = ((u >> shift) & 0xFF).to(tl.int32)
+            hist += tl.histogram(b_val, 256, mask=match)
+        total = tl.sum(hist, axis=0)
+        suffix = total - tl.cumsum(hist, axis=0) + hist
+        t_bin = tl.max(tl.where(strict_above + suffix >= 512, bins_idx, 0), axis=0)
+        strict_above += tl.sum(tl.where(bins_idx > t_bin, hist, 0), axis=0)
+        prefix = prefix | (t_bin.to(tl.uint32) << shift)
+
+    rem_ties = 512 - strict_above
+    mask_base = page_mask_out_ptr + row * stride_mask_row
+    bit_weights = tl.arange(0, 4)
+    bit_shifts = (1 << bit_weights).to(tl.int32)
+    offs_p256 = tl.arange(0, 256)
+
+    for p_base in range(0, num_pages, 256):
+        b_base = p_base * 4
+        offs = b_base + offs_chunk
+        m = offs < num_blocks
+        sv = tl.load(score_base + offs, mask=m, other=0.0)
+        u = tl.where(sv > 0.0, sv.to(tl.uint32, bitcast=True), tl.zeros((), dtype=tl.uint32))
+        is_gt = m & (u > prefix)
+        is_eq = m & (u == prefix)
+        eq_rank = tl.cumsum(is_eq.to(tl.int32), axis=0)
+        take_eq = is_eq & (eq_rank <= rem_ties)
+        take = (is_gt | take_eq).to(tl.int32)
+        nybbles = tl.sum(tl.reshape(take, [256, 4]) * bit_shifts[None, :], axis=1).to(tl.uint8)
+        p_offs = p_base + offs_p256
+        tl.store(mask_base + p_offs, nybbles, mask=p_offs < num_pages)
+        rem_ties = tl.maximum(rem_ties - tl.sum(take_eq.to(tl.int32), axis=0), 0)
+
+
+@triton.jit
+def _qwen4_paged_qsa_decode_compact_splitk_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    page_table_ptr,
+    seq_lens_ptr,
+    req_slot_ids_ptr,
+    top512_blocks_ptr,
+    partial_acc_ptr,
+    partial_m_ptr,
+    partial_l_ptr,
+    stride_q_row,
+    stride_kv_page,
+    stride_pt_slot,
+    stride_top_row,
+    stride_acc_seq,
+    stride_acc_split,
+    sm_scale,
+    num_active_seqs,
+    NUM_SPLITS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    N_Q_LOCAL: tl.constexpr = 2,
+    N_KV_LOCAL: tl.constexpr = 1,
+):
+    # Constant-time O(512) QSA decode attention with GQA head-sharing:
+    # grid = (batch_rows, n_kv_local, NUM_SPLITS). Each CTA loads K/V once and updates
+    # all Q_PER_KV query heads together (2x-8x K/V HBM bandwidth reduction).
+    seq_idx = tl.program_id(0).to(tl.int64)
+    kv_head = tl.program_id(1).to(tl.int64)
+    split_id = tl.program_id(2).to(tl.int64)
+    Q_PER_KV: tl.constexpr = N_Q_LOCAL // N_KV_LOCAL
+
+    q_head_offs = kv_head * Q_PER_KV + tl.arange(0, Q_PER_KV)
+    d = tl.arange(0, 256)
+    p_meta_base = seq_idx * NUM_SPLITS * N_Q_LOCAL + split_id * N_Q_LOCAL + q_head_offs
+    p_acc_base = (
+        partial_acc_ptr
+        + seq_idx * stride_acc_seq
+        + split_id * stride_acc_split
+        + q_head_offs[:, None] * 256
+        + d[None, :]
+    )
+
+    if seq_idx >= num_active_seqs:
+        tl.store(partial_m_ptr + p_meta_base, tl.full([Q_PER_KV], -float("inf"), dtype=tl.float32))
+        tl.store(partial_l_ptr + p_meta_base, tl.zeros([Q_PER_KV], dtype=tl.float32))
+        tl.store(p_acc_base, tl.zeros([Q_PER_KV, 256], dtype=tl.float32))
+        return
+
+    seq_len = tl.load(seq_lens_ptr + seq_idx).to(tl.int32)
+    slot = tl.load(req_slot_ids_ptr + seq_idx).to(tl.int64)
+    q = (
+        tl.load(q_ptr + seq_idx * stride_q_row + q_head_offs[:, None] * 256 + d[None, :]).to(
+            tl.float32
+        )
+        * sm_scale
+    )
+
+    m_i = tl.full([Q_PER_KV], -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros([Q_PER_KV], dtype=tl.float32)
+    acc = tl.zeros([Q_PER_KV, 256], dtype=tl.float32)
+
+    if seq_len <= 2051:
+        num_pages = (seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+        pages_per_split = (num_pages + NUM_SPLITS - 1) // NUM_SPLITS
+        start_page = split_id * pages_per_split
+        end_page = tl.minimum(start_page + pages_per_split, num_pages)
+        offs_t = tl.arange(0, PAGE_SIZE)
+        for page_idx in range(start_page, end_page):
+            tok_pos = page_idx * PAGE_SIZE + offs_t
+            valid_t = tok_pos < seq_len
+            phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+            kv_base = phys_page * stride_kv_page + kv_head * 256
+            k_tile = tl.load(
+                k_cache_ptr + kv_base + offs_t[:, None] * (N_KV_LOCAL * 256) + d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            v_tile = tl.load(
+                v_cache_ptr + kv_base + offs_t[:, None] * (N_KV_LOCAL * 256) + d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            ).to(tl.float32)
+            # scores: [Q_PER_KV, PAGE_SIZE]
+            scores = tl.sum(q[:, None, :] * k_tile[None, :, :], axis=2)
+            scores = tl.where(valid_t[None, :], scores, -float("inf"))
+            block_max = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, block_max)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(scores - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v_tile[None, :, :], axis=1)
+            m_i = m_new
+    else:
+        # Sparse path: exactly 512 selected 4-token blocks split evenly across NUM_SPLITS
+        # (32 blocks/split = 8 iterations of 4 blocks = 16 tokens), plus up to 3 tail tokens.
+        BLKS_PER_SPLIT: tl.constexpr = 512 // NUM_SPLITS
+        blk_start = split_id * BLKS_PER_SPLIT
+        top_base = top512_blocks_ptr + seq_idx * stride_top_row + blk_start
+        offs_4 = tl.arange(0, 4)
+        for it in range(0, BLKS_PER_SPLIT, 4):
+            blk_ids = tl.load(top_base + it + offs_4).to(tl.int64)
+            p_idx = blk_ids // 4
+            sub_tok0 = (blk_ids % 4) * 4
+            phys_p = tl.load(page_table_ptr + slot * stride_pt_slot + p_idx).to(tl.int64)
+            tok_ptrs = tl.reshape(
+                phys_p[:, None] * stride_kv_page
+                + (sub_tok0[:, None] + offs_4[None, :]) * (N_KV_LOCAL * 256)
+                + kv_head * 256,
+                [16],
+            )
+            k_tile = tl.load(k_cache_ptr + tok_ptrs[:, None] + d[None, :]).to(tl.float32)
+            v_tile = tl.load(v_cache_ptr + tok_ptrs[:, None] + d[None, :]).to(tl.float32)
+            scores = tl.sum(q[:, None, :] * k_tile[None, :, :], axis=2)
+            block_max = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, block_max)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(scores - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v_tile[None, :, :], axis=1)
+            m_i = m_new
+
+        if split_id == NUM_SPLITS - 1:
+            tail_start = (seq_len // 4) * 4
+            if tail_start < seq_len:
+                last_page = (seq_len - 1) // PAGE_SIZE
+                offs_t = tl.arange(0, PAGE_SIZE)
+                tok_pos = last_page * PAGE_SIZE + offs_t
+                valid_t = (tok_pos >= tail_start) & (tok_pos < seq_len)
+                phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + last_page).to(tl.int64)
+                kv_base = phys_page * stride_kv_page + kv_head * 256
+                k_tile = tl.load(
+                    k_cache_ptr + kv_base + offs_t[:, None] * (N_KV_LOCAL * 256) + d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                v_tile = tl.load(
+                    v_cache_ptr + kv_base + offs_t[:, None] * (N_KV_LOCAL * 256) + d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                ).to(tl.float32)
+                scores = tl.sum(q[:, None, :] * k_tile[None, :, :], axis=2)
+                scores = tl.where(valid_t[None, :], scores, -float("inf"))
+                block_max = tl.max(scores, axis=1)
+                m_new = tl.maximum(m_i, block_max)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.exp(scores - m_new[:, None])
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v_tile[None, :, :], axis=1)
+                m_i = m_new
+
+    tl.store(partial_m_ptr + p_meta_base, m_i)
+    tl.store(partial_l_ptr + p_meta_base, l_i)
+    tl.store(p_acc_base, acc)
+
+
+@triton.jit
 def _qwen4_paged_qsa_prefill_varlen_gated_kernel(
     q_ptr,
     gate_ptr,
@@ -1765,6 +2227,7 @@ def paged_qsa_decode_gated(
     sm_scale: float,
     n_q_local: int = 2,
     n_kv_local: int = 1,
+    qsa_top512_buf: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """CUDA-Graph-safe QSA decode attention (exact dense <=2051, Block-4 Top-512 >2051)."""
     from zstep_worker.kernels_sm120.qwen35_ops import (
@@ -1772,40 +2235,54 @@ def paged_qsa_decode_gated(
     )
 
     split_k = 16
+    score_splits = 32
     batch_rows = q.shape[0]
     if batch_rows == 0:
         return out
-    _qsa_score_and_top512_mask_kernel[(batch_rows,)](
+    top512_buf = (
+        qsa_top512_buf
+        if qsa_top512_buf is not None
+        else torch.empty((batch_rows, 512), dtype=torch.int32, device=q.device)
+    )
+    _qsa_score_decode_splitk_kernel[(batch_rows, score_splits)](
         idx_q,
         idx_k_comp_cache,
         page_table,
         positions,
         req_slot_ids,
         qsa_scores_buf,
-        qsa_page_mask_buf,
         idx_q.stride(0),
         idx_k_comp_cache.stride(0),
         page_table.stride(0),
         qsa_scores_buf.stride(0),
-        qsa_page_mask_buf.stride(0),
+        num_active_seqs,
+        NUM_SPLITS=score_splits,
+        num_warps=4,
+    )
+    _qsa_select_top512_decode_kernel[(batch_rows,)](
+        qsa_scores_buf,
+        positions,
+        top512_buf,
+        qsa_scores_buf.stride(0),
+        top512_buf.stride(0),
         num_active_seqs,
         num_warps=4,
     )
-    _qwen4_paged_qsa_decode_splitk_kernel[(batch_rows, n_q_local, split_k)](
+    _qwen4_paged_qsa_decode_compact_splitk_kernel[(batch_rows, n_kv_local, split_k)](
         q,
         k_cache,
         v_cache,
         page_table,
         seq_lens,
         req_slot_ids,
-        qsa_page_mask_buf,
+        top512_buf,
         partial_acc,
         partial_m,
         partial_l,
         q.stride(0),
         k_cache.stride(0),
         page_table.stride(0),
-        qsa_page_mask_buf.stride(0),
+        top512_buf.stride(0),
         partial_acc.stride(0),
         partial_acc.stride(1),
         sm_scale,
@@ -1857,17 +2334,26 @@ def paged_qsa_prefill_varlen_gated(
     rows = q.shape[0]
     if rows == 0 or num_seqs == 0:
         return out
-    _qsa_score_and_top512_mask_kernel[(rows,)](
+    score_splits = 16
+    _qsa_score_prefill_tiled_kernel[(triton.cdiv(max_q_len, 16), num_seqs, score_splits)](
         idx_q,
         idx_k_comp_cache,
         page_table,
+        query_start_loc,
         positions,
         req_slot_ids,
         qsa_scores_buf,
-        qsa_page_mask_buf,
         idx_q.stride(0),
         idx_k_comp_cache.stride(0),
         page_table.stride(0),
+        qsa_scores_buf.stride(0),
+        NUM_SPLITS=score_splits,
+        num_warps=4,
+    )
+    _qsa_select_top512_mask_kernel[(rows,)](
+        qsa_scores_buf,
+        positions,
+        qsa_page_mask_buf,
         qsa_scores_buf.stride(0),
         qsa_page_mask_buf.stride(0),
         rows,

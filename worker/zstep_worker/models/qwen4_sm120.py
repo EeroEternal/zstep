@@ -946,6 +946,9 @@ class Qwen4StepRunner:
         self.qsa_page_mask_buf: torch.Tensor = torch.zeros(
             (mt, self.max_pages_per_seq), dtype=torch.uint8, device=self.device
         )
+        self.qsa_top512_buf: torch.Tensor = torch.empty(
+            (mt, 512), dtype=torch.int32, device=self.device
+        )
         self.partial_acc_buf: torch.Tensor = torch.empty(
             (ms, 16, self.q_attn_cols), dtype=torch.float32, device=self.device
         )
@@ -1662,6 +1665,7 @@ class Qwen4StepRunner:
                     self.dec_req_slot_ids_gpu[:bucket],
                     qsa_scores_buf=self.qsa_scores_buf[:bucket],
                     qsa_page_mask_buf=self.qsa_page_mask_buf[:bucket],
+                    qsa_top512_buf=self.qsa_top512_buf[:bucket],
                     partial_acc=self.partial_acc_buf[:bucket],
                     partial_m=self.partial_m_buf[:bucket],
                     partial_l=self.partial_l_buf[:bucket],
@@ -2302,8 +2306,17 @@ class Qwen4StepRunner:
         is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
         is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
         restored_seq_indices: frozenset[int] = frozenset()
+        max_seq_len = int(seq_lens_np.max()) if num_seqs > 0 else 0
+        active_pages = min(self.max_pages_per_seq, max(1, (max_seq_len + 15) // 16 + 1))
+        use_active_pt_slice = active_pages * 2 < self.max_pages_per_seq
         pt_end = max_slot_end * self.max_pages_per_seq
-        np.copyto(self._page_table_np[parity][:max_slot_end], pt_np)
+        if use_active_pt_slice:
+            np.copyto(
+                self._page_table_np[parity][:max_slot_end, :active_pages],
+                pt_np[:, :active_pages],
+            )
+        else:
+            np.copyto(self._page_table_np[parity][:max_slot_end], pt_np)
 
         self.start_events[parity].record()
         if is_decode:
@@ -2320,8 +2333,19 @@ class Qwen4StepRunner:
                 io[2 * db + num_seqs : 2 * db + bucket] = self.dummy_slot
                 io[3 * db + num_seqs : 3 * db + bucket] = 0
             io[self._dec_mode_offset] = 1 if header.flags & STEP_FLAG_DEVICE_TOKENS else 0
-            io_end = self._dec_pt_offset + pt_end
-            self.dec_io_gpu[:io_end].copy_(self.dec_io_cpu[parity, :io_end], non_blocking=True)
+            if use_active_pt_slice:
+                self.dec_io_gpu[: self._dec_pt_offset].copy_(
+                    self.dec_io_cpu[parity, : self._dec_pt_offset], non_blocking=True
+                )
+                self.page_table_gpu[:max_slot_end, :active_pages].copy_(
+                    self.page_table_cpu[parity][:max_slot_end, :active_pages],
+                    non_blocking=True,
+                )
+            else:
+                io_end = self._dec_pt_offset + pt_end
+                self.dec_io_gpu[:io_end].copy_(
+                    self.dec_io_cpu[parity, :io_end], non_blocking=True
+                )
 
             self.decode_graphs[bucket].replay()
             if self.exec_auditor.enabled:
@@ -2365,9 +2389,15 @@ class Qwen4StepRunner:
             if self.rank == 0:
                 self._copy_out_io_to_host(num_seqs, parity)
         else:
-            self.page_table_gpu[:max_slot_end].copy_(
-                self.page_table_cpu[parity][:max_slot_end], non_blocking=True
-            )
+            if use_active_pt_slice:
+                self.page_table_gpu[:max_slot_end, :active_pages].copy_(
+                    self.page_table_cpu[parity][:max_slot_end, :active_pages],
+                    non_blocking=True,
+                )
+            else:
+                self.page_table_gpu[:max_slot_end].copy_(
+                    self.page_table_cpu[parity][:max_slot_end], non_blocking=True
+                )
             q_lens = q_start_np[1:] - q_start_np[:-1]
             width = self.num_spec_tokens + 1
             v_bucket = (
