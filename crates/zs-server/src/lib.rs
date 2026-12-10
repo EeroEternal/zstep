@@ -1192,7 +1192,7 @@ fn resolve_run_speculative_config(
         num_speculative_tokens,
         prompt_lookup_max: args.prompt_lookup_max.unwrap_or(5),
         prompt_lookup_min: args.prompt_lookup_min.unwrap_or(2),
-        allow_stochastic_verify: false,
+        ..SpeculativeConfig::default()
     };
     cfg.validate()?;
     if method == SpeculativeMethod::Dspark && !is_dsv41 {

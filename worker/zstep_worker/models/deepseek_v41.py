@@ -73,6 +73,7 @@ from zstep_worker.kv_dram_tier import HostDramKvTier
 from zstep_worker.models._deepseek_v41_common import (
     can_use_ragged_verify_graph,
     stage_and_sample_stochastic_logits,
+    stage_and_sample_stochastic_verify_logits,
 )
 from zstep_worker.models._deepseek_v41_vllm_patches import (
     apply_vllm_sm120_dsv41_patches,
@@ -352,6 +353,8 @@ class DeepSeekV41StepRunner:
         self._gpu_bt_raw_pt: np.ndarray | None = None
         self.verify_graph_aux: dict[int, list[torch.Tensor] | None] = {}
         self.long_verify_graph_aux: dict[int, list[torch.Tensor] | None] = {}
+        self.verify_graph_hidden: dict[int, torch.Tensor] = {}
+        self.long_verify_graph_hidden: dict[int, torch.Tensor] = {}
         self.dspark_drafter: Any | None = None
         self._last_verify_bt_sig: tuple[int, tuple[int, ...]] | None = None
         self._last_verify_graph_is_long: bool = False
@@ -1130,17 +1133,18 @@ class DeepSeekV41StepRunner:
             dtype=torch.bfloat16,
             device=self.device,
         )
+        max_sample_buf = max(ms, self.max_step_tokens)
         self.sample_temp_cpu: torch.Tensor = torch.zeros(
-            (2, ms), dtype=torch.float32, pin_memory=True
+            (2, max_sample_buf), dtype=torch.float32, pin_memory=True
         )
         self.sample_top_p_cpu: torch.Tensor = torch.ones(
-            (2, ms), dtype=torch.float32, pin_memory=True
+            (2, max_sample_buf), dtype=torch.float32, pin_memory=True
         )
         self.sample_top_k_cpu: torch.Tensor = torch.zeros(
-            (2, ms), dtype=torch.int32, pin_memory=True
+            (2, max_sample_buf), dtype=torch.int32, pin_memory=True
         )
         self.sample_seed_cpu: torch.Tensor = torch.zeros(
-            (2, ms), dtype=torch.int64, pin_memory=True
+            (2, max_sample_buf), dtype=torch.int64, pin_memory=True
         )
         self._sample_temp_np: list[np.ndarray] = [
             self.sample_temp_cpu[0].numpy(),
@@ -1159,16 +1163,16 @@ class DeepSeekV41StepRunner:
             self.sample_seed_cpu[1].numpy(),
         ]
         self.sample_temp_gpu: torch.Tensor = torch.zeros(
-            ms, dtype=torch.float32, device=self.device
+            max_sample_buf, dtype=torch.float32, device=self.device
         )
         self.sample_top_p_gpu: torch.Tensor = torch.ones(
-            ms, dtype=torch.float32, device=self.device
+            max_sample_buf, dtype=torch.float32, device=self.device
         )
         self.sample_top_k_gpu: torch.Tensor = torch.zeros(
-            ms, dtype=torch.int32, device=self.device
+            max_sample_buf, dtype=torch.int32, device=self.device
         )
         self.sample_seed_gpu: torch.Tensor = torch.zeros(
-            ms, dtype=torch.int64, device=self.device
+            max_sample_buf, dtype=torch.int64, device=self.device
         )
         self.sample_pres_pen_cpu: torch.Tensor = torch.zeros(
             (2, ms), dtype=torch.float32, pin_memory=True
@@ -2544,6 +2548,40 @@ class DeepSeekV41StepRunner:
             use_logit_mask=use_logit_mask,
         )
 
+    def _apply_stochastic_verify_sampling(
+        self,
+        plan: StepPlanView,
+        local_logits: torch.Tensor,
+        num_seqs: int,
+        q_start_np: np.ndarray,
+        total_tokens: int,
+        parity: int,
+    ) -> None:
+        stage_and_sample_stochastic_verify_logits(
+            plan=plan,
+            logits=local_logits,
+            num_seqs=num_seqs,
+            q_start_np=q_start_np,
+            total_tokens=total_tokens,
+            vocab_size=self.vocab_size,
+            world_size=self.tp_size,
+            tp_group=self.tp_device_group,
+            temp_np=self._sample_temp_np[parity],
+            top_p_np=self._sample_top_p_np[parity],
+            top_k_np=self._sample_top_k_np[parity],
+            seed_np=self._sample_seed_np[parity],
+            temp_cpu=self.sample_temp_cpu[parity],
+            top_p_cpu=self.sample_top_p_cpu[parity],
+            top_k_cpu=self.sample_top_k_cpu[parity],
+            seed_cpu=self.sample_seed_cpu[parity],
+            temp_gpu=self.sample_temp_gpu,
+            top_p_gpu=self.sample_top_p_gpu,
+            top_k_gpu=self.sample_top_k_gpu,
+            seed_gpu=self.sample_seed_gpu,
+            out_tokens_gpu=self.out_tokens_gpu,
+            out_logprobs_gpu=self.out_logprobs_gpu,
+        )
+
     @torch.inference_mode()
     def _warmup_and_capture_decode_graphs(self) -> None:
         from contextlib import ExitStack
@@ -3413,6 +3451,7 @@ class DeepSeekV41StepRunner:
             capture_stream.synchronize()
             graph = torch.cuda.CUDAGraph()
             aux: list[torch.Tensor] | None = None
+            captured_hidden: torch.Tensor | None = None
             with set_forward_context(
                 attn_meta,
                 self.vllm_config,
@@ -3465,6 +3504,7 @@ class DeepSeekV41StepRunner:
                             hidden, aux = output
                         else:
                             hidden, aux = output, None
+                        captured_hidden = hidden
                         self._sample_rows_into_argmax(
                             hidden, None, rows, all_ranks=True
                         )
@@ -3478,6 +3518,12 @@ class DeepSeekV41StepRunner:
             dist.barrier(group=self.exchange_group)
             (self.long_verify_graphs if is_long else self.verify_graphs)[bucket] = graph
             (self.long_verify_graph_aux if is_long else self.verify_graph_aux)[bucket] = aux
+            if captured_hidden is not None:
+                (
+                    self.long_verify_graph_hidden
+                    if is_long
+                    else self.verify_graph_hidden
+                )[bucket] = captured_hidden
 
     def watched_triton_kernels(self) -> list[tuple[str, object]]:
         import vllm.models.deepseek_v41.attention as dsv41_attn
@@ -4297,14 +4343,38 @@ class DeepSeekV41StepRunner:
                             if raw_aux is not None
                             else None
                         )
-                        self.out_tokens_cpu[parity, :num_sample].copy_(
-                            self.out_tokens_gpu.index_select(0, real_rows_gpu),
-                            non_blocking=True,
-                        )
-                        self.out_logprobs_cpu[parity, :num_sample].copy_(
-                            self.out_logprobs_gpu.index_select(0, real_rows_gpu),
-                            non_blocking=True,
-                        )
+                        if self.is_last_pp and is_sampling and num_sample > 0:
+                            raw_hidden = (
+                                self.long_verify_graph_hidden[v_bucket]
+                                if use_long_verify_graph
+                                else self.verify_graph_hidden[v_bucket]
+                            )
+                            local_logits = self.model.compute_logits_local(
+                                raw_hidden.index_select(0, real_rows_gpu)
+                            )
+                            self._apply_stochastic_verify_sampling(
+                                plan,
+                                local_logits,
+                                num_seqs,
+                                q_start_np,
+                                num_sample,
+                                parity,
+                            )
+                            self.out_tokens_cpu[parity, :num_sample].copy_(
+                                self.out_tokens_gpu[:num_sample], non_blocking=True
+                            )
+                            self.out_logprobs_cpu[parity, :num_sample].copy_(
+                                self.out_logprobs_gpu[:num_sample], non_blocking=True
+                            )
+                        else:
+                            self.out_tokens_cpu[parity, :num_sample].copy_(
+                                self.out_tokens_gpu.index_select(0, real_rows_gpu),
+                                non_blocking=True,
+                            )
+                            self.out_logprobs_cpu[parity, :num_sample].copy_(
+                                self.out_logprobs_gpu.index_select(0, real_rows_gpu),
+                                non_blocking=True,
+                            )
                     else:
                         self._last_verify_graph_bucket = v_bucket
                         self._last_verify_graph_is_long = use_long_verify_graph
@@ -4313,6 +4383,23 @@ class DeepSeekV41StepRunner:
                             if raw_aux is not None
                             else None
                         )
+                        if self.is_last_pp and is_sampling and num_sample > 0:
+                            raw_hidden = (
+                                self.long_verify_graph_hidden[v_bucket]
+                                if use_long_verify_graph
+                                else self.verify_graph_hidden[v_bucket]
+                            )
+                            local_logits = self.model.compute_logits_local(
+                                raw_hidden[:num_sample]
+                            )
+                            self._apply_stochastic_verify_sampling(
+                                plan,
+                                local_logits,
+                                num_seqs,
+                                q_start_np,
+                                num_sample,
+                                parity,
+                            )
                         self.out_tokens_cpu[parity, :num_sample].copy_(
                             self.out_tokens_gpu[:num_sample], non_blocking=True
                         )
@@ -4453,7 +4540,22 @@ class DeepSeekV41StepRunner:
             max_q_len = int(q_lens.max())
             min_q_len = int(q_lens.min())
             max_s_len = int(seq_lens_np.max())
-            pw_b = None if is_spec_step else self._select_piecewise_bucket(total_tokens)
+            is_eager_verify = (
+                is_spec_step and num_sample == total_tokens and total_tokens > num_seqs
+            )
+            cand_pw_b = (
+                None
+                if is_eager_verify
+                else self._select_piecewise_bucket(total_tokens)
+            )
+            if (
+                cand_pw_b is not None
+                and is_spec_step
+                and self.dspark_drafter is not None
+                and self.piecewise_aux_outputs.get(cand_pw_b) is None
+            ):
+                cand_pw_b = None
+            pw_b = cand_pw_b
             use_pp2_prefill = (
                 pw_b is None
                 and self.pp_size > 1
@@ -4523,7 +4625,7 @@ class DeepSeekV41StepRunner:
             if self.exec_auditor.enabled:
                 if pw_b is not None:
                     self.exec_auditor.record_graph_step(
-                        phase="decode" if is_decode else ("verify" if is_spec_step else "prefill"),
+                        phase="decode" if is_decode else ("verify" if is_eager_verify else "prefill"),
                         num_tokens=total_tokens,
                         bucket=pw_b,
                         used_graph=True,
@@ -4701,15 +4803,25 @@ class DeepSeekV41StepRunner:
                         return_local_logits=is_sampling,
                     )
                     if is_sampling and local_logits is not None:
-                        self._apply_stochastic_sampling(
-                            plan,
-                            local_logits,
-                            num_sample,
-                            parity,
-                            use_penalty=is_penalty,
-                            use_logit_mask=is_logit_mask,
-                            sample_slots_np=slot_np[sample_rows_np],
-                        )
+                        if is_eager_verify:
+                            self._apply_stochastic_verify_sampling(
+                                plan,
+                                local_logits,
+                                num_seqs,
+                                q_start_np,
+                                num_sample,
+                                parity,
+                            )
+                        else:
+                            self._apply_stochastic_sampling(
+                                plan,
+                                local_logits,
+                                num_sample,
+                                parity,
+                                use_penalty=is_penalty,
+                                use_logit_mask=is_logit_mask,
+                                sample_slots_np=slot_np[sample_rows_np],
+                            )
             if self.pp_size == 1 and is_decode:
                 self._commit_decode_slot_state(num_seqs)
 
@@ -4720,6 +4832,27 @@ class DeepSeekV41StepRunner:
                 self.out_logprobs_cpu[parity, :num_sample].copy_(
                     self.out_logprobs_gpu[:num_sample], non_blocking=True
                 )
+            if (
+                is_spec_step
+                and not is_decode
+                and not is_eager_verify
+                and self.is_last_pp
+                and self.dspark_drafter is not None
+                and num_sample <= num_seqs
+                and not dspark_ctx_prestored
+                and aux_hidden_states is not None
+            ):
+                ctx_sm = (
+                    self.swa_slot_mapping_gpu[:total_tokens]
+                    if self._swa_pool is not None
+                    else self.slot_mapping_gpu[:total_tokens]
+                )
+                self.dspark_drafter.store_prefill_microbatch_ctx(
+                    aux_hidden_states,
+                    self.positions_gpu[:total_tokens],
+                    ctx_sm,
+                )
+                dspark_ctx_prestored = True
             num_out = num_sample if self.is_last_pp else 0
 
         self.end_events[parity].record()
@@ -4848,6 +4981,8 @@ class DeepSeekV41StepRunner:
         self.long_verify_graphs.clear()
         self.verify_graph_aux.clear()
         self.long_verify_graph_aux.clear()
+        self.verify_graph_hidden.clear()
+        self.long_verify_graph_hidden.clear()
         if self.dspark_drafter is not None:
             self.dspark_drafter.close()
         if self.dram_kv_tier is not None:
@@ -5019,6 +5154,8 @@ class DeepSeekV41StepRunner:
         self.long_verify_graphs.clear()
         self.verify_graph_aux.clear()
         self.long_verify_graph_aux.clear()
+        self.verify_graph_hidden.clear()
+        self.long_verify_graph_hidden.clear()
         if self.dspark_drafter is not None:
             self.dspark_drafter.close()
         if self.dram_kv_tier is not None:

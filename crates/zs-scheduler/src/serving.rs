@@ -381,6 +381,10 @@ struct ActiveSequence {
     generated_tokens: Vec<i32>,
     generated_top2: Vec<StepTop2Logits>,
     pending_draft_tokens: Vec<i32>,
+    /// True while contiguous DSpark context KV has been populated for every token of this sequence.
+    /// Set to `false` if any prefill/decode step runs without DSpark (`is_dspark_verify == 0`),
+    /// preventing stale context-KV re-entry when concurrency later drops below `max_spec_batch_size`.
+    dspark_ctx_valid: bool,
     staged_verify: Option<(usize, usize)>,
     target_output_len: usize,
     sampling: SamplingParams,
@@ -554,6 +558,9 @@ impl ActiveSequence {
 
     fn refresh_draft_tokens(&mut self, neural_drafts: &[i32], config: &SpeculativeConfig) {
         self.pending_draft_tokens.clear();
+        if config.method == SpeculativeMethod::Dspark && !self.dspark_ctx_valid {
+            return;
+        }
         if self.sampling.needs_sampler()
             && !(config.allow_stochastic_verify
                 && !self.sampling.has_penalty()
@@ -958,6 +965,7 @@ fn admit_request_into_sequence(
         generated_tokens: Vec::with_capacity(req.target_output_len),
         generated_top2: Vec::new(),
         pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
         staged_verify: None,
         target_output_len: req.target_output_len,
         sampling: req.sampling,
@@ -2878,7 +2886,9 @@ impl ServingEngine {
                     page_block_tokens,
                     step_now,
                 )?;
-                let step_tokens_per_seq = if self.speculative.enabled() {
+                let spec_active_for_step =
+                    self.speculative.enabled() && !self.speculative.is_batch_bypassed(active.len());
+                let step_tokens_per_seq = if spec_active_for_step {
                     1 + 2 * self.speculative.num_speculative_tokens
                 } else {
                     1
@@ -3054,8 +3064,10 @@ impl ServingEngine {
                         let overlap_kv_fits =
                             decode_extra_kv_pages_needed(&active, page_block_tokens, 1)
                                 <= self.reclaimable_kv_pages();
+                        let spec_active_for_overlap = self.speculative.enabled()
+                            && !self.speculative.is_batch_bypassed(active.len());
                         let promise = self.device_token_overlap
-                            && !self.speculative.enabled()
+                            && !spec_active_for_overlap
                             && overlap_kv_fits
                             && self.plan_flags(step_id)? & STEP_FLAG_DECODE_ONLY != 0
                             && decode_continues_for_all(
@@ -3091,7 +3103,9 @@ impl ServingEngine {
                 let next_overlap_kv_fits =
                     decode_extra_kv_pages_needed(&active, page_block_tokens, 1)
                         <= self.reclaimable_kv_pages();
-                let promise = !self.speculative.enabled()
+                let spec_active_for_next =
+                    self.speculative.enabled() && !self.speculative.is_batch_bypassed(active.len());
+                let promise = !spec_active_for_next
                     && next_overlap_kv_fits
                     && decode_continues_for_all(&active, waiting_admissible, 1, has_prefix_cache);
                 let mut flags = STEP_FLAG_DEVICE_TOKENS;
@@ -3116,11 +3130,13 @@ impl ServingEngine {
                     max_ctx,
                     has_prefix_cache,
                 );
+            let spec_active_for_overlap =
+                self.speculative.enabled() && !self.speculative.is_batch_bypassed(active.len());
             let can_overlap_next = !publish_next
                 && !was_pp_1f1b
                 && ahead_promise.is_none()
                 && !will_enter_1f1b
-                && !self.speculative.enabled()
+                && !spec_active_for_overlap
                 && decode_extra_kv_pages_needed(&active, page_block_tokens, 1)
                     <= self.reclaimable_kv_pages()
                 && decode_continues_for_all(&active, waiting_admissible, 0, has_prefix_cache);
@@ -3333,6 +3349,7 @@ impl ServingEngine {
         let mut any_penalty = false;
         let mut any_logit_mask = false;
         let mut any_multimodal = false;
+        let mut staged_active_indices: Vec<usize> = Vec::new();
 
         let partial_indices = ordered_partial_prefill_indices(active, self.prefill_policy, now);
         for active_idx in partial_indices {
@@ -3373,6 +3390,7 @@ impl ServingEngine {
                 any_logit_mask = true;
                 any_sampling = true;
             }
+            staged_active_indices.push(active_idx);
             token_cursor += chunk_end - chunk_start;
             num_seqs += 1;
         }
@@ -3457,6 +3475,7 @@ impl ServingEngine {
                 any_sampling = true;
             }
             slot_to_active[slot_id] = active.len();
+            staged_active_indices.push(active.len());
             active.push(seq);
             token_cursor += chunk_end - chunk_start;
             num_seqs += 1;
@@ -3466,6 +3485,18 @@ impl ServingEngine {
             return Err(EngineError::Protocol(
                 "prefill step scheduled zero sequences".to_owned(),
             ));
+        }
+
+        let spec_bypassed = self
+            .speculative
+            .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
+        let is_dspark_verify =
+            self.speculative.method.is_neural() && !any_logit_mask && !spec_bypassed;
+        if self.speculative.method == SpeculativeMethod::Dspark && !is_dspark_verify {
+            for idx in staged_active_indices {
+                active[idx].dspark_ctx_valid = false;
+                active[idx].pending_draft_tokens.clear();
+            }
         }
 
         let mut plan = self.coordinator.plan_slot_mut(step_id)?;
@@ -3499,7 +3530,7 @@ impl ServingEngine {
             num_decoder_rows: token_cursor as u32,
             decoder_graph_bucket: 0,
             num_sample_rows: num_sample_rows as u32,
-            is_dspark_verify: u32::from(self.speculative.method.is_neural() && !any_logit_mask),
+            is_dspark_verify: u32::from(is_dspark_verify),
             flags,
             _reserved: [0; 3],
         };
@@ -3566,7 +3597,10 @@ impl ServingEngine {
         // Pass 1 (Region 0): Reserve KV pages and stage all prompt-complete active decode
         // sequences first so in-flight decodes never starve. When speculative decoding is
         // active (`spec_mixed_prefill`), stage `1 + num_drafts` tokens per decode sequence.
-        let spec_active = self.speculative.enabled();
+        let spec_bypassed = self
+            .speculative
+            .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
+        let spec_active = self.speculative.enabled() && !spec_bypassed;
         let max_ctx = self
             .coordinator
             .config()
@@ -3922,6 +3956,17 @@ impl ServingEngine {
             &self.shadow_page_table,
             &mut self.dirty_pt_slots,
         )?;
+        let mixed_spec_bypassed = self
+            .speculative
+            .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
+        let mixed_is_dspark_verify =
+            self.speculative.method.is_neural() && !any_logit_mask && !mixed_spec_bypassed;
+        if self.speculative.method == SpeculativeMethod::Dspark && !mixed_is_dspark_verify {
+            for seq in active.iter_mut() {
+                seq.dspark_ctx_valid = false;
+                seq.pending_draft_tokens.clear();
+            }
+        }
         *plan.header_mut()? = StepHeader {
             step_id: AtomicU64::new(0),
             opcode: StepOpcode::NormalStep as u32,
@@ -3931,7 +3976,7 @@ impl ServingEngine {
             num_decoder_rows: token_cursor as u32,
             decoder_graph_bucket: bucket,
             num_sample_rows: num_sample_rows as u32,
-            is_dspark_verify: u32::from(self.speculative.method.is_neural() && !any_logit_mask),
+            is_dspark_verify: u32::from(mixed_is_dspark_verify),
             flags,
             _reserved: [0; 3],
         };
@@ -4371,6 +4416,11 @@ impl ServingEngine {
         max_pages_per_seq: usize,
         commit_tokens_immediately: bool,
     ) -> Result<()> {
+        let decode_count = active
+            .iter()
+            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            .count();
+        let spec_bypassed = self.speculative.is_batch_bypassed(decode_count);
         let any_constraint = active
             .iter()
             .any(|seq| seq.prefilled_tokens == seq.prompt_tokens.len() && seq.constraint.is_some());
@@ -4383,13 +4433,19 @@ impl ServingEngine {
         });
         let allow_spec_with_sampling =
             self.speculative.allow_stochastic_verify && !any_constraint && !any_penalty;
-        let has_drafts = (!any_sampling || allow_spec_with_sampling)
+        let all_dspark_ctx_valid = self.speculative.method != SpeculativeMethod::Dspark
+            || active
+                .iter()
+                .all(|seq| seq.prefilled_tokens != seq.prompt_tokens.len() || seq.dspark_ctx_valid);
+        let has_drafts = !spec_bypassed
+            && all_dspark_ctx_valid
+            && (!any_sampling || allow_spec_with_sampling)
             && active.iter().any(|seq| {
                 seq.prefilled_tokens == seq.prompt_tokens.len()
                     && !seq.pending_draft_tokens.is_empty()
                     && seq.generated_tokens.len() + 1 < seq.target_output_len
             });
-        if self.speculative.enabled() {
+        if self.speculative.enabled() && !spec_bypassed {
             if !commit_tokens_immediately {
                 return Err(EngineError::Protocol(
                     "speculative decode cannot be pre-staged before drafts are harvested"
@@ -4405,10 +4461,16 @@ impl ServingEngine {
                 );
             }
         }
-        let num_seqs = active
-            .iter()
-            .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
-            .count();
+        if self.speculative.method == SpeculativeMethod::Dspark {
+            for seq in active
+                .iter_mut()
+                .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+            {
+                seq.dspark_ctx_valid = false;
+                seq.pending_draft_tokens.clear();
+            }
+        }
+        let num_seqs = decode_count;
         if num_seqs == 0 {
             return Err(EngineError::Protocol(
                 "decode step scheduled zero prompt-complete sequences".to_owned(),

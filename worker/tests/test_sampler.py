@@ -423,3 +423,102 @@ def test_apply_logit_bitmask_and_mixed_batch_sampling() -> None:
     assert ru_lps.tolist() == [1.0, 5.0, 5.0]
 
 
+def test_stage_and_sample_stochastic_verify_logits_expands_rows_with_independent_seeds() -> None:
+    from typing import Any, cast
+
+    import numpy as np
+    from zstep_worker.models._deepseek_v41_common import (
+        stage_and_sample_stochastic_verify_logits,
+    )
+
+    class _FakePlan:
+        def temperatures(self, n: int) -> np.ndarray:
+            return np.array([1.0, 0.0], dtype=np.float32)[:n]
+
+        def top_p(self, n: int) -> np.ndarray:
+            return np.array([1.0, 1.0], dtype=np.float32)[:n]
+
+        def top_k(self, n: int) -> np.ndarray:
+            return np.array([0, 0], dtype=np.int32)[:n]
+
+        def rng_seeds(self, n: int) -> np.ndarray:
+            return np.array([0x1234_5678_9ABC_DEF0, 7], dtype=np.uint64)[:n]
+
+    fake_plan: Any = cast(Any, _FakePlan())
+    # Seq 0 has 4 verify rows (stochastic T=1.0), Seq 1 has 2 verify rows (greedy T=0.0).
+    q_start = np.array([0, 4, 6], dtype=np.int32)
+    total_tokens = 6
+    logits = torch.zeros((total_tokens, 64), dtype=torch.float32)
+    logits[4:, 17] = 10.0
+    logits[4:, 3] = 5.0
+
+    temp_cpu = torch.zeros(16, dtype=torch.float32)
+    top_p_cpu = torch.ones(16, dtype=torch.float32)
+    top_k_cpu = torch.zeros(16, dtype=torch.int32)
+    seed_cpu = torch.zeros(16, dtype=torch.int64)
+    temp_gpu = torch.zeros(16, dtype=torch.float32)
+    top_p_gpu = torch.ones(16, dtype=torch.float32)
+    top_k_gpu = torch.zeros(16, dtype=torch.int32)
+    seed_gpu = torch.zeros(16, dtype=torch.int64)
+    out_tokens_gpu = torch.zeros((16, 2), dtype=torch.int32)
+    out_logprobs_gpu = torch.zeros((16, 2), dtype=torch.int32)
+
+    stage_and_sample_stochastic_verify_logits(
+        plan=fake_plan,
+        logits=logits,
+        num_seqs=2,
+        q_start_np=q_start,
+        total_tokens=total_tokens,
+        vocab_size=64,
+        world_size=1,
+        tp_group=None,
+        temp_np=temp_cpu.numpy(),
+        top_p_np=top_p_cpu.numpy(),
+        top_k_np=top_k_cpu.numpy(),
+        seed_np=seed_cpu.numpy(),
+        temp_cpu=temp_cpu,
+        top_p_cpu=top_p_cpu,
+        top_k_cpu=top_k_cpu,
+        seed_cpu=seed_cpu,
+        temp_gpu=temp_gpu,
+        top_p_gpu=top_p_gpu,
+        top_k_gpu=top_k_gpu,
+        seed_gpu=seed_gpu,
+        out_tokens_gpu=out_tokens_gpu,
+        out_logprobs_gpu=out_logprobs_gpu,
+    )
+
+    # Greedy rows deterministically pick token 17 with runner-up 3.
+    assert out_tokens_gpu[4:6, 0].tolist() == [17, 17]
+    assert out_tokens_gpu[4:6, 1].tolist() == [3, 3]
+    # Per-row SplitMix64 seeds must all be distinct across Seq 0's 4 verify rows.
+    assert len(set(seed_cpu[:4].tolist())) == 4
+    first_draw = out_tokens_gpu[:6, 0].tolist()
+
+    # Exact reproducibility on repeated invocation with identical seeds.
+    stage_and_sample_stochastic_verify_logits(
+        plan=fake_plan,
+        logits=logits,
+        num_seqs=2,
+        q_start_np=q_start,
+        total_tokens=total_tokens,
+        vocab_size=64,
+        world_size=1,
+        tp_group=None,
+        temp_np=temp_cpu.numpy(),
+        top_p_np=top_p_cpu.numpy(),
+        top_k_np=top_k_cpu.numpy(),
+        seed_np=seed_cpu.numpy(),
+        temp_cpu=temp_cpu,
+        top_p_cpu=top_p_cpu,
+        top_k_cpu=top_k_cpu,
+        seed_cpu=seed_cpu,
+        temp_gpu=temp_gpu,
+        top_p_gpu=top_p_gpu,
+        top_k_gpu=top_k_gpu,
+        seed_gpu=seed_gpu,
+        out_tokens_gpu=out_tokens_gpu,
+        out_logprobs_gpu=out_logprobs_gpu,
+    )
+    assert out_tokens_gpu[:6, 0].tolist() == first_draw
+

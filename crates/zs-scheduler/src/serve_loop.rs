@@ -1079,7 +1079,9 @@ fn online_step(
             page_block_tokens,
             step_now,
         )?;
-        let step_tokens_per_seq = if engine.speculative.enabled() {
+        let spec_active_for_step = engine.speculative.enabled()
+            && !engine.speculative.is_batch_bypassed(online.active.len());
+        let step_tokens_per_seq = if spec_active_for_step {
             1 + 2 * engine.speculative.num_speculative_tokens
         } else {
             1
@@ -1295,8 +1297,10 @@ fn online_step(
                 let overlap_kv_fits =
                     decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
                         <= engine.reclaimable_kv_pages();
+                let spec_active_for_overlap = engine.speculative.enabled()
+                    && !engine.speculative.is_batch_bypassed(online.active.len());
                 let promise = engine.device_token_overlap
-                    && !engine.speculative.enabled()
+                    && !spec_active_for_overlap
                     && !stop_overlap
                     && overlap_kv_fits
                     && engine.plan_flags(step_id)? & STEP_FLAG_DECODE_ONLY != 0
@@ -1328,7 +1332,10 @@ fn online_step(
             let next_overlap_kv_fits =
                 decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
                     <= engine.reclaimable_kv_pages();
-            let next_promise = !stop_overlap
+            let spec_active_for_next = engine.speculative.enabled()
+                && !engine.speculative.is_batch_bypassed(online.active.len());
+            let next_promise = !spec_active_for_next
+                && !stop_overlap
                 && next_overlap_kv_fits
                 && decode_continues_for_all(
                     &online.active,
@@ -1346,7 +1353,8 @@ fn online_step(
             online.published_ahead = Some((next_sid, next_promise));
         } else if ahead_promise.is_none()
             && !engine.device_token_overlap
-            && !engine.speculative.enabled()
+            && !(engine.speculative.enabled()
+                && !engine.speculative.is_batch_bypassed(online.active.len()))
             && !stop_overlap
             && decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
                 <= engine.reclaimable_kv_pages()
@@ -2042,6 +2050,7 @@ mod tests {
                     generated_tokens: Vec::new(),
                     generated_top2: Vec::new(),
                     pending_draft_tokens: Vec::new(),
+                    dspark_ctx_valid: true,
                     staged_verify: None,
                     sampling: SamplingParams::default(),
                     constraint: None,
@@ -2215,6 +2224,7 @@ mod tests {
             generated_tokens: vec![151645],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2312,6 +2322,7 @@ mod tests {
             generated_tokens: vec![151645],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2348,6 +2359,7 @@ mod tests {
             generated_tokens: vec![42],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2762,6 +2774,7 @@ mod tests {
             generated_tokens: vec![42, 151645],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2801,6 +2814,7 @@ mod tests {
             generated_tokens: vec![76, 77],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2915,6 +2929,7 @@ mod tests {
                 generated_tokens: vec![1; gen_len],
                 generated_top2: Vec::new(),
                 pending_draft_tokens: Vec::new(),
+                dspark_ctx_valid: true,
                 staged_verify: None,
                 sampling: SamplingParams::default(),
                 constraint: None,

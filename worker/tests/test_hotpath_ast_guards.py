@@ -670,6 +670,9 @@ def test_sampler_callsite_kwargs_match_definitions() -> None:
     targets = {
         "sample_tp8_logits": WORKER_PKG / "sampler.py",
         "stage_and_sample_stochastic_logits": WORKER_PKG / "models" / "_deepseek_v41_common.py",
+        "stage_and_sample_stochastic_verify_logits": WORKER_PKG
+        / "models"
+        / "_deepseek_v41_common.py",
     }
     valid_kwargs: dict[str, set[str]] = {}
     for fn_name, def_path in targets.items():

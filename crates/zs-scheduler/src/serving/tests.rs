@@ -90,6 +90,7 @@ fn active_sequence_kv_page_growth_and_raii_release() {
             generated_tokens: Vec::new(),
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -192,6 +193,7 @@ fn overlapped_decode_lookback_includes_token_from_inflight_step() {
         generated_tokens: Vec::new(),
         generated_top2: Vec::new(),
         pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
         staged_verify: None,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -450,6 +452,7 @@ fn engram_lookback_window_spans_prompt_boundary_and_generated_tokens() {
         generated_tokens: vec![201, 202],
         generated_top2: Vec::new(),
         pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
         staged_verify: None,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -481,7 +484,7 @@ fn ngram_drafter_uses_latest_longest_suffix_and_respects_width() {
         num_speculative_tokens: 3,
         prompt_lookup_min: 2,
         prompt_lookup_max: 4,
-        allow_stochastic_verify: false,
+        ..SpeculativeConfig::default()
     };
     let history = [1, 2, 3, 4, 9, 1, 2, 3, 4, 8, 7, 1, 2, 3, 4];
     assert_eq!(ngram_draft_tokens(&history, &config), vec![8, 7, 1]);
@@ -515,6 +518,7 @@ fn decode_continues_for_all_respects_inflight_prefill_and_waiting() {
             generated_tokens: vec![99; generated],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -594,6 +598,7 @@ fn admission_reserves_whole_request_against_earlier_promises() {
         generated_tokens: Vec::new(),
         generated_top2: Vec::new(),
         pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
         staged_verify: None,
         sampling: SamplingParams::default(),
         constraint: None,
@@ -693,6 +698,7 @@ fn inadmissible_waiting_request_keeps_overlap_open_until_retirement() {
             generated_tokens: vec![99],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1502,6 +1508,7 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
         generated_tokens: Vec::new(),
         generated_top2: Vec::new(),
         pending_draft_tokens: vec![10, 11],
+        dspark_ctx_valid: true,
         staged_verify: None,
         sampling: stochastic,
         constraint: None,
@@ -1884,6 +1891,7 @@ fn ordered_partial_prefill_indices_uses_srpt_with_starvation_promotion() {
             generated_tokens: Vec::new(),
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -1950,6 +1958,7 @@ fn pp_1f1b_cohorts_ready_requires_four_prompt_complete_sequences_with_headroom()
             generated_tokens: vec![2; generated],
             generated_top2: Vec::new(),
             pending_draft_tokens: Vec::new(),
+            dspark_ctx_valid: true,
             staged_verify: None,
             sampling: SamplingParams::default(),
             constraint: None,
@@ -2030,6 +2039,7 @@ fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
         generated_tokens: Vec::new(),
         generated_top2: Vec::new(),
         pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
         staged_verify: None,
         target_output_len: 8,
         sampling: SamplingParams::default(),
@@ -2876,4 +2886,83 @@ fn multimodal_salted_apc_keys_prevent_cross_image_prefix_collision() {
     // Different image with identical placeholder token_ids MUST NOT match the cached image pages!
     assert_eq!(tree.peek_prefix_bounded(&keys_img_b, 8), (0, 0));
     assert_eq!(tree.match_prefix(&keys_img_b).matched_tokens(), 0);
+}
+
+#[test]
+fn speculative_config_batch_bypass_and_dspark_ctx_guard() {
+    let dspark_adaptive = SpeculativeConfig {
+        method: SpeculativeMethod::Dspark,
+        num_speculative_tokens: 5,
+        max_spec_batch_size: 12,
+        allow_stochastic_verify: true,
+        ..SpeculativeConfig::default()
+    };
+    assert!(!dspark_adaptive.is_batch_bypassed(1));
+    assert!(!dspark_adaptive.is_batch_bypassed(12));
+    assert!(dspark_adaptive.is_batch_bypassed(13));
+    assert!(dspark_adaptive.is_batch_bypassed(32));
+
+    let unlimited = SpeculativeConfig {
+        method: SpeculativeMethod::Dspark,
+        num_speculative_tokens: 5,
+        max_spec_batch_size: 0,
+        ..SpeculativeConfig::default()
+    };
+    assert!(!unlimited.is_batch_bypassed(128));
+
+    let slot_pool = SlotPool::new(2);
+    let now = Instant::now();
+    let mut seq = ActiveSequence {
+        request_id: 7,
+        slot_lease: slot_pool.allocate().expect("slot"),
+        prefix_lease: None,
+        kv_leases: Vec::new(),
+        page_ids: vec![0],
+        prompt_tokens: vec![1, 2, 3, 4],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 4,
+        computed_prompt_tokens: 4,
+        cached_prefix_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 4,
+        last_token: 4,
+        generated_tokens: Vec::new(),
+        generated_top2: Vec::new(),
+        pending_draft_tokens: Vec::new(),
+        dspark_ctx_valid: true,
+        staged_verify: None,
+        sampling: SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 40,
+            seed: 42,
+            ..SamplingParams::default()
+        },
+        constraint: None,
+        target_output_len: 16,
+        reserved_pages: 1,
+        permit_time: now,
+        submit_time: now,
+        first_token_time: None,
+        last_token_time: None,
+    };
+
+    // Lossless stochastic DSpark accepts drafts when no penalties/constraints are active.
+    seq.refresh_draft_tokens(&[11, 12, 13, 14, 15], &dspark_adaptive);
+    assert_eq!(seq.pending_draft_tokens, vec![11, 12, 13, 14, 15]);
+
+    // Presence/frequency penalties suppress speculative draft submission.
+    seq.sampling.presence_penalty = 0.5;
+    seq.refresh_draft_tokens(&[11, 12, 13, 14, 15], &dspark_adaptive);
+    assert!(seq.pending_draft_tokens.is_empty());
+
+    // Once DSpark context KV is invalidated by a bypassed high-concurrency step,
+    // drafts stay suppressed so stale context KV is never attended.
+    seq.sampling.presence_penalty = 0.0;
+    seq.dspark_ctx_valid = false;
+    seq.refresh_draft_tokens(&[11, 12, 13, 14, 15], &dspark_adaptive);
+    assert!(seq.pending_draft_tokens.is_empty());
 }

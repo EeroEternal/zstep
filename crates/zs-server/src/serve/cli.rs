@@ -188,6 +188,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--allreduce-threads",
         "--speculative-method",
         "--num-speculative-tokens",
+        "--max-spec-batch-size",
         "--prompt-lookup-max",
         "--prompt-lookup-min",
     ];
@@ -581,6 +582,14 @@ impl ServeArgs {
                     .to_owned(),
             );
         }
+        if speculative_method == SpeculativeMethod::None
+            && values.contains_key("--max-spec-batch-size")
+        {
+            return Err(
+                "--max-spec-batch-size requires --speculative-method dspark, dfly2, mtp, or ngram"
+                    .to_owned(),
+            );
+        }
         if speculative_method != SpeculativeMethod::Ngram
             && (values.contains_key("--prompt-lookup-max")
                 || values.contains_key("--prompt-lookup-min"))
@@ -602,8 +611,14 @@ impl ServeArgs {
                 }
             }
         };
-        let allow_stochastic_verify = is_qwen4
-            && speculative_method == SpeculativeMethod::Mtp
+        let default_max_spec_batch = if is_dsv41 && speculative_method == SpeculativeMethod::Dspark
+        {
+            12usize
+        } else {
+            0usize
+        };
+        let allow_stochastic_verify = ((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
+            || (is_dsv41 && speculative_method == SpeculativeMethod::Dspark))
             && !is_ascend_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
         let speculative = SpeculativeConfig {
@@ -615,6 +630,11 @@ impl ServeArgs {
             )?,
             prompt_lookup_max: parse_map_number(&values, "--prompt-lookup-max", 5)?,
             prompt_lookup_min: parse_map_number(&values, "--prompt-lookup-min", 2)?,
+            max_spec_batch_size: parse_map_number(
+                &values,
+                "--max-spec-batch-size",
+                default_max_spec_batch,
+            )?,
             allow_stochastic_verify,
         };
         speculative.validate()?;
