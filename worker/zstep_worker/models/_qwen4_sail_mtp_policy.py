@@ -344,13 +344,15 @@ def resolve_qwen4_longctx_seq_tiers(
 ) -> tuple[int, ...]:
     """Return sorted sequence-length capture tiers for QSA long-context CUDA Graphs.
 
-    Splitting 1M capture into ``(16384, 131072, 1048576)`` avoids launching 1M-width
-    indexer score/gather grids during 8K/32K/128K serving.
+    Splitting 1M capture into ``(16384, 147456, 1048576)`` avoids launching 1M-width
+    indexer score/gather grids during 8K/32K/128K serving while leaving 16K tokens
+    of output headroom above 128K prompts so 128K+output decoding never overflows
+    into the batch-8 1M tier.
     """
     if max_model_len <= indexer_budget:
         return ()
     tiers: list[int] = []
-    for cap in (16_384, 131_072):
+    for cap in (16_384, 147_456):
         if indexer_budget < cap < max_model_len:
             tiers.append(cap)
     tiers.append(max_model_len)
