@@ -196,3 +196,97 @@ def stage_and_sample_stochastic_logits(
     out_tokens_gpu[:count, 1].copy_(ru_toks)
     out_logprobs_gpu[:count, 0].copy_(sampled_lps.view(torch.int32))
     out_logprobs_gpu[:count, 1].copy_(ru_lps.view(torch.int32))
+
+
+def stage_and_sample_stochastic_verify_logits(
+    *,
+    plan: StepPlanView,
+    logits: torch.Tensor,
+    num_seqs: int,
+    q_start_np: np.ndarray,
+    total_tokens: int,
+    vocab_size: int,
+    world_size: int,
+    tp_group: Any | None,
+    temp_np: np.ndarray,
+    top_p_np: np.ndarray,
+    top_k_np: np.ndarray,
+    seed_np: np.ndarray,
+    temp_cpu: torch.Tensor,
+    top_p_cpu: torch.Tensor,
+    top_k_cpu: torch.Tensor,
+    seed_cpu: torch.Tensor,
+    temp_gpu: torch.Tensor,
+    top_p_gpu: torch.Tensor,
+    top_k_gpu: torch.Tensor,
+    seed_gpu: torch.Tensor,
+    out_tokens_gpu: torch.Tensor,
+    out_logprobs_gpu: torch.Tensor,
+) -> None:
+    """Exact lossless stochastic speculative verification (`T > 0`, no penalties/constraints).
+
+    Because deterministic drafters (e.g. DSpark) assign `q(d) = 1`, independently sampling
+    `Y_i ~ p_target(. | prefix, d_1..d_{i-1})` at every verify row with independent
+    SplitMix64 per-row seeds and accepting while `Y_i == d_{i+1}` matches Leviathan/Chen
+    rejection sampling identically without extending the SHM layout.
+    """
+    import torch
+
+    from zstep_worker.sampler import sample_tp8_logits
+
+    temps_seq = plan.temperatures(num_seqs)
+    top_p_seq = plan.top_p(num_seqs)
+    top_k_seq = plan.top_k(num_seqs)
+    seeds_seq = plan.rng_seeds(num_seqs)
+
+    mask64 = 0xFFFF_FFFF_FFFF_FFFF
+    for seq_idx in range(num_seqs):
+        begin = int(q_start_np[seq_idx])
+        end = int(q_start_np[seq_idx + 1])
+        temp_np[begin:end] = temps_seq[seq_idx]
+        top_p_np[begin:end] = top_p_seq[seq_idx]
+        top_k_np[begin:end] = top_k_seq[seq_idx]
+        base_seed = int(seeds_seq[seq_idx]) & mask64
+        for rel in range(end - begin):
+            if rel == 0:
+                z = base_seed
+            else:
+                x = (base_seed + rel * 0x9E37_79B9_7F4A_7C15) & mask64
+                x = ((x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9) & mask64
+                x = ((x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB) & mask64
+                z = (x ^ (x >> 31)) & mask64
+            seed_np[begin + rel] = z - (1 << 64) if z >= (1 << 63) else z
+
+    no_truncation_hint = (
+        num_seqs > 0
+        and bool((top_k_seq <= 0).all())
+        and bool((top_p_seq >= 1.0).all())
+    )
+    max_top_k_hint = (
+        int(top_k_seq.max())
+        if (not no_truncation_hint and num_seqs > 0 and bool((top_k_seq > 0).all()))
+        else 0
+    )
+
+    temp_gpu[:total_tokens].copy_(temp_cpu[:total_tokens], non_blocking=True)
+    top_p_gpu[:total_tokens].copy_(top_p_cpu[:total_tokens], non_blocking=True)
+    top_k_gpu[:total_tokens].copy_(top_k_cpu[:total_tokens], non_blocking=True)
+    seed_gpu[:total_tokens].copy_(seed_cpu[:total_tokens], non_blocking=True)
+
+    sampled, sampled_lps, ru_toks, ru_lps = sample_tp8_logits(
+        logits,
+        temperatures=temp_gpu[:total_tokens],
+        top_p=top_p_gpu[:total_tokens],
+        top_k=top_k_gpu[:total_tokens],
+        rng_seeds=seed_gpu[:total_tokens],
+        tp_group=tp_group,
+        world_size=world_size,
+        vocab_size=vocab_size,
+        return_top2=True,
+        max_top_k_hint=max_top_k_hint,
+        no_truncation_hint=no_truncation_hint,
+    )
+    out_tokens_gpu[:total_tokens, 0].copy_(sampled)
+    out_tokens_gpu[:total_tokens, 1].copy_(ru_toks)
+    out_logprobs_gpu[:total_tokens, 0].copy_(sampled_lps.view(torch.int32))
+    out_logprobs_gpu[:total_tokens, 1].copy_(ru_lps.view(torch.int32))

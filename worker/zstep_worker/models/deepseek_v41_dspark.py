@@ -688,13 +688,28 @@ class DeepSeekV41DSparkDrafter:
         positions_gpu: torch.Tensor,
         slot_mapping_gpu: torch.Tensor,
     ) -> None:
-        """Store DSpark context KV directly for a PP2 prefill microbatch on GPU."""
-        main_x = self.model.combine_hidden_states(torch.cat(aux_u, dim=-1))
-        self.model.precompute_and_store_context_kv(
-            main_x,
-            positions_gpu,
-            [slot_mapping_gpu] * self.num_draft_layers,
-        )
+        """Store DSpark context KV directly for a prefill batch/microbatch on GPU."""
+        total_rows = int(aux_u[0].shape[0])
+        if total_rows == 0:
+            return
+        if total_rows <= 8192:
+            main_x = self.model.combine_hidden_states(torch.cat(aux_u, dim=-1))
+            self.model.precompute_and_store_context_kv(
+                main_x,
+                positions_gpu,
+                [slot_mapping_gpu] * self.num_draft_layers,
+            )
+            return
+        for lo in range(0, total_rows, 8192):
+            hi = min(total_rows, lo + 8192)
+            main_x = self.model.combine_hidden_states(
+                torch.cat([a[lo:hi] for a in aux_u], dim=-1)
+            )
+            self.model.precompute_and_store_context_kv(
+                main_x,
+                positions_gpu[lo:hi],
+                [slot_mapping_gpu[lo:hi]] * self.num_draft_layers,
+            )
 
     def _draft_batch_capped(
         self,

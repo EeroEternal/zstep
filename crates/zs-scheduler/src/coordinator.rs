@@ -75,6 +75,10 @@ pub struct SpeculativeConfig {
     pub num_speculative_tokens: usize,
     pub prompt_lookup_max: usize,
     pub prompt_lookup_min: usize,
+    /// Maximum active/in-flight batch size for speculative decoding (`0` = unlimited).
+    /// When concurrency exceeds this threshold, prefill and decode bypass speculation
+    /// and run pure decode CUDA Graphs with device-token overlap.
+    pub max_spec_batch_size: usize,
     /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
     /// presence/frequency penalties or grammar constraints are active.
     pub allow_stochastic_verify: bool,
@@ -87,6 +91,7 @@ impl Default for SpeculativeConfig {
             num_speculative_tokens: 0,
             prompt_lookup_max: 5,
             prompt_lookup_min: 2,
+            max_spec_batch_size: 0,
             allow_stochastic_verify: false,
         }
     }
@@ -95,6 +100,10 @@ impl Default for SpeculativeConfig {
 impl SpeculativeConfig {
     pub fn enabled(&self) -> bool {
         self.method != SpeculativeMethod::None
+    }
+
+    pub fn is_batch_bypassed(&self, batch_size: usize) -> bool {
+        self.enabled() && self.max_spec_batch_size > 0 && batch_size > self.max_spec_batch_size
     }
 
     pub fn validate(&self) -> std::result::Result<(), String> {
