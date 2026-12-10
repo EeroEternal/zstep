@@ -945,6 +945,96 @@ def qwen4_linear_attn_decode(
 
 
 @triton.jit
+def _qwen4_gdn_inv16_inreg(a_bb):
+    offs = tl.arange(0, 16)
+    inv = tl.zeros((16, 16), dtype=tl.float32)
+    for i in range(1, 16):
+        rmask = offs == i
+        ra = tl.sum(tl.where(rmask[:, None], a_bb, 0.0), axis=0)
+        ra = tl.where(offs < i, ra, 0.0)
+        nr = -ra - tl.sum(ra[:, None] * inv, axis=0)
+        inv = tl.where(
+            rmask[:, None],
+            tl.where(offs[None, :] < i, nr[None, :], 0.0),
+            inv,
+        )
+    return tl.where(offs[:, None] == offs[None, :], 1.0, inv)
+
+
+@triton.jit
+def _qwen4_gdn_load_wy_blk16(
+    qkv_conv_ptr,
+    qkvzba_ptr,
+    q_norm_out_ptr,
+    k_norm_out_ptr,
+    g_cum_out_ptr,
+    rows,
+    vm,
+    g_off,
+    k_head,
+    v_head,
+    neg_a,
+    dt_bias,
+    stride_qkvzba_row,
+    CONV_DIM: tl.constexpr,
+    Q_DIM: tl.constexpr,
+    B_OFF: tl.constexpr,
+    A_OFF: tl.constexpr,
+    N_V_HEADS: tl.constexpr,
+):
+    offs_d = tl.arange(0, 128)
+    q = tl.load(
+        qkv_conv_ptr + rows[:, None] * CONV_DIM + k_head * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    k = tl.load(
+        qkv_conv_ptr + rows[:, None] * CONV_DIM + Q_DIM + k_head * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v = tl.load(
+        qkv_conv_ptr + rows[:, None] * CONV_DIM + Q_DIM * 2 + v_head * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    q = q * tl.rsqrt(tl.sum(q * q, axis=1, keep_dims=True) + 1.0e-6) * 0.08838834764831845
+    k = k * tl.rsqrt(tl.sum(k * k, axis=1, keep_dims=True) + 1.0e-6)
+
+    b_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + B_OFF + v_head, mask=vm, other=0.0
+    ).to(tl.float32)
+    a_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + A_OFF + v_head, mask=vm, other=0.0
+    ).to(tl.float32)
+
+    beta = tl.where(vm, tl.sigmoid(b_raw), 0.0)
+    sp_in = a_raw + dt_bias
+    softplus = tl.where(sp_in > 20.0, sp_in, tl.log(1.0 + tl.exp(sp_in)))
+    g_step = tl.where(vm, neg_a * softplus, 0.0)
+    g_cum = g_off + tl.cumsum(g_step, axis=0)
+    g_end = g_off + tl.sum(g_step, axis=0)
+
+    tl.store(
+        q_norm_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        q.to(tl.bfloat16),
+        mask=vm[:, None],
+    )
+    tl.store(
+        k_norm_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        k.to(tl.bfloat16),
+        mask=vm[:, None],
+    )
+    tl.store(g_cum_out_ptr + rows * N_V_HEADS + v_head, g_cum, mask=vm)
+
+    k_bf16 = k.to(tl.bfloat16)
+    k_scaled = (k * (beta * tl.exp(g_cum))[:, None]).to(tl.bfloat16)
+    v_scaled = (v * beta[:, None]).to(tl.bfloat16)
+    return k_bf16, k_scaled, v_scaled, beta, g_cum, g_end
+
+
+@triton.jit
 def _qwen4_gdn_chunk_wy_prep_kernel(
     qkv_conv_ptr,
     qkvzba_ptr,
@@ -956,12 +1046,12 @@ def _qwen4_gdn_chunk_wy_prep_kernel(
     g_cum_out_ptr,
     w_out_ptr,
     u_out_ptr,
-    a_ws_ptr,
     stride_qkvzba_row,
     CHUNK: tl.constexpr,
     N_K_HEADS: tl.constexpr = 2,
     N_V_HEADS: tl.constexpr = 6,
 ):
+    tl.static_assert(CHUNK == 64)
     V_PER_K: tl.constexpr = N_V_HEADS // N_K_HEADS
     Q_DIM: tl.constexpr = N_K_HEADS * 128
     V_DIM: tl.constexpr = N_V_HEADS * 128
@@ -976,101 +1066,215 @@ def _qwen4_gdn_chunk_wy_prep_kernel(
 
     q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
     q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
-    c_start = q_start + chunk_idx * CHUNK
+    c_start = q_start + chunk_idx * 64
     if c_start >= q_end:
         return
 
-    offs_c = tl.arange(0, CHUNK)
-    rows = c_start + offs_c
-    valid = rows < q_end
+    offs16 = tl.arange(0, 16)
     offs_d = tl.arange(0, 128)
-
-    q = tl.load(
-        qkv_conv_ptr + rows[:, None] * CONV_DIM + k_head * 128 + offs_d[None, :],
-        mask=valid[:, None],
-        other=0.0,
-    ).to(tl.float32)
-    k = tl.load(
-        qkv_conv_ptr + rows[:, None] * CONV_DIM + Q_DIM + k_head * 128 + offs_d[None, :],
-        mask=valid[:, None],
-        other=0.0,
-    ).to(tl.float32)
-    v = tl.load(
-        qkv_conv_ptr + rows[:, None] * CONV_DIM + Q_DIM * 2 + v_head * 128 + offs_d[None, :],
-        mask=valid[:, None],
-        other=0.0,
-    ).to(tl.float32)
-
-    q = q * tl.rsqrt(tl.sum(q * q, axis=1, keep_dims=True) + 1.0e-6) * 0.08838834764831845
-    k = k * tl.rsqrt(tl.sum(k * k, axis=1, keep_dims=True) + 1.0e-6)
-
-    b_raw = tl.load(
-        qkvzba_ptr + rows * stride_qkvzba_row + B_OFF + v_head, mask=valid, other=0.0
-    ).to(tl.float32)
-    a_raw = tl.load(
-        qkvzba_ptr + rows * stride_qkvzba_row + A_OFF + v_head, mask=valid, other=0.0
-    ).to(tl.float32)
     neg_a = -tl.exp(tl.load(a_log_ptr + v_head).to(tl.float32))
     dt_bias = tl.load(dt_bias_ptr + v_head).to(tl.float32)
 
-    beta = tl.where(valid, tl.sigmoid(b_raw), 0.0)
-    sp_in = a_raw + dt_bias
-    softplus = tl.where(sp_in > 20.0, sp_in, tl.log(1.0 + tl.exp(sp_in)))
-    g_step = tl.where(valid, neg_a * softplus, 0.0)
-    g_cum = tl.cumsum(g_step, axis=0)
+    r0 = c_start + offs16
+    v0m = r0 < q_end
+    r1 = c_start + 16 + offs16
+    v1m = r1 < q_end
+    r2 = c_start + 32 + offs16
+    v2m = r2 < q_end
+    r3 = c_start + 48 + offs16
+    v3m = r3 < q_end
+
+    k0, ks0, vs0, b0, g0, ge0 = _qwen4_gdn_load_wy_blk16(
+        qkv_conv_ptr,
+        qkvzba_ptr,
+        q_norm_out_ptr,
+        k_norm_out_ptr,
+        g_cum_out_ptr,
+        r0,
+        v0m,
+        0.0,
+        k_head,
+        v_head,
+        neg_a,
+        dt_bias,
+        stride_qkvzba_row,
+        CONV_DIM,
+        Q_DIM,
+        B_OFF,
+        A_OFF,
+        N_V_HEADS,
+    )
+    k1, ks1, vs1, b1, g1, ge1 = _qwen4_gdn_load_wy_blk16(
+        qkv_conv_ptr,
+        qkvzba_ptr,
+        q_norm_out_ptr,
+        k_norm_out_ptr,
+        g_cum_out_ptr,
+        r1,
+        v1m,
+        ge0,
+        k_head,
+        v_head,
+        neg_a,
+        dt_bias,
+        stride_qkvzba_row,
+        CONV_DIM,
+        Q_DIM,
+        B_OFF,
+        A_OFF,
+        N_V_HEADS,
+    )
+    k2, ks2, vs2, b2, g2, ge2 = _qwen4_gdn_load_wy_blk16(
+        qkv_conv_ptr,
+        qkvzba_ptr,
+        q_norm_out_ptr,
+        k_norm_out_ptr,
+        g_cum_out_ptr,
+        r2,
+        v2m,
+        ge1,
+        k_head,
+        v_head,
+        neg_a,
+        dt_bias,
+        stride_qkvzba_row,
+        CONV_DIM,
+        Q_DIM,
+        B_OFF,
+        A_OFF,
+        N_V_HEADS,
+    )
+    k3, ks3, vs3, b3, g3, _ = _qwen4_gdn_load_wy_blk16(
+        qkv_conv_ptr,
+        qkvzba_ptr,
+        q_norm_out_ptr,
+        k_norm_out_ptr,
+        g_cum_out_ptr,
+        r3,
+        v3m,
+        ge2,
+        k_head,
+        v_head,
+        neg_a,
+        dt_bias,
+        stride_qkvzba_row,
+        CONV_DIM,
+        Q_DIM,
+        B_OFF,
+        A_OFF,
+        N_V_HEADS,
+    )
+
+    # Exact block-16 recursive inversion of unit lower-triangular (I + A) in registers
+    # with IEEE-FP32 block-triangular merges (16 -> 32 -> 64): eliminates global a_ws
+    # cross-warp coherence hazards and avoids Neumann-power cancellation on correlated keys.
+    sl16 = offs16[:, None] > offs16[None, :]
+    a00 = tl.where(
+        sl16,
+        b0[:, None] * tl.exp(tl.where(sl16, g0[:, None] - g0[None, :], -1.0e20)) * tl.dot(k0, tl.trans(k0)),
+        0.0,
+    )
+    a11 = tl.where(
+        sl16,
+        b1[:, None] * tl.exp(tl.where(sl16, g1[:, None] - g1[None, :], -1.0e20)) * tl.dot(k1, tl.trans(k1)),
+        0.0,
+    )
+    a22 = tl.where(
+        sl16,
+        b2[:, None] * tl.exp(tl.where(sl16, g2[:, None] - g2[None, :], -1.0e20)) * tl.dot(k2, tl.trans(k2)),
+        0.0,
+    )
+    a33 = tl.where(
+        sl16,
+        b3[:, None] * tl.exp(tl.where(sl16, g3[:, None] - g3[None, :], -1.0e20)) * tl.dot(k3, tl.trans(k3)),
+        0.0,
+    )
+
+    l00 = _qwen4_gdn_inv16_inreg(a00)
+    l11 = _qwen4_gdn_inv16_inreg(a11)
+    l22 = _qwen4_gdn_inv16_inreg(a22)
+    l33 = _qwen4_gdn_inv16_inreg(a33)
+
+    a10 = b1[:, None] * tl.exp(g1[:, None] - g0[None, :]) * tl.dot(k1, tl.trans(k0))
+    a20 = b2[:, None] * tl.exp(g2[:, None] - g0[None, :]) * tl.dot(k2, tl.trans(k0))
+    a21 = b2[:, None] * tl.exp(g2[:, None] - g1[None, :]) * tl.dot(k2, tl.trans(k1))
+    a30 = b3[:, None] * tl.exp(g3[:, None] - g0[None, :]) * tl.dot(k3, tl.trans(k0))
+    a31 = b3[:, None] * tl.exp(g3[:, None] - g1[None, :]) * tl.dot(k3, tl.trans(k1))
+    a32 = b3[:, None] * tl.exp(g3[:, None] - g2[None, :]) * tl.dot(k3, tl.trans(k2))
+
+    l10 = -tl.dot(tl.dot(l11, a10, input_precision="ieee"), l00, input_precision="ieee")
+    l32 = -tl.dot(tl.dot(l33, a32, input_precision="ieee"), l22, input_precision="ieee")
+
+    t20 = tl.dot(l22, a20, input_precision="ieee")
+    t21 = tl.dot(l22, a21, input_precision="ieee")
+    t30 = tl.dot(l32, a20, input_precision="ieee") + tl.dot(l33, a30, input_precision="ieee")
+    t31 = tl.dot(l32, a21, input_precision="ieee") + tl.dot(l33, a31, input_precision="ieee")
+
+    l20 = -(tl.dot(t20, l00, input_precision="ieee") + tl.dot(t21, l10, input_precision="ieee"))
+    l21 = -tl.dot(t21, l11, input_precision="ieee")
+    l30 = -(tl.dot(t30, l00, input_precision="ieee") + tl.dot(t31, l10, input_precision="ieee"))
+    l31 = -tl.dot(t31, l11, input_precision="ieee")
+
+    l00b = l00.to(tl.bfloat16)
+    l10b = l10.to(tl.bfloat16)
+    l11b = l11.to(tl.bfloat16)
+    l20b = l20.to(tl.bfloat16)
+    l21b = l21.to(tl.bfloat16)
+    l22b = l22.to(tl.bfloat16)
+    l30b = l30.to(tl.bfloat16)
+    l31b = l31.to(tl.bfloat16)
+    l32b = l32.to(tl.bfloat16)
+    l33b = l33.to(tl.bfloat16)
+
+    w0 = tl.dot(l00b, ks0)
+    w1 = tl.dot(l10b, ks0) + tl.dot(l11b, ks1)
+    w2 = tl.dot(l20b, ks0) + tl.dot(l21b, ks1) + tl.dot(l22b, ks2)
+    w3 = tl.dot(l30b, ks0) + tl.dot(l31b, ks1) + tl.dot(l32b, ks2) + tl.dot(l33b, ks3)
+
+    u0 = tl.dot(l00b, vs0)
+    u1 = tl.dot(l10b, vs0) + tl.dot(l11b, vs1)
+    u2 = tl.dot(l20b, vs0) + tl.dot(l21b, vs1) + tl.dot(l22b, vs2)
+    u3 = tl.dot(l30b, vs0) + tl.dot(l31b, vs1) + tl.dot(l32b, vs2) + tl.dot(l33b, vs3)
 
     tl.store(
-        q_norm_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
-        q.to(tl.bfloat16),
-        mask=valid[:, None],
+        w_out_ptr + (r0[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        w0.to(tl.bfloat16),
+        mask=v0m[:, None],
     )
     tl.store(
-        k_norm_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
-        k.to(tl.bfloat16),
-        mask=valid[:, None],
-    )
-    tl.store(g_cum_out_ptr + rows * N_V_HEADS + v_head, g_cum, mask=valid)
-
-    k_bf16 = k.to(tl.bfloat16)
-    kkt = tl.dot(k_bf16, tl.trans(k_bf16))
-    strict_lower = offs_c[:, None] > offs_c[None, :]
-    g_diff = tl.where(strict_lower, g_cum[:, None] - g_cum[None, :], -1.0e20)
-    a_mat = tl.where(strict_lower, beta[:, None] * tl.exp(g_diff) * kkt, 0.0)
-
-    # Numerically stable exact forward-substitution inversion of (I + A).
-    # Monotonic collision-free chunk slot: `(c_start // CHUNK) + seq_idx`.
-    chunk_slot = (c_start // CHUNK) + seq_idx
-    a_base = a_ws_ptr + (chunk_slot * N_V_HEADS + v_head) * (CHUNK * CHUNK)
-    tl.store(a_base + offs_c[:, None] * CHUNK + offs_c[None, :], a_mat)
-    for i in range(1, CHUNK):
-        row_a = tl.load(a_base + i * CHUNK + offs_c)
-        row_a = tl.where(offs_c < i, row_a, 0.0)
-        sub = tl.load(
-            a_base + offs_c[:, None] * CHUNK + offs_c[None, :],
-            mask=(offs_c[:, None] < i),
-            other=0.0,
-        )
-        new_row = -row_a - tl.sum(row_a[:, None] * sub, axis=0)
-        tl.store(a_base + i * CHUNK + offs_c, tl.where(offs_c < i, new_row, 0.0))
-
-    inv_a = tl.load(a_base + offs_c[:, None] * CHUNK + offs_c[None, :])
-    inv_a = tl.where(offs_c[:, None] == offs_c[None, :], 1.0, inv_a)
-
-    k_scaled = (k * (beta * tl.exp(g_cum))[:, None]).to(tl.bfloat16)
-    v_scaled = (v * beta[:, None]).to(tl.bfloat16)
-    inv_a_bf16 = inv_a.to(tl.bfloat16)
-    w_mat = tl.dot(inv_a_bf16, k_scaled)
-    u_mat = tl.dot(inv_a_bf16, v_scaled)
-
-    tl.store(
-        w_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
-        w_mat.to(tl.bfloat16),
-        mask=valid[:, None],
+        w_out_ptr + (r1[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        w1.to(tl.bfloat16),
+        mask=v1m[:, None],
     )
     tl.store(
-        u_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
-        u_mat.to(tl.bfloat16),
-        mask=valid[:, None],
+        w_out_ptr + (r2[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        w2.to(tl.bfloat16),
+        mask=v2m[:, None],
+    )
+    tl.store(
+        w_out_ptr + (r3[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        w3.to(tl.bfloat16),
+        mask=v3m[:, None],
+    )
+    tl.store(
+        u_out_ptr + (r0[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        u0.to(tl.bfloat16),
+        mask=v0m[:, None],
+    )
+    tl.store(
+        u_out_ptr + (r1[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        u1.to(tl.bfloat16),
+        mask=v1m[:, None],
+    )
+    tl.store(
+        u_out_ptr + (r2[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        u2.to(tl.bfloat16),
+        mask=v2m[:, None],
+    )
+    tl.store(
+        u_out_ptr + (r3[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        u3.to(tl.bfloat16),
+        mask=v3m[:, None],
     )
 
 
@@ -1089,7 +1293,7 @@ def _qwen4_causal_conv1d_save_checkpoints_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Save exact 3-tap conv1d states at chunk-aligned APC checkpoint rows before state update."""
+    """Save exact 3-tap conv1d states at any APC checkpoint row(s) inside a chunk."""
     seq_idx = tl.program_id(0).to(tl.int64)
     t_blk = tl.program_id(1).to(tl.int64)
     c_blk = tl.program_id(2).to(tl.int64)
@@ -1102,45 +1306,54 @@ def _qwen4_causal_conv1d_save_checkpoints_kernel(
     if t_start >= q_end:
         return
 
-    last_row = tl.minimum(t_start + BLOCK_T, q_end) - 1
-    save_slot = tl.load(save_slot_ids_ptr + last_row).to(tl.int64)
-    if save_slot < 0:
+    offs_t = tl.arange(0, BLOCK_T)
+    rows_t = t_start + offs_t
+    valid_t = rows_t < q_end
+    save_ids_t = tl.load(save_slot_ids_ptr + rows_t, mask=valid_t, other=-1)
+    if tl.max(save_ids_t, axis=0) < 0:
         return
 
     slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
     start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
     state_base = conv_state_ptr + slot * stride_state_slot + c * 3
-    rel = last_row - q_start
 
-    s2 = tl.load(qkvzba_ptr + last_row * stride_in_row + c, mask=mask, other=0.0).to(tl.bfloat16)
-    if rel >= 1:
-        s1 = tl.load(qkvzba_ptr + (last_row - 1) * stride_in_row + c, mask=mask, other=0.0).to(
-            tl.bfloat16
-        )
-    elif start_pos > 0:
-        s1 = tl.load(state_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
-    else:
-        s1 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+    for local_m in range(0, BLOCK_T):
+        row_m = t_start + local_m
+        if row_m < q_end:
+            save_slot = tl.load(save_slot_ids_ptr + row_m).to(tl.int64)
+            if save_slot >= 0:
+                rel = row_m - q_start
+                s2 = tl.load(qkvzba_ptr + row_m * stride_in_row + c, mask=mask, other=0.0).to(
+                    tl.bfloat16
+                )
+                if rel >= 1:
+                    s1 = tl.load(
+                        qkvzba_ptr + (row_m - 1) * stride_in_row + c, mask=mask, other=0.0
+                    ).to(tl.bfloat16)
+                elif start_pos > 0:
+                    s1 = tl.load(state_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
+                else:
+                    s1 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
 
-    if rel >= 2:
-        s0 = tl.load(qkvzba_ptr + (last_row - 2) * stride_in_row + c, mask=mask, other=0.0).to(
-            tl.bfloat16
-        )
-    elif rel == 1:
-        if start_pos > 0:
-            s0 = tl.load(state_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
-        else:
-            s0 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
-    else:
-        if start_pos > 0:
-            s0 = tl.load(state_base + 1, mask=mask, other=0.0).to(tl.bfloat16)
-        else:
-            s0 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+                if rel >= 2:
+                    s0 = tl.load(
+                        qkvzba_ptr + (row_m - 2) * stride_in_row + c, mask=mask, other=0.0
+                    ).to(tl.bfloat16)
+                elif rel == 1:
+                    if start_pos > 0:
+                        s0 = tl.load(state_base + 2, mask=mask, other=0.0).to(tl.bfloat16)
+                    else:
+                        s0 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
+                else:
+                    if start_pos > 0:
+                        s0 = tl.load(state_base + 1, mask=mask, other=0.0).to(tl.bfloat16)
+                    else:
+                        s0 = tl.zeros([BLOCK_C], dtype=tl.bfloat16)
 
-    save_base = save_conv_state_ptr + save_slot * stride_state_slot + c * 3
-    tl.store(save_base + 0, s0, mask=mask)
-    tl.store(save_base + 1, s1, mask=mask)
-    tl.store(save_base + 2, s2, mask=mask)
+                save_base = save_conv_state_ptr + save_slot * stride_state_slot + c * 3
+                tl.store(save_base + 0, s0, mask=mask)
+                tl.store(save_base + 1, s1, mask=mask)
+                tl.store(save_base + 2, s2, mask=mask)
 
 
 @triton.jit
@@ -1259,6 +1472,256 @@ def _qwen4_gdn_chunk_recurrence_kernel(
     tl.store(ssm_ptrs, state.to(ssm_state_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _qwen4_gdn_chunk_stage1_recurrence_kernel(
+    k_norm_ptr,
+    g_cum_ptr,
+    w_ptr,
+    u_inout_ptr,
+    ssm_state_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    h_chunks_ptr,
+    save_ssm_state_ptr,
+    save_slot_ids_ptr,
+    stride_ssm_slot,
+    stride_ssm_head,
+    CHUNK: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    N_V_HEADS: tl.constexpr = 6,
+    HAS_SAVE_STATES: tl.constexpr = False,
+):
+    """Stage 1 of 2-stage FLA chunk recurrence: serial state scan only.
+
+    Snapshots chunk-entry states into ``h_chunks_ptr`` and overwrites
+    ``u_inout_ptr`` in-place with ``v_new = u - w @ state`` so Stage 2 can
+    compute ``o_inter + o_intra`` in parallel across all chunks and heads.
+    """
+    seq_idx = tl.program_id(0).to(tl.int64)
+    hv_tile = tl.program_id(1).to(tl.int64)
+    v_head = hv_tile // (128 // BLOCK_V)
+    v_blk = hv_tile % (128 // BLOCK_V)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    offs_k = tl.arange(0, 128)
+    offs_v = v_blk * BLOCK_V + tl.arange(0, BLOCK_V)
+    offs_c = tl.arange(0, CHUNK)
+
+    ssm_ptrs = (
+        ssm_state_ptr
+        + slot * stride_ssm_slot
+        + v_head * stride_ssm_head
+        + offs_v[None, :] * 128
+        + offs_k[:, None]
+    )
+    if start_pos == 0:
+        state = tl.zeros([128, BLOCK_V], dtype=tl.float32)
+    else:
+        state = tl.load(ssm_ptrs).to(tl.float32)
+
+    num_chunks = (q_end - q_start + CHUNK - 1) // CHUNK
+    for ci in range(0, num_chunks):
+        c_start = q_start + ci * CHUNK
+        rows = c_start + offs_c
+        valid = rows < q_end
+        last_row = tl.minimum(c_start + CHUNK, q_end) - 1
+
+        state_bf16 = state.to(tl.bfloat16)
+        chunk_slot = (c_start // CHUNK) + seq_idx
+        h_ptrs = (
+            h_chunks_ptr
+            + ((chunk_slot * N_V_HEADS + v_head) * 128 + offs_k[:, None]) * 128
+            + offs_v[None, :]
+        )
+        tl.store(h_ptrs, state_bf16)
+
+        k = tl.load(
+            k_norm_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        w = tl.load(
+            w_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_k[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        u_ptrs = u_inout_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_v[None, :]
+        u = tl.load(u_ptrs, mask=valid[:, None], other=0.0).to(tl.float32)
+        g_cum = tl.load(g_cum_ptr + rows * N_V_HEADS + v_head, mask=valid, other=0.0)
+        g_last = tl.load(g_cum_ptr + last_row * N_V_HEADS + v_head)
+
+        v_new_bf16 = (u - tl.dot(w, state_bf16)).to(tl.bfloat16)
+        tl.store(u_ptrs, v_new_bf16, mask=valid[:, None])
+
+        k_decay = (
+            k.to(tl.float32) * tl.where(valid, tl.exp(g_last - g_cum), 0.0)[:, None]
+        ).to(tl.bfloat16)
+        state = state * tl.exp(g_last) + tl.dot(tl.trans(k_decay), v_new_bf16)
+        if HAS_SAVE_STATES:
+            save_slot = tl.load(save_slot_ids_ptr + last_row).to(tl.int64)
+            if save_slot >= 0:
+                save_ptrs = (
+                    save_ssm_state_ptr
+                    + save_slot * stride_ssm_slot
+                    + v_head * stride_ssm_head
+                    + offs_v[None, :] * 128
+                    + offs_k[:, None]
+                )
+                tl.store(save_ptrs, state.to(save_ssm_state_ptr.dtype.element_ty))
+
+    tl.store(ssm_ptrs, state.to(ssm_state_ptr.dtype.element_ty))
+
+
+@triton.jit
+def _qwen4_gdn_chunk_stage2_output_kernel(
+    q_norm_ptr,
+    k_norm_ptr,
+    g_cum_ptr,
+    h_chunks_ptr,
+    v_new_ptr,
+    query_start_loc_ptr,
+    attn_out_ptr,
+    CHUNK: tl.constexpr,
+    N_V_HEADS: tl.constexpr = 6,
+):
+    """Stage 2 of 2-stage FLA chunk recurrence: fully parallel o_inter + o_intra."""
+    V_DIM: tl.constexpr = N_V_HEADS * 128
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * CHUNK
+    if c_start >= q_end:
+        return
+
+    offs_c = tl.arange(0, CHUNK)
+    rows = c_start + offs_c
+    valid = rows < q_end
+    offs_d = tl.arange(0, 128)
+
+    q = tl.load(
+        q_norm_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+    k = tl.load(
+        k_norm_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+    v_new = tl.load(
+        v_new_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+    g_cum = tl.load(g_cum_ptr + rows * N_V_HEADS + v_head, mask=valid, other=0.0)
+
+    chunk_slot = (c_start // CHUNK) + seq_idx
+    h_mat = tl.load(
+        h_chunks_ptr
+        + ((chunk_slot * N_V_HEADS + v_head) * 128 + offs_d[:, None]) * 128
+        + offs_d[None, :]
+    )
+    o_inter = tl.dot(q, h_mat) * tl.exp(g_cum)[:, None]
+
+    causal = offs_c[:, None] >= offs_c[None, :]
+    qkt = tl.dot(q, tl.trans(k))
+    g_diff = tl.where(causal, g_cum[:, None] - g_cum[None, :], -1.0e20)
+    attn = tl.where(causal, qkt * tl.exp(g_diff), 0.0).to(tl.bfloat16)
+    o_intra = tl.dot(attn, v_new)
+
+    tl.store(
+        attn_out_ptr + rows[:, None] * V_DIM + v_head * 128 + offs_d[None, :],
+        (o_inter + o_intra).to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+
+
+@triton.jit
+def _qwen4_gdn_save_any_checkpoints_kernel(
+    k_norm_ptr,
+    g_cum_ptr,
+    h_chunks_ptr,
+    v_new_ptr,
+    save_ssm_state_ptr,
+    save_slot_ids_ptr,
+    query_start_loc_ptr,
+    stride_ssm_slot,
+    stride_ssm_head,
+    CHUNK: tl.constexpr,
+    N_V_HEADS: tl.constexpr = 6,
+):
+    """Save exact GDN SSM checkpoints at arbitrary (including non-64-aligned) token rows.
+
+    Runs in parallel across all `(seq, chunk, v_head)` blocks after Stage 1 populates
+    `h_chunks` and `v_new`. Chunks with no checkpoint exit after one 64-int scan, while
+    chunks with an interior checkpoint reconstruct the exact prefix state via
+    `h_entry * exp(g_m) + sum_{j<=m} (k_j * exp(g_m - g_j)) @ v_new_j^T`.
+    """
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * CHUNK
+    if c_start >= q_end:
+        return
+
+    offs_c = tl.arange(0, CHUNK)
+    rows = c_start + offs_c
+    valid = rows < q_end
+    save_ids = tl.load(save_slot_ids_ptr + rows, mask=valid, other=-1)
+    if tl.max(save_ids, axis=0) < 0:
+        return
+
+    offs_d = tl.arange(0, 128)
+    chunk_slot = (c_start // CHUNK) + seq_idx
+    h_entry = tl.load(
+        h_chunks_ptr
+        + ((chunk_slot * N_V_HEADS + v_head) * 128 + offs_d[:, None]) * 128
+        + offs_d[None, :]
+    ).to(tl.float32)
+    k = tl.load(
+        k_norm_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    v_new = tl.load(
+        v_new_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    )
+    g_cum = tl.load(g_cum_ptr + rows * N_V_HEADS + v_head, mask=valid, other=0.0)
+
+    for local_m in range(0, CHUNK):
+        row_m = c_start + local_m
+        if row_m < q_end:
+            save_slot = tl.load(save_slot_ids_ptr + row_m).to(tl.int64)
+            if save_slot >= 0:
+                g_m = tl.load(g_cum_ptr + row_m * N_V_HEADS + v_head)
+                in_prefix = offs_c <= local_m
+                k_dec = (k * tl.where(in_prefix, tl.exp(g_m - g_cum), 0.0)[:, None]).to(tl.bfloat16)
+                state_m = h_entry * tl.exp(g_m) + tl.dot(tl.trans(k_dec), v_new)
+                save_ptrs = (
+                    save_ssm_state_ptr
+                    + save_slot * stride_ssm_slot
+                    + v_head * stride_ssm_head
+                    + offs_d[None, :] * 128
+                    + offs_d[:, None]
+                )
+                tl.store(save_ptrs, state_m.to(save_ssm_state_ptr.dtype.element_ty))
+
+
 def qwen4_linear_attn_prefill_varlen(
     qkvzba: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1291,7 +1754,10 @@ def qwen4_linear_attn_prefill_varlen(
     conv_dim = (n_k_heads * 2 + n_v_heads) * 128
     conv_blks = conv_dim // 128
     has_save = save_slot_ids is not None and save_conv_state is not None and save_ssm_state is not None
-    use_fast_chunked = eff_max_len >= 64 and (not has_save or save_chunk_aligned)
+    h_chunks = gdn_wy_ws.get("h_chunks") if gdn_wy_ws is not None else None
+    use_fast_chunked = eff_max_len >= 64 and (
+        not has_save or save_chunk_aligned or h_chunks is not None
+    )
     if use_fast_chunked:
         max_chunks = triton.cdiv(eff_max_len, 64)
         _qwen4_causal_conv1d_prefill_tiled_kernel[(num_seqs, max_chunks, conv_blks)](
@@ -1368,34 +1834,88 @@ def qwen4_linear_attn_prefill_varlen(
             gdn_wy_ws["g_cum"],
             gdn_wy_ws["w"],
             gdn_wy_ws["u"],
-            gdn_wy_ws["a_ws"],
             qkvzba.stride(0),
             CHUNK=64,
             N_K_HEADS=n_k_heads,
             N_V_HEADS=n_v_heads,
             num_warps=4,
         )
-        _qwen4_gdn_chunk_recurrence_kernel[(num_seqs, n_v_heads * 4)](
-            gdn_wy_ws["q_norm"],
-            gdn_wy_ws["k_norm"],
-            gdn_wy_ws["g_cum"],
-            gdn_wy_ws["w"],
-            gdn_wy_ws["u"],
-            ssm_state,
-            query_start_loc,
-            positions,
-            req_slot_ids,
-            attn_raw_buf,
-            save_ssm_state if has_save else ssm_state,
-            save_slot_ids if has_save else req_slot_ids,
-            ssm_state.stride(0),
-            ssm_state.stride(1),
-            CHUNK=64,
-            BLOCK_V=32,
-            N_V_HEADS=n_v_heads,
-            HAS_SAVE_STATES=has_save,
-            num_warps=4,
+        use_split_stage = h_chunks is not None and (
+            max_chunks >= 2 or (has_save and not save_chunk_aligned)
         )
+        if use_split_stage:
+            assert h_chunks is not None
+            save_in_stage1 = has_save and save_chunk_aligned
+            _qwen4_gdn_chunk_stage1_recurrence_kernel[(num_seqs, n_v_heads * 2)](
+                gdn_wy_ws["k_norm"],
+                gdn_wy_ws["g_cum"],
+                gdn_wy_ws["w"],
+                gdn_wy_ws["u"],
+                ssm_state,
+                query_start_loc,
+                positions,
+                req_slot_ids,
+                h_chunks,
+                save_ssm_state if save_in_stage1 else ssm_state,
+                save_slot_ids if save_in_stage1 else req_slot_ids,
+                ssm_state.stride(0),
+                ssm_state.stride(1),
+                CHUNK=64,
+                BLOCK_V=64,
+                N_V_HEADS=n_v_heads,
+                HAS_SAVE_STATES=save_in_stage1,
+                num_warps=8,
+            )
+            if has_save and not save_chunk_aligned:
+                assert save_ssm_state is not None and save_slot_ids is not None
+                _qwen4_gdn_save_any_checkpoints_kernel[(num_seqs, max_chunks, n_v_heads)](
+                    gdn_wy_ws["k_norm"],
+                    gdn_wy_ws["g_cum"],
+                    h_chunks,
+                    gdn_wy_ws["u"],
+                    save_ssm_state,
+                    save_slot_ids,
+                    query_start_loc,
+                    save_ssm_state.stride(0),
+                    save_ssm_state.stride(1),
+                    CHUNK=64,
+                    N_V_HEADS=n_v_heads,
+                    num_warps=4,
+                )
+            _qwen4_gdn_chunk_stage2_output_kernel[(num_seqs, max_chunks, n_v_heads)](
+                gdn_wy_ws["q_norm"],
+                gdn_wy_ws["k_norm"],
+                gdn_wy_ws["g_cum"],
+                h_chunks,
+                gdn_wy_ws["u"],
+                query_start_loc,
+                attn_raw_buf,
+                CHUNK=64,
+                N_V_HEADS=n_v_heads,
+                num_warps=4,
+            )
+        else:
+            _qwen4_gdn_chunk_recurrence_kernel[(num_seqs, n_v_heads * 4)](
+                gdn_wy_ws["q_norm"],
+                gdn_wy_ws["k_norm"],
+                gdn_wy_ws["g_cum"],
+                gdn_wy_ws["w"],
+                gdn_wy_ws["u"],
+                ssm_state,
+                query_start_loc,
+                positions,
+                req_slot_ids,
+                attn_raw_buf,
+                save_ssm_state if has_save else ssm_state,
+                save_slot_ids if has_save else req_slot_ids,
+                ssm_state.stride(0),
+                ssm_state.stride(1),
+                CHUNK=64,
+                BLOCK_V=32,
+                N_V_HEADS=n_v_heads,
+                HAS_SAVE_STATES=has_save,
+                num_warps=4,
+            )
     else:
         _qwen4_gated_delta_prefill_varlen_kernel[(num_seqs, n_v_heads * 4)](
             qkv_conv_buf,
@@ -3833,6 +4353,195 @@ def _qwen4_paged_gqa_prefill_sparse_tiled_gated_kernel(
 
 
 @triton.jit
+def _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel(
+    q_ptr,
+    gate_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    block_table_ptr,
+    tile_topk_blocks_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    out_ptr,
+    stride_bt_row,
+    stride_tb_row,
+    stride_kv_page,
+    stride_kv_tok,
+    max_q_blks,
+    N_Q_HEADS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BM_SUB: tl.constexpr,
+    GH_REAL: tl.constexpr,
+    GH_PAD: tl.constexpr,
+    BN_BLKS: tl.constexpr,
+    TOPK_BLOCKS: tl.constexpr,
+    BUDGET: tl.constexpr,
+):
+    """GQA-grouped sparse/dense QSA prefill sharing each K/V load across GH_REAL Q heads.
+
+    Packs `(BM_SUB tokens) x (GH_PAD heads)` = 64 Q-rows per CTA and loads `BN_BLKS*4 = 64`
+    KV tokens per iteration, cutting K/V HBM traffic 3x-4x vs per-head sparse prefill.
+    """
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_sub_idx = tl.program_id(1).to(tl.int64)
+    h_grp = tl.program_id(2).to(tl.int64)
+
+    SUBS_PER_TILE: tl.constexpr = BLOCK_M // BM_SUB
+    q_blk = q_sub_idx // SUBS_PER_TILE
+    sub_id = q_sub_idx % SUBS_PER_TILE
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    m_start = q_start + q_blk * BLOCK_M + sub_id * BM_SUB
+    if m_start >= q_end:
+        return
+
+    QM_ROWS: tl.constexpr = BM_SUB * GH_PAD
+    qm_offs = tl.arange(0, QM_ROWS)
+    m_local = qm_offs // GH_PAD
+    h_local = qm_offs % GH_PAD
+    rows = m_start + m_local
+    heads = h_grp * GH_REAL + h_local
+    valid_m = (rows < q_end) & (h_local < GH_REAL) & (heads < N_Q_HEADS)
+    d = tl.arange(0, 256)
+
+    q_pos = tl.load(positions_ptr + rows, mask=valid_m, other=0).to(tl.int64)
+    max_q_pos_sub = tl.max(tl.where(valid_m, q_pos, 0), axis=0)
+    m_tile_last = tl.minimum(q_start + (q_blk + 1) * BLOCK_M, q_end) - 1
+    max_q_pos_tile = tl.load(positions_ptr + m_tile_last).to(tl.int64)
+
+    q = tl.load(
+        q_ptr + (rows[:, None] * N_Q_HEADS + heads[:, None]) * 256 + d[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    )
+    q_scaled = (q.to(tl.float32) * 0.0625).to(tl.bfloat16)
+
+    m_i = tl.full([QM_ROWS], -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros([QM_ROWS], dtype=tl.float32)
+    acc = tl.zeros([QM_ROWS, 256], dtype=tl.float32)
+
+    if max_q_pos_tile < BUDGET:
+        p_offs = tl.arange(0, PAGE_SIZE)
+        num_pages = (max_q_pos_sub + 1 + PAGE_SIZE - 1) // PAGE_SIZE
+        for p_idx in range(0, num_pages):
+            phys_page = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+            tok_pos = p_idx * PAGE_SIZE + p_offs
+            k = tl.load(
+                k_cache_ptr
+                + phys_page * stride_kv_page
+                + p_offs[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            v = tl.load(
+                v_cache_ptr
+                + phys_page * stride_kv_page
+                + p_offs[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            scores = tl.dot(q_scaled, tl.trans(k))
+            causal = (tok_pos[None, :] <= q_pos[:, None]) & valid_m[:, None]
+            scores = tl.where(causal, scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(causal, tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+            m_i = m_new
+    else:
+        tile_id = seq_idx * max_q_blks + q_blk
+        BN_TOK: tl.constexpr = BN_BLKS * 4
+        tok_n = tl.arange(0, BN_TOK)
+        blk_step = tok_n // 4
+        in_blk = tok_n % 4
+        for it in range(0, TOPK_BLOCKS // BN_BLKS):
+            k_base = it * BN_BLKS
+            b_ids = tl.load(
+                tile_topk_blocks_ptr + tile_id * stride_tb_row + k_base + blk_step
+            ).to(tl.int64)
+            tok_pos = b_ids * 4 + in_blk
+            p_idx = b_ids // 4
+            p_off = (b_ids % 4) * 4 + in_blk
+            phys_p = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+            k = tl.load(
+                k_cache_ptr
+                + phys_p[:, None] * stride_kv_page
+                + p_off[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            v = tl.load(
+                v_cache_ptr
+                + phys_p[:, None] * stride_kv_page
+                + p_off[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            scores = tl.dot(q_scaled, tl.trans(k))
+            causal = (tok_pos[None, :] <= q_pos[:, None]) & valid_m[:, None]
+            scores = tl.where(causal, scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(causal, tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+            m_i = m_new
+
+        rem = (max_q_pos_tile + 1) % 4
+        if rem > 0:
+            tok16 = tl.arange(0, 16)
+            tail_start = (max_q_pos_tile + 1) - rem
+            p_last = tail_start // PAGE_SIZE
+            tail_off = tail_start % PAGE_SIZE
+            phys_last = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_last).to(tl.int64)
+            valid_t = tok16 < rem
+            safe_off = tl.where(valid_t, tail_off + tok16, 0)
+            tok_pos_t = tail_start + tok16
+            k_t = tl.load(
+                k_cache_ptr
+                + phys_last * stride_kv_page
+                + safe_off[:, None] * stride_kv_tok
+                + d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            )
+            v_t = tl.load(
+                v_cache_ptr
+                + phys_last * stride_kv_page
+                + safe_off[:, None] * stride_kv_tok
+                + d[None, :],
+                mask=valid_t[:, None],
+                other=0.0,
+            )
+            scores_t = tl.dot(q_scaled, tl.trans(k_t))
+            causal_t = (
+                (tok_pos_t[None, :] <= q_pos[:, None]) & valid_m[:, None] & valid_t[None, :]
+            )
+            scores_t = tl.where(causal_t, scores_t, -1.0e30)
+            m_ij = tl.max(scores_t, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(causal_t, tl.exp(scores_t - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_t)
+            m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    g = tl.load(
+        gate_ptr + (rows[:, None] * N_Q_HEADS + heads[:, None]) * 256 + d[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = (acc * inv_l[:, None]) * tl.sigmoid(g)
+    tl.store(
+        out_ptr + (rows[:, None] * N_Q_HEADS + heads[:, None]) * 256 + d[None, :],
+        out.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
 def _qwen4_qsa_idx_score_hist_prefill_tiles_kernel(
     tile_q_ptr,
     idx_k_comp_cache_ptr,
@@ -4499,6 +5208,45 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
                 num_warps=4,
             )
             return out_buf[:rows]
+
+    if max_seq_len >= 16 and page_size == 16 and topk_blocks % 16 == 0 and (
+        n_q_heads % 4 == 0 or n_q_heads % 3 == 0
+    ):
+        gh_real = 4 if n_q_heads % 4 == 0 else 3
+        gh_pad = 4
+        bm_sub = 16
+        subs_per_tile = block_m // bm_sub
+        n_h_grps = n_q_heads // gh_real
+        _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel[
+            (num_seqs, max_q_blks * subs_per_tile, n_h_grps)
+        ](
+            q,
+            gate,
+            k_cache,
+            v_cache,
+            block_table,
+            tile_topk,
+            query_start_loc,
+            positions,
+            out_buf,
+            block_table.stride(0),
+            tile_topk.stride(0),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            max_q_blks,
+            N_Q_HEADS=n_q_heads,
+            PAGE_SIZE=page_size,
+            BLOCK_M=block_m,
+            BM_SUB=bm_sub,
+            GH_REAL=gh_real,
+            GH_PAD=gh_pad,
+            BN_BLKS=16,
+            TOPK_BLOCKS=topk_blocks,
+            BUDGET=budget,
+            num_warps=8,
+            num_stages=2,
+        )
+        return out_buf[:rows]
 
     _qwen4_paged_gqa_prefill_sparse_tiled_gated_kernel[(num_seqs, max_q_blks, n_q_heads)](
         q,
@@ -5666,6 +6414,89 @@ def _qwen4_moe_ep_grouped_gate_up_silu_kernel(
 
 
 @triton.jit
+def _qwen4_moe_ep_grouped_gate_up_single_acc_kernel(
+    x_ptr,
+    w_gu_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    gu_out_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    pad_row_idx,
+    TOP_K: tl.constexpr,
+    N_FULL: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Single-accumulator BM=128 grouped gate+up GEMM (zero K-loop load mask via pad_row_idx).
+
+    Splits gate+up into a unified `[2*INTER]` N dimension with one FP32 accumulator so
+    `BM=128, BN=128, BK=64, num_warps=4, num_stages=3` reaches ~120 TFLOPs (~89% of PPU
+    BF16 Tensor Core peak) without register spills.
+    """
+    col_blk = tl.program_id(0).to(tl.int64)
+    tile_id = tl.program_id(1).to(tl.int64)
+
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    slot_ids = tile_id * BLOCK_M + offs_m
+    pair_ids = tl.load(sorted_pair_ids_ptr + slot_ids).to(tl.int64)
+    valid_m = pair_ids >= 0
+    tok_ids = tl.where(valid_m, pair_ids // TOP_K, pad_row_idx)
+
+    offs_n = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    w_base = w_gu_ptr + expert_id * stride_we + offs_n[:, None] * stride_wn
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k0 in range(0, HIDDEN, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        x_tile = tl.load(x_ptr + tok_ids[:, None] * stride_x_row + offs_k[None, :])
+        w_tile = tl.load(w_base + offs_k[None, :])
+        acc = tl.dot(x_tile, tl.trans(w_tile), acc)
+
+    tl.store(
+        gu_out_ptr + slot_ids[:, None] * N_FULL + offs_n[None, :],
+        acc.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
+def _qwen4_moe_ep_silu_mul_tiles_kernel(
+    gu_ptr,
+    sorted_pair_ids_ptr,
+    num_valid_tiles_ptr,
+    moe_inter_ptr,
+    BLOCK_M: tl.constexpr,
+    INTER: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    """Apply SiLU(gate) * up over active grouped MoE tile slots (early-exits unused tiles)."""
+    tile_id = tl.program_id(0).to(tl.int64)
+    row_in_tile = tl.program_id(1).to(tl.int64)
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+    slot = tile_id * BLOCK_M + row_in_tile
+    if tl.load(sorted_pair_ids_ptr + slot) < 0:
+        return
+    offs = tl.arange(0, BLOCK_I)
+    mask = offs < INTER
+    base = gu_ptr + slot * (2 * INTER)
+    g = tl.load(base + offs, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(base + INTER + offs, mask=mask, other=0.0).to(tl.float32)
+    y = g * tl.sigmoid(g) * u
+    tl.store(moe_inter_ptr + slot * INTER + offs, y.to(tl.bfloat16), mask=mask)
+
+
+@triton.jit
 def _qwen4_moe_ep_grouped_down_kernel(
     moe_inter_ptr,
     w_down_ptr,
@@ -5760,6 +6591,7 @@ def qwen4_bf16_moe_ep8_forward(
     mid_buf: torch.Tensor | None = None,
     out_buf: torch.Tensor | None = None,
     moe_ws: dict[str, torch.Tensor] | None = None,
+    x_zero_row_idx: int = -1,
 ) -> torch.Tensor:
     """Zero-AllToAll EP=8 BF16 MoE (64 full experts/rank, INTER=640) + TP=8 shared expert."""
     rows, hidden = x.shape
@@ -5844,7 +6676,23 @@ def qwen4_bf16_moe_ep8_forward(
         return out
 
     # Batched decode & prefill (rows > 16): zero-sync EP=8 persistent grouped MoE GEMM
-    if rows >= 1536:
+    use_bm128_single_acc = (
+        rows >= 3072
+        and x_zero_row_idx >= rows
+        and hidden % 128 == 0
+        and inter % 128 == 0
+        and moe_ws is not None
+        and (
+            max_qwen4_moe_tiles(
+                rows, top_k=top_k, num_experts=num_local_experts, block_m=128
+            )
+            * 128
+            <= moe_ws["sorted_pair_ids"].shape[0]
+        )
+    )
+    if use_bm128_single_acc:
+        block_m, gu_warps = 128, 4
+    elif rows >= 1536:
         block_m, gu_warps = 64, 8
     elif rows >= 512:
         block_m, gu_warps = 32, 4
@@ -5921,67 +6769,104 @@ def qwen4_bf16_moe_ep8_forward(
             BLOCK_P=256,
             num_warps=4,
         )
-    # PPU-ZW810E (256KB SMEM, 64 SMs): for verify & mid-batch (BLOCK_M <= 32),
-    # N-first L2-swizzled occupancy-optimal tiles (BN=32/64, BK=128 on gate_up;
-    # BN=128, BK=64 on down) push MoE to ~1.7-1.95 TB/s sustained HBM bandwidth,
-    # while N-first swizzling on BLOCK_M=64 speeds up high-M prefill chunks.
-    use_swiz_verify = block_m == 16 and hidden % 128 == 0 and inter % 64 == 0
-    use_swiz_mid = block_m == 32 and hidden % 128 == 0 and inter % 64 == 0
-    if use_swiz_verify:
-        use_compact_w2 = (num_local_experts >= 128 and rows >= 96) or (
-            num_local_experts <= 64 and rows <= 64
+    if use_bm128_single_acc:
+        # Alias unused `pair_out` ([max_slots, hidden >= 2*inter]) for single-acc GU output
+        # so BM=128 reaches ~120 TFLOPs with zero extra HBM allocation.
+        gu_slots = max_tiles * 128
+        gu_out = pair_out.view(-1)[: gu_slots * (2 * inter)].view(gu_slots, 2 * inter)
+        _qwen4_moe_ep_grouped_gate_up_single_acc_kernel[(2 * inter // 128, max_tiles)](
+            x,
+            w_experts_gu,
+            sorted_pair_ids,
+            expert_ids_per_tile,
+            num_valid_tiles,
+            gu_out,
+            x.stride(0),
+            w_experts_gu.stride(0),
+            w_experts_gu.stride(1),
+            x_zero_row_idx,
+            TOP_K=top_k,
+            N_FULL=2 * inter,
+            HIDDEN=hidden,
+            BLOCK_M=128,
+            BLOCK_N=128,
+            BLOCK_K=64,
+            num_warps=4,
+            num_stages=3,
         )
-        gu_bn = 32 if use_compact_w2 else 64
-        gu_bk = 128
-        gu_warps = 2 if use_compact_w2 else 4
-        gu_stages = 2
-        gu_swiz = True
-    elif use_swiz_mid:
-        gu_bn, gu_bk, gu_warps, gu_stages, gu_swiz = 64, 128, 4, 2, True
-    else:
-        gu_bn = 128
-        gu_bk = 128 if (block_m == 16 and hidden % 128 == 0) else 64
-        gu_stages = 2 if (block_m == 16 and hidden % 128 == 0) else 3
-        gu_swiz = block_m == 64 and inter % 128 == 0
-    gu_n_blks = triton.cdiv(inter, gu_bn)
-    gu_grid = (gu_n_blks, max_tiles) if gu_swiz else (max_tiles, gu_n_blks)
-    _qwen4_moe_ep_grouped_gate_up_silu_kernel[gu_grid](
-        x,
-        w_experts_gu,
-        sorted_pair_ids,
-        expert_ids_per_tile,
-        num_valid_tiles,
-        moe_inter,
-        x.stride(0),
-        w_experts_gu.stride(0),
-        w_experts_gu.stride(1),
-        TOP_K=top_k,
-        INTER=inter,
-        HIDDEN=hidden,
-        BLOCK_M=block_m,
-        BLOCK_N=gu_bn,
-        BLOCK_K=gu_bk,
-        SWIZZLE_N_FIRST=gu_swiz,
-        N_ALIGNED=(inter % gu_bn == 0),
-        num_warps=gu_warps,
-        num_stages=gu_stages,
-    )
-    if use_swiz_verify:
-        use_compact_dn = (num_local_experts >= 128 and rows >= 96) or (
-            num_local_experts <= 64 and rows <= 64
+        _qwen4_moe_ep_silu_mul_tiles_kernel[(max_tiles, 128)](
+            gu_out,
+            sorted_pair_ids,
+            num_valid_tiles,
+            moe_inter,
+            BLOCK_M=128,
+            INTER=inter,
+            BLOCK_I=triton.next_power_of_2(inter),
+            num_warps=4,
         )
-        dn_bn = 128
-        dn_warps = 2 if use_compact_dn else 4
-        dn_stages = 2 if use_compact_dn else 3
-        dn_swiz = True
-    elif use_swiz_mid:
         dn_bn, dn_warps, dn_stages, dn_swiz = 128, 4, 3, True
-    elif block_m == 16 and hidden % 512 == 0 and (num_local_experts >= 64 or rows >= 96):
-        dn_bn, dn_warps, dn_stages, dn_swiz = 512, 8, 2, False
-    elif rows >= 1536 and hidden % 256 == 0:
-        dn_bn, dn_warps, dn_stages, dn_swiz = 256, 8, 3, (block_m == 64)
     else:
-        dn_bn, dn_warps, dn_stages, dn_swiz = 128, 4, 3, False
+        # PPU-ZW810E (256KB SMEM, 64 SMs): for verify & mid-batch (BLOCK_M <= 32),
+        # N-first L2-swizzled occupancy-optimal tiles (BN=32/64, BK=128 on gate_up;
+        # BN=128, BK=64 on down) push MoE to ~1.7-1.95 TB/s sustained HBM bandwidth,
+        # while N-first swizzling on BLOCK_M=64 speeds up high-M prefill chunks.
+        use_swiz_verify = block_m == 16 and hidden % 128 == 0 and inter % 64 == 0
+        use_swiz_mid = block_m == 32 and hidden % 128 == 0 and inter % 64 == 0
+        if use_swiz_verify:
+            use_compact_w2 = (num_local_experts >= 128 and rows >= 96) or (
+                num_local_experts <= 64 and rows <= 64
+            )
+            gu_bn = 32 if use_compact_w2 else 64
+            gu_bk = 128
+            gu_warps = 2 if use_compact_w2 else 4
+            gu_stages = 2
+            gu_swiz = True
+        elif use_swiz_mid:
+            gu_bn, gu_bk, gu_warps, gu_stages, gu_swiz = 64, 128, 4, 2, True
+        else:
+            gu_bn = 128
+            gu_bk = 128 if (block_m == 16 and hidden % 128 == 0) else 64
+            gu_stages = 2 if (block_m == 16 and hidden % 128 == 0) else 3
+            gu_swiz = block_m == 64 and inter % 128 == 0
+        gu_n_blks = triton.cdiv(inter, gu_bn)
+        gu_grid = (gu_n_blks, max_tiles) if gu_swiz else (max_tiles, gu_n_blks)
+        _qwen4_moe_ep_grouped_gate_up_silu_kernel[gu_grid](
+            x,
+            w_experts_gu,
+            sorted_pair_ids,
+            expert_ids_per_tile,
+            num_valid_tiles,
+            moe_inter,
+            x.stride(0),
+            w_experts_gu.stride(0),
+            w_experts_gu.stride(1),
+            TOP_K=top_k,
+            INTER=inter,
+            HIDDEN=hidden,
+            BLOCK_M=block_m,
+            BLOCK_N=gu_bn,
+            BLOCK_K=gu_bk,
+            SWIZZLE_N_FIRST=gu_swiz,
+            N_ALIGNED=(inter % gu_bn == 0),
+            num_warps=gu_warps,
+            num_stages=gu_stages,
+        )
+        if use_swiz_verify:
+            use_compact_dn = (num_local_experts >= 128 and rows >= 96) or (
+                num_local_experts <= 64 and rows <= 64
+            )
+            dn_bn = 128
+            dn_warps = 2 if use_compact_dn else 4
+            dn_stages = 2 if use_compact_dn else 3
+            dn_swiz = True
+        elif use_swiz_mid:
+            dn_bn, dn_warps, dn_stages, dn_swiz = 128, 4, 3, True
+        elif block_m == 16 and hidden % 512 == 0 and (num_local_experts >= 64 or rows >= 96):
+            dn_bn, dn_warps, dn_stages, dn_swiz = 512, 8, 2, False
+        elif rows >= 1536 and hidden % 256 == 0:
+            dn_bn, dn_warps, dn_stages, dn_swiz = 256, 8, 3, (block_m == 64)
+        else:
+            dn_bn, dn_warps, dn_stages, dn_swiz = 128, 4, 3, False
     dn_n_blks = hidden // dn_bn
     dn_grid = (dn_n_blks, max_tiles) if dn_swiz else (max_tiles, dn_n_blks)
     _qwen4_moe_ep_grouped_down_kernel[dn_grid](

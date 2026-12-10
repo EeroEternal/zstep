@@ -550,21 +550,22 @@ def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
     assert resolve_qwen4_longctx_seq_tiers(16_384) == (16_384,)
     assert resolve_qwen4_longctx_seq_tiers(32_768) == (16_384, 32_768)
     assert resolve_qwen4_longctx_seq_tiers(131_072) == (16_384, 131_072)
-    assert resolve_qwen4_longctx_seq_tiers(1_048_576) == (16_384, 131_072, 1_048_576)
+    assert resolve_qwen4_longctx_seq_tiers(1_048_576) == (16_384, 147_456, 1_048_576)
 
     assert qwen4_longctx_tier_max_batch(16_384, 64) == 64
-    assert qwen4_longctx_tier_max_batch(131_072, 64) == 64
+    assert qwen4_longctx_tier_max_batch(147_456, 64) == 64
     assert qwen4_longctx_tier_max_batch(1_048_576, 64) == 8
     assert qwen4_longctx_tier_max_batch(1_048_576, 4) == 4
 
     graphs = {
         16_384: {1: "g16k_1", 8: "g16k_8", 32: "g16k_32"},
-        131_072: {1: "g128k_1", 8: "g128k_8", 16: "g128k_16"},
+        147_456: {1: "g144k_1", 8: "g144k_8", 16: "g144k_16"},
         1_048_576: {1: "g1m_1", 8: "g1m_8"},
     }
     assert select_qwen4_longctx_graph(31, 8_192, graphs) == (16_384, 32, "g16k_32")
-    assert select_qwen4_longctx_graph(16, 32_768, graphs) == (131_072, 16, "g128k_16")
-    assert select_qwen4_longctx_graph(8, 131_072, graphs) == (131_072, 8, "g128k_8")
+    assert select_qwen4_longctx_graph(16, 32_768, graphs) == (147_456, 16, "g144k_16")
+    assert select_qwen4_longctx_graph(16, 132_096, graphs) == (147_456, 16, "g144k_16")
+    assert select_qwen4_longctx_graph(8, 131_072, graphs) == (147_456, 8, "g144k_8")
     assert select_qwen4_longctx_graph(1, 1_048_576, graphs) == (1_048_576, 1, "g1m_1")
     assert select_qwen4_longctx_graph(16, 1_048_576, graphs) is None
     assert select_qwen4_longctx_graph(0, 8_192, graphs) is None
@@ -580,8 +581,37 @@ def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
         "_qwen4_qsa_idx_radix_gather_prefill_kernel",
         "_qwen4_paged_gqa_verify_sparse_grouped_splitk_kernel",
         "_qwen4_paged_gqa_verify_reduce_gated_kernel",
+        "_qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel",
+        "_qwen4_gdn_inv16_inreg",
+        "_qwen4_gdn_load_wy_blk16",
+        "_qwen4_gdn_chunk_stage1_recurrence_kernel",
+        "_qwen4_gdn_chunk_stage2_output_kernel",
+        "_qwen4_gdn_save_any_checkpoints_kernel",
+        "_qwen4_moe_ep_grouped_gate_up_single_acc_kernel",
+        "_qwen4_moe_ep_silu_mul_tiles_kernel",
     ):
         assert sym in ops_src, f"[ZStep-Qwen4-Verify-01] missing {sym} in qwen4_exp_ops.py"
+
+    # Ratchet: GDN WY prep must use exact block-16 IEEE inversion (no Neumann-power
+    # cancellation on correlated keys and no unsynchronized global a_ws_ptr loop).
+    wy_start = ops_src.index("def _qwen4_gdn_chunk_wy_prep_kernel(")
+    wy_end = ops_src.index("\n@triton.jit", wy_start)
+    wy_body = ops_src[wy_start:wy_end]
+    assert 'input_precision="ieee"' in wy_body, (
+        "[ZStep-Qwen4-GDN-WY-01] block-16 WY merge must use IEEE FP32 tl.dot | "
+        "why: TF32/BF16 block merges lose precision on correlated keys | "
+        'Fix: pass input_precision="ieee" to block-merge tl.dot calls.'
+    )
+    assert "tl.dot(p, p)" not in wy_body, (
+        "[ZStep-Qwen4-GDN-WY-02] forbidden Neumann doubling in _qwen4_gdn_chunk_wy_prep_kernel | "
+        "why: A^16/A^32 powers suffer catastrophic cancellation on repeated/correlated prompts | "
+        "Fix: use exact block-16 in-register forward substitution (_qwen4_gdn_inv16_inreg)."
+    )
+    assert "a_ws_ptr" not in wy_body, (
+        "[ZStep-Qwen4-GDN-WY-03] forbidden unsynchronized global a_ws_ptr in _qwen4_gdn_chunk_wy_prep_kernel | "
+        "why: multi-warp global store-to-load loops without barriers race on PPU L1/L2 | "
+        "Fix: compute (I+A)^{-1} fully in registers via _qwen4_gdn_inv16_inreg."
+    )
 
     assert "scores_buf=self.idx_scores_buf," in sail_src
     assert "partial_out_buf=self.gqa_partial_out," in sail_src
