@@ -1846,7 +1846,14 @@ def qwen4_linear_attn_prefill_varlen(
         if use_split_stage:
             assert h_chunks is not None
             save_in_stage1 = has_save and save_chunk_aligned
-            _qwen4_gdn_chunk_stage1_recurrence_kernel[(num_seqs, n_v_heads * 2)](
+            stage1_heads = num_seqs * n_v_heads
+            if stage1_heads <= 4:
+                stage1_bv, stage1_warps = 16, 4
+            elif stage1_heads <= 8:
+                stage1_bv, stage1_warps = 32, 4
+            else:
+                stage1_bv, stage1_warps = 64, 8
+            _qwen4_gdn_chunk_stage1_recurrence_kernel[(num_seqs, n_v_heads * (128 // stage1_bv))](
                 gdn_wy_ws["k_norm"],
                 gdn_wy_ws["g_cum"],
                 gdn_wy_ws["w"],
@@ -1861,10 +1868,10 @@ def qwen4_linear_attn_prefill_varlen(
                 ssm_state.stride(0),
                 ssm_state.stride(1),
                 CHUNK=64,
-                BLOCK_V=64,
+                BLOCK_V=stage1_bv,
                 N_V_HEADS=n_v_heads,
                 HAS_SAVE_STATES=save_in_stage1,
-                num_warps=8,
+                num_warps=stage1_warps,
             )
             if has_save and not save_chunk_aligned:
                 assert save_ssm_state is not None and save_slot_ids is not None
@@ -4542,6 +4549,94 @@ def _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel(
 
 
 @triton.jit
+def _qwen4_qsa_idx_score_prefill_tc_grouped_kernel(
+    tile_q_ptr,
+    idx_k_comp_cache_ptr,
+    block_table_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    scores_out_ptr,
+    stride_bt_row,
+    stride_comp_page,
+    stride_comp_blk,
+    stride_scores_row,
+    max_q_blks,
+    score_cols,
+    BLOCK_M: tl.constexpr,
+    TILES_PER_CTA: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BUDGET: tl.constexpr,
+):
+    """Tensor-Core grouped QSA prefill scorer: shares one compressed-K load across 32 Q-tiles."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    tg = tl.program_id(1).to(tl.int64)
+    b_tile = tl.program_id(2).to(tl.int64)
+
+    t_offs = tg * TILES_PER_CTA + tl.arange(0, TILES_PER_CTA)
+    in_t = t_offs < max_q_blks
+    b_offs = b_tile * BLOCK_B + tl.arange(0, BLOCK_B)
+    in_cols = b_offs < score_cols
+    tile_ids = seq_idx * max_q_blks + t_offs
+    out_mask = in_t[:, None] & in_cols[None, :]
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    m_starts = q_start + t_offs * BLOCK_M
+    valid_t = in_t & (m_starts < q_end)
+    m_lasts = tl.minimum(m_starts + BLOCK_M, q_end) - 1
+    safe_ml = tl.where(valid_t, m_lasts, q_start)
+    safe_ms = tl.where(valid_t, m_starts, q_start)
+    max_q_pos = tl.load(positions_ptr + safe_ml, mask=valid_t, other=0).to(tl.int64)
+    min_q_pos = tl.load(positions_ptr + safe_ms, mask=valid_t, other=0).to(tl.int64)
+    active_t = valid_t & (max_q_pos >= BUDGET)
+
+    group_max_pos = tl.max(tl.where(active_t, max_q_pos, 0), axis=0)
+    group_n_valid = (group_max_pos + 1) // 4
+    if group_max_pos < BUDGET or b_tile * BLOCK_B >= group_n_valid:
+        tl.store(
+            scores_out_ptr + tile_ids[:, None] * stride_scores_row + b_offs[None, :],
+            tl.full([TILES_PER_CTA, BLOCK_B], -1.0e30, dtype=tl.float32),
+            mask=out_mask,
+        )
+        return
+
+    valid_b = (b_offs < group_n_valid) & in_cols
+    safe_b = tl.where(valid_b, b_offs, 0)
+    p_idx = safe_b // 4
+    b_off = safe_b % 4
+    phys_p = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+
+    d128 = tl.arange(0, 128)
+    k_comp = tl.load(
+        idx_k_comp_cache_ptr
+        + phys_p[:, None] * stride_comp_page
+        + b_off[:, None] * stride_comp_blk
+        + d128[None, :],
+        mask=valid_b[:, None],
+        other=0.0,
+    )
+
+    acc = tl.zeros([TILES_PER_CTA, BLOCK_B], dtype=tl.float32)
+    for h in tl.static_range(0, 4):
+        qh = tl.load(
+            tile_q_ptr + (tile_ids[:, None] * 4 + h) * 128 + d128[None, :],
+            mask=active_t[:, None],
+            other=0.0,
+        )
+        acc += tl.maximum(tl.dot(qh, tl.trans(k_comp)), 0.0)
+
+    n_valid_t = (max_q_pos + 1) // 4
+    in_bounds = active_t[:, None] & (b_offs[None, :] < n_valid_t[:, None]) & in_cols[None, :]
+    is_local = in_bounds & ((b_offs[None, :] * 4 + 3) >= min_q_pos[:, None])
+    s = tl.where(is_local, 1.0e20, tl.where(in_bounds, acc, -1.0e30))
+    tl.store(
+        scores_out_ptr + tile_ids[:, None] * stride_scores_row + b_offs[None, :],
+        s,
+        mask=out_mask,
+    )
+
+
+@triton.jit
 def _qwen4_qsa_idx_score_hist_prefill_tiles_kernel(
     tile_q_ptr,
     idx_k_comp_cache_ptr,
@@ -5133,24 +5228,48 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
         )
     else:
         scores = torch.empty((n_tiles, score_cols), dtype=torch.float32, device=q.device)
-        _qwen4_qsa_idx_score_prefill_tiles_kernel[(n_tiles, triton.cdiv(score_cols, 64))](
-            tile_q,
-            idx_k_comp_cache,
-            block_table,
-            query_start_loc,
-            positions,
-            scores,
-            block_table.stride(0),
-            idx_k_comp_cache.stride(0),
-            idx_k_comp_cache.stride(1),
-            scores.stride(0),
-            max_q_blks,
-            score_cols,
-            BLOCK_M=block_m,
-            BLOCK_B=64,
-            BUDGET=budget,
-            num_warps=4,
-        )
+        if max_q_blks >= 8:
+            tpc = 32
+            _qwen4_qsa_idx_score_prefill_tc_grouped_kernel[
+                (num_seqs, triton.cdiv(max_q_blks, tpc), triton.cdiv(score_cols, 64))
+            ](
+                tile_q,
+                idx_k_comp_cache,
+                block_table,
+                query_start_loc,
+                positions,
+                scores,
+                block_table.stride(0),
+                idx_k_comp_cache.stride(0),
+                idx_k_comp_cache.stride(1),
+                scores.stride(0),
+                max_q_blks,
+                score_cols,
+                BLOCK_M=block_m,
+                TILES_PER_CTA=tpc,
+                BLOCK_B=64,
+                BUDGET=budget,
+                num_warps=4,
+            )
+        else:
+            _qwen4_qsa_idx_score_prefill_tiles_kernel[(n_tiles, triton.cdiv(score_cols, 64))](
+                tile_q,
+                idx_k_comp_cache,
+                block_table,
+                query_start_loc,
+                positions,
+                scores,
+                block_table.stride(0),
+                idx_k_comp_cache.stride(0),
+                idx_k_comp_cache.stride(1),
+                scores.stride(0),
+                max_q_blks,
+                score_cols,
+                BLOCK_M=block_m,
+                BLOCK_B=64,
+                BUDGET=budget,
+                num_warps=4,
+            )
         tile_topk = torch.topk(scores, k=topk_blocks, dim=-1, sorted=False).indices.to(torch.int32)
 
     if (
@@ -6513,6 +6632,7 @@ def _qwen4_moe_ep_grouped_down_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     SWIZZLE_N_FIRST: tl.constexpr = False,
+    EVICT_W: tl.constexpr = False,
 ):
     if SWIZZLE_N_FIRST:
         n_blk = tl.program_id(0).to(tl.int64)
@@ -6542,7 +6662,13 @@ def _qwen4_moe_ep_grouped_down_kernel(
             mask=valid_m[:, None],
             other=0.0,
         )
-        wd = tl.load(w_base + offs_n[:, None] * stride_wn + offs_k[None, :])
+        if EVICT_W:
+            wd = tl.load(
+                w_base + offs_n[:, None] * stride_wn + offs_k[None, :],
+                eviction_policy="evict_first",
+            )
+        else:
+            wd = tl.load(w_base + offs_n[:, None] * stride_wn + offs_k[None, :])
         acc += tl.dot(inter_t, tl.trans(wd))
 
     weights = tl.load(topk_weights_ptr + safe_pairs, mask=valid_m, other=0.0).to(tl.float32)
@@ -6804,21 +6930,18 @@ def qwen4_bf16_moe_ep8_forward(
             BLOCK_I=triton.next_power_of_2(inter),
             num_warps=4,
         )
-        dn_bn, dn_warps, dn_stages, dn_swiz = 128, 4, 3, True
+        dn_bn, dn_bk, dn_warps, dn_stages, dn_swiz, dn_evict = 128, 64, 4, 3, True, False
     else:
         # PPU-ZW810E (256KB SMEM, 64 SMs): for verify & mid-batch (BLOCK_M <= 32),
-        # N-first L2-swizzled occupancy-optimal tiles (BN=32/64, BK=128 on gate_up;
-        # BN=128, BK=64 on down) push MoE to ~1.7-1.95 TB/s sustained HBM bandwidth,
-        # while N-first swizzling on BLOCK_M=64 speeds up high-M prefill chunks.
+        # N-first L2-swizzled occupancy-optimal tiles (BN=64, BK=128, W=2 on gate_up;
+        # BN=128, BK=128, W=2, evict_first on down) push MoE to ~1.85-1.95 TB/s (~96% of
+        # raw HBM peak), while N-first swizzling on BLOCK_M=64 speeds up mid-M prefill chunks.
         use_swiz_verify = block_m == 16 and hidden % 128 == 0 and inter % 64 == 0
         use_swiz_mid = block_m == 32 and hidden % 128 == 0 and inter % 64 == 0
         if use_swiz_verify:
-            use_compact_w2 = (num_local_experts >= 128 and rows >= 96) or (
-                num_local_experts <= 64 and rows <= 64
-            )
-            gu_bn = 32 if use_compact_w2 else 64
+            gu_bn = 64
             gu_bk = 128
-            gu_warps = 2 if use_compact_w2 else 4
+            gu_warps = 2
             gu_stages = 2
             gu_swiz = True
         elif use_swiz_mid:
@@ -6851,14 +6974,19 @@ def qwen4_bf16_moe_ep8_forward(
             num_warps=gu_warps,
             num_stages=gu_stages,
         )
+        dn_bk = 64
+        dn_evict = False
         if use_swiz_verify:
-            use_compact_dn = (num_local_experts >= 128 and rows >= 96) or (
-                num_local_experts <= 64 and rows <= 64
-            )
-            dn_bn = 128
-            dn_warps = 2 if use_compact_dn else 4
-            dn_stages = 2 if use_compact_dn else 3
-            dn_swiz = True
+            if inter % 128 == 0:
+                dn_bn, dn_bk, dn_warps, dn_stages, dn_swiz, dn_evict = 128, 128, 2, 2, True, True
+            else:
+                use_compact_dn = (num_local_experts >= 128 and rows >= 96) or (
+                    num_local_experts <= 64 and rows <= 64
+                )
+                dn_bn = 128
+                dn_warps = 2 if use_compact_dn else 4
+                dn_stages = 2 if use_compact_dn else 3
+                dn_swiz = True
         elif use_swiz_mid:
             dn_bn, dn_warps, dn_stages, dn_swiz = 128, 4, 3, True
         elif block_m == 16 and hidden % 512 == 0 and (num_local_experts >= 64 or rows >= 96):
@@ -6883,8 +7011,9 @@ def qwen4_bf16_moe_ep8_forward(
         HIDDEN=hidden,
         BLOCK_M=block_m,
         BLOCK_N=dn_bn,
-        BLOCK_K=64,
+        BLOCK_K=dn_bk,
         SWIZZLE_N_FIRST=dn_swiz,
+        EVICT_W=dn_evict,
         num_warps=dn_warps,
         num_stages=dn_stages,
     )
