@@ -2118,7 +2118,9 @@ class Qwen4ExpSailStepRunner:
         """Pre-compile Chunked WY GDN, acBLAS, and DeepGEMM BF16 MoE prefill kernels before live steps."""
         warmup_sizes = tuple(
             dict.fromkeys(
-                s for s in (256, 512, 1536, 4096) if 128 < s <= self.max_step_tokens
+                s
+                for s in (256, 512, 1536, 4096, min(16384, self.max_step_tokens))
+                if 128 < s <= self.max_step_tokens
             )
         )
         if not warmup_sizes:
@@ -2269,36 +2271,37 @@ class Qwen4ExpSailStepRunner:
                                 dtype=torch.int32,
                                 device=self.device,
                             )
-                            qwen4_paged_gqa_prefill_sparse_varlen_gated(
-                                self.q_buf[:n_rows].zero_(),
-                                self.gate_buf[:n_rows].zero_(),
-                                qkv_idx_w,
-                                full_layer.idx_q_norm_w,
-                                self.cos_gpu,
-                                self.sin_gpu,
-                                self.k_cache[full_layer.kv_idx],
-                                self.v_cache[full_layer.kv_idx],
-                                self.idx_k_comp_cache[full_layer.kv_idx],
-                                self.block_table_gpu[:1],
-                                self.query_start_loc_gpu,
-                                pos_sp,
-                                num_seqs=1,
-                                max_seq_len=n_rows,
-                                max_kv_pos=self.cfg.indexer_budget + n_rows - 1,
-                                tile_q_buf=self.idx_q_buf,
-                                out_buf=self.attn_out_buf,
-                                scores_buf=self.idx_scores_buf,
-                                hist_buf=self.idx_hist_buf,
-                                meta_buf=self.idx_meta_buf,
-                                topk_buf=self.idx_topk_buf,
-                                partial_out_buf=self.gqa_partial_out,
-                                partial_lse_buf=self.gqa_partial_lse,
-                                topk_blocks=self.cfg.indexer_budget
-                                // self.cfg.indexer_compress_ratio,
-                                budget=self.cfg.indexer_budget,
-                                page_size=self.page_block_tokens,
-                                n_q_heads=self.n_q_heads_local,
-                            )
+                            for use_radix_ws in (True, False):
+                                qwen4_paged_gqa_prefill_sparse_varlen_gated(
+                                    self.q_buf[:n_rows].zero_(),
+                                    self.gate_buf[:n_rows].zero_(),
+                                    qkv_idx_w,
+                                    full_layer.idx_q_norm_w,
+                                    self.cos_gpu,
+                                    self.sin_gpu,
+                                    self.k_cache[full_layer.kv_idx],
+                                    self.v_cache[full_layer.kv_idx],
+                                    self.idx_k_comp_cache[full_layer.kv_idx],
+                                    self.block_table_gpu[:1],
+                                    self.query_start_loc_gpu,
+                                    pos_sp,
+                                    num_seqs=1,
+                                    max_seq_len=n_rows,
+                                    max_kv_pos=self.cfg.indexer_budget + n_rows - 1,
+                                    tile_q_buf=self.idx_q_buf,
+                                    out_buf=self.attn_out_buf,
+                                    scores_buf=self.idx_scores_buf if use_radix_ws else None,
+                                    hist_buf=self.idx_hist_buf if use_radix_ws else None,
+                                    meta_buf=self.idx_meta_buf if use_radix_ws else None,
+                                    topk_buf=self.idx_topk_buf if use_radix_ws else None,
+                                    partial_out_buf=self.gqa_partial_out,
+                                    partial_lse_buf=self.gqa_partial_lse,
+                                    topk_blocks=self.cfg.indexer_budget
+                                    // self.cfg.indexer_compress_ratio,
+                                    budget=self.cfg.indexer_budget,
+                                    page_size=self.page_block_tokens,
+                                    n_q_heads=self.n_q_heads_local,
+                                )
                         # Also pre-compile long-context QSA sparse decode kernels
                         self.seq_lens_gpu[0] = self.cfg.indexer_budget + 8
                         self.slot_mapping_gpu[0] = 0
