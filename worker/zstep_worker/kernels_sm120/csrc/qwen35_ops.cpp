@@ -203,6 +203,32 @@ void launch_tp8_argmax_gather_shm(
         stream_handle);
 }
 
+void launch_gdn_decode_cluster2_vk_grouped_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* gated_out_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_group,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_group,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_out_row,
+    int n_groups,
+    int num_rows,
+    int num_active_rows,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
+    std::uintptr_t stream_handle);
+
 void launch_gdn_decode_cluster2_vk_cuda(
     const void* qkvzba_ptr,
     void* conv_state_ptr,
@@ -357,6 +383,42 @@ void launch_gdn_rmsnorm_gated_cuda(
     int total_rows,
     float eps,
     int gate_mode,
+    std::uintptr_t stream_handle);
+
+void launch_gdn_verify_mtp_vk_grouped_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* gated_out_ptr,
+    void* cached_conv_state_ptr,
+    void* cached_ssm_state_vk_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* save_slot_ids_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_group,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_group,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_conv_group,
+    int64_t stride_cached_conv_slot,
+    int64_t stride_cached_ssm_group,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int64_t stride_out_row,
+    int n_groups,
+    int num_cached_slots,
+    int num_seqs,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
     std::uintptr_t stream_handle);
 
 void launch_gdn_verify_mtp_vk_cuda(
@@ -1011,6 +1073,235 @@ void launch_gdn_verify_mtp_vk(
         stride_cached_conv_slot,
         stride_cached_ssm_slot,
         stride_cached_ssm_head,
+        num_cached_slots,
+        static_cast<int>(num_seqs),
+        static_cast<float>(eps),
+        static_cast<int>(gate_mode),
+        state_is_bf16,
+        stream_handle);
+}
+
+static void check_gdn_grouped_common_tensors(
+    const torch::Tensor& qkvzba,
+    const torch::Tensor& conv_states,
+    const torch::Tensor& conv_weights,
+    const torch::Tensor& a_logs,
+    const torch::Tensor& dt_biases,
+    const torch::Tensor& ssm_states_vk,
+    const torch::Tensor& norm_w,
+    const torch::Tensor& positions,
+    const torch::Tensor& req_slot_ids,
+    const torch::Tensor& gated_out,
+    int64_t n_groups) {
+    TORCH_CHECK(n_groups >= 1, "n_groups must be >= 1");
+    TORCH_CHECK(
+        qkvzba.is_cuda() && conv_states.is_cuda() && conv_weights.is_cuda() && a_logs.is_cuda() &&
+            dt_biases.is_cuda() && ssm_states_vk.is_cuda() && norm_w.is_cuda() &&
+            positions.is_cuda() && req_slot_ids.is_cuda() && gated_out.is_cuda(),
+        "grouped GDN tensors must be CUDA tensors");
+    TORCH_CHECK(
+        qkvzba.scalar_type() == torch::kBFloat16 && qkvzba.dim() == 2 &&
+            qkvzba.size(1) >= n_groups * 1544 && qkvzba.stride(1) == 1 &&
+            (qkvzba.stride(0) % 4) == 0 &&
+            reinterpret_cast<std::uintptr_t>(qkvzba.data_ptr()) % 8 == 0,
+        "qkvzba must be 8B-aligned BF16 [rows, >=n_groups*1544]");
+    TORCH_CHECK(
+        conv_states.scalar_type() == torch::kBFloat16 && conv_states.dim() == 4 &&
+            conv_states.size(0) == n_groups && conv_states.size(2) == 1024 &&
+            conv_states.size(3) == 3 && conv_states.stride(2) == 3 && conv_states.stride(3) == 1,
+        "conv_states must be BF16 [n_groups, slots, 1024, 3]");
+    TORCH_CHECK(
+        conv_weights.scalar_type() == torch::kBFloat16 && conv_weights.is_contiguous() &&
+            conv_weights.numel() == n_groups * 4096,
+        "conv_weights must be contiguous BF16 [n_groups, 1024, 4]");
+    TORCH_CHECK(
+        a_logs.scalar_type() == torch::kFloat32 && a_logs.is_contiguous() &&
+            a_logs.numel() == n_groups * 4,
+        "a_logs must be contiguous FP32 [n_groups, 4]");
+    TORCH_CHECK(
+        dt_biases.scalar_type() == torch::kBFloat16 && dt_biases.is_contiguous() &&
+            dt_biases.numel() == n_groups * 4,
+        "dt_biases must be contiguous BF16 [n_groups, 4]");
+    TORCH_CHECK(
+        (ssm_states_vk.scalar_type() == torch::kFloat32 ||
+         ssm_states_vk.scalar_type() == torch::kBFloat16) &&
+            ssm_states_vk.dim() == 5 && ssm_states_vk.size(0) == n_groups &&
+            ssm_states_vk.size(2) == 4 && ssm_states_vk.size(3) == 128 &&
+            ssm_states_vk.size(4) == 128 && (ssm_states_vk.stride(0) % 4) == 0 &&
+            (ssm_states_vk.stride(1) % 4) == 0 && (ssm_states_vk.stride(2) % 4) == 0 &&
+            ssm_states_vk.stride(3) == 128 && ssm_states_vk.stride(4) == 1 &&
+            reinterpret_cast<std::uintptr_t>(ssm_states_vk.data_ptr()) % 16 == 0,
+        "ssm_states_vk must be 16B-aligned FP32/BF16 [n_groups, slots, 4, 128, 128]");
+    TORCH_CHECK(
+        norm_w.scalar_type() == torch::kFloat32 && norm_w.is_contiguous() &&
+            norm_w.numel() == 128 &&
+            reinterpret_cast<std::uintptr_t>(norm_w.data_ptr()) % 16 == 0,
+        "norm_w must be 16B-aligned contiguous FP32 [128]");
+    const int64_t rows = qkvzba.size(0);
+    TORCH_CHECK(
+        positions.scalar_type() == torch::kInt32 && positions.is_contiguous() &&
+            positions.numel() >= rows,
+        "positions must be contiguous int32 [>=rows]");
+    TORCH_CHECK(
+        req_slot_ids.scalar_type() == torch::kInt32 && req_slot_ids.is_contiguous() &&
+            req_slot_ids.numel() >= rows,
+        "req_slot_ids must be contiguous int32 [>=rows]");
+    TORCH_CHECK(
+        gated_out.scalar_type() == torch::kBFloat16 && gated_out.dim() == 2 &&
+            gated_out.size(0) == rows && gated_out.size(1) == n_groups * 512 &&
+            gated_out.stride(1) == 1 &&
+            reinterpret_cast<std::uintptr_t>(gated_out.data_ptr()) % 8 == 0,
+        "gated_out must be 8B-aligned BF16 [rows, n_groups*512]");
+}
+
+void launch_gdn_decode_cluster2_vk_grouped(
+    torch::Tensor qkvzba,
+    torch::Tensor conv_states,
+    torch::Tensor conv_weights,
+    torch::Tensor a_logs,
+    torch::Tensor dt_biases,
+    torch::Tensor ssm_states_vk,
+    torch::Tensor norm_w,
+    torch::Tensor positions,
+    torch::Tensor req_slot_ids,
+    torch::Tensor gated_out,
+    int64_t num_active_rows,
+    double eps,
+    std::uintptr_t stream_handle,
+    int64_t gate_mode = 0) {
+    const int64_t n_groups = conv_states.size(0);
+    check_gdn_grouped_common_tensors(
+        qkvzba, conv_states, conv_weights, a_logs, dt_biases, ssm_states_vk,
+        norm_w, positions, req_slot_ids, gated_out, n_groups);
+    const int state_is_bf16 = (ssm_states_vk.scalar_type() == torch::kBFloat16) ? 1 : 0;
+    launch_gdn_decode_cluster2_vk_grouped_cuda(
+        qkvzba.data_ptr(),
+        conv_states.data_ptr(),
+        conv_weights.data_ptr(),
+        a_logs.data_ptr<float>(),
+        dt_biases.data_ptr(),
+        ssm_states_vk.data_ptr(),
+        norm_w.data_ptr<float>(),
+        positions.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        gated_out.data_ptr(),
+        qkvzba.stride(0),
+        conv_states.stride(0),
+        conv_states.stride(1),
+        ssm_states_vk.stride(0),
+        ssm_states_vk.stride(1),
+        ssm_states_vk.stride(2),
+        gated_out.stride(0),
+        static_cast<int>(n_groups),
+        static_cast<int>(qkvzba.size(0)),
+        static_cast<int>(num_active_rows),
+        static_cast<float>(eps),
+        static_cast<int>(gate_mode),
+        state_is_bf16,
+        stream_handle);
+}
+
+void launch_gdn_verify_mtp_vk_grouped(
+    torch::Tensor qkvzba,
+    torch::Tensor conv_states,
+    torch::Tensor conv_weights,
+    torch::Tensor a_logs,
+    torch::Tensor dt_biases,
+    torch::Tensor ssm_states_vk,
+    torch::Tensor norm_w,
+    torch::Tensor query_start_loc,
+    torch::Tensor positions,
+    torch::Tensor req_slot_ids,
+    torch::Tensor gated_out,
+    std::optional<torch::Tensor> cached_conv_states,
+    std::optional<torch::Tensor> cached_ssm_states_vk,
+    std::optional<torch::Tensor> restore_slot_ids,
+    std::optional<torch::Tensor> save_slot_ids,
+    int64_t num_seqs,
+    double eps,
+    std::uintptr_t stream_handle,
+    int64_t gate_mode = 0) {
+    const int64_t n_groups = conv_states.size(0);
+    check_gdn_grouped_common_tensors(
+        qkvzba, conv_states, conv_weights, a_logs, dt_biases, ssm_states_vk,
+        norm_w, positions, req_slot_ids, gated_out, n_groups);
+    TORCH_CHECK(
+        query_start_loc.is_cuda() && query_start_loc.scalar_type() == torch::kInt32 &&
+            query_start_loc.is_contiguous() && query_start_loc.numel() >= num_seqs + 1,
+        "query_start_loc must be contiguous int32 [>=num_seqs + 1]");
+
+    void* cached_conv_ptr = nullptr;
+    void* cached_ssm_ptr = nullptr;
+    const int32_t* restore_ids_ptr = nullptr;
+    const int32_t* save_ids_ptr = nullptr;
+    int64_t stride_cached_conv_group = 0;
+    int64_t stride_cached_conv_slot = 0;
+    int64_t stride_cached_ssm_group = 0;
+    int64_t stride_cached_ssm_slot = 0;
+    int64_t stride_cached_ssm_head = 0;
+    int num_cached_slots = 0;
+
+    const bool has_ckpt = cached_conv_states.has_value();
+    TORCH_CHECK(
+        has_ckpt == cached_ssm_states_vk.has_value() &&
+            has_ckpt == restore_slot_ids.has_value() &&
+            has_ckpt == save_slot_ids.has_value(),
+        "cached_conv_states, cached_ssm_states_vk, restore_slot_ids, and save_slot_ids must all be provided or all omitted");
+    if (has_ckpt) {
+        const auto& c_conv = *cached_conv_states;
+        const auto& c_ssm = *cached_ssm_states_vk;
+        const auto& r_ids = *restore_slot_ids;
+        const auto& s_ids = *save_slot_ids;
+        TORCH_CHECK(
+            c_conv.dim() == 4 && c_conv.size(0) == n_groups && c_conv.size(2) == 1024 &&
+                c_conv.size(3) == 3,
+            "cached_conv_states must be BF16 [n_groups, N, 1024, 3]");
+        TORCH_CHECK(
+            c_ssm.dim() == 5 && c_ssm.size(0) == n_groups &&
+                c_ssm.scalar_type() == ssm_states_vk.scalar_type(),
+            "cached_ssm_states_vk must match ssm_states_vk dtype and [n_groups, N, 4, 128, 128]");
+        cached_conv_ptr = c_conv.data_ptr();
+        cached_ssm_ptr = c_ssm.data_ptr();
+        restore_ids_ptr = r_ids.data_ptr<int32_t>();
+        save_ids_ptr = s_ids.data_ptr<int32_t>();
+        stride_cached_conv_group = c_conv.stride(0);
+        stride_cached_conv_slot = c_conv.stride(1);
+        stride_cached_ssm_group = c_ssm.stride(0);
+        stride_cached_ssm_slot = c_ssm.stride(1);
+        stride_cached_ssm_head = c_ssm.stride(2);
+        num_cached_slots = static_cast<int>(c_conv.size(1));
+    }
+
+    const int state_is_bf16 = (ssm_states_vk.scalar_type() == torch::kBFloat16) ? 1 : 0;
+    launch_gdn_verify_mtp_vk_grouped_cuda(
+        qkvzba.data_ptr(),
+        conv_states.data_ptr(),
+        conv_weights.data_ptr(),
+        a_logs.data_ptr<float>(),
+        dt_biases.data_ptr(),
+        ssm_states_vk.data_ptr(),
+        norm_w.data_ptr<float>(),
+        query_start_loc.data_ptr<int32_t>(),
+        positions.data_ptr<int32_t>(),
+        req_slot_ids.data_ptr<int32_t>(),
+        gated_out.data_ptr(),
+        cached_conv_ptr,
+        cached_ssm_ptr,
+        restore_ids_ptr,
+        save_ids_ptr,
+        qkvzba.stride(0),
+        conv_states.stride(0),
+        conv_states.stride(1),
+        ssm_states_vk.stride(0),
+        ssm_states_vk.stride(1),
+        ssm_states_vk.stride(2),
+        stride_cached_conv_group,
+        stride_cached_conv_slot,
+        stride_cached_ssm_group,
+        stride_cached_ssm_slot,
+        stride_cached_ssm_head,
+        gated_out.stride(0),
+        static_cast<int>(n_groups),
         num_cached_slots,
         static_cast<int>(num_seqs),
         static_cast<float>(eps),

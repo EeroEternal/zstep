@@ -406,13 +406,24 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
     const int32_t* __restrict__ req_slot_ids,
     __nv_bfloat16* __restrict__ gated_out,
     int64_t stride_qkvzba_row,
+    int64_t stride_conv_group,
     int64_t stride_conv_slot,
+    int64_t stride_ssm_group,
     int64_t stride_ssm_slot,
     int64_t stride_ssm_head,
+    int64_t stride_out_row,
     int num_active_rows,
     float eps,
     int gate_mode) {
     cg::cluster_group cluster = cg::this_cluster();
+    const int64_t gi = static_cast<int64_t>(blockIdx.z);
+    qkvzba += gi * 1544;
+    conv_state += gi * stride_conv_group;
+    conv_w += gi * 4096;
+    a_log += gi * 4;
+    dt_bias += gi * 4;
+    ssm_state_vk += gi * stride_ssm_group;
+    gated_out += gi * 512;
     const int cta_rank = cluster.block_rank();
     const int kh = blockIdx.x >> 1;
     const int vh = 2 * kh + cta_rank;
@@ -548,12 +559,12 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
             const float normed =
                 __bfloat162float(__float2bfloat16_rn(s_out[tid] * inv_rms)) * norm_w[tid];
             const float z = __bfloat162float(row_ptr[1024 + vh * 128 + tid]);
-            gated_out[row * 512 + vh * 128 + tid] =
+            gated_out[row * stride_out_row + vh * 128 + tid] =
                 __float2bfloat16_rn(normed * gate_act_f32(z, gate_mode));
         }
     } else {
         if (tid < 128) {
-            gated_out[row * 512 + vh * 128 + tid] = __float2bfloat16_rn(0.0f);
+            gated_out[row * stride_out_row + vh * 128 + tid] = __float2bfloat16_rn(0.0f);
         }
     }
 
@@ -1491,16 +1502,35 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     const int32_t* __restrict__ restore_slot_ids,
     const int32_t* __restrict__ save_slot_ids,
     int64_t stride_qkvzba_row,
+    int64_t stride_conv_group,
     int64_t stride_conv_slot,
+    int64_t stride_ssm_group,
     int64_t stride_ssm_slot,
     int64_t stride_ssm_head,
+    int64_t stride_cached_conv_group,
     int64_t stride_cached_conv_slot,
+    int64_t stride_cached_ssm_group,
     int64_t stride_cached_ssm_slot,
     int64_t stride_cached_ssm_head,
+    int64_t stride_out_row,
     int num_cached_slots,
     float eps,
     int gate_mode) {
     cg::cluster_group cluster = cg::this_cluster();
+    const int64_t gi = static_cast<int64_t>(blockIdx.z);
+    qkvzba += gi * 1544;
+    conv_state += gi * stride_conv_group;
+    conv_w += gi * 4096;
+    a_log += gi * 4;
+    dt_bias += gi * 4;
+    ssm_state_vk += gi * stride_ssm_group;
+    if (cached_conv_state != nullptr) {
+        cached_conv_state += gi * stride_cached_conv_group;
+    }
+    if (cached_ssm_state_vk != nullptr) {
+        cached_ssm_state_vk += gi * stride_cached_ssm_group;
+    }
+    gated_out += gi * 512;
     const int seq_idx = blockIdx.x;
     const int v_head = blockIdx.y >> 2;   // 0..3
     const int v_chunk = blockIdx.y & 3;   // 0..3 (cluster rank)
@@ -1763,7 +1793,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
         const float zf = __bfloat162float(
             qkvzba[row * stride_qkvzba_row + 1024 + head_col_base + lane]);
         const float out_f = (nf * w_val) * gate_act_f32(zf, gate_mode);
-        gated_out[row * 512 + head_col_base + lane] = __float2bfloat16_rn(out_f);
+        gated_out[row * stride_out_row + head_col_base + lane] = __float2bfloat16_rn(out_f);
     }
     // Keep all peer CTAs alive until every CTA in the cluster finishes reading DSMEM.
     cluster.sync();
@@ -1872,6 +1902,84 @@ void launch_tp8_argmax_gather_shm_cuda(
     ZSTEP_CUDA_CHECK(cudaGetLastError());
 }
 
+void launch_gdn_decode_cluster2_vk_grouped_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* gated_out_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_group,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_group,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_out_row,
+    int n_groups,
+    int num_rows,
+    int num_active_rows,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
+    std::uintptr_t stream_handle) {
+    if (num_rows <= 0 || n_groups <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    dim3 grid(2 * 2, static_cast<unsigned int>(num_rows), static_cast<unsigned int>(n_groups));
+    if (state_is_bf16) {
+        gdn_decode_fused_cluster2_512_vk_kernel<__nv_bfloat16><<<grid, 512, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            stride_qkvzba_row,
+            stride_conv_group,
+            stride_conv_slot,
+            stride_ssm_group,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_out_row,
+            num_active_rows,
+            eps,
+            gate_mode);
+    } else {
+        gdn_decode_fused_cluster2_512_vk_kernel<float><<<grid, 512, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<float*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            stride_qkvzba_row,
+            stride_conv_group,
+            stride_conv_slot,
+            stride_ssm_group,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_out_row,
+            num_active_rows,
+            eps,
+            gate_mode);
+    }
+    ZSTEP_CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_gdn_decode_cluster2_vk_cuda(
     const void* qkvzba_ptr,
     void* conv_state_ptr,
@@ -1893,51 +2001,31 @@ void launch_gdn_decode_cluster2_vk_cuda(
     int gate_mode,
     int state_is_bf16,
     std::uintptr_t stream_handle) {
-    if (num_rows <= 0) {
-        return;
-    }
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
-    dim3 grid(2 * 2, static_cast<unsigned int>(num_rows), 1);
-    if (state_is_bf16) {
-        gdn_decode_fused_cluster2_512_vk_kernel<__nv_bfloat16><<<grid, 512, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
-            a_log_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
-            norm_w_ptr,
-            positions_ptr,
-            req_slot_ids_ptr,
-            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
-            stride_qkvzba_row,
-            stride_conv_slot,
-            stride_ssm_slot,
-            stride_ssm_head,
-            num_active_rows,
-            eps,
-            gate_mode);
-    } else {
-        gdn_decode_fused_cluster2_512_vk_kernel<float><<<grid, 512, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
-            a_log_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-            reinterpret_cast<float*>(ssm_state_vk_ptr),
-            norm_w_ptr,
-            positions_ptr,
-            req_slot_ids_ptr,
-            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
-            stride_qkvzba_row,
-            stride_conv_slot,
-            stride_ssm_slot,
-            stride_ssm_head,
-            num_active_rows,
-            eps,
-            gate_mode);
-    }
-    ZSTEP_CUDA_CHECK(cudaGetLastError());
+    launch_gdn_decode_cluster2_vk_grouped_cuda(
+        qkvzba_ptr,
+        conv_state_ptr,
+        conv_w_ptr,
+        a_log_ptr,
+        dt_bias_ptr,
+        ssm_state_vk_ptr,
+        norm_w_ptr,
+        positions_ptr,
+        req_slot_ids_ptr,
+        gated_out_ptr,
+        stride_qkvzba_row,
+        0,
+        stride_conv_slot,
+        0,
+        stride_ssm_slot,
+        stride_ssm_head,
+        512,
+        1,
+        num_rows,
+        num_active_rows,
+        eps,
+        gate_mode,
+        state_is_bf16,
+        stream_handle);
 }
 
 void launch_gdn_decode_split_vk_cuda(
@@ -2403,6 +2491,114 @@ void launch_gdn_rmsnorm_gated_cuda(
     ZSTEP_CUDA_CHECK(cudaGetLastError());
 }
 
+void launch_gdn_verify_mtp_vk_grouped_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* gated_out_ptr,
+    void* cached_conv_state_ptr,
+    void* cached_ssm_state_vk_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* save_slot_ids_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_group,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_group,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_conv_group,
+    int64_t stride_cached_conv_slot,
+    int64_t stride_cached_ssm_group,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int64_t stride_out_row,
+    int n_groups,
+    int num_cached_slots,
+    int num_seqs,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
+    std::uintptr_t stream_handle) {
+    if (num_seqs <= 0 || n_groups <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    dim3 grid(static_cast<unsigned int>(num_seqs), 16, static_cast<unsigned int>(n_groups));
+    if (state_is_bf16) {
+        gdn_verify_mtp_vk_cuda_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            save_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_conv_group,
+            stride_conv_slot,
+            stride_ssm_group,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_conv_group,
+            stride_cached_conv_slot,
+            stride_cached_ssm_group,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            stride_out_row,
+            num_cached_slots,
+            eps,
+            gate_mode);
+    } else {
+        gdn_verify_mtp_vk_cuda_kernel<float><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<float*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
+            reinterpret_cast<float*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            save_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_conv_group,
+            stride_conv_slot,
+            stride_ssm_group,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_conv_group,
+            stride_cached_conv_slot,
+            stride_cached_ssm_group,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            stride_out_row,
+            num_cached_slots,
+            eps,
+            gate_mode);
+    }
+    ZSTEP_CUDA_CHECK(cudaGetLastError());
+}
+
 void launch_gdn_verify_mtp_vk_cuda(
     const void* qkvzba_ptr,
     void* conv_state_ptr,
@@ -2432,65 +2628,39 @@ void launch_gdn_verify_mtp_vk_cuda(
     int gate_mode,
     int state_is_bf16,
     std::uintptr_t stream_handle) {
-    if (num_seqs <= 0) {
-        return;
-    }
-    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
-    dim3 grid(static_cast<unsigned int>(num_seqs), 16, 1);
-    if (state_is_bf16) {
-        gdn_verify_mtp_vk_cuda_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
-            a_log_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
-            norm_w_ptr,
-            query_start_loc_ptr,
-            positions_ptr,
-            req_slot_ids_ptr,
-            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
-            reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
-            reinterpret_cast<__nv_bfloat16*>(cached_ssm_state_vk_ptr),
-            restore_slot_ids_ptr,
-            save_slot_ids_ptr,
-            stride_qkvzba_row,
-            stride_conv_slot,
-            stride_ssm_slot,
-            stride_ssm_head,
-            stride_cached_conv_slot,
-            stride_cached_ssm_slot,
-            stride_cached_ssm_head,
-            num_cached_slots,
-            eps,
-            gate_mode);
-    } else {
-        gdn_verify_mtp_vk_cuda_kernel<float><<<grid, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
-            a_log_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-            reinterpret_cast<float*>(ssm_state_vk_ptr),
-            norm_w_ptr,
-            query_start_loc_ptr,
-            positions_ptr,
-            req_slot_ids_ptr,
-            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
-            reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
-            reinterpret_cast<float*>(cached_ssm_state_vk_ptr),
-            restore_slot_ids_ptr,
-            save_slot_ids_ptr,
-            stride_qkvzba_row,
-            stride_conv_slot,
-            stride_ssm_slot,
-            stride_ssm_head,
-            stride_cached_conv_slot,
-            stride_cached_ssm_slot,
-            stride_cached_ssm_head,
-            num_cached_slots,
-            eps,
-            gate_mode);
-    }
-    ZSTEP_CUDA_CHECK(cudaGetLastError());
+    launch_gdn_verify_mtp_vk_grouped_cuda(
+        qkvzba_ptr,
+        conv_state_ptr,
+        conv_w_ptr,
+        a_log_ptr,
+        dt_bias_ptr,
+        ssm_state_vk_ptr,
+        norm_w_ptr,
+        query_start_loc_ptr,
+        positions_ptr,
+        req_slot_ids_ptr,
+        gated_out_ptr,
+        cached_conv_state_ptr,
+        cached_ssm_state_vk_ptr,
+        restore_slot_ids_ptr,
+        save_slot_ids_ptr,
+        stride_qkvzba_row,
+        0,
+        stride_conv_slot,
+        0,
+        stride_ssm_slot,
+        stride_ssm_head,
+        0,
+        stride_cached_conv_slot,
+        0,
+        stride_cached_ssm_slot,
+        stride_cached_ssm_head,
+        512,
+        1,
+        num_cached_slots,
+        num_seqs,
+        eps,
+        gate_mode,
+        state_is_bf16,
+        stream_handle);
 }

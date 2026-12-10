@@ -336,6 +336,8 @@ class Qwen4MtpDrafter:
                 n_q_local=runner.n_q_local,
                 n_kv_local=runner.n_kv_local,
                 pos_is_seqlen=is_decode_batch,
+                qsa_vis_lens_buf=runner.qsa_vis_lens_buf[:rows],
+                fi_topk_ws=runner._fi_topk_ws,
             )
             torch.matmul(attn, self.layer.w_o_proj.t(), out=proj)
             if runner.world_size > 1:
@@ -392,6 +394,11 @@ class Qwen4MtpDrafter:
                     n_q_local=runner.n_q_local,
                     n_kv_local=runner.n_kv_local,
                     pos_is_seqlen=True,
+                    query_start_loc=eff_qsl,
+                    num_seqs=num_seqs,
+                    max_q_len=rows,
+                    qsa_vis_lens_buf=runner.qsa_vis_lens_buf[:rows],
+                    fi_topk_ws=runner._fi_topk_ws,
                 )
             else:
                 paged_qsa_prefill_varlen_gated(
@@ -460,6 +467,7 @@ class Qwen4MtpDrafter:
             num_active_rows=rows,
             w_experts_gate_up_scale=self.layer.w_experts_gate_up_scale,
             w_experts_down_scale=self.layer.w_experts_down_scale,
+            fc1_up_first=not runner.is_fp8_checkpoint,
         )
         if runner.world_size > 1:
             if rows == 1 or is_decode_batch:

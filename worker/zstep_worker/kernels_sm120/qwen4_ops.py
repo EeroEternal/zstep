@@ -21,6 +21,9 @@ so Triton compiles each kernel once at startup with zero runtime JIT recompilati
 
 from __future__ import annotations
 
+from functools import lru_cache
+from typing import Any
+
 import torch
 import triton
 import triton.language as tl
@@ -29,6 +32,23 @@ from zstep_worker.kernels_sm120.primitives import rmsnorm as _prim_rmsnorm
 from zstep_worker.kernels_sm120.primitives import stream_widen as _prim_stream_widen
 
 QSA_DENSE_MAX_SEQ_LEN = 2051  # 512 blocks * 4 + 3 open tail tokens
+
+
+@lru_cache(maxsize=1)
+def _flashinfer_top_k_varlen_fn() -> Any:
+    """Return Blackwell CuTe-DSL `flashinfer.top_k_varlen` if supported, else None."""
+    try:
+        import inspect
+        import flashinfer
+    except ImportError:
+        return None
+    fn = getattr(flashinfer, "top_k_varlen", None)
+    if fn is None:
+        return None
+    params = inspect.signature(fn).parameters
+    if "compress_ratio" not in params or "out_indices" not in params or "backend" not in params:
+        return None
+    return fn
 
 
 # ---------------------------------------------------------------------------
@@ -136,9 +156,9 @@ def hc_mix_from_normed(
     rows = h_norm.shape[0]
     if rows == 0:
         return mixed_out
-    has_inject = inj_out is not None
     di_slice = down_inj_buf[:rows, : w_down_inj.shape[0]]
     torch.matmul(h_norm, w_down_inj.t(), out=di_slice)
+    has_inject = inj_out is not None
     dummy_inj = low_buf if inj_out is None else inj_out
     _hc_down_silu_split_kernel[(rows,)](
         di_slice,
@@ -1456,6 +1476,165 @@ def _qwen4_qsa_idxk_varlen_kernel(
     tl.store(tail_base + 256 + d128, t2)
 
 
+@triton.jit
+def _qwen4_qsa_idxk_blocks_parallel_kernel(
+    qkv_idx_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    page_table_ptr,
+    idx_k_norm_w_ptr,
+    cos_cache_ptr,
+    sin_cache_ptr,
+    idx_k_tail_ptr,
+    idx_k_comp_cache_ptr,
+    stride_in_row,
+    stride_pt_slot,
+    stride_tail_slot,
+    stride_comp_page,
+    eps,
+    IDX_K_OFFSET: tl.constexpr = 2048,
+):
+    # Parallel Block-4 compressed-K writer for non-checkpointed varlen prefill:
+    # grid = (cdiv(max_q_len, 4) + 1, num_seqs). Each CTA compresses one independent 4-token block.
+    blk_rel = tl.program_id(0).to(tl.int64)
+    seq_idx = tl.program_id(1).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    q_len = q_end - q_start
+    if q_len <= 0:
+        return
+
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int64)
+    end_pos = start_pos + q_len - 1
+    first_blk = start_pos // 4
+    blk = first_blk + blk_rel
+    blk_start = blk * 4
+    if blk_start + 3 > end_pos:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    d_lo = tl.arange(0, 32)
+    d_hi = 32 + tl.arange(0, 32)
+    d_rest = 64 + tl.arange(0, 64)
+    tail_base = idx_k_tail_ptr + slot * stride_tail_slot
+
+    p0 = blk_start
+    p1 = blk_start + 1
+    p2 = blk_start + 2
+    p3 = blk_start + 3
+
+    ptr0 = (
+        qkv_idx_ptr + (q_start + p0 - start_pos) * stride_in_row + IDX_K_OFFSET
+        if p0 >= start_pos
+        else tail_base + 0
+    )
+    ptr1 = (
+        qkv_idx_ptr + (q_start + p1 - start_pos) * stride_in_row + IDX_K_OFFSET
+        if p1 >= start_pos
+        else tail_base + 128
+    )
+    ptr2 = (
+        qkv_idx_ptr + (q_start + p2 - start_pos) * stride_in_row + IDX_K_OFFSET
+        if p2 >= start_pos
+        else tail_base + 256
+    )
+    ptr3 = qkv_idx_ptr + (q_start + p3 - start_pos) * stride_in_row + IDX_K_OFFSET
+
+    km_lo = (
+        (
+            tl.load(ptr0 + d_lo).to(tl.float32)
+            + tl.load(ptr1 + d_lo).to(tl.float32)
+            + tl.load(ptr2 + d_lo).to(tl.float32)
+            + tl.load(ptr3 + d_lo).to(tl.float32)
+        )
+        * 0.25
+    ).to(tl.bfloat16).to(tl.float32)
+    km_hi = (
+        (
+            tl.load(ptr0 + d_hi).to(tl.float32)
+            + tl.load(ptr1 + d_hi).to(tl.float32)
+            + tl.load(ptr2 + d_hi).to(tl.float32)
+            + tl.load(ptr3 + d_hi).to(tl.float32)
+        )
+        * 0.25
+    ).to(tl.bfloat16).to(tl.float32)
+    km_rest = (
+        (
+            tl.load(ptr0 + d_rest).to(tl.float32)
+            + tl.load(ptr1 + d_rest).to(tl.float32)
+            + tl.load(ptr2 + d_rest).to(tl.float32)
+            + tl.load(ptr3 + d_rest).to(tl.float32)
+        )
+        * 0.25
+    ).to(tl.bfloat16).to(tl.float32)
+
+    ssq = (
+        tl.sum(km_lo * km_lo, axis=0)
+        + tl.sum(km_hi * km_hi, axis=0)
+        + tl.sum(km_rest * km_rest, axis=0)
+    )
+    inv_rms = tl.rsqrt(ssq * (1.0 / 128.0) + eps)
+
+    ikw_lo = 1.0 + tl.load(idx_k_norm_w_ptr + d_lo).to(tl.float32)
+    ikw_hi = 1.0 + tl.load(idx_k_norm_w_ptr + d_hi).to(tl.float32)
+    ikw_rest = 1.0 + tl.load(idx_k_norm_w_ptr + d_rest).to(tl.float32)
+
+    k_lo = (km_lo * inv_rms * ikw_lo).to(tl.bfloat16).to(tl.float32)
+    k_hi = (km_hi * inv_rms * ikw_hi).to(tl.bfloat16).to(tl.float32)
+    k_rest = (km_rest * inv_rms * ikw_rest).to(tl.bfloat16)
+
+    cos_b = tl.load(cos_cache_ptr + blk_start * 32 + d_lo).to(tl.bfloat16).to(tl.float32)
+    sin_b = tl.load(sin_cache_ptr + blk_start * 32 + d_lo).to(tl.bfloat16).to(tl.float32)
+
+    page_idx = blk // 4
+    blk_in_page = blk % 4
+    phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
+    dst_ptr = idx_k_comp_cache_ptr + phys_page * stride_comp_page + blk_in_page * 128
+
+    tl.store(dst_ptr + d_lo, (k_lo * cos_b - k_hi * sin_b).to(tl.bfloat16))
+    tl.store(dst_ptr + d_hi, (k_hi * cos_b + k_lo * sin_b).to(tl.bfloat16))
+    tl.store(dst_ptr + d_rest, k_rest)
+
+
+@triton.jit
+def _qwen4_qsa_idxk_update_tail_kernel(
+    qkv_idx_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    req_slot_ids_ptr,
+    idx_k_tail_ptr,
+    stride_in_row,
+    stride_tail_slot,
+    IDX_K_OFFSET: tl.constexpr = 2048,
+):
+    # Updates persistent `idx_k_tail[slot, 0..2, 128]` for each sequence after parallel Block-4 writes.
+    seq_idx = tl.program_id(0).to(tl.int64)
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    q_len = q_end - q_start
+    if q_len <= 0:
+        return
+
+    slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
+    start_pos = tl.load(positions_ptr + q_start).to(tl.int64)
+    end_pos = start_pos + q_len - 1
+    d128 = tl.arange(0, 128)
+    tail_base = idx_k_tail_ptr + slot * stride_tail_slot
+    zeros = tl.zeros([128], dtype=tl.bfloat16)
+
+    # For each slot rem in (0, 1, 2), find the last position `p <= end_pos` with `p % 4 == rem`.
+    for rem in tl.static_range(0, 3):
+        p_rem = end_pos - ((end_pos - rem) & 3)
+        if (p_rem >= start_pos) & (p_rem <= end_pos):
+            val = tl.load(
+                qkv_idx_ptr + (q_start + p_rem - start_pos) * stride_in_row + IDX_K_OFFSET + d128
+            )
+            tl.store(tail_base + rem * 128 + d128, val)
+        elif start_pos == 0:
+            tl.store(tail_base + rem * 128 + d128, zeros)
+
+
 def qwen4_qsa_prologue_decode(
     qkv_idx: torch.Tensor,
     positions: torch.Tensor,
@@ -1556,6 +1735,7 @@ def qwen4_qsa_prologue_varlen(
     save_slot_ids: torch.Tensor | None = None,
     n_q_local: int = 2,
     n_kv_local: int = 1,
+    max_q_len: int = 0,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0 or num_seqs == 0:
@@ -1590,6 +1770,39 @@ def qwen4_qsa_prologue_varlen(
         and restore_slot_ids is not None
         and save_slot_ids is not None
     )
+    if not has_ckpt and rows >= 32:
+        eff_max_q = max_q_len if max_q_len > 0 else rows
+        _qwen4_qsa_idxk_blocks_parallel_kernel[(triton.cdiv(eff_max_q, 4) + 1, num_seqs)](
+            qkv_idx,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            page_table,
+            idx_k_norm_w,
+            cos_cache,
+            sin_cache,
+            idx_k_tail,
+            idx_k_comp_cache,
+            qkv_idx.stride(0),
+            page_table.stride(0),
+            idx_k_tail.stride(0),
+            idx_k_comp_cache.stride(0),
+            eps,
+            IDX_K_OFFSET=idx_k_offset,
+            num_warps=4,
+        )
+        _qwen4_qsa_idxk_update_tail_kernel[(num_seqs,)](
+            qkv_idx,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            idx_k_tail,
+            qkv_idx.stride(0),
+            idx_k_tail.stride(0),
+            IDX_K_OFFSET=idx_k_offset,
+            num_warps=4,
+        )
+        return
     dummy_i32 = positions
     dummy_tail = idx_k_tail
     _qwen4_qsa_idxk_varlen_kernel[(num_seqs,)](
@@ -2017,7 +2230,7 @@ def _qsa_select_top512_decode_kernel(
     num_blocks = vis_len // 4
     score_base = scores_scratch_ptr + row * stride_score_row
     bins_idx = tl.arange(0, 256)
-    offs_chunk = tl.arange(0, 1024)
+    offs_chunk = tl.arange(0, 4096)
 
     prefix = tl.zeros((), dtype=tl.uint32)
     strict_above = tl.zeros((), dtype=tl.int32)
@@ -2028,7 +2241,7 @@ def _qsa_select_top512_decode_kernel(
         shift = 24 - pass_idx * 8
         if done == 0:
             hist = tl.zeros([256], dtype=tl.int32)
-            for b_base in range(0, num_blocks, 1024):
+            for b_base in range(0, num_blocks, 4096):
                 offs = b_base + offs_chunk
                 m = offs < num_blocks
                 sv = tl.load(score_base + offs, mask=m, other=0.0)
@@ -2058,7 +2271,7 @@ def _qsa_select_top512_decode_kernel(
     out_base = top512_out_ptr + row * stride_top_row
     write_cursor = tl.zeros((), dtype=tl.int32)
 
-    for b_base in range(0, num_blocks, 1024):
+    for b_base in range(0, num_blocks, 4096):
         offs = b_base + offs_chunk
         m = offs < num_blocks
         sv = tl.load(score_base + offs, mask=m, other=0.0)
@@ -2659,6 +2872,11 @@ def paged_qsa_decode_gated(
     n_kv_local: int = 1,
     qsa_top512_buf: torch.Tensor | None = None,
     pos_is_seqlen: bool = False,
+    query_start_loc: torch.Tensor | None = None,
+    num_seqs: int = 0,
+    max_q_len: int = 0,
+    qsa_vis_lens_buf: torch.Tensor | None = None,
+    fi_topk_ws: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     """CUDA-Graph-safe QSA decode/verify attention (exact dense <=2051, Block-4 Top-512 >2051)."""
     from zstep_worker.kernels_sm120.qwen35_ops import (
@@ -2669,36 +2887,75 @@ def paged_qsa_decode_gated(
     batch_rows = q.shape[0]
     if batch_rows == 0:
         return out
-    score_splits = 64 if batch_rows <= 4 else 32
     top512_buf = (
         qsa_top512_buf
         if qsa_top512_buf is not None
         else torch.empty((batch_rows, 512), dtype=torch.int32, device=q.device)
     )
-    _qsa_score_decode_splitk_kernel[(batch_rows, score_splits)](
-        idx_q,
-        idx_k_comp_cache,
-        page_table,
-        positions,
-        req_slot_ids,
-        qsa_scores_buf,
-        idx_q.stride(0),
-        idx_k_comp_cache.stride(0),
-        page_table.stride(0),
-        qsa_scores_buf.stride(0),
-        num_active_seqs,
-        NUM_SPLITS=score_splits,
-        num_warps=4,
-    )
-    _qsa_select_top512_decode_kernel[(batch_rows,)](
-        qsa_scores_buf,
-        positions,
-        top512_buf,
-        qsa_scores_buf.stride(0),
-        top512_buf.stride(0),
-        num_active_seqs,
-        num_warps=4,
-    )
+    if pos_is_seqlen and query_start_loc is not None and num_seqs > 0 and max_q_len > 1:
+        tiled_splits = 64 if num_seqs <= 2 else 32
+        _qsa_score_prefill_tiled_kernel[(triton.cdiv(max_q_len, 16), num_seqs, tiled_splits)](
+            idx_q,
+            idx_k_comp_cache,
+            page_table,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            qsa_scores_buf,
+            idx_q.stride(0),
+            idx_k_comp_cache.stride(0),
+            page_table.stride(0),
+            qsa_scores_buf.stride(0),
+            NUM_SPLITS=tiled_splits,
+            num_warps=4,
+        )
+    else:
+        score_splits = 64 if batch_rows <= 4 else 32
+        _qsa_score_decode_splitk_kernel[(batch_rows, score_splits)](
+            idx_q,
+            idx_k_comp_cache,
+            page_table,
+            positions,
+            req_slot_ids,
+            qsa_scores_buf,
+            idx_q.stride(0),
+            idx_k_comp_cache.stride(0),
+            page_table.stride(0),
+            qsa_scores_buf.stride(0),
+            num_active_seqs,
+            NUM_SPLITS=score_splits,
+            num_warps=4,
+        )
+    fi_topk = _flashinfer_top_k_varlen_fn()
+    if fi_topk is not None and qsa_scores_buf.shape[1] >= 512 and batch_rows == num_active_seqs:
+        if pos_is_seqlen:
+            vis_lens = (
+                qsa_vis_lens_buf[:batch_rows]
+                if qsa_vis_lens_buf is not None
+                else torch.empty((batch_rows,), dtype=torch.int32, device=q.device)
+            )
+            torch.add(positions[:batch_rows], 1, out=vis_lens)
+        else:
+            vis_lens = seq_lens[:batch_rows]
+        fi_topk(
+            qsa_scores_buf[:batch_rows],
+            vis_lens,
+            512,
+            compress_ratio=4,
+            out_indices=top512_buf[:batch_rows],
+            backend="radix",
+            workspace=fi_topk_ws,
+        )
+    else:
+        _qsa_select_top512_decode_kernel[(batch_rows,)](
+            qsa_scores_buf,
+            positions,
+            top512_buf,
+            qsa_scores_buf.stride(0),
+            top512_buf.stride(0),
+            num_active_seqs,
+            num_warps=8,
+        )
     _qwen4_paged_qsa_decode_compact_splitk_kernel[(batch_rows, n_kv_local, split_k)](
         q,
         k_cache,
@@ -2827,11 +3084,17 @@ def _qwen4_paged_qsa_prefill_compact_gqa_kernel(
         offs4 = tl.arange(0, 4)
         for b_base in range(0, 512, 16):
             blk_ids = tl.load(top_base + b_base + offs16).to(tl.int32)
-            kv_pos = tl.reshape(blk_ids[:, None] * 4 + offs4[None, :], [64])
-            page_idx = kv_pos // 16
-            in_page = kv_pos % 16
-            phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
-            kv_offs = phys_page * stride_kv_page + in_page * (N_KV_LOCAL * 256) + kv_head * 256
+            phys_blk = tl.load(
+                page_table_ptr + slot * stride_pt_slot + (blk_ids // 4)
+            ).to(tl.int64)
+            blk_base = (
+                phys_blk * stride_kv_page
+                + ((blk_ids & 3) * 4) * (N_KV_LOCAL * 256)
+                + kv_head * 256
+            )
+            kv_offs = tl.reshape(
+                blk_base[:, None] + offs4[None, :] * (N_KV_LOCAL * 256), [64]
+            )
             k_lo = tl.load(k_cache_ptr + kv_offs[:, None] + d_lo[None, :])
             k_hi = tl.load(k_cache_ptr + kv_offs[:, None] + d_hi[None, :])
             scores = (tl.dot(q_lo, tl.trans(k_lo)) + tl.dot(q_hi, tl.trans(k_hi))) * sm_scale
@@ -2912,6 +3175,8 @@ def paged_qsa_prefill_varlen_gated(
     qsa_page_group_mask_buf: torch.Tensor | None = None,
     qsa_top512_buf: torch.Tensor | None = None,
     max_kv_len: int = 0,
+    qsa_vis_lens_buf: torch.Tensor | None = None,
+    fi_topk_ws: dict[str, Any] | None = None,
 ) -> torch.Tensor:
     """Varlen causal QSA prefill attention (CUDA-Graph-safe)."""
     rows = q.shape[0]
@@ -2936,15 +3201,33 @@ def paged_qsa_prefill_varlen_gated(
             num_warps=4,
         )
         if qsa_top512_buf is not None and max_kv_len > 4096:
-            _qsa_select_top512_decode_kernel[(rows,)](
-                qsa_scores_buf,
-                positions,
-                qsa_top512_buf,
-                qsa_scores_buf.stride(0),
-                qsa_top512_buf.stride(0),
-                rows,
-                num_warps=4,
-            )
+            fi_topk = _flashinfer_top_k_varlen_fn()
+            if fi_topk is not None and qsa_scores_buf.shape[1] >= 512:
+                vis_lens = (
+                    qsa_vis_lens_buf[:rows]
+                    if qsa_vis_lens_buf is not None
+                    else torch.empty((rows,), dtype=torch.int32, device=q.device)
+                )
+                torch.add(positions[:rows], 1, out=vis_lens)
+                fi_topk(
+                    qsa_scores_buf[:rows],
+                    vis_lens,
+                    512,
+                    compress_ratio=4,
+                    out_indices=qsa_top512_buf[:rows],
+                    backend="radix",
+                    workspace=fi_topk_ws,
+                )
+            else:
+                _qsa_select_top512_decode_kernel[(rows,)](
+                    qsa_scores_buf,
+                    positions,
+                    qsa_top512_buf,
+                    qsa_scores_buf.stride(0),
+                    qsa_top512_buf.stride(0),
+                    rows,
+                    num_warps=8,
+                )
             _qwen4_paged_qsa_prefill_compact_gqa_kernel[(rows, n_kv_local)](
                 q,
                 gate,
@@ -2966,6 +3249,7 @@ def paged_qsa_prefill_varlen_gated(
                 N_Q_LOCAL=n_q_local,
                 N_KV_LOCAL=n_kv_local,
                 num_warps=4,
+                num_stages=1,
             )
             return out
     has_group_mask = qsa_page_group_mask_buf is not None
