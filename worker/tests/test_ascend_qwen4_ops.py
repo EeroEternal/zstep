@@ -1111,3 +1111,91 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
     assert "self.n_kv_local = max(1, self.cfg.num_key_value_heads // self.world_size)" in runner_src
     ascend_k_src = (csrc_dir / "qwen4_ascend_kernels.cpp").read_text(encoding="utf-8")
     assert "constexpr int32_t Q4_MAX_NQ = 16;" in ascend_k_src
+    assert "float neg_exp_a[64], dt_b[64];" in ascend_k_src
+    assert "Q4UbAlloc<bfloat16_t>(ub, 64 * Q4_GDN_D, off)" in ascend_k_src
+    assert "self.n_q_per_kv = self.n_q_local // self.n_kv_local" in runner_src
+    assert "self.q_kv_sub_buf" in runner_src
+    assert "and self.n_kv_local == 1" not in runner_src
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU required")
+def test_qwen38_tp1_gdn_nv48_and_qsa_nkv2_npu() -> None:
+    """NPU regression test for TP=1 Qwen3.8 geometry: GDN n_v=48 (prefill+decode) and QSA n_kv=2."""
+    import torch
+    import torch.nn.functional as F
+    import torch_npu
+
+    _ = torch_npu
+    from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
+        get_qwen4_ascend_ops,
+        qwen4_qsa_prefill_dense_fia,
+    )
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ops = get_qwen4_ascend_ops()
+    torch.manual_seed(381)
+
+    # 1. GDN decode recurrence + prefill_prep at n_k=16, n_v=48 (Qwen3.8 TP=1)
+    n_k, n_v = 16, 48
+    conv_dim = (2 * n_k + n_v) * 128
+    proj_dim = conv_dim + n_v * 128 + 2 * n_v
+    qkvzba = torch.randn((2, proj_dim), dtype=torch.bfloat16, device=dev) * 0.1
+    qkv_conv = torch.randn((2, conv_dim), dtype=torch.bfloat16, device=dev) * 0.1
+    ssm = torch.randn((2, n_v, 128, 128), dtype=torch.float32, device=dev) * 0.01
+    a_log = torch.zeros((n_v,), dtype=torch.float32, device=dev)
+    dt_bias = torch.zeros((n_v,), dtype=torch.bfloat16, device=dev)
+    norm_w = torch.ones((128,), dtype=torch.bfloat16, device=dev)
+    out_g = torch.empty((1, n_v, 128), dtype=torch.bfloat16, device=dev)
+    qsl = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    slots = torch.tensor([0], dtype=torch.int32, device=dev)
+    pos = torch.tensor([5], dtype=torch.int32, device=dev)
+    ops.gdn_delta_recurrence_gated_norm(
+        qkv_conv[:1], qkvzba[:1], ssm, a_log, dt_bias, norm_w, out_g,
+        qsl, slots, pos, num_seqs=1, n_k=n_k, n_v=n_v, conv_dim=conv_dim, is_decode=True,
+    )
+    q_l2 = torch.empty((2, n_k, 128), dtype=torch.bfloat16, device=dev)
+    k_l2 = torch.empty((2, n_k, 128), dtype=torch.bfloat16, device=dev)
+    v_in = torch.empty((2, n_v, 128), dtype=torch.bfloat16, device=dev)
+    beta = torch.empty((2, n_v), dtype=torch.bfloat16, device=dev)
+    g_out = torch.empty((2, n_v), dtype=torch.float32, device=dev)
+    ops.gdn_prefill_prep(
+        qkv_conv, qkvzba, a_log, dt_bias, q_l2, k_l2, v_in, beta, g_out,
+        n_k=n_k, n_v=n_v, conv_dim=conv_dim,
+    )
+    torch.npu.synchronize()
+    assert torch.isfinite(out_g).all().item(), "GDN decode n_v=48 produced non-finite values"
+    assert torch.isfinite(v_in).all().item() and torch.isfinite(g_out).all().item()
+
+    # 2. QSA prologue + dense FIA vs paged GQA at n_q=24, n_kv=2 (Qwen3.8 TP=1)
+    t_rows, n_q, n_kv, hd, blk, n_pages = 32, 24, 2, 256, 16, 4
+    qkv_idx = torch.randn((t_rows, n_q * 512 + n_kv * 512 + 5 * 128), dtype=torch.bfloat16, device=dev) * 0.2
+    qw = torch.zeros((hd,), dtype=torch.bfloat16, device=dev)
+    kw = torch.zeros((hd,), dtype=torch.bfloat16, device=dev)
+    iqw = torch.zeros((128,), dtype=torch.bfloat16, device=dev)
+    ikw = torch.zeros((128,), dtype=torch.bfloat16, device=dev)
+    cos_sin = torch.randn((64, 64), dtype=torch.float32, device=dev)
+    pos_t = torch.arange(t_rows, dtype=torch.int32, device=dev)
+    sm_t = torch.arange(t_rows, dtype=torch.int64, device=dev)
+    qsl_t = torch.tensor([0, t_rows], dtype=torch.int32, device=dev)
+    q_o = torch.empty((t_rows, n_q, hd), dtype=torch.bfloat16, device=dev)
+    g_o = torch.empty((t_rows, n_q, hd), dtype=torch.bfloat16, device=dev)
+    iq_o = torch.empty((t_rows, 4, 128), dtype=torch.bfloat16, device=dev)
+    kc = torch.zeros((n_kv, n_pages, blk, hd), dtype=torch.bfloat16, device=dev)
+    vc = torch.zeros((n_kv, n_pages, blk, hd), dtype=torch.bfloat16, device=dev)
+    tails = torch.zeros((2, 3, 128), dtype=torch.bfloat16, device=dev)
+    ikc = torch.zeros((n_pages, 4, 128), dtype=torch.bfloat16, device=dev)
+    ops.qsa_prologue(
+        qkv_idx, qw, kw, iqw, ikw, cos_sin, pos_t, sm_t, qsl_t, slots,
+        q_o, g_o, iq_o, kc, vc, tails, ikc,
+        num_seqs=1, n_q=n_q, n_kv=n_kv, eps=1e-6, is_decode=False,
+    )
+    bt = torch.arange(n_pages, dtype=torch.int32, device=dev).unsqueeze(0)
+    tts = torch.zeros((t_rows,), dtype=torch.int32, device=dev)
+    mask = torch.triu(torch.ones((2048, 2048), dtype=torch.bool, device=dev), diagonal=1)
+    y_fia = qwen4_qsa_prefill_dense_fia(ops, q_o, g_o, kc, vc, bt, [t_rows], [t_rows], mask, num_heads=n_q, sm_scale=0.0625)
+    y_gqa = torch.empty_like(q_o)
+    ops.qsa_paged_gqa_gated(q_o, g_o, kc, vc, bt, pos_t, tts, y_gqa, sm_scale=0.0625)
+    torch.npu.synchronize()
+    cos = F.cosine_similarity(y_fia.float().flatten(), y_gqa.float().flatten(), dim=0).item()
+    assert cos >= 0.999, f"TP=1 n_kv=2 QSA FIA vs GQA mismatch: cos={cos:.6f}"

@@ -437,6 +437,7 @@ class Qwen4AscendStepRunner:
         self.n_q_local = self.cfg.num_attention_heads // self.world_size
         self.q_out_local_dim = self.n_q_local * self.cfg.head_dim
         self.n_kv_local = max(1, self.cfg.num_key_value_heads // self.world_size)
+        self.n_q_per_kv = self.n_q_local // self.n_kv_local
         self.kv_group = max(1, self.world_size // self.cfg.num_key_value_heads)
         self.kv_head_idx = (
             (self.rank // self.kv_group) * self.n_kv_local
@@ -643,7 +644,6 @@ class Qwen4AscendStepRunner:
             self.enable_npugraph
             and self.has_fia_op
             and self.num_qsa_layers > 0
-            and self.n_kv_local == 1
             and hasattr(torch.npu, "ExternalEvent")
             and hasattr(torch.npu, "graph_task_group_begin")
             and hasattr(torch_npu, "_npu_fused_infer_attention_score_get_max_workspace")
@@ -1292,6 +1292,24 @@ class Qwen4AscendStepRunner:
         )
         self.attn_out_buf = torch.empty(
             (mt, self.n_q_local, self.cfg.head_dim), dtype=torch.bfloat16, device=dev
+        )
+        self.q_kv_sub_buf: torch.Tensor | None = (
+            torch.empty(
+                (self.n_kv_local, mt, self.n_q_per_kv, self.cfg.head_dim),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            if self.n_kv_local > 1
+            else None
+        )
+        self.attn_kv_sub_buf: torch.Tensor | None = (
+            torch.empty(
+                (self.n_kv_local, mt, self.n_q_per_kv, self.cfg.head_dim),
+                dtype=torch.bfloat16,
+                device=dev,
+            )
+            if self.n_kv_local > 1
+            else None
         )
         self.gqa_part_o = torch.empty(
             (16, 16, self.n_q_local, self.cfg.head_dim), dtype=torch.float32, device=dev
@@ -1971,108 +1989,136 @@ class Qwen4AscendStepRunner:
                         sm_scale=self.sm_scale,
                     )
                 elif fia_decode_ws is not None:
-                    k_3d = self.k_caches[ql].view(
-                        self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
-                    )
-                    v_3d = self.v_caches[ql].view(
-                        self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
-                    )
-                    q_4d = q_b.unsqueeze(1)
-                    out_4d = attn_heads.unsqueeze(1)
                     kv_cap = [fia_decode_kv_len] * rows
-                    if fia_decode_tasks is not None:
-                        cs = torch.npu.current_stream()
-                        ev = torch.npu.ExternalEvent()
-                        ev.wait(cs)
-                        ev.reset(cs)
-                        torch.npu.graph_task_group_begin(cs)
-                        torch.ops.npu.npu_fused_infer_attention_score.out(
-                            q_4d,
-                            k_3d,
-                            v_3d,
-                            num_heads=self.n_q_local,
-                            num_key_value_heads=1,
-                            input_layout="BSND",
-                            scale=self.sm_scale,
-                            block_table=block_table_npu,
-                            block_size=self.page_block_tokens,
-                            actual_seq_lengths_kv=kv_cap,
-                            workspace=fia_decode_ws,
-                            out=[out_4d, self.fia_lse_empty],
-                        )
-                        handle = torch.npu.graph_task_group_end(cs)
-                        fia_decode_tasks.append(
-                            (handle, ev, q_4d, k_3d, v_3d, block_table_npu, out_4d)
-                        )
-                    else:
-                        torch.ops.npu.npu_fused_infer_attention_score.out(
-                            q_4d,
-                            k_3d,
-                            v_3d,
-                            num_heads=self.n_q_local,
-                            num_key_value_heads=1,
-                            input_layout="BSND",
-                            scale=self.sm_scale,
-                            block_table=block_table_npu,
-                            block_size=self.page_block_tokens,
-                            actual_seq_lengths_kv=kv_cap,
-                            workspace=fia_decode_ws,
-                            out=[out_4d, self.fia_lse_empty],
-                        )
+                    g_q = self.n_q_per_kv
+                    for kh in range(self.n_kv_local):
+                        if self.n_kv_local > 1:
+                            assert self.q_kv_sub_buf is not None and self.attn_kv_sub_buf is not None
+                            k_3d = self.k_caches[ql, kh]
+                            v_3d = self.v_caches[ql, kh]
+                            q_kh = self.q_kv_sub_buf[kh, :rows]
+                            q_kh.copy_(q_b[:, kh * g_q : (kh + 1) * g_q])
+                            out_kh = self.attn_kv_sub_buf[kh, :rows]
+                        else:
+                            k_3d = self.k_caches[ql].view(
+                                self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                            )
+                            v_3d = self.v_caches[ql].view(
+                                self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                            )
+                            q_kh = q_b
+                            out_kh = attn_heads
+                        q_4d = q_kh.unsqueeze(1)
+                        out_4d = out_kh.unsqueeze(1)
+                        if fia_decode_tasks is not None:
+                            cs = torch.npu.current_stream()
+                            ev = torch.npu.ExternalEvent()
+                            ev.wait(cs)
+                            ev.reset(cs)
+                            torch.npu.graph_task_group_begin(cs)
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_4d,
+                                k_3d,
+                                v_3d,
+                                num_heads=g_q,
+                                num_key_value_heads=1,
+                                input_layout="BSND",
+                                scale=self.sm_scale,
+                                block_table=block_table_npu,
+                                block_size=self.page_block_tokens,
+                                actual_seq_lengths_kv=kv_cap,
+                                workspace=fia_decode_ws,
+                                out=[out_4d, self.fia_lse_empty],
+                            )
+                            handle = torch.npu.graph_task_group_end(cs)
+                            fia_decode_tasks.append(
+                                (handle, ev, q_4d, k_3d, v_3d, block_table_npu, out_4d)
+                            )
+                        else:
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_4d,
+                                k_3d,
+                                v_3d,
+                                num_heads=g_q,
+                                num_key_value_heads=1,
+                                input_layout="BSND",
+                                scale=self.sm_scale,
+                                block_table=block_table_npu,
+                                block_size=self.page_block_tokens,
+                                actual_seq_lengths_kv=kv_cap,
+                                workspace=fia_decode_ws,
+                                out=[out_4d, self.fia_lse_empty],
+                            )
+                        if self.n_kv_local > 1:
+                            attn_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                     ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
                 elif fia_verify_ws is not None and fia_verify_cu_q is not None:
-                    k_3d = self.k_caches[ql].view(
-                        self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
-                    )
-                    v_3d = self.v_caches[ql].view(
-                        self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
-                    )
                     kv_cap = [fia_verify_kv_len] * num_seqs
-                    if fia_verify_tasks is not None:
-                        cs = torch.npu.current_stream()
-                        ev = torch.npu.ExternalEvent()
-                        ev.wait(cs)
-                        ev.reset(cs)
-                        torch.npu.graph_task_group_begin(cs)
-                        torch.ops.npu.npu_fused_infer_attention_score.out(
-                            q_b,
-                            k_3d,
-                            v_3d,
-                            num_heads=self.n_q_local,
-                            num_key_value_heads=1,
-                            input_layout="TND",
-                            scale=self.sm_scale,
-                            block_table=block_table_npu,
-                            block_size=self.page_block_tokens,
-                            actual_seq_lengths=fia_verify_cu_q,
-                            actual_seq_lengths_kv=kv_cap,
-                            atten_mask=self.fia_causal_mask,
-                            sparse_mode=3,
-                            workspace=fia_verify_ws,
-                            out=[attn_heads, self.fia_lse_empty],
-                        )
-                        handle = torch.npu.graph_task_group_end(cs)
-                        fia_verify_tasks.append(
-                            (handle, ev, q_b, k_3d, v_3d, block_table_npu, attn_heads)
-                        )
-                    else:
-                        torch.ops.npu.npu_fused_infer_attention_score.out(
-                            q_b,
-                            k_3d,
-                            v_3d,
-                            num_heads=self.n_q_local,
-                            num_key_value_heads=1,
-                            input_layout="TND",
-                            scale=self.sm_scale,
-                            block_table=block_table_npu,
-                            block_size=self.page_block_tokens,
-                            actual_seq_lengths=fia_verify_cu_q,
-                            actual_seq_lengths_kv=kv_cap,
-                            atten_mask=self.fia_causal_mask,
-                            sparse_mode=3,
-                            workspace=fia_verify_ws,
-                            out=[attn_heads, self.fia_lse_empty],
-                        )
+                    g_q = self.n_q_per_kv
+                    for kh in range(self.n_kv_local):
+                        if self.n_kv_local > 1:
+                            assert self.q_kv_sub_buf is not None and self.attn_kv_sub_buf is not None
+                            k_3d = self.k_caches[ql, kh]
+                            v_3d = self.v_caches[ql, kh]
+                            q_kh = self.q_kv_sub_buf[kh, :rows]
+                            q_kh.copy_(q_b[:, kh * g_q : (kh + 1) * g_q])
+                            out_kh = self.attn_kv_sub_buf[kh, :rows]
+                        else:
+                            k_3d = self.k_caches[ql].view(
+                                self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                            )
+                            v_3d = self.v_caches[ql].view(
+                                self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                            )
+                            q_kh = q_b
+                            out_kh = attn_heads
+                        if fia_verify_tasks is not None:
+                            cs = torch.npu.current_stream()
+                            ev = torch.npu.ExternalEvent()
+                            ev.wait(cs)
+                            ev.reset(cs)
+                            torch.npu.graph_task_group_begin(cs)
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_kh,
+                                k_3d,
+                                v_3d,
+                                num_heads=g_q,
+                                num_key_value_heads=1,
+                                input_layout="TND",
+                                scale=self.sm_scale,
+                                block_table=block_table_npu,
+                                block_size=self.page_block_tokens,
+                                actual_seq_lengths=fia_verify_cu_q,
+                                actual_seq_lengths_kv=kv_cap,
+                                atten_mask=self.fia_causal_mask,
+                                sparse_mode=3,
+                                workspace=fia_verify_ws,
+                                out=[out_kh, self.fia_lse_empty],
+                            )
+                            handle = torch.npu.graph_task_group_end(cs)
+                            fia_verify_tasks.append(
+                                (handle, ev, q_kh, k_3d, v_3d, block_table_npu, out_kh)
+                            )
+                        else:
+                            torch.ops.npu.npu_fused_infer_attention_score.out(
+                                q_kh,
+                                k_3d,
+                                v_3d,
+                                num_heads=g_q,
+                                num_key_value_heads=1,
+                                input_layout="TND",
+                                scale=self.sm_scale,
+                                block_table=block_table_npu,
+                                block_size=self.page_block_tokens,
+                                actual_seq_lengths=fia_verify_cu_q,
+                                actual_seq_lengths_kv=kv_cap,
+                                atten_mask=self.fia_causal_mask,
+                                sparse_mode=3,
+                                workspace=fia_verify_ws,
+                                out=[out_kh, self.fia_lse_empty],
+                            )
+                        if self.n_kv_local > 1:
+                            attn_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                     ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
                 elif (
                     self.has_fia_op
@@ -2152,52 +2198,68 @@ class Qwen4AscendStepRunner:
                     if fia_sparse_ws is not None and sparse_blks is not None and rows <= self.sparse_k_buf.shape[0]:
                         k_sp = self.sparse_k_buf[:rows]
                         v_sp = self.sparse_v_buf[:rows]
-                        ops.qsa_gather_sparse_kv(
-                            self.k_caches[ql],
-                            self.v_caches[ql],
-                            block_table_npu,
-                            positions_npu,
-                            tok_to_seq_npu,
-                            sparse_blks,
-                            k_sp,
-                            v_sp,
-                        )
-                        q_4d = q_b.unsqueeze(1)
-                        out_4d = attn_heads.unsqueeze(1)
                         kv_cap = [self.sparse_kv_stride] * rows
-                        if fia_sparse_tasks is not None:
-                            cs = torch.npu.current_stream()
-                            ev = torch.npu.ExternalEvent()
-                            ev.wait(cs)
-                            ev.reset(cs)
-                            torch.npu.graph_task_group_begin(cs)
-                            torch.ops.npu.npu_fused_infer_attention_score.out(
-                                q_4d,
+                        g_q = self.n_q_per_kv
+                        for kh in range(self.n_kv_local):
+                            if self.n_kv_local > 1:
+                                assert self.q_kv_sub_buf is not None and self.attn_kv_sub_buf is not None
+                                k_src = self.k_caches[ql, kh]
+                                v_src = self.v_caches[ql, kh]
+                                q_kh = self.q_kv_sub_buf[kh, :rows]
+                                q_kh.copy_(q_b[:, kh * g_q : (kh + 1) * g_q])
+                                out_kh = self.attn_kv_sub_buf[kh, :rows]
+                            else:
+                                k_src = self.k_caches[ql]
+                                v_src = self.v_caches[ql]
+                                q_kh = q_b
+                                out_kh = attn_heads
+                            ops.qsa_gather_sparse_kv(
+                                k_src,
+                                v_src,
+                                block_table_npu,
+                                positions_npu,
+                                tok_to_seq_npu,
+                                sparse_blks,
                                 k_sp,
                                 v_sp,
-                                num_heads=self.n_q_local,
-                                num_key_value_heads=1,
-                                input_layout="BSND",
-                                scale=self.sm_scale,
-                                actual_seq_lengths_kv=kv_cap,
-                                workspace=fia_sparse_ws,
-                                out=[out_4d, self.fia_lse_empty],
                             )
-                            handle = torch.npu.graph_task_group_end(cs)
-                            fia_sparse_tasks.append((handle, ev, q_4d, k_sp, v_sp, out_4d))
-                        else:
-                            torch.ops.npu.npu_fused_infer_attention_score.out(
-                                q_4d,
-                                k_sp,
-                                v_sp,
-                                num_heads=self.n_q_local,
-                                num_key_value_heads=1,
-                                input_layout="BSND",
-                                scale=self.sm_scale,
-                                actual_seq_lengths_kv=kv_cap,
-                                workspace=fia_sparse_ws,
-                                out=[out_4d, self.fia_lse_empty],
-                            )
+                            q_4d = q_kh.unsqueeze(1)
+                            out_4d = out_kh.unsqueeze(1)
+                            if fia_sparse_tasks is not None:
+                                cs = torch.npu.current_stream()
+                                ev = torch.npu.ExternalEvent()
+                                ev.wait(cs)
+                                ev.reset(cs)
+                                torch.npu.graph_task_group_begin(cs)
+                                torch.ops.npu.npu_fused_infer_attention_score.out(
+                                    q_4d,
+                                    k_sp,
+                                    v_sp,
+                                    num_heads=g_q,
+                                    num_key_value_heads=1,
+                                    input_layout="BSND",
+                                    scale=self.sm_scale,
+                                    actual_seq_lengths_kv=kv_cap,
+                                    workspace=fia_sparse_ws,
+                                    out=[out_4d, self.fia_lse_empty],
+                                )
+                                handle = torch.npu.graph_task_group_end(cs)
+                                fia_sparse_tasks.append((handle, ev, q_4d, k_sp, v_sp, out_4d))
+                            else:
+                                torch.ops.npu.npu_fused_infer_attention_score.out(
+                                    q_4d,
+                                    k_sp,
+                                    v_sp,
+                                    num_heads=g_q,
+                                    num_key_value_heads=1,
+                                    input_layout="BSND",
+                                    scale=self.sm_scale,
+                                    actual_seq_lengths_kv=kv_cap,
+                                    workspace=fia_sparse_ws,
+                                    out=[out_4d, self.fia_lse_empty],
+                                )
+                            if self.n_kv_local > 1:
+                                attn_heads[:, kh * g_q : (kh + 1) * g_q].copy_(out_kh)
                         ops.qsa_sigmoid_gate_mul(attn_heads, g_b, attn_heads)
                     else:
                         num_splits = choose_qsa_splitk(rows, max_kv_len, ops._aiv_cores)
@@ -2414,17 +2476,28 @@ class Qwen4AscendStepRunner:
 
             ws_b: torch.Tensor | None = None
             if self.use_fia_decode_graph:
-                k0_3d = self.k_caches[0].view(
-                    self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                k0_3d = (
+                    self.k_caches[0, 0]
+                    if self.n_kv_local > 1
+                    else self.k_caches[0].view(
+                        self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                    )
                 )
-                v0_3d = self.v_caches[0].view(
-                    self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                v0_3d = (
+                    self.v_caches[0, 0]
+                    if self.n_kv_local > 1
+                    else self.v_caches[0].view(
+                        self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                    )
+                )
+                q_ws_b = (
+                    self.q_kv_sub_buf[0, :b] if self.q_kv_sub_buf is not None else self.q_buf[:b]
                 )
                 ws_b = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                    self.q_buf[:b].unsqueeze(1),
+                    q_ws_b.unsqueeze(1),
                     k0_3d,
                     v0_3d,
-                    num_heads=self.n_q_local,
+                    num_heads=self.n_q_per_kv,
                     num_key_value_heads=1,
                     input_layout="BSND",
                     scale=self.sm_scale,
@@ -2485,12 +2558,15 @@ class Qwen4AscendStepRunner:
         ]
         for b in lc_buckets:
             if self.use_fia_decode_graph and b not in self.longctx_decode_fia_ws:
+                q_ws_lc = (
+                    self.q_kv_sub_buf[0, :b] if self.q_kv_sub_buf is not None else self.q_buf[:b]
+                )
                 self.longctx_decode_fia_ws[b] = (
                     torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                        self.q_buf[:b].unsqueeze(1),
+                        q_ws_lc.unsqueeze(1),
                         self.sparse_k_buf[:b],
                         self.sparse_v_buf[:b],
-                        num_heads=self.n_q_local,
+                        num_heads=self.n_q_per_kv,
                         num_key_value_heads=1,
                         input_layout="BSND",
                         scale=self.sm_scale,
@@ -2561,17 +2637,28 @@ class Qwen4AscendStepRunner:
         if self.use_fia_decode_graph and buckets:
             b_hi = max(buckets)
             r_hi = b_hi * width
-            k0_3d = self.k_caches[0].view(
-                self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+            k0_3d = (
+                self.k_caches[0, 0]
+                if self.n_kv_local > 1
+                else self.k_caches[0].view(
+                    self.k_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                )
             )
-            v0_3d = self.v_caches[0].view(
-                self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+            v0_3d = (
+                self.v_caches[0, 0]
+                if self.n_kv_local > 1
+                else self.v_caches[0].view(
+                    self.v_caches.shape[1], self.page_block_tokens, self.cfg.head_dim
+                )
+            )
+            q_ws_v = (
+                self.q_kv_sub_buf[0, :r_hi] if self.q_kv_sub_buf is not None else self.q_buf[:r_hi]
             )
             ws_v = torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                self.q_buf[:r_hi],
+                q_ws_v,
                 k0_3d,
                 v0_3d,
-                num_heads=self.n_q_local,
+                num_heads=self.n_q_per_kv,
                 num_key_value_heads=1,
                 input_layout="TND",
                 scale=self.sm_scale,
@@ -2655,12 +2742,17 @@ class Qwen4AscendStepRunner:
         for b in lc_vbuckets:
             rows = b * width
             if self.use_fia_decode_graph and rows not in self.longctx_decode_fia_ws:
+                q_ws_r = (
+                    self.q_kv_sub_buf[0, :rows]
+                    if self.q_kv_sub_buf is not None
+                    else self.q_buf[:rows]
+                )
                 self.longctx_decode_fia_ws[rows] = (
                     torch_npu._npu_fused_infer_attention_score_get_max_workspace(
-                        self.q_buf[:rows].unsqueeze(1),
+                        q_ws_r.unsqueeze(1),
                         self.sparse_k_buf[:rows],
                         self.sparse_v_buf[:rows],
-                        num_heads=self.n_q_local,
+                        num_heads=self.n_q_per_kv,
                         num_key_value_heads=1,
                         input_layout="BSND",
                         scale=self.sm_scale,
@@ -2744,7 +2836,7 @@ class Qwen4AscendStepRunner:
                     q_4d,
                     k_sp,
                     v_sp,
-                    num_heads=self.n_q_local,
+                    num_heads=self.n_q_per_kv,
                     num_key_value_heads=1,
                     input_layout="BSND",
                     scale=self.sm_scale,
@@ -3009,7 +3101,7 @@ class Qwen4AscendStepRunner:
                             q_4d,
                             k_3d,
                             v_3d,
-                            num_heads=self.n_q_local,
+                            num_heads=self.n_q_per_kv,
                             num_key_value_heads=1,
                             input_layout="BSND",
                             scale=self.sm_scale,
@@ -3188,7 +3280,7 @@ class Qwen4AscendStepRunner:
                                 q_v,
                                 k_3d,
                                 v_3d,
-                                num_heads=self.n_q_local,
+                                num_heads=self.n_q_per_kv,
                                 num_key_value_heads=1,
                                 input_layout="TND",
                                 scale=self.sm_scale,
