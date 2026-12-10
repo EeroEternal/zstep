@@ -2328,7 +2328,16 @@ class Qwen4ExpSailStepRunner:
         warmup_sizes = tuple(
             dict.fromkeys(
                 s
-                for s in (256, 512, 1536, 4096, min(16384, self.max_step_tokens))
+                for s in (
+                    256,
+                    512,
+                    1024,
+                    1536,
+                    2048,
+                    4096,
+                    8192,
+                    min(16384, self.max_step_tokens),
+                )
                 if 128 < s <= self.max_step_tokens
             )
         )
@@ -2591,6 +2600,24 @@ class Qwen4ExpSailStepRunner:
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
+                            n_q_heads=self.n_q_heads_local,
+                        )
+                    elif n_rows == 4096 and self.n_q_heads_local % 8 == 0:
+                        self.block_table_gpu[0].zero_()
+                        self.row_seq_ids_gpu[:n_rows].zero_()
+                        qwen4_paged_gqa_prefill_varlen_gated(
+                            self.q_buf[:n_rows].zero_(),
+                            self.gate_buf[:n_rows].zero_(),
+                            self.k_cache[full_layer.kv_idx],
+                            self.v_cache[full_layer.kv_idx],
+                            self.block_table_gpu[:1],
+                            self.row_seq_ids_gpu[:n_rows],
+                            self.positions_gpu[:n_rows],
+                            out_buf=self.attn_out_buf,
+                            page_size=self.page_block_tokens,
+                            query_start_loc=self.query_start_loc_gpu,
+                            num_seqs=1,
+                            max_seq_len=n_rows,
                             n_q_heads=self.n_q_heads_local,
                         )
                     _ = F.linear(

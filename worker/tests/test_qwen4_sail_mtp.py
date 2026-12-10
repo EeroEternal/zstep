@@ -717,3 +717,47 @@ def test_qwen4_spec_mixed_step_verify_detection_and_dual_save_ratchet() -> None:
     assert find_qwen4_mixed_short_prefix_split([4, 4, 4]) is None
     assert find_qwen4_mixed_short_prefix_split([1024, 512]) is None
     assert find_qwen4_mixed_short_prefix_split([4, 32]) is None
+
+
+def test_qwen4_sail_prefill_4stage_wy_sliding_conv_and_gqa8_ratchets() -> None:
+    """Ratchet 4-stage exact-IEEE GDN WY prep, sliding-window conv1d, GQA-8 sparse/dense prefill."""
+    ops_src = (
+        MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops.py"
+    ).read_text(encoding="utf-8")
+    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
+
+    for sym in (
+        "_qwen4_gdn_wy_s1_norm_kkt_kernel",
+        "_qwen4_gdn_wy_s2a_inv16_kernel",
+        "_qwen4_gdn_wy_s2b_merge_kernel",
+        "_qwen4_gdn_wy_s3_apply_wu_kernel",
+        "_run_qwen4_gdn_chunk_wy_prep",
+    ):
+        assert sym in ops_src, (
+            f"[ZStep-Qwen4-GDN-WY4-01] missing {sym} in qwen4_exp_ops.py | "
+            "why: 4-stage WY prep achieves 3.18x prefill speedup with zero extra VRAM | "
+            f"Fix: restore {sym} in kernels_sail/qwen4_exp_ops.py."
+        )
+
+    # Ratchet: Stage 2B merge must stay IEEE FP32 and never use intra-kernel global debug_barrier
+    s2b_start = ops_src.index("def _qwen4_gdn_wy_s2b_merge_kernel(")
+    s2b_end = ops_src.index("\n@triton.jit", s2b_start)
+    s2b_body = ops_src[s2b_start:s2b_end]
+    assert 'input_precision="ieee"' in s2b_body, (
+        "[ZStep-Qwen4-GDN-WY4-02] Stage 2B WY merge must use IEEE FP32 tl.dot | "
+        "why: TF32/BF16 block merges lose precision on repeated/correlated prompts | "
+        'Fix: pass input_precision="ieee" in _qwen4_gdn_wy_s2b_merge_kernel.'
+    )
+    assert "debug_barrier" not in ops_src, (
+        "[ZStep-Qwen4-GDN-WY4-03] forbidden intra-kernel global debug_barrier in qwen4_exp_ops.py | "
+        "why: CTA barriers do not guarantee cross-warp global L1 coherence on PPU | "
+        "Fix: separate producer and consumer stages into distinct kernel launches."
+    )
+
+    # Ratchet: single-read sliding-window conv1d (BC=256), Stage-2 W=8, RMSNorm-Gated W=2, MoE prep W=2
+    assert "conv_tiled_bc = 256 if (conv_dim % 256 == 0) else 128" in ops_src
+    assert "prep_warps = 2 if (num_global_experts <= 256 and shared_inter_local <= 256) else 4" in ops_src
+    assert "gh_real, gh_pad, bn_blks, sp_stages = 8, 8, 8, 1" in ops_src
+    assert "DENSE_ONLY=True," in ops_src
+    assert "elif n_rows == 4096 and self.n_q_heads_local % 8 == 0:" in sail_src
+    assert "8192," in sail_src and "1024," in sail_src and "2048," in sail_src
