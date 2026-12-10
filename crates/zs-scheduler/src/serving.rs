@@ -554,7 +554,11 @@ impl ActiveSequence {
 
     fn refresh_draft_tokens(&mut self, neural_drafts: &[i32], config: &SpeculativeConfig) {
         self.pending_draft_tokens.clear();
-        if self.sampling.needs_sampler() {
+        if self.sampling.needs_sampler()
+            && !(config.allow_stochastic_verify
+                && !self.sampling.has_penalty()
+                && self.constraint.is_none())
+        {
             return;
         }
         match config.method {
@@ -4273,6 +4277,53 @@ impl ServingEngine {
             plan.compressor_slot_ids_mut()?[..num_seqs].fill(-1);
             plan.replay_mask_mut()?[..total_tokens].fill(0xFF);
         }
+        let any_sampling = active.iter().any(|seq| {
+            seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.needs_sampler()
+        });
+        if any_sampling {
+            {
+                let temps = plan.temperatures_mut()?;
+                for (seq_idx, seq) in active
+                    .iter()
+                    .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                    .enumerate()
+                {
+                    temps[seq_idx] = seq.sampling.temperature;
+                }
+            }
+            {
+                let top_p = plan.top_p_mut()?;
+                for (seq_idx, seq) in active
+                    .iter()
+                    .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                    .enumerate()
+                {
+                    top_p[seq_idx] = seq.sampling.top_p;
+                }
+            }
+            {
+                let top_k = plan.top_k_mut()?;
+                for (seq_idx, seq) in active
+                    .iter()
+                    .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                    .enumerate()
+                {
+                    top_k[seq_idx] = seq.sampling.top_k;
+                }
+            }
+            {
+                let seeds = plan.rng_seeds_mut()?;
+                for (seq_idx, seq) in active
+                    .iter()
+                    .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
+                    .enumerate()
+                {
+                    let step_idx =
+                        seq.current_seq_len.saturating_sub(seq.prompt_tokens.len()) as u64 + 1;
+                    seeds[seq_idx] = seq.sampling.step_seed(step_idx);
+                }
+            }
+        }
         sync_dirty_page_table_rows(
             &mut plan,
             step_id,
@@ -4290,7 +4341,7 @@ impl ServingEngine {
             decoder_graph_bucket: 0,
             num_sample_rows: total_tokens as u32,
             is_dspark_verify: 1,
-            flags: 0,
+            flags: if any_sampling { STEP_FLAG_SAMPLING } else { 0 },
             _reserved: [0; 3],
         };
         for seq in active
@@ -4330,7 +4381,9 @@ impl ServingEngine {
         let any_penalty = active.iter().any(|seq| {
             seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.has_penalty()
         });
-        let has_drafts = !any_sampling
+        let allow_spec_with_sampling =
+            self.speculative.allow_stochastic_verify && !any_constraint && !any_penalty;
+        let has_drafts = (!any_sampling || allow_spec_with_sampling)
             && active.iter().any(|seq| {
                 seq.prefilled_tokens == seq.prompt_tokens.len()
                     && !seq.pending_draft_tokens.is_empty()

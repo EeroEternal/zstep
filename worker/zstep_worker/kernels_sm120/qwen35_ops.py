@@ -63,7 +63,7 @@ def get_qwen35_cuda_ext():
     if _QWEN35_EXT is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _QWEN35_EXT = load_inline(
-            name="zstep_qwen35_ops_sm120_v18_ext",
+            name="zstep_qwen35_ops_sm120_v19_ext",
             cpp_sources=[_MOE_ALIGN_CPP],
             cuda_sources=[_MOE_ALIGN_CUDA],
             functions=[
@@ -71,6 +71,7 @@ def get_qwen35_cuda_ext():
                 "launch_local_top2_bf16",
                 "launch_tp8_argmax_gather_shm",
                 "launch_gdn_decode_cluster2_vk",
+                "launch_gdn_decode_cluster2_vk_grouped",
                 "launch_gdn_decode_split_vk",
                 "launch_gdn_prefill_vk",
                 "launch_gdn_prefill_conv_prep",
@@ -78,6 +79,7 @@ def get_qwen35_cuda_ext():
                 "launch_gdn_ssm_state_scatter",
                 "launch_gdn_rmsnorm_gated",
                 "launch_gdn_verify_mtp_vk",
+                "launch_gdn_verify_mtp_vk_grouped",
                 "launch_decode_select_tokens",
                 "launch_decode_publish_tokens",
             ],
@@ -904,6 +906,41 @@ def _rmsnorm_gated_silu_kernel(
     tl.store(out_ptr + row * 512 + v_head * 128 + d, (normed * gate).to(tl.bfloat16))
 
 
+@triton.jit
+def _rmsnorm_gated_grouped_kernel(
+    x_ptr,
+    qkvzba_ptr,
+    w_ptr,
+    out_ptr,
+    stride_qkvzba_row,
+    eps,
+    num_active_rows,
+    N_GROUPS: tl.constexpr = 4,
+    USE_SIGMOID: tl.constexpr = False,
+):
+    row = tl.program_id(0).to(tl.int64)
+    v_head = tl.program_id(1).to(tl.int64)
+    d = tl.arange(0, 128)
+    row_cols: tl.constexpr = N_GROUPS * 512
+
+    if row >= num_active_rows:
+        tl.store(out_ptr + row * row_cols + v_head * 128 + d, tl.zeros([128], dtype=tl.bfloat16))
+        return
+
+    gi = v_head // 4
+    lh = v_head % 4
+    x = tl.load(x_ptr + row * row_cols + v_head * 128 + d).to(tl.float32)
+    z = tl.load(
+        qkvzba_ptr + row * stride_qkvzba_row + gi * 1544 + 1024 + lh * 128 + d
+    ).to(tl.float32)
+    w = tl.load(w_ptr + d).to(tl.float32)
+
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) * (1.0 / 128.0) + eps)
+    normed = (x * inv_rms).to(tl.bfloat16).to(tl.float32) * w
+    gate = tl.sigmoid(z) if USE_SIGMOID else (z * tl.sigmoid(z))
+    tl.store(out_ptr + row * row_cols + v_head * 128 + d, (normed * gate).to(tl.bfloat16))
+
+
 def linear_attn_decode_step(
     qkvzba: torch.Tensor,
     conv_state: torch.Tensor,
@@ -1021,6 +1058,61 @@ def linear_attn_decode_step(
         num_warps=4,
     )
     return gated_out_buf
+
+
+def linear_attn_decode_step_grouped(
+    qkvzba: torch.Tensor,
+    conv_states: torch.Tensor,
+    conv_weights: torch.Tensor,
+    a_logs: torch.Tensor,
+    dt_biases: torch.Tensor,
+    ssm_states: torch.Tensor,
+    norm_weight: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    gated_out_buf: torch.Tensor,
+    num_active_rows: int,
+    eps: float,
+    use_sigmoid_gate: bool = False,
+) -> torch.Tensor | None:
+    """Single-launch multi-group (`grid.z = n_groups`) SM120 Cluster-2 GDN decode."""
+    batch_rows = int(qkvzba.shape[0])
+    n_groups = int(conv_states.shape[0])
+    if batch_rows == 0 or n_groups <= 1 or not parse_qwen_fused_gdn_enabled():
+        return None
+    mode_cfg = parse_qwen_gdn_decode_mode()
+    if mode_cfg not in ("auto", "cluster2"):
+        return None
+    ext = get_qwen35_cuda_ext()
+    stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+    ext.launch_gdn_decode_cluster2_vk_grouped(
+        qkvzba,
+        conv_states,
+        conv_weights,
+        a_logs,
+        dt_biases,
+        ssm_states,
+        norm_weight,
+        positions,
+        req_slot_ids,
+        gated_out_buf,
+        num_active_rows,
+        float(eps),
+        stream_handle,
+        1 if use_sigmoid_gate else 0,
+    )
+    return gated_out_buf
+
+
+@lru_cache(maxsize=1)
+def _flashinfer_cutlass_moe_fn() -> Any:
+    """Return `flashinfer.fused_moe.cutlass_fused_moe` if available, else None."""
+    try:
+        from flashinfer.fused_moe import cutlass_fused_moe
+    except ImportError:
+        return None
+    return cutlass_fused_moe
 
 
 @lru_cache(maxsize=1)
@@ -1305,6 +1397,7 @@ def linear_attn_prefill_varlen(
     save_chunk_aligned: bool = False,
     has_save_slots: bool | None = None,
     prefill_ws: dict[str, torch.Tensor] | None = None,
+    cu_seqlens_i64: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Varlen prefill for Qwen3_5 / Qwen4 GatedDeltaNet (SM120).
 
@@ -1336,8 +1429,7 @@ def linear_attn_prefill_varlen(
                 and prefill_mode != "triton_wy"
                 and (
                     prefill_mode == "flashinfer"
-                    or eff_max_len > 1024
-                    or total_rows >= 2048
+                    or eff_max_len >= 128
                 )
             )
             device = qkvzba.device
@@ -1391,7 +1483,11 @@ def linear_attn_prefill_varlen(
                     num_seqs,
                     stream_handle,
                 )
-                cu_i64 = query_start_loc[: num_seqs + 1].to(torch.int64)
+                cu_i64 = (
+                    cu_seqlens_i64[: num_seqs + 1]
+                    if cu_seqlens_i64 is not None
+                    else query_start_loc[: num_seqs + 1].to(torch.int64)
+                )
                 state_ckpts: torch.Tensor | None = None
                 ckpt_cu: torch.Tensor | None = None
                 ckpt_every = 0
@@ -1580,6 +1676,238 @@ def linear_attn_prefill_varlen(
         num_warps=4,
     )
     return gated_out_buf
+
+
+def linear_attn_prefill_varlen_grouped(
+    qkvzba: torch.Tensor,
+    conv_states: torch.Tensor,
+    conv_weights: torch.Tensor,
+    a_logs: torch.Tensor,
+    dt_biases: torch.Tensor,
+    ssm_states: torch.Tensor,
+    norm_weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    gated_out_buf: torch.Tensor,
+    num_seqs: int,
+    eps: float,
+    cached_conv_states: torch.Tensor | None = None,
+    cached_ssm_states: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
+    max_seq_len: int = 0,
+    has_save_slots: bool | None = None,
+    prefill_ws: dict[str, torch.Tensor] | None = None,
+    cu_seqlens_i64: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Multi-group batched FlashInfer GDN prefill (`g > 1` groups in one `chunk_gated_delta_rule`).
+
+    Returns `gated_out_buf[:total_rows]` if batched FlashInfer was executed, else `None`
+    so the caller falls back to the per-group loop (e.g., short seqs or APC checkpointing).
+    """
+    total_rows = int(qkvzba.shape[0])
+    n_groups = int(conv_states.shape[0])
+    if total_rows == 0 or num_seqs == 0 or n_groups <= 1:
+        return None
+    if not parse_qwen_fused_gdn_enabled():
+        return None
+    prefill_mode = parse_qwen_gdn_prefill_mode()
+    if prefill_mode not in ("auto", "flashinfer"):
+        return None
+    eff_max_len = max_seq_len if max_seq_len > 0 else total_rows
+    if eff_max_len < 128 and prefill_mode != "flashinfer":
+        return None
+    if has_save_slots:
+        return None
+    fi_fn = _flashinfer_gdn_prefill_fn()
+    if fi_fn is None:
+        return None
+
+    device = qkvzba.device
+    ext = get_qwen35_cuda_ext()
+    stream_handle = torch.cuda.current_stream(device).cuda_stream
+    state_dtype = ssm_states.dtype
+
+    q_tmp = _get_or_alloc_buf(prefill_ws, "q_norm", (total_rows, 2, 128), dtype=torch.bfloat16, device=device)
+    k_tmp = _get_or_alloc_buf(prefill_ws, "k_norm", (total_rows, 2, 128), dtype=torch.bfloat16, device=device)
+    v_tmp = _get_or_alloc_buf(prefill_ws, "v_conv", (total_rows, 4, 128), dtype=torch.bfloat16, device=device)
+    g_tmp = _get_or_alloc_buf(prefill_ws, "g_buf", (total_rows, 4), dtype=torch.float32, device=device)
+    b_tmp = _get_or_alloc_buf(prefill_ws, "beta_buf", (total_rows, 4), dtype=torch.float32, device=device)
+
+    q_all = _get_or_alloc_buf(prefill_ws, "grp_q", (total_rows, n_groups, 2, 128), dtype=torch.bfloat16, device=device)
+    k_all = _get_or_alloc_buf(prefill_ws, "grp_k", (total_rows, n_groups, 2, 128), dtype=torch.bfloat16, device=device)
+    v_all = _get_or_alloc_buf(prefill_ws, "grp_v", (total_rows, n_groups, 4, 128), dtype=torch.bfloat16, device=device)
+    g_all = _get_or_alloc_buf(prefill_ws, "grp_g", (total_rows, n_groups, 4), dtype=torch.float32, device=device)
+    b_all = _get_or_alloc_buf(prefill_ws, "grp_b", (total_rows, n_groups, 4), dtype=torch.float32, device=device)
+
+    init_tmp = _get_or_alloc_buf(prefill_ws, "fi_init", (num_seqs, 4, 128, 128), dtype=state_dtype, device=device)
+    final_tmp = _get_or_alloc_buf(prefill_ws, "fi_final", (num_seqs, 4, 128, 128), dtype=state_dtype, device=device)
+    init_all = _get_or_alloc_buf(
+        prefill_ws, "grp_fi_init", (num_seqs, n_groups * 4, 128, 128), dtype=state_dtype, device=device
+    )
+    final_all = _get_or_alloc_buf(
+        prefill_ws, "grp_fi_final", (num_seqs, n_groups * 4, 128, 128), dtype=state_dtype, device=device
+    )
+    raw_all = _get_or_alloc_buf(
+        prefill_ws, "grp_raw_out", (total_rows, n_groups * 4, 128), dtype=torch.bfloat16, device=device
+    )
+
+    for gi in range(n_groups):
+        qkvzba_g = qkvzba[:, gi * 1544 : (gi + 1) * 1544]
+        ext.launch_gdn_prefill_conv_prep(
+            qkvzba_g,
+            conv_states[gi],
+            conv_weights[gi],
+            a_logs[gi],
+            dt_biases[gi],
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            q_tmp,
+            k_tmp,
+            v_tmp,
+            g_tmp,
+            b_tmp,
+            cached_conv_states[gi] if cached_conv_states is not None else None,
+            restore_slot_ids,
+            None,
+            num_seqs,
+            eff_max_len,
+            1.0,
+            1,
+            stream_handle,
+        )
+        q_all[:, gi].copy_(q_tmp)
+        k_all[:, gi].copy_(k_tmp)
+        v_all[:, gi].copy_(v_tmp)
+        g_all[:, gi].copy_(g_tmp)
+        b_all[:, gi].copy_(b_tmp)
+
+        ext.launch_gdn_ssm_state_gather(
+            ssm_states[gi],
+            cached_ssm_states[gi] if cached_ssm_states is not None else None,
+            restore_slot_ids,
+            query_start_loc,
+            positions,
+            req_slot_ids,
+            init_tmp,
+            num_seqs,
+            stream_handle,
+        )
+        init_all[:, gi * 4 : (gi + 1) * 4].copy_(init_tmp)
+
+    cu_i64 = (
+        cu_seqlens_i64[: num_seqs + 1]
+        if cu_seqlens_i64 is not None
+        else query_start_loc[: num_seqs + 1].to(torch.int64)
+    )
+    fi_fn(
+        q_all.view(total_rows, n_groups * 2, 128),
+        k_all.view(total_rows, n_groups * 2, 128),
+        v_all.view(total_rows, n_groups * 4, 128),
+        g=g_all.view(total_rows, n_groups * 4),
+        beta=b_all.view(total_rows, n_groups * 4),
+        scale=0.08838834764831845,
+        initial_state=init_all,
+        output_final_state=True,
+        cu_seqlens=cu_i64,
+        output=raw_all,
+        output_state=final_all,
+        state_checkpoints=None,
+        checkpoint_cu_starts=None,
+        checkpoint_every_n_tokens=0,
+    )
+    for gi in range(n_groups):
+        final_tmp.copy_(final_all[:, gi * 4 : (gi + 1) * 4])
+        ext.launch_gdn_ssm_state_scatter(
+            final_tmp,
+            ssm_states[gi],
+            None,
+            None,
+            None,
+            None,
+            query_start_loc,
+            req_slot_ids,
+            0,
+            num_seqs,
+            stream_handle,
+        )
+    _rmsnorm_gated_grouped_kernel[(total_rows, n_groups * 4)](
+        raw_all,
+        qkvzba,
+        norm_weight,
+        gated_out_buf,
+        qkvzba.stride(0),
+        eps,
+        total_rows,
+        N_GROUPS=n_groups,
+        USE_SIGMOID=use_sigmoid_gate,
+        num_warps=4,
+    )
+    return gated_out_buf[:total_rows]
+
+
+def linear_attn_spec_verify_grouped(
+    qkvzba: torch.Tensor,
+    conv_states: torch.Tensor,
+    conv_weights: torch.Tensor,
+    a_logs: torch.Tensor,
+    dt_biases: torch.Tensor,
+    ssm_states: torch.Tensor,
+    norm_weight: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    req_slot_ids: torch.Tensor,
+    *,
+    gated_out_buf: torch.Tensor,
+    num_seqs: int,
+    max_q_len: int,
+    eps: float,
+    cached_conv_states: torch.Tensor | None = None,
+    cached_ssm_states: torch.Tensor | None = None,
+    restore_slot_ids: torch.Tensor | None = None,
+    save_slot_ids: torch.Tensor | None = None,
+    use_sigmoid_gate: bool = False,
+) -> torch.Tensor | None:
+    """Single-launch multi-group (`grid.z = n_groups`) SM120 Cluster-8 GDN chain-MTP verify."""
+    total_rows = int(qkvzba.shape[0])
+    n_groups = int(conv_states.shape[0])
+    if (
+        total_rows == 0
+        or num_seqs == 0
+        or n_groups <= 1
+        or not parse_qwen_fused_gdn_enabled()
+        or not (1 <= max_q_len <= 16)
+        or num_seqs > 16
+    ):
+        return None
+    ext = get_qwen35_cuda_ext()
+    stream_handle = torch.cuda.current_stream(qkvzba.device).cuda_stream
+    ext.launch_gdn_verify_mtp_vk_grouped(
+        qkvzba,
+        conv_states,
+        conv_weights,
+        a_logs,
+        dt_biases,
+        ssm_states,
+        norm_weight,
+        query_start_loc,
+        positions,
+        req_slot_ids,
+        gated_out_buf,
+        cached_conv_states,
+        cached_ssm_states,
+        restore_slot_ids,
+        save_slot_ids,
+        num_seqs,
+        float(eps),
+        stream_handle,
+        1 if use_sigmoid_gate else 0,
+    )
+    return gated_out_buf[:total_rows]
 
 
 def linear_attn_spec_verify(
@@ -2018,6 +2346,7 @@ def _fused_moe_gate_up_silu_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     INTER_LOCAL: tl.constexpr = 64,
+    UP_FIRST: tl.constexpr = False,
 ):
     tile_id = tl.program_id(0).to(tl.int64)
     col_blk = tl.program_id(1).to(tl.int64)
@@ -2034,6 +2363,8 @@ def _fused_moe_gate_up_silu_kernel(
 
     offs_n = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
     w_expert_base = w_gate_up_ptr + expert_id * stride_we
+    gate_n = (INTER_LOCAL + offs_n) if UP_FIRST else offs_n
+    up_n = offs_n if UP_FIRST else (INTER_LOCAL + offs_n)
 
     acc_gate = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
     acc_up = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
@@ -2045,10 +2376,8 @@ def _fused_moe_gate_up_silu_kernel(
             mask=valid_m[:, None],
             other=0.0,
         )
-        wg_tile = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :])
-        wu_tile = tl.load(
-            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
-        )
+        wg_tile = tl.load(w_expert_base + gate_n[:, None] * stride_wn + offs_k[None, :])
+        wu_tile = tl.load(w_expert_base + up_n[:, None] * stride_wn + offs_k[None, :])
         acc_gate += tl.dot(x_tile, tl.trans(wg_tile))
         acc_up += tl.dot(x_tile, tl.trans(wu_tile))
 
@@ -2140,6 +2469,26 @@ def _moe_combine_top8_and_shared_kernel(
 
 
 @triton.jit
+def _add_shared_expert_inplace_kernel(
+    moe_out_ptr,
+    shared_out_ptr,
+    shared_gate_scale_ptr,
+    num_active_rows,
+    BLOCK_COL: tl.constexpr = 512,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+    cols = col_blk * BLOCK_COL + tl.arange(0, BLOCK_COL)
+    if row >= num_active_rows:
+        tl.store(moe_out_ptr + row * 2048 + cols, tl.zeros([BLOCK_COL], dtype=tl.bfloat16))
+        return
+    base = tl.load(moe_out_ptr + row * 2048 + cols).to(tl.float32)
+    sh_scale = tl.load(shared_gate_scale_ptr + row).to(tl.float32)
+    sh_val = tl.load(shared_out_ptr + row * 2048 + cols).to(tl.float32)
+    tl.store(moe_out_ptr + row * 2048 + cols, (base + sh_scale * sh_val).to(tl.bfloat16))
+
+
+@triton.jit
 def _moe_gate_up_silu_gemv_kernel(
     x_ptr,
     w_gate_up_ptr,
@@ -2151,6 +2500,7 @@ def _moe_gate_up_silu_gemv_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
     INTER_LOCAL: tl.constexpr = 64,
+    UP_FIRST: tl.constexpr = False,
 ):
     pair = tl.program_id(0).to(tl.int64)
     n_blk = tl.program_id(1).to(tl.int64)
@@ -2167,15 +2517,15 @@ def _moe_gate_up_silu_gemv_kernel(
         return
 
     w_expert_base = w_gate_up_ptr + expert_id * stride_we
+    gate_n = (INTER_LOCAL + offs_n) if UP_FIRST else offs_n
+    up_n = offs_n if UP_FIRST else (INTER_LOCAL + offs_n)
     acc_gate = tl.zeros([BLOCK_N, BLOCK_K], dtype=tl.float32)
     acc_up = tl.zeros([BLOCK_N, BLOCK_K], dtype=tl.float32)
     for k_off in range(0, 2048, BLOCK_K):
         offs_k = k_off + tl.arange(0, BLOCK_K)
         x = tl.load(x_ptr + tok * stride_x_row + offs_k).to(tl.float32)
-        wg = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :]).to(tl.float32)
-        wu = tl.load(
-            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
-        ).to(tl.float32)
+        wg = tl.load(w_expert_base + gate_n[:, None] * stride_wn + offs_k[None, :]).to(tl.float32)
+        wu = tl.load(w_expert_base + up_n[:, None] * stride_wn + offs_k[None, :]).to(tl.float32)
         acc_gate += wg * x[None, :]
         acc_up += wu * x[None, :]
     gate = tl.sum(acc_gate, 1)
@@ -2569,6 +2919,7 @@ def sparse_moe_tp8_forward(
         torch.Tensor,
     ]
     | None = None,
+    fc1_up_first: bool = False,
 ) -> torch.Tensor:
     """Execute Qwen3_5 / Qwen4 SparseMoeBlock local TP shard (TP in {1,2,4,8}, BF16 & FP8 block-128)."""
     rows = normed_x.shape[0]
@@ -2694,9 +3045,10 @@ def sparse_moe_tp8_forward(
                 BLOCK_N=4,
                 BLOCK_K=512,
                 INTER_LOCAL=inter_local,
+                UP_FIRST=fc1_up_first,
                 num_warps=4,
             )
-            _moe_down_combine_gemv_kernel[(rows, 2048 // 32)](
+            _moe_down_combine_gemv_kernel[(rows, 2048 // 16)](
                 moe_inter_buf,
                 eff_w_d,
                 active_topk_ids,
@@ -2707,11 +3059,39 @@ def sparse_moe_tp8_forward(
                 eff_w_d.stride(0),
                 eff_w_d.stride(1),
                 num_active_rows,
-                BLOCK_N=32,
+                BLOCK_N=16,
                 INTER_LOCAL=inter_local,
                 num_warps=2,
             )
         return moe_out_buf[:rows]
+
+    if not is_fp8 and fc1_up_first and rows >= 2048 and w_experts_gate_up.is_cuda:
+        fi_moe = _flashinfer_cutlass_moe_fn()
+        if fi_moe is not None:
+            tw_f32 = (
+                topk_weights_buf[: rows * 8].view(rows, 8)
+                if topk_weights_buf.dtype == torch.float32
+                else topk_weights_buf[: rows * 8].view(rows, 8).to(torch.float32)
+            )
+            fi_moe(
+                normed_x,
+                active_topk_ids[: rows * 8].view(rows, 8),
+                tw_f32,
+                eff_w_gu,
+                eff_w_d,
+                output_dtype=torch.bfloat16,
+                quant_scales=[],
+                output=moe_out_buf[:rows],
+            )
+            _add_shared_expert_inplace_kernel[(rows, 2048 // 512)](
+                moe_out_buf,
+                shared_out_buf,
+                shared_gate_scale_buf,
+                num_active_rows,
+                BLOCK_COL=512,
+                num_warps=4,
+            )
+            return moe_out_buf[:rows]
 
     max_tiles = max_moe_tiles_for_rows(rows)
     ext = get_qwen35_cuda_ext()
@@ -2764,7 +3144,8 @@ def sparse_moe_tp8_forward(
             num_warps=4,
         )
     else:
-        _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // 16)](
+        moe_bn = 64 if (inter_local >= 128 or rows > 32) else 32
+        _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // moe_bn)](
             normed_x,
             eff_w_gu,
             sorted_pair_ids_buf,
@@ -2775,10 +3156,12 @@ def sparse_moe_tp8_forward(
             eff_w_gu.stride(0),
             eff_w_gu.stride(1),
             BLOCK_M=16,
-            BLOCK_N=16,
-            BLOCK_K=64,
+            BLOCK_N=moe_bn,
+            BLOCK_K=128,
             INTER_LOCAL=inter_local,
+            UP_FIRST=fc1_up_first,
             num_warps=4,
+            num_stages=3,
         )
         _fused_moe_down_kernel[(max_tiles, 2048 // 64)](
             moe_inter_buf,
@@ -2794,6 +3177,7 @@ def sparse_moe_tp8_forward(
             BLOCK_N=64,
             INTER_LOCAL=inter_local,
             num_warps=4,
+            num_stages=3,
         )
     _moe_combine_top8_and_shared_kernel[(rows, 2048 // 256)](
         pair_out_buf,

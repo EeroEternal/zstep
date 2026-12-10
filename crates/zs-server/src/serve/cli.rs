@@ -602,6 +602,10 @@ impl ServeArgs {
                 }
             }
         };
+        let allow_stochastic_verify = is_qwen4
+            && speculative_method == SpeculativeMethod::Mtp
+            && !is_ascend_backend
+            && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
         let speculative = SpeculativeConfig {
             method: speculative_method,
             num_speculative_tokens: parse_map_number(
@@ -611,6 +615,7 @@ impl ServeArgs {
             )?,
             prompt_lookup_max: parse_map_number(&values, "--prompt-lookup-max", 5)?,
             prompt_lookup_min: parse_map_number(&values, "--prompt-lookup-min", 2)?,
+            allow_stochastic_verify,
         };
         speculative.validate()?;
         if speculative_method == SpeculativeMethod::Dspark && !is_dsv41 {

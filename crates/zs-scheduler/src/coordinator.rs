@@ -75,6 +75,9 @@ pub struct SpeculativeConfig {
     pub num_speculative_tokens: usize,
     pub prompt_lookup_max: usize,
     pub prompt_lookup_min: usize,
+    /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
+    /// presence/frequency penalties or grammar constraints are active.
+    pub allow_stochastic_verify: bool,
 }
 
 impl Default for SpeculativeConfig {
@@ -84,6 +87,7 @@ impl Default for SpeculativeConfig {
             num_speculative_tokens: 0,
             prompt_lookup_max: 5,
             prompt_lookup_min: 2,
+            allow_stochastic_verify: false,
         }
     }
 }

@@ -481,6 +481,7 @@ fn ngram_drafter_uses_latest_longest_suffix_and_respects_width() {
         num_speculative_tokens: 3,
         prompt_lookup_min: 2,
         prompt_lookup_max: 4,
+        allow_stochastic_verify: false,
     };
     let history = [1, 2, 3, 4, 9, 1, 2, 3, 4, 8, 7, 1, 2, 3, 4];
     assert_eq!(ngram_draft_tokens(&history, &config), vec![8, 7, 1]);
@@ -1519,7 +1520,24 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
     seq.refresh_draft_tokens(&[100, 101, 102], &spec);
     assert!(
         seq.pending_draft_tokens.is_empty(),
-        "stochastic requests must suppress speculative draft submission"
+        "stochastic requests must suppress speculative draft submission when disabled"
+    );
+
+    let spec_stochastic = SpeculativeConfig {
+        allow_stochastic_verify: true,
+        ..spec.clone()
+    };
+    seq.refresh_draft_tokens(&[100, 101, 102], &spec_stochastic);
+    assert_eq!(
+        seq.pending_draft_tokens,
+        vec![100, 101, 102],
+        "stochastic requests without penalties/constraints must preserve drafts when enabled"
+    );
+    seq.sampling.presence_penalty = 0.5;
+    seq.refresh_draft_tokens(&[100, 101, 102], &spec_stochastic);
+    assert!(
+        seq.pending_draft_tokens.is_empty(),
+        "penalties must still suppress speculative draft submission"
     );
 
     seq.sampling = greedy;
