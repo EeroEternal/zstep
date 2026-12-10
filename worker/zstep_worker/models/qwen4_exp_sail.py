@@ -2176,6 +2176,38 @@ class Qwen4ExpSailStepRunner:
                         n_k_heads=self.n_k_heads_local,
                         n_v_heads=self.n_v_heads_local,
                     )
+                    if n_rows == 512:
+                        # Pre-compile dynamic GDN Stage-1 BLOCK_V variants (32/64) for TP=4/8 multi-seq
+                        if self.n_v_heads_local <= 8 and self.max_seqs >= 3:
+                            for w_nseq in (2, 3):
+                                if w_nseq * 128 <= n_rows:
+                                    step = n_rows // w_nseq
+                                    for si in range(w_nseq):
+                                        self.query_start_loc_gpu[si] = si * step
+                                    self.query_start_loc_gpu[w_nseq] = n_rows
+                                    qwen4_linear_attn_prefill_varlen(
+                                        qkvzba,
+                                        self.conv_states[lin_layer.state_idx],
+                                        lin_layer.conv_w,
+                                        lin_layer.a_log,
+                                        lin_layer.dt_bias,
+                                        self.ssm_states[lin_layer.state_idx],
+                                        lin_layer.gated_norm_w,
+                                        self.query_start_loc_gpu,
+                                        self.positions_gpu[:n_rows],
+                                        self.req_slots_gpu[:n_rows],
+                                        num_seqs=w_nseq,
+                                        qkv_conv_buf=self.qkv_conv_buf,
+                                        attn_raw_buf=self.lin_raw_buf,
+                                        attn_normed_buf=self.lin_normed_buf,
+                                        eps=self.cfg.rms_norm_eps,
+                                        max_seq_len=n_rows - (w_nseq - 1) * step,
+                                        gdn_wy_ws=self.gdn_wy_ws,
+                                        n_k_heads=self.n_k_heads_local,
+                                        n_v_heads=self.n_v_heads_local,
+                                    )
+                            self.query_start_loc_gpu[0] = 0
+                            self.query_start_loc_gpu[1] = n_rows
                     if (
                         n_rows == warmup_sizes[0]
                         and self._apc_conv_states is not None

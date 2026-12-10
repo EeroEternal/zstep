@@ -579,6 +579,7 @@ def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
         "_qwen4_qsa_idx_score_hist_prefill_tiles_kernel",
         "_qwen4_qsa_idx_radix_thresh_prefill_kernel",
         "_qwen4_qsa_idx_radix_gather_prefill_kernel",
+        "_qwen4_qsa_idx_score_prefill_tc_grouped_kernel",
         "_qwen4_paged_gqa_verify_sparse_grouped_splitk_kernel",
         "_qwen4_paged_gqa_verify_reduce_gated_kernel",
         "_qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel",
