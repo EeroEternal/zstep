@@ -541,12 +541,13 @@ def _qwen4_causal_conv1d_prefill_tiled_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """2D-parallel 4-tap causal conv1d + SiLU over (seq, token_tile, channel_block).
+    """Single-read sliding-window 2D-parallel 4-tap causal conv1d + SiLU.
 
-    Reads pre-chunk ``conv_state`` read-only for the first 3 tokens of each
-    sequence so all token tiles execute in parallel with zero race conditions.
-    ``_qwen4_causal_conv1d_state_update_kernel`` commits the final 3 tokens to
-    ``conv_state`` afterward.
+    Reads pre-chunk ``conv_state`` read-only for ``t_blk == 0`` (and the 3
+    preceding in-chunk rows for ``t_blk > 0``) so all token tiles execute in
+    parallel with zero race conditions while loading each input row once
+    instead of 4x. ``_qwen4_causal_conv1d_state_update_kernel`` commits the
+    final 3 tokens to ``conv_state`` afterward.
     """
     seq_idx = tl.program_id(0).to(tl.int64)
     t_blk = tl.program_id(1).to(tl.int64)
@@ -561,63 +562,46 @@ def _qwen4_causal_conv1d_prefill_tiled_kernel(
 
     c = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c < CONV_DIM
-    t_rel = t_base + tl.arange(0, BLOCK_T)
-    t_mask = t_rel < seq_len
-    valid = t_mask[:, None] & c_mask[None, :]
 
     w0 = tl.load(conv_w_ptr + c * 4 + 0, mask=c_mask, other=0.0).to(tl.float32)
     w1 = tl.load(conv_w_ptr + c * 4 + 1, mask=c_mask, other=0.0).to(tl.float32)
     w2 = tl.load(conv_w_ptr + c * 4 + 2, mask=c_mask, other=0.0).to(tl.float32)
     w3 = tl.load(conv_w_ptr + c * 4 + 3, mask=c_mask, other=0.0).to(tl.float32)
 
-    rows = q_start + t_rel
-    x3 = tl.load(
-        qkvzba_ptr + rows[:, None] * stride_in_row + c[None, :],
-        mask=valid,
-        other=0.0,
-    ).to(tl.float32)
-
-    # Shift-1, Shift-2, Shift-3 inputs from qkvzba (in-chunk) or conv_state (t_rel < k)
-    r2_in = t_rel >= 1
-    r1_in = t_rel >= 2
-    r0_in = t_rel >= 3
-    x2 = tl.load(
-        qkvzba_ptr + (rows[:, None] - 1) * stride_in_row + c[None, :],
-        mask=(t_mask & r2_in)[:, None] & c_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    x1 = tl.load(
-        qkvzba_ptr + (rows[:, None] - 2) * stride_in_row + c[None, :],
-        mask=(t_mask & r1_in)[:, None] & c_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    x0 = tl.load(
-        qkvzba_ptr + (rows[:, None] - 3) * stride_in_row + c[None, :],
-        mask=(t_mask & r0_in)[:, None] & c_mask[None, :],
-        other=0.0,
-    ).to(tl.float32)
-
     if t_blk == 0:
         start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
-        if start_pos != 0:
+        if start_pos == 0:
+            s0 = tl.zeros([BLOCK_C], dtype=tl.float32)
+            s1 = tl.zeros([BLOCK_C], dtype=tl.float32)
+            s2 = tl.zeros([BLOCK_C], dtype=tl.float32)
+        else:
             slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
             state_base = conv_state_ptr + slot * stride_state_slot + c * 3
             s0 = tl.load(state_base + 0, mask=c_mask, other=0.0).to(tl.float32)
             s1 = tl.load(state_base + 1, mask=c_mask, other=0.0).to(tl.float32)
             s2 = tl.load(state_base + 2, mask=c_mask, other=0.0).to(tl.float32)
-            # t_rel == 0: (s0, s1, s2, x[0])
-            # t_rel == 1: (s1, s2, x[0], x[1])
-            # t_rel == 2: (s2, x[0], x[1], x[2])
-            x2 = tl.where((t_rel == 0)[:, None], s2[None, :], x2)
-            x1 = tl.where((t_rel == 0)[:, None], s1[None, :], x1)
-            x1 = tl.where((t_rel == 1)[:, None], s2[None, :], x1)
-            x0 = tl.where((t_rel == 0)[:, None], s0[None, :], x0)
-            x0 = tl.where((t_rel == 1)[:, None], s1[None, :], x0)
-            x0 = tl.where((t_rel == 2)[:, None], s2[None, :], x0)
+    else:
+        r_prev = q_start + t_base
+        s0 = tl.load(qkvzba_ptr + (r_prev - 3) * stride_in_row + c, mask=c_mask, other=0.0).to(
+            tl.float32
+        )
+        s1 = tl.load(qkvzba_ptr + (r_prev - 2) * stride_in_row + c, mask=c_mask, other=0.0).to(
+            tl.float32
+        )
+        s2 = tl.load(qkvzba_ptr + (r_prev - 1) * stride_in_row + c, mask=c_mask, other=0.0).to(
+            tl.float32
+        )
 
-    acc = w0[None, :] * x0 + w1[None, :] * x1 + w2[None, :] * x2 + w3[None, :] * x3
-    y = acc * tl.sigmoid(acc)
-    tl.store(qkv_out_ptr + rows[:, None] * CONV_DIM + c[None, :], y.to(tl.bfloat16), mask=valid)
+    t_end = tl.minimum(t_base + BLOCK_T, seq_len)
+    for t in range(t_base, t_end):
+        row = q_start + t
+        x = tl.load(qkvzba_ptr + row * stride_in_row + c, mask=c_mask, other=0.0).to(tl.float32)
+        acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x
+        y = acc * tl.sigmoid(acc)
+        tl.store(qkv_out_ptr + row * CONV_DIM + c, y.to(tl.bfloat16), mask=c_mask)
+        s0 = s1
+        s1 = s2
+        s2 = x
 
 
 @triton.jit
@@ -963,7 +947,7 @@ def qwen4_linear_attn_decode(
         num_active_rows,
         CONV_DIM=conv_dim,
         V_DIM=v_dim,
-        num_warps=4,
+        num_warps=2,
     )
     return attn_normed_buf[:rows]
 
@@ -1299,6 +1283,351 @@ def _qwen4_gdn_chunk_wy_prep_kernel(
         u_out_ptr + (r3[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
         u3.to(tl.bfloat16),
         mask=v3m[:, None],
+    )
+
+
+@triton.jit
+def _qwen4_gdn_wy_s1_norm_kkt_kernel(
+    qkv_conv_ptr,
+    qkvzba_ptr,
+    a_log_ptr,
+    dt_bias_ptr,
+    query_start_loc_ptr,
+    q_norm_out_ptr,
+    k_norm_out_ptr,
+    g_cum_out_ptr,
+    a_mat_out_ptr,
+    stride_qkvzba_row,
+    N_K_HEADS: tl.constexpr = 2,
+    N_V_HEADS: tl.constexpr = 6,
+):
+    """4-Stage WY Prep Stage 1: L2-norm Q/K, cumsum decay g_cum, and 64x128x64 TC K@K^T -> A64."""
+    V_PER_K: tl.constexpr = N_V_HEADS // N_K_HEADS
+    Q_DIM: tl.constexpr = N_K_HEADS * 128
+    V_DIM: tl.constexpr = N_V_HEADS * 128
+    CONV_DIM: tl.constexpr = Q_DIM * 2 + V_DIM
+    B_OFF: tl.constexpr = CONV_DIM + V_DIM
+    A_OFF: tl.constexpr = B_OFF + N_V_HEADS
+
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+    k_head = v_head // V_PER_K
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * 64
+    if c_start >= q_end:
+        return
+
+    offs64 = tl.arange(0, 64)
+    offs_d = tl.arange(0, 128)
+    rows = c_start + offs64
+    vm = rows < q_end
+
+    q = tl.load(
+        qkv_conv_ptr + rows[:, None] * CONV_DIM + k_head * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    q = q * tl.rsqrt(tl.sum(q * q, axis=1, keep_dims=True) + 1.0e-6) * 0.08838834764831845
+    tl.store(
+        q_norm_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        q.to(tl.bfloat16),
+        mask=vm[:, None],
+    )
+
+    k = tl.load(
+        qkv_conv_ptr + rows[:, None] * CONV_DIM + Q_DIM + k_head * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    k = k * tl.rsqrt(tl.sum(k * k, axis=1, keep_dims=True) + 1.0e-6)
+    k_bf16 = k.to(tl.bfloat16)
+    tl.store(
+        k_norm_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        k_bf16,
+        mask=vm[:, None],
+    )
+
+    neg_a = -tl.exp(tl.load(a_log_ptr + v_head).to(tl.float32))
+    dt_bias = tl.load(dt_bias_ptr + v_head).to(tl.float32)
+    b_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + B_OFF + v_head, mask=vm, other=0.0
+    ).to(tl.float32)
+    a_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + A_OFF + v_head, mask=vm, other=0.0
+    ).to(tl.float32)
+    beta = tl.where(vm, tl.sigmoid(b_raw), 0.0)
+    sp_in = a_raw + dt_bias
+    softplus = tl.where(sp_in > 20.0, sp_in, tl.log(1.0 + tl.exp(sp_in)))
+    g_step = tl.where(vm, neg_a * softplus, 0.0)
+    g_cum = tl.cumsum(g_step, axis=0)
+    tl.store(g_cum_out_ptr + rows * N_V_HEADS + v_head, g_cum, mask=vm)
+
+    kkt = tl.dot(k_bf16, tl.trans(k_bf16))
+    sl64 = offs64[:, None] > offs64[None, :]
+    g_diff = tl.where(sl64, g_cum[:, None] - g_cum[None, :], -1.0e20)
+    a64 = tl.where(sl64, beta[:, None] * tl.exp(g_diff) * kkt, 0.0)
+
+    chunk_slot = (c_start // 64) + seq_idx
+    a_base = a_mat_out_ptr + (chunk_slot * N_V_HEADS + v_head) * (64 * 64)
+    tl.store(a_base + offs64[:, None] * 64 + offs64[None, :], a64)
+
+
+@triton.jit
+def _qwen4_gdn_wy_s2a_inv16_kernel(
+    a_mat_ptr,
+    query_start_loc_ptr,
+    N_V_HEADS: tl.constexpr = 6,
+):
+    """4-Stage WY Prep Stage 2A: 4x-parallel exact 16x16 in-register forward substitution."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    cb = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+    chunk_idx = cb // 4
+    blk_id = cb % 4
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * 64
+    if c_start >= q_end:
+        return
+
+    chunk_slot = (c_start // 64) + seq_idx
+    a_base = a_mat_ptr + (chunk_slot * N_V_HEADS + v_head) * (64 * 64)
+    o16 = tl.arange(0, 16)
+    off = blk_id * 16
+    ptrs = a_base + (off + o16[:, None]) * 64 + (off + o16[None, :])
+    a_bb = tl.load(ptrs)
+    l_bb = _qwen4_gdn_inv16_inreg(a_bb)
+    tl.store(ptrs, l_bb)
+
+
+@triton.jit
+def _qwen4_gdn_wy_s2b_merge_kernel(
+    a_mat_ptr,
+    l64_bf16_out_ptr,
+    query_start_loc_ptr,
+    N_V_HEADS: tl.constexpr = 6,
+):
+    """4-Stage WY Prep Stage 2B: exact IEEE-FP32 16->32->64 block-triangular merge -> L64 BF16."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * 64
+    if c_start >= q_end:
+        return
+
+    chunk_slot = (c_start // 64) + seq_idx
+    a_base = a_mat_ptr + (chunk_slot * N_V_HEADS + v_head) * (64 * 64)
+    l_base = l64_bf16_out_ptr + (chunk_slot * N_V_HEADS + v_head) * (64 * 64)
+    o16 = tl.arange(0, 16)
+
+    l00 = tl.load(a_base + (0 + o16[:, None]) * 64 + (0 + o16[None, :]))
+    l11 = tl.load(a_base + (16 + o16[:, None]) * 64 + (16 + o16[None, :]))
+    l22 = tl.load(a_base + (32 + o16[:, None]) * 64 + (32 + o16[None, :]))
+    l33 = tl.load(a_base + (48 + o16[:, None]) * 64 + (48 + o16[None, :]))
+    a10 = tl.load(a_base + (16 + o16[:, None]) * 64 + (0 + o16[None, :]))
+    a20 = tl.load(a_base + (32 + o16[:, None]) * 64 + (0 + o16[None, :]))
+    a21 = tl.load(a_base + (32 + o16[:, None]) * 64 + (16 + o16[None, :]))
+    a30 = tl.load(a_base + (48 + o16[:, None]) * 64 + (0 + o16[None, :]))
+    a31 = tl.load(a_base + (48 + o16[:, None]) * 64 + (16 + o16[None, :]))
+    a32 = tl.load(a_base + (48 + o16[:, None]) * 64 + (32 + o16[None, :]))
+
+    l10 = -tl.dot(tl.dot(l11, a10, input_precision="ieee"), l00, input_precision="ieee")
+    l32 = -tl.dot(tl.dot(l33, a32, input_precision="ieee"), l22, input_precision="ieee")
+    t20 = tl.dot(l22, a20, input_precision="ieee")
+    t21 = tl.dot(l22, a21, input_precision="ieee")
+    t30 = tl.dot(l32, a20, input_precision="ieee") + tl.dot(l33, a30, input_precision="ieee")
+    t31 = tl.dot(l32, a21, input_precision="ieee") + tl.dot(l33, a31, input_precision="ieee")
+    l20 = -(tl.dot(t20, l00, input_precision="ieee") + tl.dot(t21, l10, input_precision="ieee"))
+    l21 = -tl.dot(t21, l11, input_precision="ieee")
+    l30 = -(tl.dot(t30, l00, input_precision="ieee") + tl.dot(t31, l10, input_precision="ieee"))
+    l31 = -tl.dot(t31, l11, input_precision="ieee")
+
+    z16 = tl.zeros([16, 16], dtype=tl.bfloat16)
+    tl.store(l_base + (0 + o16[:, None]) * 64 + (0 + o16[None, :]), l00.to(tl.bfloat16))
+    tl.store(l_base + (0 + o16[:, None]) * 64 + (16 + o16[None, :]), z16)
+    tl.store(l_base + (0 + o16[:, None]) * 64 + (32 + o16[None, :]), z16)
+    tl.store(l_base + (0 + o16[:, None]) * 64 + (48 + o16[None, :]), z16)
+    tl.store(l_base + (16 + o16[:, None]) * 64 + (0 + o16[None, :]), l10.to(tl.bfloat16))
+    tl.store(l_base + (16 + o16[:, None]) * 64 + (16 + o16[None, :]), l11.to(tl.bfloat16))
+    tl.store(l_base + (16 + o16[:, None]) * 64 + (32 + o16[None, :]), z16)
+    tl.store(l_base + (16 + o16[:, None]) * 64 + (48 + o16[None, :]), z16)
+    tl.store(l_base + (32 + o16[:, None]) * 64 + (0 + o16[None, :]), l20.to(tl.bfloat16))
+    tl.store(l_base + (32 + o16[:, None]) * 64 + (16 + o16[None, :]), l21.to(tl.bfloat16))
+    tl.store(l_base + (32 + o16[:, None]) * 64 + (32 + o16[None, :]), l22.to(tl.bfloat16))
+    tl.store(l_base + (32 + o16[:, None]) * 64 + (48 + o16[None, :]), z16)
+    tl.store(l_base + (48 + o16[:, None]) * 64 + (0 + o16[None, :]), l30.to(tl.bfloat16))
+    tl.store(l_base + (48 + o16[:, None]) * 64 + (16 + o16[None, :]), l31.to(tl.bfloat16))
+    tl.store(l_base + (48 + o16[:, None]) * 64 + (32 + o16[None, :]), l32.to(tl.bfloat16))
+    tl.store(l_base + (48 + o16[:, None]) * 64 + (48 + o16[None, :]), l33.to(tl.bfloat16))
+
+
+@triton.jit
+def _qwen4_gdn_wy_s3_apply_wu_kernel(
+    qkv_conv_ptr,
+    qkvzba_ptr,
+    k_norm_ptr,
+    g_cum_ptr,
+    l64_bf16_ptr,
+    query_start_loc_ptr,
+    w_out_ptr,
+    u_out_ptr,
+    stride_qkvzba_row,
+    N_K_HEADS: tl.constexpr = 2,
+    N_V_HEADS: tl.constexpr = 6,
+):
+    """4-Stage WY Prep Stage 3: two full 64x64x128 TC GEMMs W = L @ k_scaled, U = L @ v_scaled."""
+    Q_DIM: tl.constexpr = N_K_HEADS * 128
+    V_DIM: tl.constexpr = N_V_HEADS * 128
+    CONV_DIM: tl.constexpr = Q_DIM * 2 + V_DIM
+    B_OFF: tl.constexpr = CONV_DIM + V_DIM
+
+    seq_idx = tl.program_id(0).to(tl.int64)
+    chunk_idx = tl.program_id(1).to(tl.int64)
+    v_head = tl.program_id(2).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    c_start = q_start + chunk_idx * 64
+    if c_start >= q_end:
+        return
+
+    offs64 = tl.arange(0, 64)
+    offs_d = tl.arange(0, 128)
+    rows = c_start + offs64
+    vm = rows < q_end
+    chunk_slot = (c_start // 64) + seq_idx
+
+    l64 = tl.load(
+        l64_bf16_ptr
+        + (chunk_slot * N_V_HEADS + v_head) * (64 * 64)
+        + offs64[:, None] * 64
+        + offs64[None, :]
+    )
+    b_raw = tl.load(
+        qkvzba_ptr + rows * stride_qkvzba_row + B_OFF + v_head, mask=vm, other=0.0
+    ).to(tl.float32)
+    beta = tl.where(vm, tl.sigmoid(b_raw), 0.0)
+    g_cum = tl.load(g_cum_ptr + rows * N_V_HEADS + v_head, mask=vm, other=0.0)
+
+    k = tl.load(
+        k_norm_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    w = tl.dot(l64, (k * (beta * tl.exp(g_cum))[:, None]).to(tl.bfloat16))
+    tl.store(
+        w_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        w.to(tl.bfloat16),
+        mask=vm[:, None],
+    )
+
+    v = tl.load(
+        qkv_conv_ptr + rows[:, None] * CONV_DIM + Q_DIM * 2 + v_head * 128 + offs_d[None, :],
+        mask=vm[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    u = tl.dot(l64, (v * beta[:, None]).to(tl.bfloat16))
+    tl.store(
+        u_out_ptr + (rows[:, None] * N_V_HEADS + v_head) * 128 + offs_d[None, :],
+        u.to(tl.bfloat16),
+        mask=vm[:, None],
+    )
+
+
+def _run_qwen4_gdn_chunk_wy_prep(
+    qkv_conv_buf: torch.Tensor,
+    qkvzba: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    gdn_wy_ws: dict[str, torch.Tensor],
+    *,
+    num_seqs: int,
+    max_chunks: int,
+    total_rows: int,
+    n_k_heads: int,
+    n_v_heads: int,
+) -> None:
+    """Run 4-stage zero-spill IEEE WY prep (aliasing idle h_chunks) or single-kernel fallback."""
+    h_chunks = gdn_wy_ws.get("h_chunks")
+    needed_slots = (total_rows + 63) // 64 + num_seqs
+    needed_bf16 = needed_slots * n_v_heads * 12288
+    if (
+        num_seqs * max_chunks >= 4
+        and h_chunks is not None
+        and h_chunks.dtype == torch.bfloat16
+        and h_chunks.is_contiguous()
+        and h_chunks.numel() >= needed_bf16
+    ):
+        # Disjoint byte regions inside idle h_chunks (32KB/slot): [0..16KB) FP32 A64, [16KB..24KB) BF16 L64.
+        a_mat = h_chunks.view(torch.float32).view(-1)[: needed_slots * n_v_heads * 4096]
+        l64_buf = h_chunks.view(-1)[needed_slots * n_v_heads * 8192 : needed_bf16]
+        _qwen4_gdn_wy_s1_norm_kkt_kernel[(num_seqs, max_chunks, n_v_heads)](
+            qkv_conv_buf,
+            qkvzba,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            gdn_wy_ws["q_norm"],
+            gdn_wy_ws["k_norm"],
+            gdn_wy_ws["g_cum"],
+            a_mat,
+            qkvzba.stride(0),
+            N_K_HEADS=n_k_heads,
+            N_V_HEADS=n_v_heads,
+            num_warps=4,
+        )
+        _qwen4_gdn_wy_s2a_inv16_kernel[(num_seqs, max_chunks * 4, n_v_heads)](
+            a_mat,
+            query_start_loc,
+            N_V_HEADS=n_v_heads,
+            num_warps=1,
+        )
+        _qwen4_gdn_wy_s2b_merge_kernel[(num_seqs, max_chunks, n_v_heads)](
+            a_mat,
+            l64_buf,
+            query_start_loc,
+            N_V_HEADS=n_v_heads,
+            num_warps=2,
+        )
+        _qwen4_gdn_wy_s3_apply_wu_kernel[(num_seqs, max_chunks, n_v_heads)](
+            qkv_conv_buf,
+            qkvzba,
+            gdn_wy_ws["k_norm"],
+            gdn_wy_ws["g_cum"],
+            l64_buf,
+            query_start_loc,
+            gdn_wy_ws["w"],
+            gdn_wy_ws["u"],
+            qkvzba.stride(0),
+            N_K_HEADS=n_k_heads,
+            N_V_HEADS=n_v_heads,
+            num_warps=4,
+        )
+        return
+    _qwen4_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, n_v_heads)](
+        qkv_conv_buf,
+        qkvzba,
+        a_log,
+        dt_bias,
+        query_start_loc,
+        gdn_wy_ws["q_norm"],
+        gdn_wy_ws["k_norm"],
+        gdn_wy_ws["g_cum"],
+        gdn_wy_ws["w"],
+        gdn_wy_ws["u"],
+        qkvzba.stride(0),
+        CHUNK=64,
+        N_K_HEADS=n_k_heads,
+        N_V_HEADS=n_v_heads,
+        num_warps=4,
     )
 
 
@@ -1852,7 +2181,10 @@ def qwen4_linear_attn_prefill_varlen(
             # Region 1: long prefill tail via chunk-64 tiled conv1d + WY + Stage 1/2
             qsl_long = query_start_loc[n_short:]
             max_chunks_long = triton.cdiv(long_max_q, 64)
-            _qwen4_causal_conv1d_prefill_tiled_kernel[(n_long, max_chunks_long, conv_blks)](
+            conv_tiled_bc = 256 if (conv_dim % 256 == 0) else 128
+            _qwen4_causal_conv1d_prefill_tiled_kernel[
+                (n_long, max_chunks_long, conv_dim // conv_tiled_bc)
+            ](
                 qkvzba,
                 conv_state,
                 conv_w,
@@ -1864,7 +2196,7 @@ def qwen4_linear_attn_prefill_varlen(
                 conv_state.stride(0),
                 CONV_DIM=conv_dim,
                 BLOCK_T=64,
-                BLOCK_C=128,
+                BLOCK_C=conv_tiled_bc,
                 num_warps=4,
             )
             if long_has_save:
@@ -1896,22 +2228,18 @@ def qwen4_linear_attn_prefill_varlen(
                 BLOCK_C=128,
                 num_warps=4,
             )
-            _qwen4_gdn_chunk_wy_prep_kernel[(n_long, max_chunks_long, n_v_heads)](
+            _run_qwen4_gdn_chunk_wy_prep(
                 qkv_conv_buf,
                 qkvzba,
                 a_log,
                 dt_bias,
                 qsl_long,
-                gdn_wy_ws["q_norm"],
-                gdn_wy_ws["k_norm"],
-                gdn_wy_ws["g_cum"],
-                gdn_wy_ws["w"],
-                gdn_wy_ws["u"],
-                qkvzba.stride(0),
-                CHUNK=64,
-                N_K_HEADS=n_k_heads,
-                N_V_HEADS=n_v_heads,
-                num_warps=4,
+                gdn_wy_ws,
+                num_seqs=n_long,
+                max_chunks=max_chunks_long,
+                total_rows=rows,
+                n_k_heads=n_k_heads,
+                n_v_heads=n_v_heads,
             )
             use_split_long = h_chunks is not None and (
                 max_chunks_long >= 2 or (long_has_save and not long_save_aligned)
@@ -1974,7 +2302,7 @@ def qwen4_linear_attn_prefill_varlen(
                     attn_raw_buf,
                     CHUNK=64,
                     N_V_HEADS=n_v_heads,
-                    num_warps=4,
+                    num_warps=8,
                 )
             else:
                 _qwen4_gdn_chunk_recurrence_kernel[(n_long, n_v_heads * 4)](
@@ -2008,7 +2336,7 @@ def qwen4_linear_attn_prefill_varlen(
                 rows,
                 CONV_DIM=conv_dim,
                 V_DIM=v_dim,
-                num_warps=4,
+                num_warps=2,
             )
             return attn_normed_buf[:rows]
     use_fast_chunked = (
@@ -2018,7 +2346,10 @@ def qwen4_linear_attn_prefill_varlen(
     )
     if use_fast_chunked:
         max_chunks = triton.cdiv(eff_max_len, 64)
-        _qwen4_causal_conv1d_prefill_tiled_kernel[(num_seqs, max_chunks, conv_blks)](
+        conv_tiled_bc = 256 if (conv_dim % 256 == 0) else 128
+        _qwen4_causal_conv1d_prefill_tiled_kernel[
+            (num_seqs, max_chunks, conv_dim // conv_tiled_bc)
+        ](
             qkvzba,
             conv_state,
             conv_w,
@@ -2030,7 +2361,7 @@ def qwen4_linear_attn_prefill_varlen(
             conv_state.stride(0),
             CONV_DIM=conv_dim,
             BLOCK_T=64,
-            BLOCK_C=128,
+            BLOCK_C=conv_tiled_bc,
             num_warps=4,
         )
         if has_save:
@@ -2100,22 +2431,18 @@ def qwen4_linear_attn_prefill_varlen(
         )
     if gdn_wy_ws is not None and use_fast_chunked:
         max_chunks = triton.cdiv(eff_max_len, 64)
-        _qwen4_gdn_chunk_wy_prep_kernel[(num_seqs, max_chunks, n_v_heads)](
+        _run_qwen4_gdn_chunk_wy_prep(
             qkv_conv_buf,
             qkvzba,
             a_log,
             dt_bias,
             query_start_loc,
-            gdn_wy_ws["q_norm"],
-            gdn_wy_ws["k_norm"],
-            gdn_wy_ws["g_cum"],
-            gdn_wy_ws["w"],
-            gdn_wy_ws["u"],
-            qkvzba.stride(0),
-            CHUNK=64,
-            N_K_HEADS=n_k_heads,
-            N_V_HEADS=n_v_heads,
-            num_warps=4,
+            gdn_wy_ws,
+            num_seqs=num_seqs,
+            max_chunks=max_chunks,
+            total_rows=rows,
+            n_k_heads=n_k_heads,
+            n_v_heads=n_v_heads,
         )
         use_split_stage = h_chunks is not None and (
             max_chunks >= 2
@@ -2207,7 +2534,7 @@ def qwen4_linear_attn_prefill_varlen(
                 attn_raw_buf,
                 CHUNK=64,
                 N_V_HEADS=n_v_heads,
-                num_warps=4,
+                num_warps=8,
             )
         else:
             single_has_save = has_save or has_aux_save
@@ -2273,7 +2600,7 @@ def qwen4_linear_attn_prefill_varlen(
         rows,
         CONV_DIM=conv_dim,
         V_DIM=v_dim,
-        num_warps=4,
+        num_warps=2,
     )
     return attn_normed_buf[:rows]
 
@@ -4724,11 +5051,13 @@ def _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel(
     BN_BLKS: tl.constexpr,
     TOPK_BLOCKS: tl.constexpr,
     BUDGET: tl.constexpr,
+    DENSE_ONLY: tl.constexpr = False,
+    USE_EXP2: tl.constexpr = True,
 ):
     """GQA-grouped sparse/dense QSA prefill sharing each K/V load across GH_REAL Q heads.
 
-    Packs `(BM_SUB tokens) x (GH_PAD heads)` = 64 Q-rows per CTA and loads `BN_BLKS*4 = 64`
-    KV tokens per iteration, cutting K/V HBM traffic 3x-4x vs per-head sparse prefill.
+    Packs ``(BM_SUB tokens) x (GH_PAD heads)`` Q-rows per CTA (64 for TP=4/8, 128 for TP=2
+    GQA-8), deduplicates Block-4 top-k & page-table loads 4x, and uses hardware ``exp2``.
     """
     seq_idx = tl.program_id(0).to(tl.int64)
     q_sub_idx = tl.program_id(1).to(tl.int64)
@@ -4763,13 +5092,14 @@ def _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel(
         mask=valid_m[:, None],
         other=0.0,
     )
-    q_scaled = (q.to(tl.float32) * 0.0625).to(tl.bfloat16)
+    sm_scale: tl.constexpr = 0.0625 * 1.4426950408889634 if USE_EXP2 else 0.0625
+    q_scaled = (q.to(tl.float32) * sm_scale).to(tl.bfloat16)
 
     m_i = tl.full([QM_ROWS], -1.0e30, dtype=tl.float32)
     l_i = tl.zeros([QM_ROWS], dtype=tl.float32)
     acc = tl.zeros([QM_ROWS, 256], dtype=tl.float32)
 
-    if max_q_pos_tile < BUDGET:
+    if DENSE_ONLY or max_q_pos_tile < BUDGET:
         p_offs = tl.arange(0, PAGE_SIZE)
         num_pages = (max_q_pos_sub + 1 + PAGE_SIZE - 1) // PAGE_SIZE
         for p_idx in range(0, num_pages):
@@ -4792,45 +5122,45 @@ def _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel(
             scores = tl.where(causal, scores, -1.0e30)
             m_ij = tl.max(scores, axis=1)
             m_new = tl.maximum(m_i, m_ij)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.where(causal, tl.exp(scores - m_new[:, None]), 0.0)
+            if USE_EXP2:
+                alpha = tl.math.exp2(m_i - m_new)
+                p = tl.where(causal, tl.math.exp2(scores - m_new[:, None]), 0.0)
+            else:
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(causal, tl.exp(scores - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
             m_i = m_new
     else:
         tile_id = seq_idx * max_q_blks + q_blk
         BN_TOK: tl.constexpr = BN_BLKS * 4
-        tok_n = tl.arange(0, BN_TOK)
-        blk_step = tok_n // 4
-        in_blk = tok_n % 4
+        blk_offs = tl.arange(0, BN_BLKS)
+        in_blk = tl.arange(0, 4)
+        bt_base = block_table_ptr + seq_idx * stride_bt_row
+        tb_base = tile_topk_blocks_ptr + tile_id * stride_tb_row
         for it in range(0, TOPK_BLOCKS // BN_BLKS):
-            k_base = it * BN_BLKS
-            b_ids = tl.load(
-                tile_topk_blocks_ptr + tile_id * stride_tb_row + k_base + blk_step
-            ).to(tl.int64)
-            tok_pos = b_ids * 4 + in_blk
-            p_idx = b_ids // 4
-            p_off = (b_ids % 4) * 4 + in_blk
-            phys_p = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
-            k = tl.load(
-                k_cache_ptr
-                + phys_p[:, None] * stride_kv_page
-                + p_off[:, None] * stride_kv_tok
-                + d[None, :]
-            )
-            v = tl.load(
-                v_cache_ptr
-                + phys_p[:, None] * stride_kv_page
-                + p_off[:, None] * stride_kv_tok
-                + d[None, :]
-            )
+            b_ids_blk = tl.load(tb_base + it * BN_BLKS + blk_offs).to(tl.int64)
+            p_idx_blk = b_ids_blk // 4
+            p_off_blk = (b_ids_blk % 4) * 4
+            phys_blk = tl.load(bt_base + p_idx_blk).to(tl.int64)
+            tok_pos = (b_ids_blk[:, None] * 4 + in_blk[None, :]).reshape([BN_TOK])
+            row_ptrs = (
+                phys_blk[:, None] * stride_kv_page
+                + (p_off_blk[:, None] + in_blk[None, :]) * stride_kv_tok
+            ).reshape([BN_TOK])
+            k = tl.load(k_cache_ptr + row_ptrs[:, None] + d[None, :])
+            v = tl.load(v_cache_ptr + row_ptrs[:, None] + d[None, :])
             scores = tl.dot(q_scaled, tl.trans(k))
             causal = (tok_pos[None, :] <= q_pos[:, None]) & valid_m[:, None]
             scores = tl.where(causal, scores, -1.0e30)
             m_ij = tl.max(scores, axis=1)
             m_new = tl.maximum(m_i, m_ij)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.where(causal, tl.exp(scores - m_new[:, None]), 0.0)
+            if USE_EXP2:
+                alpha = tl.math.exp2(m_i - m_new)
+                p = tl.where(causal, tl.math.exp2(scores - m_new[:, None]), 0.0)
+            else:
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(causal, tl.exp(scores - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
             m_i = m_new
@@ -4868,8 +5198,12 @@ def _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel(
             scores_t = tl.where(causal_t, scores_t, -1.0e30)
             m_ij = tl.max(scores_t, axis=1)
             m_new = tl.maximum(m_i, m_ij)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.where(causal_t, tl.exp(scores_t - m_new[:, None]), 0.0)
+            if USE_EXP2:
+                alpha = tl.math.exp2(m_i - m_new)
+                p = tl.where(causal_t, tl.math.exp2(scores_t - m_new[:, None]), 0.0)
+            else:
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(causal_t, tl.exp(scores_t - m_new[:, None]), 0.0)
             l_i = l_i * alpha + tl.sum(p, axis=1)
             acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_t)
             m_i = m_new
@@ -5671,8 +6005,12 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
     if max_seq_len >= 16 and page_size == 16 and topk_blocks % 16 == 0 and (
         n_q_heads % 4 == 0 or n_q_heads % 3 == 0
     ):
-        gh_real = 4 if n_q_heads % 4 == 0 else 3
-        gh_pad = 4
+        if n_q_heads % 8 == 0:
+            gh_real, gh_pad, bn_blks, sp_stages = 8, 8, 8, 1
+        elif n_q_heads % 4 == 0:
+            gh_real, gh_pad, bn_blks, sp_stages = 4, 4, 16, 2
+        else:
+            gh_real, gh_pad, bn_blks, sp_stages = 3, 4, 16, 2
         bm_sub = 16
         subs_per_tile = block_m // bm_sub
         n_h_grps = n_q_heads // gh_real
@@ -5699,11 +6037,13 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
             BM_SUB=bm_sub,
             GH_REAL=gh_real,
             GH_PAD=gh_pad,
-            BN_BLKS=16,
+            BN_BLKS=bn_blks,
             TOPK_BLOCKS=topk_blocks,
             BUDGET=budget,
+            DENSE_ONLY=False,
+            USE_EXP2=True,
             num_warps=8,
-            num_stages=2,
+            num_stages=sp_stages,
         )
         return out_buf[:rows]
 
@@ -5809,6 +6149,49 @@ def qwen4_paged_gqa_prefill_varlen_gated(
             return out_buf[:rows]
     if query_start_loc is not None and num_seqs > 0 and max_seq_len >= 16:
         block_m = 32
+        if page_size == 16 and (n_q_heads % 4 == 0 or n_q_heads % 3 == 0):
+            bm_sub = 16
+            max_q_blks = triton.cdiv(max_seq_len, block_m)
+            subs_per_tile = block_m // bm_sub
+            total_sub_tiles = num_seqs * max_q_blks * subs_per_tile
+            if n_q_heads % 8 == 0 and total_sub_tiles >= 256:
+                gh_real, gh_pad = 8, 8
+            elif n_q_heads % 4 == 0:
+                gh_real, gh_pad = 4, 4
+            else:
+                gh_real, gh_pad = 3, 4
+            _qwen4_paged_gqa_prefill_sparse_gqa_grouped_kernel[
+                (num_seqs, max_q_blks * subs_per_tile, n_q_heads // gh_real)
+            ](
+                q,
+                gate,
+                k_cache,
+                v_cache,
+                block_table,
+                query_start_loc,
+                query_start_loc,
+                positions,
+                out_buf,
+                block_table.stride(0),
+                0,
+                k_cache.stride(0),
+                k_cache.stride(1),
+                max_q_blks,
+                N_Q_HEADS=n_q_heads,
+                PAGE_SIZE=page_size,
+                BLOCK_M=block_m,
+                BM_SUB=bm_sub,
+                GH_REAL=gh_real,
+                GH_PAD=gh_pad,
+                BN_BLKS=16,
+                TOPK_BLOCKS=512,
+                BUDGET=2048,
+                DENSE_ONLY=True,
+                USE_EXP2=True,
+                num_warps=8,
+                num_stages=2,
+            )
+            return out_buf[:rows]
         _qwen4_paged_gqa_prefill_tiled_gated_kernel[
             (num_seqs, triton.cdiv(max_seq_len, block_m), n_q_heads)
         ](
@@ -7078,6 +7461,7 @@ def qwen4_bf16_moe_ep8_forward(
         shared_mid = torch.empty((rows, shared_inter_local), dtype=x.dtype, device=dev)
         shared_gate = torch.empty((rows,), dtype=torch.float32, device=dev)
 
+    prep_warps = 2 if (num_global_experts <= 256 and shared_inter_local <= 256) else 4
     _qwen4_moe_router_shared_prep_kernel[(rows,)](
         rsgu,
         topk_w_f32,
@@ -7089,7 +7473,7 @@ def qwen4_bf16_moe_ep8_forward(
         TOP_K=top_k,
         INTER_LOCAL=shared_inter_local,
         BLOCK_I=triton.next_power_of_2(shared_inter_local),
-        num_warps=4,
+        num_warps=prep_warps,
     )
     shared_out = F.linear(shared_mid, w_shared_down)
 
