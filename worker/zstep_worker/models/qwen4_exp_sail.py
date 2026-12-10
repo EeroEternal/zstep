@@ -68,11 +68,14 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     compute_qwen4_sample_capacity,
     estimate_qwen4_sail_kv_bytes_per_page,
     is_qwen4_verify_graph_eligible,
+    qwen4_longctx_tier_max_batch,
+    resolve_qwen4_longctx_seq_tiers,
     resolve_qwen4_mtp_max_batch_size,
     resolve_qwen4_verify_scratch_stride,
     resolve_sail_gdn_state_dtype_name,
     resolve_sail_ple_offload,
     resolve_sail_sp_hc_min_rows,
+    select_qwen4_longctx_graph,
     select_qwen4_verify_bucket,
 )
 from zstep_worker.multimodal import (
@@ -504,7 +507,7 @@ class Qwen4ExpSailStepRunner:
         self._rb_hist_snap_flag_gpu: torch.Tensor | None = None
         self.target_multi_hidden_buf: torch.Tensor | None = None
         self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.longctx_verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.longctx_verify_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
         self._mtp_verify_steps: int = 0
         self._mtp_verify_seq_steps: int = 0
         self._mtp_accepted_tokens: int = 0
@@ -550,7 +553,7 @@ class Qwen4ExpSailStepRunner:
 
         # Capture decode CUDA Graphs across power-of-two buckets (short-ctx dense + long-ctx QSA sparse)
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.longctx_decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.longctx_decode_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
         self.decode_graph_enabled = True
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
@@ -1659,7 +1662,11 @@ class Qwen4ExpSailStepRunner:
             )
         )
         max_kv_pos = (
-            (self.max_model_len - 1 if is_longctx else 0)
+            (
+                (max_decode_seq_len - 1 if max_decode_seq_len > 0 else self.max_model_len - 1)
+                if is_longctx
+                else 0
+            )
             if verify_width > 0
             else (
                 int(pos_np.max())
@@ -1954,6 +1961,12 @@ class Qwen4ExpSailStepRunner:
                             max_kv_pos=max_kv_pos,
                             tile_q_buf=self.idx_q_buf,
                             out_buf=self.attn_out_buf,
+                            scores_buf=self.idx_scores_buf,
+                            hist_buf=self.idx_hist_buf,
+                            meta_buf=self.idx_meta_buf,
+                            topk_buf=self.idx_topk_buf,
+                            partial_out_buf=self.gqa_partial_out,
+                            partial_lse_buf=self.gqa_partial_lse,
                             topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                             budget=self.cfg.indexer_budget,
                             page_size=self.page_block_tokens,
@@ -1971,6 +1984,8 @@ class Qwen4ExpSailStepRunner:
                             self.row_seq_ids_gpu[:rows],
                             positions,
                             out_buf=self.attn_out_buf,
+                            partial_out_buf=self.gqa_partial_out,
+                            partial_lse_buf=self.gqa_partial_lse,
                             page_size=self.page_block_tokens,
                             query_start_loc=self.query_start_loc_gpu,
                             num_seqs=num_seqs,
@@ -2259,6 +2274,12 @@ class Qwen4ExpSailStepRunner:
                                 max_kv_pos=self.cfg.indexer_budget + n_rows - 1,
                                 tile_q_buf=self.idx_q_buf,
                                 out_buf=self.attn_out_buf,
+                                scores_buf=self.idx_scores_buf,
+                                hist_buf=self.idx_hist_buf,
+                                meta_buf=self.idx_meta_buf,
+                                topk_buf=self.idx_topk_buf,
+                                partial_out_buf=self.gqa_partial_out,
+                                partial_lse_buf=self.gqa_partial_lse,
                                 topk_blocks=self.cfg.indexer_budget
                                 // self.cfg.indexer_compress_ratio,
                                 budget=self.cfg.indexer_budget,
@@ -2663,37 +2684,43 @@ class Qwen4ExpSailStepRunner:
             capture_stream.synchronize()
             self.decode_graphs[b] = g
 
-            # Capture long-context (>2048) QSA Block-4 Top-512 sparse decode CUDA Graph
+            # Capture length-bucketed long-context (>2048) QSA Block-4 Top-512 sparse decode Graphs
             if not self._disable_sparse_indexer and self.max_model_len > self.cfg.indexer_budget:
-                self.seq_lens_gpu[:b].fill_(self.cfg.indexer_budget + 8)
-                with torch.cuda.stream(capture_stream):
-                    for _ in range(2):
+                lc_tiers = resolve_qwen4_longctx_seq_tiers(
+                    self.max_model_len, indexer_budget=self.cfg.indexer_budget
+                )
+                for tier_len in lc_tiers:
+                    if b > qwen4_longctx_tier_max_batch(tier_len, self.max_seqs):
+                        continue
+                    self.seq_lens_gpu[:b].fill_(self.cfg.indexer_budget + 8)
+                    with torch.cuda.stream(capture_stream):
+                        for _ in range(2):
+                            h_lc = self._forward_backbone(
+                                rows=b,
+                                num_active_rows=b,
+                                is_decode=True,
+                                num_seqs=b,
+                                is_longctx=True,
+                                max_decode_seq_len=tier_len,
+                                capture_multi_hidden=capture_mtp_h,
+                            )
+                            self._sample_rows_into_argmax(h_lc, None, b, all_ranks=True)
+                    capture_stream.synchronize()
+
+                    g_lc = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
                         h_lc = self._forward_backbone(
                             rows=b,
                             num_active_rows=b,
                             is_decode=True,
                             num_seqs=b,
                             is_longctx=True,
-                            max_decode_seq_len=self.max_model_len,
+                            max_decode_seq_len=tier_len,
                             capture_multi_hidden=capture_mtp_h,
                         )
                         self._sample_rows_into_argmax(h_lc, None, b, all_ranks=True)
-                capture_stream.synchronize()
-
-                g_lc = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
-                    h_lc = self._forward_backbone(
-                        rows=b,
-                        num_active_rows=b,
-                        is_decode=True,
-                        num_seqs=b,
-                        is_longctx=True,
-                        max_decode_seq_len=self.max_model_len,
-                        capture_multi_hidden=capture_mtp_h,
-                    )
-                    self._sample_rows_into_argmax(h_lc, None, b, all_ranks=True)
-                capture_stream.synchronize()
-                self.longctx_decode_graphs[b] = g_lc
+                    capture_stream.synchronize()
+                    self.longctx_decode_graphs.setdefault(tier_len, {})[b] = g_lc
 
         # Reset states polluted by warmup/capture
         self.conv_states.zero_()
@@ -2778,49 +2805,57 @@ class Qwen4ExpSailStepRunner:
                 capture_stream.synchronize()
                 self.verify_graphs[b] = g
 
-                # Capture long-context (>2048) sparse verify CUDA Graph
+                # Capture length-bucketed long-context (>2048) sparse verify CUDA Graphs
                 if (
                     not self._disable_sparse_indexer
                     and self.max_model_len > self.cfg.indexer_budget
                 ):
-                    lc_base = self.cfg.indexer_budget + 8
-                    self.positions_gpu[:rows].copy_(
-                        torch.arange(
-                            lc_base, lc_base + width, dtype=torch.int32, device=self.device
-                        ).repeat(b)
+                    lc_tiers = resolve_qwen4_longctx_seq_tiers(
+                        self.max_model_len, indexer_budget=self.cfg.indexer_budget
                     )
-                    self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
-                    self.seq_lens_gpu[:b].fill_(lc_base + width)
-                    with torch.cuda.stream(capture_stream):
-                        for _ in range(2):
+                    lc_base = self.cfg.indexer_budget + 8
+                    for tier_len in lc_tiers:
+                        if b > qwen4_longctx_tier_max_batch(tier_len, max_verify_b):
+                            continue
+                        self.positions_gpu[:rows].copy_(
+                            torch.arange(
+                                lc_base, lc_base + width, dtype=torch.int32, device=self.device
+                            ).repeat(b)
+                        )
+                        self.rope_positions_gpu[:rows].copy_(self.positions_gpu[:rows])
+                        self.seq_lens_gpu[:b].fill_(lc_base + width)
+                        with torch.cuda.stream(capture_stream):
+                            for _ in range(2):
+                                h_lc = self._forward_backbone(
+                                    rows=rows,
+                                    num_active_rows=rows,
+                                    is_decode=False,
+                                    num_seqs=b,
+                                    is_longctx=True,
+                                    max_decode_seq_len=tier_len,
+                                    save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
+                                    capture_multi_hidden=True,
+                                    verify_width=width,
+                                )
+                                self._sample_rows_into_argmax(h_lc, None, rows, all_ranks=True)
+                        capture_stream.synchronize()
+
+                        g_lc = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
                             h_lc = self._forward_backbone(
                                 rows=rows,
                                 num_active_rows=rows,
                                 is_decode=False,
                                 num_seqs=b,
                                 is_longctx=True,
+                                max_decode_seq_len=tier_len,
                                 save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
                                 capture_multi_hidden=True,
                                 verify_width=width,
                             )
                             self._sample_rows_into_argmax(h_lc, None, rows, all_ranks=True)
-                    capture_stream.synchronize()
-
-                    g_lc = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g_lc, pool=graph_pool, stream=capture_stream):
-                        h_lc = self._forward_backbone(
-                            rows=rows,
-                            num_active_rows=rows,
-                            is_decode=False,
-                            num_seqs=b,
-                            is_longctx=True,
-                            save_slot_ids_gpu=self._verify_save_slot_ids_gpu[:rows],
-                            capture_multi_hidden=True,
-                            verify_width=width,
-                        )
-                        self._sample_rows_into_argmax(h_lc, None, rows, all_ranks=True)
-                    capture_stream.synchronize()
-                    self.longctx_verify_graphs[b] = g_lc
+                        capture_stream.synchronize()
+                        self.longctx_verify_graphs.setdefault(tier_len, {})[b] = g_lc
 
         if self.mtp_drafter is not None:
             self.mtp_drafter.capture_graphs(graph_pool, capture_stream)
@@ -2868,9 +2903,13 @@ class Qwen4ExpSailStepRunner:
         self.ple_conv_state.zero_()
         torch.cuda.synchronize(self.device)
         if self.rank == 0:
+            lc_vg_summary = {
+                tier: sorted(g_map.keys())
+                for tier, g_map in sorted(self.longctx_verify_graphs.items())
+            }
             print(
                 f"[MTP] captured verify_graphs={sorted(self.verify_graphs.keys())}, "
-                f"longctx_verify_graphs={sorted(self.longctx_verify_graphs.keys())} "
+                f"longctx_verify_graphs={lc_vg_summary} "
                 f"(width={width}, max_batch={self.mtp_max_batch_size})",
                 flush=True,
             )
@@ -3090,15 +3129,21 @@ class Qwen4ExpSailStepRunner:
             and not self._disable_sparse_indexer
             and max_decode_seq_len > self.cfg.indexer_budget
         )
-        bucket = _select_qwen4_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
-        active_graphs = self.longctx_decode_graphs if is_longctx else self.decode_graphs
-        use_decode_graph = (
-            is_decode
-            and self.decode_graph_enabled
-            and bucket in active_graphs
-            and num_sample == num_seqs
-            and apc_save_ids_np is None
-        )
+        bucket = 0
+        active_decode_graph: torch.cuda.CUDAGraph | None = None
+        if is_decode and self.decode_graph_enabled and num_sample == num_seqs and apc_save_ids_np is None:
+            if is_longctx:
+                sel = select_qwen4_longctx_graph(
+                    num_seqs, max_decode_seq_len, self.longctx_decode_graphs
+                )
+                if sel is not None:
+                    _, bucket, active_decode_graph = sel
+            else:
+                cand = _select_qwen4_decode_bucket(num_seqs, self.max_seqs)
+                if cand in self.decode_graphs:
+                    bucket = cand
+                    active_decode_graph = self.decode_graphs[cand]
+        use_decode_graph = active_decode_graph is not None
 
         if use_decode_graph:
             self.slots_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
@@ -3168,7 +3213,8 @@ class Qwen4ExpSailStepRunner:
                 self.slot_mapping_cpu[:bucket], non_blocking=True
             )
 
-            active_graphs[bucket].replay()
+            assert active_decode_graph is not None
+            active_decode_graph.replay()
             if need_stochastic_path:
                 self._apply_stochastic_sampling(
                     plan,
@@ -3232,20 +3278,26 @@ class Qwen4ExpSailStepRunner:
                 not self._disable_sparse_indexer
                 and int(pos_np.max()) >= self.cfg.indexer_budget
             )
-            active_vg = (
-                self.longctx_verify_graphs if verify_is_longctx else self.verify_graphs
-            )
             width = self.num_spec_tokens + 1
-            v_bucket = (
-                select_qwen4_verify_bucket(num_seqs, active_vg)
-                if (
-                    is_spec_verify
-                    and not need_stochastic_path
-                    and is_qwen4_verify_graph_eligible(q_lens, width)
-                )
-                else 0
-            )
-            use_verify_graph = v_bucket > 0
+            v_bucket = 0
+            active_verify_graph: torch.cuda.CUDAGraph | None = None
+            if (
+                is_spec_verify
+                and not need_stochastic_path
+                and is_qwen4_verify_graph_eligible(q_lens, width)
+            ):
+                if verify_is_longctx:
+                    sel_v = select_qwen4_longctx_graph(
+                        num_seqs, int(pos_np.max()) + 1, self.longctx_verify_graphs
+                    )
+                    if sel_v is not None:
+                        _, v_bucket, active_verify_graph = sel_v
+                else:
+                    cand_v = select_qwen4_verify_bucket(num_seqs, self.verify_graphs)
+                    if cand_v > 0:
+                        v_bucket = cand_v
+                        active_verify_graph = self.verify_graphs[cand_v]
+            use_verify_graph = active_verify_graph is not None
             copy_seqs = v_bucket if use_verify_graph else num_seqs
             copy_rows = v_bucket * width if use_verify_graph else total_tokens
 
@@ -3459,7 +3511,8 @@ class Qwen4ExpSailStepRunner:
                 )
 
             if use_verify_graph:
-                active_vg[v_bucket].replay()
+                assert active_verify_graph is not None
+                active_verify_graph.replay()
             else:
                 hidden = self._forward_backbone(
                     rows=total_tokens,

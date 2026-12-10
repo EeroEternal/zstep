@@ -6,7 +6,10 @@ policy for Qwen4 SAIL MTP speculative decoding."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import TypeVar
+
+_GraphT = TypeVar("_GraphT")
 
 QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64)
 QWEN4_MTP_TAIL_BUCKETS: tuple[int, ...] = QWEN4_VERIFY_GRAPH_BUCKETS
@@ -315,3 +318,48 @@ def estimate_qwen4_sail_kv_bytes_per_page(
     kv_elems_per_layer = page_block_tokens * head_dim * 2
     idx_elems_per_layer = (page_block_tokens // max(1, indexer_compress_ratio)) * indexer_head_dim
     return total_layers * (kv_elems_per_layer + idx_elems_per_layer) * 2
+
+
+def resolve_qwen4_longctx_seq_tiers(
+    max_model_len: int,
+    *,
+    indexer_budget: int = 2048,
+) -> tuple[int, ...]:
+    """Return sorted sequence-length capture tiers for QSA long-context CUDA Graphs.
+
+    Splitting 1M capture into ``(16384, 131072, 1048576)`` avoids launching 1M-width
+    indexer score/gather grids during 8K/32K/128K serving.
+    """
+    if max_model_len <= indexer_budget:
+        return ()
+    tiers: list[int] = []
+    for cap in (16_384, 131_072):
+        if indexer_budget < cap < max_model_len:
+            tiers.append(cap)
+    tiers.append(max_model_len)
+    return tuple(tiers)
+
+
+def qwen4_longctx_tier_max_batch(tier_len: int, max_batch: int) -> int:
+    """Cap ultra-long (>256K) graph capture batch size to match KV-pool reality."""
+    if tier_len > 262_144:
+        return min(max_batch, 8)
+    return max_batch
+
+
+def select_qwen4_longctx_graph(
+    num_seqs: int,
+    max_seq_len: int,
+    graphs_by_tier: Mapping[int, Mapping[int, _GraphT]],
+) -> tuple[int, int, _GraphT] | None:
+    """Select ``(tier_len, batch_bucket, graph)`` covering ``(num_seqs, max_seq_len)``."""
+    if num_seqs <= 0:
+        return None
+    for tier_len in sorted(graphs_by_tier.keys()):
+        if max_seq_len > tier_len:
+            continue
+        tier_graphs = graphs_by_tier[tier_len]
+        for b in sorted(tier_graphs.keys()):
+            if b >= num_seqs:
+                return tier_len, b, tier_graphs[b]
+    return None

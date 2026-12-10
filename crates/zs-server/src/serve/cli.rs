@@ -25,7 +25,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 | hy_v4_flash (default: auto)\n\
   --enable-prefix-caching        Enable Automatic Prefix Caching (APC, default: enabled)\n\
   --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n\
-  --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64 | 128 (default: 128)\n\
+  --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64..8192 pow2 (auto by max_model_len)\n\
   --kv-events-endpoint ADDR      Optional ZeroMQ PUB endpoint for BlockStored/BlockRemoved events\n\
   --kv-events-topic TOPIC        ZeroMQ topic (default: <served-model-name>/0)\n\
   --dram-kv-blocks N             Host DRAM KV blocks per GPU (default: 0 = disabled; enables Exclusive DRAM + sm_h2d)\n\
@@ -473,7 +473,13 @@ impl ServeArgs {
                 .get("--enable-prefix-caching")
                 .is_none_or(|raw| raw == "true")
         };
-        let default_apc_gdn_node_tokens: u32 = if max_model_len > 131_072 {
+        let default_apc_gdn_node_tokens: u32 = if max_model_len > 1_048_576 {
+            8192
+        } else if max_model_len > 524_288 {
+            4096
+        } else if max_model_len > 262_144 {
+            2048
+        } else if max_model_len > 131_072 {
             1024
         } else if max_model_len > 65_536 {
             512
@@ -487,9 +493,12 @@ impl ServeArgs {
             "--apc-gdn-node-tokens",
             default_apc_gdn_node_tokens,
         )?;
-        if !matches!(apc_gdn_node_tokens, 64 | 128 | 256 | 512 | 1024) {
+        if !matches!(
+            apc_gdn_node_tokens,
+            64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192
+        ) {
             return Err(format!(
-                "--apc-gdn-node-tokens must be one of 64, 128, 256, 512, 1024 (got {apc_gdn_node_tokens})"
+                "--apc-gdn-node-tokens must be one of 64, 128, 256, 512, 1024, 2048, 4096, 8192 (got {apc_gdn_node_tokens})"
             ));
         }
         let kv_events_endpoint = values

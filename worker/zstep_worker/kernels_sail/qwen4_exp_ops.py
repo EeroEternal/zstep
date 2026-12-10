@@ -3815,6 +3815,466 @@ def _qwen4_paged_gqa_prefill_sparse_tiled_gated_kernel(
     )
 
 
+@triton.jit
+def _qwen4_qsa_idx_score_hist_prefill_tiles_kernel(
+    tile_q_ptr,
+    idx_k_comp_cache_ptr,
+    block_table_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    scores_out_ptr,
+    hist_ptr,
+    stride_bt_row,
+    stride_comp_page,
+    stride_comp_blk,
+    stride_scores_row,
+    max_q_blks,
+    score_cols,
+    BLOCK_M: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+    BUDGET: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+    SHIFT: tl.constexpr,
+):
+    """Fused QSA prefill/verify Block-4 scorer + 12-bit radix histogram with zero-traffic early exit."""
+    tile_id = tl.program_id(0).to(tl.int64)
+    b_tile = tl.program_id(1).to(tl.int64)
+    seq_idx = tile_id // max_q_blks
+    q_blk = tile_id % max_q_blks
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    m_start = q_start + q_blk * BLOCK_M
+    if m_start >= q_end:
+        return
+
+    m_last = tl.minimum(m_start + BLOCK_M, q_end) - 1
+    max_q_pos = tl.load(positions_ptr + m_last).to(tl.int64)
+    if max_q_pos < BUDGET:
+        return
+
+    n_valid = (max_q_pos + 1) // 4
+    if b_tile * BLOCK_B >= n_valid:
+        return
+
+    min_q_pos = tl.load(positions_ptr + m_start).to(tl.int64)
+    b_offs = b_tile * BLOCK_B + tl.arange(0, BLOCK_B)
+    valid = (b_offs < n_valid) & (b_offs < score_cols)
+    safe_b = tl.where(valid, b_offs, 0)
+    p_idx = safe_b // 4
+    b_off = safe_b % 4
+    phys_p = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+
+    d128 = tl.arange(0, 128)
+    k_comp = tl.load(
+        idx_k_comp_cache_ptr
+        + phys_p[:, None] * stride_comp_page
+        + b_off[:, None] * stride_comp_blk
+        + d128[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+
+    q_base = tile_q_ptr + tile_id * (4 * 128)
+    q0 = tl.load(q_base + d128).to(tl.float32)
+    q1 = tl.load(q_base + 128 + d128).to(tl.float32)
+    q2 = tl.load(q_base + 256 + d128).to(tl.float32)
+    q3 = tl.load(q_base + 384 + d128).to(tl.float32)
+
+    s = tl.maximum(tl.sum(k_comp * q0[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q1[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q2[None, :], axis=1), 0.0)
+    s += tl.maximum(tl.sum(k_comp * q3[None, :], axis=1), 0.0)
+    is_local_tile = valid & ((b_offs * 4 + 3) >= min_q_pos)
+    s = tl.where(is_local_tile, 1.0e20, s)
+
+    tl.store(scores_out_ptr + tile_id * stride_scores_row + b_offs, s, mask=valid)
+    u = s.to(tl.uint32, bitcast=True)
+    bins = ((u >> SHIFT) & (NUM_BINS - 1)).to(tl.int32)
+    tl.atomic_add(hist_ptr + tile_id * NUM_BINS + bins, 1, mask=valid & (bins > 0))
+
+
+@triton.jit
+def _qwen4_qsa_idx_radix_thresh_prefill_kernel(
+    hist_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    meta_ptr,
+    max_q_blks,
+    BLOCK_M: tl.constexpr,
+    BUDGET: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+):
+    """Single-CTA per-tile radix threshold finder + inline histogram reset."""
+    tile_id = tl.program_id(0).to(tl.int64)
+    bin_ids = tl.arange(0, NUM_BINS)
+    h = tl.load(hist_ptr + tile_id * NUM_BINS + bin_ids)
+    tl.store(hist_ptr + tile_id * NUM_BINS + bin_ids, tl.zeros([NUM_BINS], dtype=tl.int32))
+
+    seq_idx = tile_id // max_q_blks
+    q_blk = tile_id % max_q_blks
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    m_start = q_start + q_blk * BLOCK_M
+    if m_start >= q_end:
+        tl.store(meta_ptr + tile_id * 4 + 0, 0)
+        tl.store(meta_ptr + tile_id * 4 + 1, 0)
+        tl.store(meta_ptr + tile_id * 4 + 2, 0)
+        tl.store(meta_ptr + tile_id * 4 + 3, 0)
+        return
+
+    m_last = tl.minimum(m_start + BLOCK_M, q_end) - 1
+    max_q_pos = tl.load(positions_ptr + m_last).to(tl.int64)
+    if max_q_pos < BUDGET:
+        tl.store(meta_ptr + tile_id * 4 + 0, 0)
+        tl.store(meta_ptr + tile_id * 4 + 1, 0)
+        tl.store(meta_ptr + tile_id * 4 + 2, 0)
+        tl.store(meta_ptr + tile_id * 4 + 3, 0)
+        return
+
+    n_valid = ((max_q_pos + 1) // 4).to(tl.int32)
+    pos_total = tl.sum(h, axis=0)
+    h = tl.where(bin_ids == 0, tl.maximum(n_valid - pos_total, 0), h)
+
+    total = tl.sum(h, axis=0)
+    pref = tl.cumsum(h, axis=0)
+    suf_inc = total - pref + h
+    suf_exc = total - pref
+
+    cand = tl.where(suf_inc >= TOPK, bin_ids, -1)
+    b_thresh = tl.maximum(tl.max(cand, axis=0), 0)
+    n_gt = tl.sum(tl.where(bin_ids == b_thresh, suf_exc, 0), axis=0)
+
+    tl.store(meta_ptr + tile_id * 4 + 0, b_thresh)
+    tl.store(meta_ptr + tile_id * 4 + 1, n_gt)
+    tl.store(meta_ptr + tile_id * 4 + 2, 0)
+    tl.store(meta_ptr + tile_id * 4 + 3, 0)
+
+
+@triton.jit
+def _qwen4_qsa_idx_radix_gather_prefill_kernel(
+    scores_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    meta_ptr,
+    out_idx_ptr,
+    stride_s_row,
+    stride_o_row,
+    max_q_blks,
+    score_cols,
+    BLOCK_M: tl.constexpr,
+    BUDGET: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+    SHIFT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Parallel early-exit gather of Top-K compressed block indices per prefill/verify tile."""
+    tile_id = tl.program_id(0).to(tl.int64)
+    chunk_tile = tl.program_id(1).to(tl.int64)
+    seq_idx = tile_id // max_q_blks
+    q_blk = tile_id % max_q_blks
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    m_start = q_start + q_blk * BLOCK_M
+    if m_start >= q_end:
+        return
+
+    m_last = tl.minimum(m_start + BLOCK_M, q_end) - 1
+    max_q_pos = tl.load(positions_ptr + m_last).to(tl.int64)
+    if max_q_pos < BUDGET:
+        return
+
+    n_valid = (max_q_pos + 1) // 4
+    if chunk_tile * BLOCK >= n_valid:
+        return
+
+    offs = chunk_tile * BLOCK + tl.arange(0, BLOCK)
+    mask = (offs < n_valid) & (offs < score_cols)
+    b_thresh = tl.load(meta_ptr + tile_id * 4 + 0)
+    n_gt = tl.load(meta_ptr + tile_id * 4 + 1)
+    n_eq_need = TOPK - n_gt
+
+    s = tl.load(scores_ptr + tile_id * stride_s_row + offs, mask=mask, other=-1.0e30)
+    u = s.to(tl.uint32, bitcast=True)
+    is_valid = mask & (s >= 0.0)
+    b = tl.where(is_valid, ((u >> SHIFT) & (NUM_BINS - 1)).to(tl.int32), -1)
+
+    is_gt = is_valid & (b > b_thresh)
+    cnt_gt = tl.sum(is_gt.to(tl.int32))
+    if cnt_gt > 0:
+        base_gt = tl.atomic_add(meta_ptr + tile_id * 4 + 2, cnt_gt)
+        pos_gt = base_gt + tl.cumsum(is_gt.to(tl.int32), axis=0) - 1
+        tl.store(
+            out_idx_ptr + tile_id * stride_o_row + pos_gt,
+            offs.to(tl.int32),
+            mask=is_gt & (pos_gt < TOPK),
+        )
+
+    is_eq = is_valid & (b == b_thresh)
+    cnt_eq = tl.sum(is_eq.to(tl.int32))
+    if cnt_eq > 0:
+        base_eq = tl.atomic_add(meta_ptr + tile_id * 4 + 3, cnt_eq)
+        if base_eq < n_eq_need:
+            pos_eq = base_eq + tl.cumsum(is_eq.to(tl.int32), axis=0) - 1
+            store_m = is_eq & (pos_eq < n_eq_need)
+            tl.store(
+                out_idx_ptr + tile_id * stride_o_row + n_gt + pos_eq,
+                offs.to(tl.int32),
+                mask=store_m,
+            )
+
+
+@triton.jit
+def _qwen4_paged_gqa_verify_sparse_grouped_splitk_kernel(
+    q_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    block_table_ptr,
+    tile_topk_blocks_ptr,
+    query_start_loc_ptr,
+    positions_ptr,
+    partial_out_ptr,
+    partial_lse_ptr,
+    stride_bt_row,
+    stride_tb_row,
+    stride_kv_page,
+    stride_kv_tok,
+    N_Q_HEADS: tl.constexpr,
+    VERIFY_W: tl.constexpr,
+    M_TILE: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    TOPK_BLOCKS: tl.constexpr,
+    BUDGET: tl.constexpr,
+    DENSE_ONLY: tl.constexpr,
+):
+    """GQA-grouped Split-K verify attention: packs (W tokens x N_Q_HEADS) into one Tensor Core tile."""
+    seq_idx = tl.program_id(0).to(tl.int64)
+    split_id = tl.program_id(1).to(tl.int64)
+
+    q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1).to(tl.int64)
+    if q_start >= q_end:
+        return
+
+    m_offs = tl.arange(0, M_TILE)
+    tok_rel = m_offs // N_Q_HEADS
+    head_id = m_offs % N_Q_HEADS
+    row_idx = q_start + tok_rel
+    valid_m = (tok_rel < VERIFY_W) & (row_idx < q_end)
+    safe_row = tl.where(valid_m, row_idx, q_start)
+
+    d = tl.arange(0, 256)
+    q_pos = tl.load(positions_ptr + safe_row, mask=valid_m, other=0).to(tl.int64)
+    max_q_pos = tl.max(tl.where(valid_m, q_pos, 0), axis=0)
+
+    q_bf16 = tl.load(
+        q_ptr + (safe_row[:, None] * N_Q_HEADS + head_id[:, None]) * 256 + d[None, :],
+        mask=valid_m[:, None],
+        other=0.0,
+    )
+    lse_slot = (safe_row * N_Q_HEADS + head_id) * NUM_SPLITS + split_id
+    out_ptrs = partial_out_ptr + lse_slot[:, None] * 256 + d[None, :]
+
+    m_i = tl.full([M_TILE], -1.0e30, dtype=tl.float32)
+    l_i = tl.zeros([M_TILE], dtype=tl.float32)
+    acc = tl.zeros([M_TILE, 256], dtype=tl.float32)
+
+    if DENSE_ONLY or max_q_pos < BUDGET:
+        p_offs = tl.arange(0, PAGE_SIZE)
+        num_pages = (max_q_pos + 1 + PAGE_SIZE - 1) // PAGE_SIZE
+        pages_per_split = (num_pages + NUM_SPLITS - 1) // NUM_SPLITS
+        p_start = split_id * pages_per_split
+        p_end = tl.minimum(num_pages, p_start + pages_per_split)
+        if p_start >= p_end:
+            tl.store(
+                partial_lse_ptr + lse_slot,
+                tl.full([M_TILE], -1.0e30, dtype=tl.float32),
+                mask=valid_m,
+            )
+            tl.store(out_ptrs, tl.zeros([M_TILE, 256], dtype=tl.float32), mask=valid_m[:, None])
+            return
+        for p_idx in range(p_start, p_end):
+            phys_page = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx).to(tl.int64)
+            tok_pos = p_idx * PAGE_SIZE + p_offs
+            k = tl.load(
+                k_cache_ptr
+                + phys_page * stride_kv_page
+                + p_offs[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            v = tl.load(
+                v_cache_ptr
+                + phys_page * stride_kv_page
+                + p_offs[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            scores = tl.dot(q_bf16, tl.trans(k)) * 0.0625
+            causal_mask = (tok_pos[None, :] <= q_pos[:, None]) & valid_m[:, None]
+            scores = tl.where(causal_mask, scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+            m_i = m_new
+    else:
+        blks_per_split: tl.constexpr = TOPK_BLOCKS // NUM_SPLITS
+        k_start = split_id * blks_per_split
+        tok16 = tl.arange(0, 16)
+        blk_step = tok16 // 4
+        in_blk = tok16 % 4
+        for it in range(0, blks_per_split // 4):
+            k_base = k_start + it * 4
+            b_ids = tl.load(
+                tile_topk_blocks_ptr + seq_idx * stride_tb_row + k_base + blk_step
+            ).to(tl.int64)
+            tok_pos = b_ids * 4 + in_blk
+            p_idx16 = b_ids // 4
+            p_off16 = (b_ids % 4) * 4 + in_blk
+            phys_p16 = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_idx16).to(tl.int64)
+            k = tl.load(
+                k_cache_ptr
+                + phys_p16[:, None] * stride_kv_page
+                + p_off16[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            v = tl.load(
+                v_cache_ptr
+                + phys_p16[:, None] * stride_kv_page
+                + p_off16[:, None] * stride_kv_tok
+                + d[None, :]
+            )
+            scores = tl.dot(q_bf16, tl.trans(k)) * 0.0625
+            causal_mask = (tok_pos[None, :] <= q_pos[:, None]) & valid_m[:, None]
+            scores = tl.where(causal_mask, scores, -1.0e30)
+            m_ij = tl.max(scores, axis=1)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(causal_mask, tl.exp(scores - m_new[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v)
+            m_i = m_new
+
+        if split_id == 0:
+            rem = (max_q_pos + 1) % 4
+            if rem > 0:
+                tail_start = (max_q_pos + 1) - rem
+                p_last = tail_start // PAGE_SIZE
+                tail_off = tail_start % PAGE_SIZE
+                phys_last = tl.load(block_table_ptr + seq_idx * stride_bt_row + p_last).to(
+                    tl.int64
+                )
+                valid_t = tok16 < rem
+                safe_off = tl.where(valid_t, tail_off + tok16, 0)
+                tok_pos_t = tail_start + tok16
+                k_t = tl.load(
+                    k_cache_ptr
+                    + phys_last * stride_kv_page
+                    + safe_off[:, None] * stride_kv_tok
+                    + d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                )
+                v_t = tl.load(
+                    v_cache_ptr
+                    + phys_last * stride_kv_page
+                    + safe_off[:, None] * stride_kv_tok
+                    + d[None, :],
+                    mask=valid_t[:, None],
+                    other=0.0,
+                )
+                scores_t = tl.dot(q_bf16, tl.trans(k_t)) * 0.0625
+                causal_t = (
+                    (tok_pos_t[None, :] <= q_pos[:, None]) & valid_m[:, None] & valid_t[None, :]
+                )
+                scores_t = tl.where(causal_t, scores_t, -1.0e30)
+                m_ij = tl.max(scores_t, axis=1)
+                m_new = tl.maximum(m_i, m_ij)
+                alpha = tl.exp(m_i - m_new)
+                p = tl.where(causal_t, tl.exp(scores_t - m_new[:, None]), 0.0)
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v_t)
+                m_i = m_new
+
+    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
+    tl.store(out_ptrs, acc * inv_l[:, None], mask=valid_m[:, None])
+    tl.store(
+        partial_lse_ptr + lse_slot,
+        tl.where(l_i > 0.0, m_i + tl.log(l_i), -1.0e30),
+        mask=valid_m,
+    )
+
+
+@triton.jit
+def _qwen4_paged_gqa_verify_reduce_gated_kernel(
+    partial_out_ptr,
+    partial_lse_ptr,
+    gate_ptr,
+    query_start_loc_ptr,
+    out_ptr,
+    num_seqs,
+    N_Q_HEADS: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+):
+    """Split-K LSE reduce + sigmoid gate for padded/ragged verify CUDA Graphs."""
+    row = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(1).to(tl.int64)
+    d = tl.arange(0, 256)
+    out_base = out_ptr + (row * N_Q_HEADS + head) * 256
+    active_rows = tl.load(query_start_loc_ptr + num_seqs).to(tl.int64)
+    if row >= active_rows:
+        tl.store(out_base + d, tl.zeros([256], dtype=tl.bfloat16))
+        return
+
+    s_offs = tl.arange(0, NUM_SPLITS)
+    lse_base = (row * N_Q_HEADS + head) * NUM_SPLITS
+    lses = tl.load(partial_lse_ptr + lse_base + s_offs)
+    m = tl.max(lses, axis=0)
+    w = tl.where(lses > -1.0e20, tl.exp(lses - m), 0.0)
+    w_sum = tl.sum(w, axis=0)
+
+    acc = tl.zeros([256], dtype=tl.float32)
+    for s in tl.static_range(0, NUM_SPLITS):
+        lse_s = tl.load(partial_lse_ptr + lse_base + s)
+        ws = tl.where(lse_s > -1.0e20, tl.exp(lse_s - m) / tl.maximum(w_sum, 1.0e-30), 0.0)
+        p_out = tl.load(partial_out_ptr + (lse_base + s) * 256 + d)
+        acc += ws * p_out
+
+    g = tl.load(gate_ptr + (row * N_Q_HEADS + head) * 256 + d).to(tl.float32)
+    tl.store(out_base + d, (acc * tl.sigmoid(g)).to(tl.bfloat16))
+
+
+def _select_qwen4_verify_num_splits(
+    *,
+    num_seqs: int,
+    rows: int,
+    n_q_heads: int,
+    topk_blocks: int,
+    partial_out_buf: torch.Tensor,
+    partial_lse_buf: torch.Tensor,
+) -> int:
+    """Pick Split-K count targeting ~64 SMs while fitting inside pre-allocated partial buffers."""
+    if num_seqs <= 8:
+        candidates = (8, 4, 2, 1)
+    elif num_seqs <= 16:
+        candidates = (4, 2, 1)
+    else:
+        candidates = (2, 1)
+    out_cap = partial_out_buf.numel()
+    lse_cap = partial_lse_buf.numel()
+    for ns in candidates:
+        if topk_blocks % (ns * 4) != 0:
+            continue
+        if rows * n_q_heads * ns * 256 <= out_cap and rows * n_q_heads * ns <= lse_cap:
+            return ns
+    return 0
+
+
 def qwen4_paged_gqa_prefill_sparse_varlen_gated(
     q: torch.Tensor,
     gate: torch.Tensor,
@@ -3834,6 +4294,12 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
     max_kv_pos: int,
     tile_q_buf: torch.Tensor,
     out_buf: torch.Tensor,
+    scores_buf: torch.Tensor | None = None,
+    hist_buf: torch.Tensor | None = None,
+    meta_buf: torch.Tensor | None = None,
+    topk_buf: torch.Tensor | None = None,
+    partial_out_buf: torch.Tensor | None = None,
+    partial_lse_buf: torch.Tensor | None = None,
     topk_blocks: int = 512,
     budget: int = 2048,
     page_size: int = 16,
@@ -3841,7 +4307,7 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
     use_row_cos_sin: bool = False,
     rope_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Long-context (>2048) Block-4 Top-512 sparse tiled FlashAttention-2 prefill."""
+    """Long-context (>2048) Block-4 Top-512 sparse tiled FlashAttention-2 prefill & verify."""
     rows = q.shape[0]
     block_m = 32
     max_q_blks = triton.cdiv(max_seq_len, block_m)
@@ -3867,26 +4333,156 @@ def qwen4_paged_gqa_prefill_sparse_varlen_gated(
         num_warps=4,
     )
     score_cols = max(topk_blocks, triton.cdiv((max_kv_pos + 1) // 4, 64) * 64)
-    scores = torch.empty((n_tiles, score_cols), dtype=torch.float32, device=q.device)
-    _qwen4_qsa_idx_score_prefill_tiles_kernel[(n_tiles, triton.cdiv(score_cols, 64))](
-        tile_q,
-        idx_k_comp_cache,
-        block_table,
-        query_start_loc,
-        positions,
-        scores,
-        block_table.stride(0),
-        idx_k_comp_cache.stride(0),
-        idx_k_comp_cache.stride(1),
-        scores.stride(0),
-        max_q_blks,
-        score_cols,
-        BLOCK_M=block_m,
-        BLOCK_B=64,
-        BUDGET=budget,
-        num_warps=4,
+    use_radix = (
+        scores_buf is not None
+        and hist_buf is not None
+        and meta_buf is not None
+        and topk_buf is not None
+        and n_tiles <= scores_buf.shape[0]
+        and n_tiles <= hist_buf.shape[0]
+        and n_tiles <= meta_buf.shape[0]
+        and n_tiles <= topk_buf.shape[0]
+        and hist_buf.shape[1] == 4096
+        and topk_buf.shape[1] >= topk_blocks
     )
-    tile_topk = torch.topk(scores, k=topk_blocks, dim=-1, sorted=False).indices.to(torch.int32)
+    if use_radix:
+        assert (
+            scores_buf is not None
+            and hist_buf is not None
+            and meta_buf is not None
+            and topk_buf is not None
+        )
+        eff_score_cols = min(score_cols, scores_buf.shape[1])
+        _qwen4_qsa_idx_score_hist_prefill_tiles_kernel[(n_tiles, triton.cdiv(eff_score_cols, 64))](
+            tile_q,
+            idx_k_comp_cache,
+            block_table,
+            query_start_loc,
+            positions,
+            scores_buf,
+            hist_buf,
+            block_table.stride(0),
+            idx_k_comp_cache.stride(0),
+            idx_k_comp_cache.stride(1),
+            scores_buf.stride(0),
+            max_q_blks,
+            eff_score_cols,
+            BLOCK_M=block_m,
+            BLOCK_B=64,
+            BUDGET=budget,
+            NUM_BINS=4096,
+            SHIFT=19,
+            num_warps=4,
+        )
+        _qwen4_qsa_idx_radix_thresh_prefill_kernel[(n_tiles,)](
+            hist_buf,
+            query_start_loc,
+            positions,
+            meta_buf,
+            max_q_blks,
+            BLOCK_M=block_m,
+            BUDGET=budget,
+            TOPK=topk_blocks,
+            NUM_BINS=4096,
+            num_warps=8,
+        )
+        tile_topk = topk_buf[:n_tiles, :topk_blocks]
+        _qwen4_qsa_idx_radix_gather_prefill_kernel[(n_tiles, triton.cdiv(eff_score_cols, 1024))](
+            scores_buf,
+            query_start_loc,
+            positions,
+            meta_buf,
+            tile_topk,
+            scores_buf.stride(0),
+            tile_topk.stride(0),
+            max_q_blks,
+            eff_score_cols,
+            BLOCK_M=block_m,
+            BUDGET=budget,
+            TOPK=topk_blocks,
+            NUM_BINS=4096,
+            SHIFT=19,
+            BLOCK=1024,
+            num_warps=4,
+        )
+    else:
+        scores = torch.empty((n_tiles, score_cols), dtype=torch.float32, device=q.device)
+        _qwen4_qsa_idx_score_prefill_tiles_kernel[(n_tiles, triton.cdiv(score_cols, 64))](
+            tile_q,
+            idx_k_comp_cache,
+            block_table,
+            query_start_loc,
+            positions,
+            scores,
+            block_table.stride(0),
+            idx_k_comp_cache.stride(0),
+            idx_k_comp_cache.stride(1),
+            scores.stride(0),
+            max_q_blks,
+            score_cols,
+            BLOCK_M=block_m,
+            BLOCK_B=64,
+            BUDGET=budget,
+            num_warps=4,
+        )
+        tile_topk = torch.topk(scores, k=topk_blocks, dim=-1, sorted=False).indices.to(torch.int32)
+
+    if (
+        max_q_blks == 1
+        and 1 <= max_seq_len <= 8
+        and n_q_heads >= 2
+        and page_size == 16
+        and partial_out_buf is not None
+        and partial_lse_buf is not None
+    ):
+        verify_w = triton.next_power_of_2(max(1, max_seq_len))
+        m_tile = triton.next_power_of_2(max(16, verify_w * n_q_heads))
+        num_splits = _select_qwen4_verify_num_splits(
+            num_seqs=num_seqs,
+            rows=rows,
+            n_q_heads=n_q_heads,
+            topk_blocks=topk_blocks,
+            partial_out_buf=partial_out_buf,
+            partial_lse_buf=partial_lse_buf,
+        )
+        if m_tile <= 64 and num_splits > 0:
+            _qwen4_paged_gqa_verify_sparse_grouped_splitk_kernel[(num_seqs, num_splits)](
+                q,
+                k_cache,
+                v_cache,
+                block_table,
+                tile_topk,
+                query_start_loc,
+                positions,
+                partial_out_buf,
+                partial_lse_buf,
+                block_table.stride(0),
+                tile_topk.stride(0),
+                k_cache.stride(0),
+                k_cache.stride(1),
+                N_Q_HEADS=n_q_heads,
+                VERIFY_W=verify_w,
+                M_TILE=m_tile,
+                NUM_SPLITS=num_splits,
+                PAGE_SIZE=page_size,
+                TOPK_BLOCKS=topk_blocks,
+                BUDGET=budget,
+                DENSE_ONLY=False,
+                num_warps=4,
+            )
+            _qwen4_paged_gqa_verify_reduce_gated_kernel[(rows, n_q_heads)](
+                partial_out_buf,
+                partial_lse_buf,
+                gate,
+                query_start_loc,
+                out_buf,
+                num_seqs,
+                N_Q_HEADS=n_q_heads,
+                NUM_SPLITS=num_splits,
+                num_warps=4,
+            )
+            return out_buf[:rows]
+
     _qwen4_paged_gqa_prefill_sparse_tiled_gated_kernel[(num_seqs, max_q_blks, n_q_heads)](
         q,
         gate,
@@ -3922,6 +4518,8 @@ def qwen4_paged_gqa_prefill_varlen_gated(
     positions: torch.Tensor,
     *,
     out_buf: torch.Tensor,
+    partial_out_buf: torch.Tensor | None = None,
+    partial_lse_buf: torch.Tensor | None = None,
     page_size: int = 16,
     query_start_loc: torch.Tensor | None = None,
     num_seqs: int = 0,
@@ -3929,6 +4527,62 @@ def qwen4_paged_gqa_prefill_varlen_gated(
     n_q_heads: int = 3,
 ) -> torch.Tensor:
     rows = q.shape[0]
+    if (
+        query_start_loc is not None
+        and num_seqs > 0
+        and 1 <= max_seq_len <= 8
+        and n_q_heads >= 2
+        and page_size == 16
+        and partial_out_buf is not None
+        and partial_lse_buf is not None
+    ):
+        verify_w = triton.next_power_of_2(max(1, max_seq_len))
+        m_tile = triton.next_power_of_2(max(16, verify_w * n_q_heads))
+        num_splits = _select_qwen4_verify_num_splits(
+            num_seqs=num_seqs,
+            rows=rows,
+            n_q_heads=n_q_heads,
+            topk_blocks=512,
+            partial_out_buf=partial_out_buf,
+            partial_lse_buf=partial_lse_buf,
+        )
+        if m_tile <= 64 and num_splits > 0:
+            _qwen4_paged_gqa_verify_sparse_grouped_splitk_kernel[(num_seqs, num_splits)](
+                q,
+                k_cache,
+                v_cache,
+                block_table,
+                query_start_loc,
+                query_start_loc,
+                positions,
+                partial_out_buf,
+                partial_lse_buf,
+                block_table.stride(0),
+                0,
+                k_cache.stride(0),
+                k_cache.stride(1),
+                N_Q_HEADS=n_q_heads,
+                VERIFY_W=verify_w,
+                M_TILE=m_tile,
+                NUM_SPLITS=num_splits,
+                PAGE_SIZE=page_size,
+                TOPK_BLOCKS=512,
+                BUDGET=2048,
+                DENSE_ONLY=True,
+                num_warps=4,
+            )
+            _qwen4_paged_gqa_verify_reduce_gated_kernel[(rows, n_q_heads)](
+                partial_out_buf,
+                partial_lse_buf,
+                gate,
+                query_start_loc,
+                out_buf,
+                num_seqs,
+                N_Q_HEADS=n_q_heads,
+                NUM_SPLITS=num_splits,
+                num_warps=4,
+            )
+            return out_buf[:rows]
     if query_start_loc is not None and num_seqs > 0 and max_seq_len >= 16:
         block_m = 32
         _qwen4_paged_gqa_prefill_tiled_gated_kernel[

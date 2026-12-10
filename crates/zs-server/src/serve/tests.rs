@@ -186,6 +186,21 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         apc_256k.resolved_apc_geometry().expect("apc256k"),
         (64, 255)
     );
+    let apc_512k = parse(&["--model-dir", "/tmp/qwen35", "--max-model-len", "524288"])
+        .expect("512k auto apc node tokens");
+    assert_eq!(apc_512k.apc_gdn_node_tokens, 2048);
+    assert_eq!(
+        apc_512k.resolved_apc_geometry().expect("apc512k"),
+        (128, 255)
+    );
+    let apc_1m = parse(&["--model-dir", "/tmp/qwen35", "--max-model-len", "1048576"])
+        .expect("1m auto apc node tokens");
+    assert_eq!(apc_1m.apc_gdn_node_tokens, 4096);
+    assert_eq!(apc_1m.resolved_apc_geometry().expect("apc1m"), (256, 255));
+    let apc_2m = parse(&["--model-dir", "/tmp/qwen35", "--max-model-len", "2097152"])
+        .expect("2m auto apc node tokens");
+    assert_eq!(apc_2m.apc_gdn_node_tokens, 8192);
+    assert_eq!(apc_2m.resolved_apc_geometry().expect("apc2m"), (512, 255));
     let apc_128k_explicit = parse(&[
         "--model-dir",
         "/tmp/qwen35",
