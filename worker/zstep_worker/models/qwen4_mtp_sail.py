@@ -459,7 +459,8 @@ class Qwen4MtpSailDrafter:
                             self.tail_draft_out_gpu[:b_val, step].copy_(
                                 runner.out_tokens_gpu[:b_val, 0]
                             )
-                            self.step_multi_h_buf[:b_val].copy_(mh_s)
+                            if step + 1 < k:
+                                self.step_multi_h_buf[:b_val].copy_(mh_s)
 
                     with torch.cuda.stream(capture_stream):
                         for _ in range(2):
@@ -523,7 +524,8 @@ class Qwen4MtpSailDrafter:
                             self.tail_draft_out_gpu[:b_val, step].copy_(
                                 runner.out_tokens_gpu[:b_val, 0]
                             )
-                            self.step_multi_h_buf[:b_val].copy_(mh_s)
+                            if step + 1 < k:
+                                self.step_multi_h_buf[:b_val].copy_(mh_s)
 
                     with torch.cuda.stream(capture_stream):
                         for _ in range(2):

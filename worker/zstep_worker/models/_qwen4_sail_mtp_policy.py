@@ -27,9 +27,13 @@ QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
     48,
     56,
     64,
+    80,
+    96,
+    112,
+    128,
 )
 QWEN4_MTP_TAIL_BUCKETS: tuple[int, ...] = QWEN4_VERIFY_GRAPH_BUCKETS
-DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 64
+DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 128
 
 
 def select_qwen4_verify_bucket(num_seqs: int, captured_buckets: Iterable[int]) -> int:
@@ -360,9 +364,11 @@ def resolve_qwen4_longctx_seq_tiers(
 
 
 def qwen4_longctx_tier_max_batch(tier_len: int, max_batch: int) -> int:
-    """Cap ultra-long (>256K) graph capture batch size to match KV-pool reality."""
+    """Cap long-context graph capture batch sizes to match realistic KV-pool occupancy."""
     if tier_len > 262_144:
         return min(max_batch, 8)
+    if tier_len > 65_536:
+        return min(max_batch, 64)
     return max_batch
 
 

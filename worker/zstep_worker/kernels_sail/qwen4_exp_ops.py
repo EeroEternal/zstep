@@ -7272,14 +7272,15 @@ def qwen4_bf16_moe_ep8_forward(
         )
         dn_bn, dn_bk, dn_warps, dn_stages, dn_swiz, dn_evict = 128, 64, 4, 3, True, False
     else:
-        # PPU-ZW810E (256KB SMEM, 64 SMs): for verify & mid-batch (BLOCK_M <= 32),
-        # N-first L2-swizzled occupancy-optimal tiles (BN=64, BK=128, W=2 on gate_up;
-        # BN=128, BK=128, W=2, evict_first on down) push MoE to ~1.85-1.95 TB/s (~96% of
-        # raw HBM peak), while N-first swizzling on BLOCK_M=64 speeds up mid-M prefill chunks.
-        use_swiz_verify = block_m == 16 and hidden % 128 == 0 and inter % 64 == 0
+        # PPU-ZW810E (256KB SMEM, 64 SMs): for verify & decode (BLOCK_M == 16),
+        # N-first L2-swizzled occupancy-optimal tiles (BN=32, BK=128, W=2 on gate_up;
+        # BN=64, BK=128, W=2, evict_first on down) double SM occupancy vs BN=64/128
+        # and improve MoE latency 3.5%-11% across TP=2/4/8, while BLOCK_M=32/64
+        # stays optimal for mid-M prefill chunks.
+        use_swiz_verify = block_m == 16 and hidden % 128 == 0 and inter % 32 == 0
         use_swiz_mid = block_m == 32 and hidden % 128 == 0 and inter % 64 == 0
         if use_swiz_verify:
-            gu_bn = 64
+            gu_bn = 32
             gu_bk = 128
             gu_warps = 2
             gu_stages = 2
@@ -7318,7 +7319,7 @@ def qwen4_bf16_moe_ep8_forward(
         dn_evict = False
         if use_swiz_verify:
             if inter % 128 == 0:
-                dn_bn, dn_bk, dn_warps, dn_stages, dn_swiz, dn_evict = 128, 128, 2, 2, True, True
+                dn_bn, dn_bk, dn_warps, dn_stages, dn_swiz, dn_evict = 64, 128, 2, 2, True, True
             else:
                 use_compact_dn = (num_local_experts >= 128 and rows >= 96) or (
                     num_local_experts <= 64 and rows <= 64
