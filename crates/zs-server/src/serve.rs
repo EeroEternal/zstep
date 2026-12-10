@@ -2252,13 +2252,19 @@ fn launch_engine(
 ) {
     let config = args.engine_config(Some(Arc::clone(&state.shutdown_requested)));
     let is_dsv41 = is_deepseek_v41_dir(&args.model_dir);
+    let is_qwen4 = cli::is_qwen4_exp_dir(&args.model_dir);
     let is_hy4 = cli::is_hy4_flash_dir(&args.model_dir);
+    let is_sail = std::env::var("ZSTEP_BACKEND")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("sail"));
     let mixed = match args.max_mixed_step_tokens {
         Some(0) => None,
         Some(explicit) => Some(explicit),
         None if is_dsv41 => Some(3072),
+        None if is_qwen4 && is_sail => Some(4096),
         None => None,
     };
+    let spec_mixed_prefill = args.spec_mixed_prefill || (is_qwen4 && is_sail && mixed.is_some());
     let eos_token_ids = state.tokenizer.eos_token_ids().to_vec();
     let (apc_pages_per_node, apc_recurrent_checkpoints) =
         args.resolved_apc_geometry().unwrap_or((0, 0));
@@ -2330,7 +2336,7 @@ fn launch_engine(
                 return;
             }
             engine.set_max_mixed_step_tokens(mixed);
-            engine.set_spec_mixed_prefill(args.spec_mixed_prefill);
+            engine.set_spec_mixed_prefill(spec_mixed_prefill);
             if let Some(wait_ms) = args.max_prefill_coalesce_wait_ms {
                 engine.set_max_prefill_coalesce_wait_ms(wait_ms);
             }

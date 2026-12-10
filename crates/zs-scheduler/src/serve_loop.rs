@@ -1118,18 +1118,22 @@ fn online_step(
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
             .count();
         let has_partial_prefill = decode_active_count != online.active.len();
-        let spec_mixed_coalesce_ready = online.waiting.len() >= 2
-            || online.waiting.front().is_some_and(|req| {
-                req.permit_time.elapsed().as_millis()
-                    >= u128::from(engine.max_prefill_coalesce_wait_ms)
-            });
-        let use_spec_mixed = engine.speculative.enabled()
-            && engine.spec_mixed_prefill
-            && decode_active_count > 0
-            && decode_active_count <= 32
-            && !has_partial_prefill
-            && online.waiting.len() <= 4
-            && spec_mixed_coalesce_ready;
+        let use_spec_mixed = engine.max_mixed_step_tokens.is_some_and(|mixed_cap| {
+            should_use_spec_mixed_step(
+                SpecMixedStepGate {
+                    spec_enabled: engine.speculative.enabled(),
+                    spec_mixed_prefill: engine.spec_mixed_prefill,
+                    num_spec_tokens: engine.speculative.num_speculative_tokens,
+                    decode_active_count,
+                    total_active_count: online.active.len(),
+                    has_partial_prefill,
+                    max_seqs,
+                    mixed_cap,
+                    max_prefill_coalesce_wait_ms: engine.max_prefill_coalesce_wait_ms,
+                },
+                &online.waiting,
+            )
+        });
         if (!engine.speculative.enabled() || use_spec_mixed)
             && let Some(mixed_cap) = engine.max_mixed_step_tokens
         {
@@ -1531,6 +1535,50 @@ fn pp_1f1b_cohorts_eligible(
 
 fn dummy_page_value(engine: &ServingEngine) -> i32 {
     engine.coordinator.config().launch.num_kv_pages as i32
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpecMixedStepGate {
+    spec_enabled: bool,
+    spec_mixed_prefill: bool,
+    num_spec_tokens: usize,
+    decode_active_count: usize,
+    total_active_count: usize,
+    has_partial_prefill: bool,
+    max_seqs: usize,
+    mixed_cap: usize,
+    max_prefill_coalesce_wait_ms: u64,
+}
+
+fn should_use_spec_mixed_step(gate: SpecMixedStepGate, waiting: &VecDeque<PendingRequest>) -> bool {
+    if !gate.spec_enabled
+        || !gate.spec_mixed_prefill
+        || gate.decode_active_count == 0
+        || gate.has_partial_prefill
+    {
+        return false;
+    }
+    let free_slots = gate.max_seqs.saturating_sub(gate.total_active_count);
+    let admissible_waiting = waiting.len().min(free_slots);
+    if admissible_waiting == 0 || admissible_waiting > 4 {
+        return false;
+    }
+    let Some(front) = waiting.front() else {
+        return false;
+    };
+    if front.multimodal.is_some() {
+        return false;
+    }
+    let dec_tokens = gate
+        .decode_active_count
+        .saturating_mul(1 + gate.num_spec_tokens);
+    let prefill_room = gate.mixed_cap.saturating_sub(dec_tokens);
+    if front.prompt_tokens.len() > prefill_room {
+        return false;
+    }
+    waiting.len() >= 2
+        || waiting.len() >= free_slots
+        || front.permit_time.elapsed().as_millis() >= u128::from(gate.max_prefill_coalesce_wait_ms)
 }
 
 // ---------------------------------------------------------------------------
@@ -2908,5 +2956,76 @@ mod tests {
         ready[2].generated_tokens = vec![1; 29];
         ready[3].generated_tokens = vec![1; 29];
         assert!(!pp_1f1b_cohorts_eligible(&ready, 2, 1024, 4));
+    }
+
+    #[test]
+    fn test_should_use_spec_mixed_step_guards() {
+        let make_req = |id: usize, prompt_len: usize, age_ms: u64| PendingRequest {
+            request_id: id,
+            prompt_tokens: vec![7; prompt_len],
+            cache_key_tokens: None,
+            multimodal: None,
+            target_output_len: 128,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            permit_time: Instant::now() - Duration::from_millis(age_ms),
+            submit_time: Instant::now() - Duration::from_millis(age_ms),
+        };
+        let base_gate = SpecMixedStepGate {
+            spec_enabled: true,
+            spec_mixed_prefill: true,
+            num_spec_tokens: 3,
+            decode_active_count: 62,
+            total_active_count: 62,
+            has_partial_prefill: false,
+            max_seqs: 64,
+            mixed_cap: 4096,
+            max_prefill_coalesce_wait_ms: 25,
+        };
+
+        // 1. High-concurrency saturation (active=62/64, 10 queued 1K reqs, free_slots=2 <= 4):
+        //    admits via mixed-step immediately even though active > 32 and waiting.len() > 4.
+        let mut q = VecDeque::new();
+        for i in 0..10 {
+            q.push_back(make_req(i, 1280, 0));
+        }
+        assert!(should_use_spec_mixed_step(base_gate, &q));
+
+        // 2. Single-slot refill (active=63/64, 1 fresh req, age=0ms): free_slots=1 == waiting.len(),
+        //    so no coalesce delay is wasted.
+        let mut q1 = VecDeque::new();
+        q1.push_back(make_req(0, 1280, 0));
+        assert!(should_use_spec_mixed_step(
+            SpecMixedStepGate {
+                decode_active_count: 63,
+                total_active_count: 63,
+                ..base_gate
+            },
+            &q1
+        ));
+
+        // 3. Large 32K prompt must NOT be chopped into a small 4K mixed-step chunk.
+        let mut q_big = VecDeque::new();
+        q_big.push_back(make_req(0, 32768, 100));
+        assert!(!should_use_spec_mixed_step(base_gate, &q_big));
+
+        // 4. Bulk burst with many free slots (active=4/64, 10 waiting): stay on full prefill step.
+        assert!(!should_use_spec_mixed_step(
+            SpecMixedStepGate {
+                decode_active_count: 4,
+                total_active_count: 4,
+                ..base_gate
+            },
+            &q
+        ));
+
+        // 5. Partial prefill in flight -> skip mixed-step.
+        assert!(!should_use_spec_mixed_step(
+            SpecMixedStepGate {
+                has_partial_prefill: true,
+                ..base_gate
+            },
+            &q1
+        ));
     }
 }

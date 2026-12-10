@@ -6,7 +6,7 @@ policy for Qwen4 SAIL MTP speculative decoding."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TypeVar
 
 _GraphT = TypeVar("_GraphT")
@@ -382,3 +382,75 @@ def select_qwen4_longctx_graph(
             if b >= num_seqs:
                 return tier_len, b, tier_graphs[b]
     return None
+
+
+def find_qwen4_spec_verify_seq_indices(
+    query_start_loc: Sequence[int],
+    sample_rows: Sequence[int],
+    *,
+    is_speculative: bool,
+    is_decode: bool,
+) -> list[int]:
+    """Identify sequence indices in a pure-verify or mixed step that require rollback checkpoints.
+
+    In both pure speculative verify steps and mixed (verify + chunked prefill) steps, a
+    sequence is a multi-token speculative verification sequence iff ``is_speculative`` is
+    active, the step is not decode-only, the sequence spans more than 1 token, and its
+    first token row ``begin`` is in ``sample_rows`` (prefill sequences with ``len > 1``
+    never sample ``begin``; they sample either no rows or only ``end - 1``).
+    """
+    if not is_speculative or is_decode:
+        return []
+    num_seqs = len(query_start_loc) - 1
+    if num_seqs <= 0 or len(sample_rows) == 0:
+        return []
+    total_tokens = int(query_start_loc[-1])
+    if len(sample_rows) == total_tokens:
+        return [
+            seq_idx
+            for seq_idx in range(num_seqs)
+            if int(query_start_loc[seq_idx + 1]) - int(query_start_loc[seq_idx]) > 1
+        ]
+    sample_set = {int(r) for r in sample_rows}
+    out: list[int] = []
+    for seq_idx in range(num_seqs):
+        beg = int(query_start_loc[seq_idx])
+        end = int(query_start_loc[seq_idx + 1])
+        if end - beg > 1 and beg in sample_set:
+            out.append(seq_idx)
+    return out
+
+
+def find_qwen4_mixed_short_prefix_split(
+    q_lens: Sequence[int],
+    *,
+    short_max_len: int = 8,
+    long_min_len: int = 64,
+) -> tuple[int, int, int] | None:
+    """Return ``(n_short, short_max_q, long_max_q)`` for a mixed step with a contiguous
+    prefix of short verify/decode sequences (``len <= short_max_len``) followed by one or
+    more long prefill sequences (``max_len >= long_min_len``).
+
+    Splitting Region 0 (short verify/decode) from Region 1 (long prefill) lets GDN run the
+    register-resident varlen recurrence on Region 0 and chunk-64 WY on Region 1, and lets
+    QSA run split-K grouped verify on Region 0 and tiled prefill on Region 1 with zero
+    padded/empty CTAs across heterogeneous lengths.
+    """
+    n = len(q_lens)
+    if n < 2:
+        return None
+    n_short = 0
+    short_max = 0
+    while n_short < n:
+        lv = int(q_lens[n_short])
+        if lv > short_max_len:
+            break
+        if lv > short_max:
+            short_max = lv
+        n_short += 1
+    if n_short == 0 or n_short == n:
+        return None
+    long_max = max(int(q_lens[i]) for i in range(n_short, n))
+    if long_max < long_min_len:
+        return None
+    return n_short, short_max, long_max
