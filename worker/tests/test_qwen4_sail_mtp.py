@@ -21,6 +21,8 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     compute_qwen4_sample_capacity,
     compute_sail_ipc_buffer_bytes,
     estimate_qwen4_sail_kv_bytes_per_page,
+    find_qwen4_mixed_short_prefix_split,
+    find_qwen4_spec_verify_seq_indices,
     is_qwen4_verify_graph_eligible,
     qwen4_longctx_tier_max_batch,
     resolve_qwen4_longctx_seq_tiers,
@@ -623,3 +625,76 @@ def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
     assert "resolve_qwen4_longctx_seq_tiers(" in mtp_src
     assert "select_qwen4_longctx_graph(" in mtp_src
     assert "self._cpu_stage_event = torch.cuda.Event()" in mtp_src
+
+
+def test_qwen4_spec_mixed_step_verify_detection_and_dual_save_ratchet() -> None:
+    # 1. Pure verify batch: 3 seqs of width 4 (rows 0..11 all sampled)
+    assert find_qwen4_spec_verify_seq_indices(
+        [0, 4, 8, 12],
+        list(range(12)),
+        is_speculative=True,
+        is_decode=False,
+    ) == [0, 1, 2]
+
+    # 2. Mixed batch: seq 0 verify (4 tok), seq 1 decode (1 tok, no draft),
+    #    seq 2 verify (4 tok), seq 3 partial prefill (1024 tok, no sample),
+    #    seq 4 final prefill (512 tok, sample only last row)
+    qsl = [0, 4, 5, 9, 1033, 1545]
+    sample_rows = [0, 1, 2, 3, 4, 5, 6, 7, 8, 1544]
+    assert find_qwen4_spec_verify_seq_indices(
+        qsl,
+        sample_rows,
+        is_speculative=True,
+        is_decode=False,
+    ) == [0, 2]
+
+    # 3. Pure prefill (len > 1, only last row sampled): no verify seqs
+    assert (
+        find_qwen4_spec_verify_seq_indices(
+            [0, 512, 1024],
+            [511, 1023],
+            is_speculative=True,
+            is_decode=False,
+        )
+        == []
+    )
+
+    # 4. Decode-only or non-speculative steps: never mark verify seqs
+    assert (
+        find_qwen4_spec_verify_seq_indices(
+            [0, 1, 2],
+            [0, 1],
+            is_speculative=True,
+            is_decode=True,
+        )
+        == []
+    )
+    assert (
+        find_qwen4_spec_verify_seq_indices(
+            [0, 4, 8],
+            list(range(8)),
+            is_speculative=False,
+            is_decode=False,
+        )
+        == []
+    )
+
+    # Ratchet: mixed-step verify detection and simultaneous verify+APC dual-target save stay wired
+    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
+    ops_src = (MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops.py").read_text(
+        encoding="utf-8"
+    )
+    assert "find_qwen4_spec_verify_seq_indices(" in sail_src
+    assert "find_qwen4_mixed_short_prefix_split(" in sail_src
+    assert "mixed_split=mixed_split," in sail_src
+    assert "aux_save_slot_ids_gpu=" in sail_src
+    assert "save_ple_tok_hist_slot_ids_gpu=" in sail_src
+    assert "HAS_AUX_SAVE_STATES: tl.constexpr = False" in ops_src
+    assert "aux_save_chunk_aligned: bool = False" in ops_src
+
+    # 5. Split-region mixed-batch detection
+    assert find_qwen4_mixed_short_prefix_split([4] * 22 + [1280]) == (22, 4, 1280)
+    assert find_qwen4_mixed_short_prefix_split([4, 1, 4, 1024, 512]) == (3, 4, 1024)
+    assert find_qwen4_mixed_short_prefix_split([4, 4, 4]) is None
+    assert find_qwen4_mixed_short_prefix_split([1024, 512]) is None
+    assert find_qwen4_mixed_short_prefix_split([4, 32]) is None

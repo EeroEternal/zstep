@@ -3825,6 +3825,9 @@ impl ServingEngine {
             ) else {
                 break;
             };
+            if spec_active && prefill_seqs_staged > 0 && chunk_end < prompt_len {
+                break;
+            }
             let req = waiting_permitted.remove(sel.index).ok_or_else(|| {
                 EngineError::Protocol("waiting queue unexpectedly empty".to_owned())
             })?;
