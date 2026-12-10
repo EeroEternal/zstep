@@ -46,6 +46,9 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     QWEN4_MTP_TAIL_BUCKETS as MTP_TAIL_BUCKETS,
 )
 from zstep_worker.models._qwen4_sail_mtp_policy import (
+    qwen4_longctx_tier_max_batch,
+    resolve_qwen4_longctx_seq_tiers,
+    select_qwen4_longctx_graph,
     select_qwen4_mtp_full_bucket,
     select_qwen4_mtp_tail_bucket,
     update_qwen4_mtp_bypass_state,
@@ -175,9 +178,9 @@ class Qwen4MtpSailDrafter:
         self._pending_chunk_tail: dict[int, tuple[int, torch.Tensor]] = {}
 
         self.mtp_full_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.longctx_mtp_full_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.longctx_mtp_full_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
         self.mtp_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
-        self.longctx_mtp_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.longctx_mtp_tail_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
 
         if self.rank == 0:
             print(
@@ -325,6 +328,13 @@ class Qwen4MtpSailDrafter:
         capture_lc = (
             not runner._disable_sparse_indexer and runner.max_model_len > self.cfg.indexer_budget
         )
+        lc_tiers = (
+            resolve_qwen4_longctx_seq_tiers(
+                runner.max_model_len, indexer_budget=self.cfg.indexer_budget
+            )
+            if capture_lc
+            else ()
+        )
         lc_pos_base = self.cfg.indexer_budget + 8
         dummy_slot_base = self.dummy_kv_page * runner.page_block_tokens
         max_tail_b = min(runner.max_seqs, self.max_batch_size)
@@ -360,7 +370,13 @@ class Qwen4MtpSailDrafter:
                 self.tail_req_slots_gpu[:b].copy_(
                     torch.arange(b, dtype=torch.int32, device=self.device)
                 )
-                for is_lc in (False, True) if capture_lc else (False,):
+                full_specs: list[tuple[int, int]] = [(0, width)] + [
+                    (tier_len, tier_len)
+                    for tier_len in lc_tiers
+                    if b <= qwen4_longctx_tier_max_batch(tier_len, max_tail_b)
+                ]
+                for tier_len, max_sl in full_specs:
+                    is_lc = tier_len > 0
                     pos_start = lc_pos_base if is_lc else 1
                     self.positions_gpu[:max_rows].copy_(
                         torch.arange(
@@ -382,7 +398,6 @@ class Qwen4MtpSailDrafter:
                             dummy_slot_base + width + step
                         )
                         self.tail_seq_lens_gpu[step - 1, :b].fill_(pos_start + width + step)
-                    max_sl = runner.max_model_len if is_lc else width
 
                     def _run_full(
                         b_val: int = b, rows_val: int = max_rows, sl_val: int = max_sl
@@ -454,7 +469,7 @@ class Qwen4MtpSailDrafter:
                         _run_full()
                     capture_stream.synchronize()
                     if is_lc:
-                        self.longctx_mtp_full_graphs[b] = g_full
+                        self.longctx_mtp_full_graphs.setdefault(tier_len, {})[b] = g_full
                     else:
                         self.mtp_full_graphs[b] = g_full
 
@@ -466,14 +481,19 @@ class Qwen4MtpSailDrafter:
                 self.tail_req_slots_gpu[:b].copy_(
                     torch.arange(b, dtype=torch.int32, device=self.device)
                 )
-                for is_lc in (False, True) if capture_lc else (False,):
+                tail_specs: list[tuple[int, int]] = [(0, 1)] + [
+                    (tier_len, tier_len)
+                    for tier_len in lc_tiers
+                    if b <= qwen4_longctx_tier_max_batch(tier_len, max_tail_b)
+                ]
+                for tier_len, max_sl in tail_specs:
+                    is_lc = tier_len > 0
                     pos_base = lc_pos_base if is_lc else 2
                     for step in range(1, k):
                         self.tail_positions_gpu[step - 1, :b].fill_(pos_base + step - 1)
                         self.tail_rope_positions_gpu[step - 1, :b].fill_(pos_base + step - 1)
                         self.tail_slot_mapping_gpu[step - 1, :b].fill_(dummy_slot_base + step + 1)
                         self.tail_seq_lens_gpu[step - 1, :b].fill_(pos_base + step)
-                    max_sl = runner.max_model_len if is_lc else 1
 
                     def _run_tail(b_val: int = b, sl_val: int = max_sl) -> None:
                         for step in range(1, k):
@@ -513,17 +533,25 @@ class Qwen4MtpSailDrafter:
                         _run_tail()
                     capture_stream.synchronize()
                     if is_lc:
-                        self.longctx_mtp_tail_graphs[b] = g_tail
+                        self.longctx_mtp_tail_graphs.setdefault(tier_len, {})[b] = g_tail
                     else:
                         self.mtp_tail_graphs[b] = g_tail
 
         self.reset_caches()
         if self.rank == 0:
+            lc_full_summary = {
+                tier: sorted(g_map.keys())
+                for tier, g_map in sorted(self.longctx_mtp_full_graphs.items())
+            }
+            lc_tail_summary = {
+                tier: sorted(g_map.keys())
+                for tier, g_map in sorted(self.longctx_mtp_tail_graphs.items())
+            }
             print(
                 f"[MTP] captured full_graphs={sorted(self.mtp_full_graphs.keys())}, "
-                f"longctx_full_graphs={sorted(self.longctx_mtp_full_graphs.keys())}, "
+                f"longctx_full_graphs={lc_full_summary}, "
                 f"tail_graphs={sorted(self.mtp_tail_graphs.keys())}, "
-                f"longctx_tail_graphs={sorted(self.longctx_mtp_tail_graphs.keys())}",
+                f"longctx_tail_graphs={lc_tail_summary}",
                 flush=True,
             )
 
@@ -699,6 +727,12 @@ class Qwen4MtpSailDrafter:
                     max_kv_pos=max_seq_len - 1,
                     tile_q_buf=runner.idx_q_buf,
                     out_buf=runner.attn_out_buf,
+                    scores_buf=runner.idx_scores_buf,
+                    hist_buf=runner.idx_hist_buf,
+                    meta_buf=runner.idx_meta_buf,
+                    topk_buf=runner.idx_topk_buf,
+                    partial_out_buf=runner.gqa_partial_out,
+                    partial_lse_buf=runner.gqa_partial_lse,
                     topk_blocks=self.cfg.indexer_budget // self.cfg.indexer_compress_ratio,
                     budget=self.cfg.indexer_budget,
                     page_size=runner.page_block_tokens,
@@ -715,6 +749,8 @@ class Qwen4MtpSailDrafter:
                     row_seq_ids_gpu,
                     positions_gpu,
                     out_buf=runner.attn_out_buf,
+                    partial_out_buf=runner.gqa_partial_out,
+                    partial_lse_buf=runner.gqa_partial_lse,
                     page_size=runner.page_block_tokens,
                     query_start_loc=query_start_loc_gpu,
                     num_seqs=num_seqs,
@@ -998,21 +1034,33 @@ class Qwen4MtpSailDrafter:
         full_is_lc = (
             not runner._disable_sparse_indexer and max_last_pos + k > self.cfg.indexer_budget
         )
-        active_full_graphs = (
-            self.longctx_mtp_full_graphs if full_is_lc else self.mtp_full_graphs
-        )
-        full_bucket = (
-            select_qwen4_mtp_full_bucket(
-                num_active=n_active,
-                max_m=max_m,
-                max_last_pos=max_last_pos,
-                num_draft_tokens=k,
-                max_ctx=max_ctx,
-                captured_buckets=active_full_graphs,
-            )
-            if target_multi_hidden is runner.target_multi_hidden_buf
-            else 0
-        )
+        full_bucket = 0
+        active_full_graph: torch.cuda.CUDAGraph | None = None
+        if target_multi_hidden is runner.target_multi_hidden_buf:
+            if full_is_lc:
+                if (
+                    n_active > 0
+                    and 0 < max_m <= k + 1
+                    and k > 0
+                    and max_last_pos + k <= max_ctx
+                ):
+                    sel_f = select_qwen4_longctx_graph(
+                        n_active, max_last_pos + k, self.longctx_mtp_full_graphs
+                    )
+                    if sel_f is not None:
+                        _, full_bucket, active_full_graph = sel_f
+            else:
+                cand_f = select_qwen4_mtp_full_bucket(
+                    num_active=n_active,
+                    max_m=max_m,
+                    max_last_pos=max_last_pos,
+                    num_draft_tokens=k,
+                    max_ctx=max_ctx,
+                    captured_buckets=self.mtp_full_graphs,
+                )
+                if cand_f > 0:
+                    full_bucket = cand_f
+                    active_full_graph = self.mtp_full_graphs[cand_f]
 
         # Fast path: single fused CUDA Graph replay covering Step 0 accept + Steps 1..K-1 tail
         if full_bucket > 0:
@@ -1133,7 +1181,8 @@ class Qwen4MtpSailDrafter:
                     self.tail_seq_lens_cpu[: k - 1, :b], non_blocking=True
                 )
 
-            active_full_graphs[b].replay()
+            assert active_full_graph is not None
+            active_full_graph.replay()
             self.draft_tokens_cpu[:n_active].copy_(
                 self.tail_draft_out_gpu[:n_active], non_blocking=True
             )
@@ -1250,10 +1299,19 @@ class Qwen4MtpSailDrafter:
 
         # Steps 1..K-1: Batched CUDA Graph tail for ALL n_active sequences simultaneously
         tail_is_lc = full_is_lc
-        active_tail_graphs = (
-            self.longctx_mtp_tail_graphs if tail_is_lc else self.mtp_tail_graphs
-        )
-        tail_bucket = select_qwen4_mtp_tail_bucket(n_active, active_tail_graphs)
+        tail_bucket = 0
+        active_tail_graph: torch.cuda.CUDAGraph | None = None
+        if tail_is_lc:
+            sel_t = select_qwen4_longctx_graph(
+                n_active, max_last_pos + k, self.longctx_mtp_tail_graphs
+            )
+            if sel_t is not None:
+                _, tail_bucket, active_tail_graph = sel_t
+        else:
+            cand_t = select_qwen4_mtp_tail_bucket(n_active, self.mtp_tail_graphs)
+            if cand_t > 0:
+                tail_bucket = cand_t
+                active_tail_graph = self.mtp_tail_graphs[cand_t]
         n_drafted_per_seq = [1] * n_active
         max_col = pt_cols - 1
 
@@ -1311,7 +1369,8 @@ class Qwen4MtpSailDrafter:
                 runner.out_tokens_gpu[n_active:b, 0].zero_()
                 self.step_multi_h_buf[n_active:b].zero_()
 
-            active_tail_graphs[b].replay()
+            assert active_tail_graph is not None
+            active_tail_graph.replay()
             self.draft_tokens_gpu[:n_active, 1:k].copy_(self.tail_draft_out_gpu[:n_active, 1:k])
         elif k > 1:
             rs_t = self.tail_req_slots_cpu[:n_active].numpy()

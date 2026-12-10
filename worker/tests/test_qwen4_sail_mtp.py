@@ -22,11 +22,14 @@ from zstep_worker.models._qwen4_sail_mtp_policy import (
     compute_sail_ipc_buffer_bytes,
     estimate_qwen4_sail_kv_bytes_per_page,
     is_qwen4_verify_graph_eligible,
+    qwen4_longctx_tier_max_batch,
+    resolve_qwen4_longctx_seq_tiers,
     resolve_qwen4_mtp_max_batch_size,
     resolve_qwen4_verify_scratch_stride,
     resolve_sail_gdn_state_dtype_name,
     resolve_sail_ple_offload,
     resolve_sail_sp_hc_min_rows,
+    select_qwen4_longctx_graph,
     select_qwen4_mtp_full_bucket,
     select_qwen4_mtp_tail_bucket,
     select_qwen4_verify_bucket,
@@ -510,3 +513,52 @@ def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
     assert "self.runtime_config.disable_vision" in sail_src
     assert "self.runtime_config.disable_vision" in dsv_sail_src
     assert "BLOCK_D=triton.next_power_of_2(head_dim)" in ops_src
+
+
+def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
+    """Verify length-bucketed longctx graph selection and Radix + GQA-grouped verify wiring."""
+    assert resolve_qwen4_longctx_seq_tiers(2048) == ()
+    assert resolve_qwen4_longctx_seq_tiers(16_384) == (16_384,)
+    assert resolve_qwen4_longctx_seq_tiers(32_768) == (16_384, 32_768)
+    assert resolve_qwen4_longctx_seq_tiers(131_072) == (16_384, 131_072)
+    assert resolve_qwen4_longctx_seq_tiers(1_048_576) == (16_384, 131_072, 1_048_576)
+
+    assert qwen4_longctx_tier_max_batch(16_384, 64) == 64
+    assert qwen4_longctx_tier_max_batch(131_072, 64) == 64
+    assert qwen4_longctx_tier_max_batch(1_048_576, 64) == 8
+    assert qwen4_longctx_tier_max_batch(1_048_576, 4) == 4
+
+    graphs = {
+        16_384: {1: "g16k_1", 8: "g16k_8", 32: "g16k_32"},
+        131_072: {1: "g128k_1", 8: "g128k_8", 16: "g128k_16"},
+        1_048_576: {1: "g1m_1", 8: "g1m_8"},
+    }
+    assert select_qwen4_longctx_graph(31, 8_192, graphs) == (16_384, 32, "g16k_32")
+    assert select_qwen4_longctx_graph(16, 32_768, graphs) == (131_072, 16, "g128k_16")
+    assert select_qwen4_longctx_graph(8, 131_072, graphs) == (131_072, 8, "g128k_8")
+    assert select_qwen4_longctx_graph(1, 1_048_576, graphs) == (1_048_576, 1, "g1m_1")
+    assert select_qwen4_longctx_graph(16, 1_048_576, graphs) is None
+    assert select_qwen4_longctx_graph(0, 8_192, graphs) is None
+
+    kernels_sail_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "kernels_sail"
+    ops_src = (kernels_sail_dir / "qwen4_exp_ops.py").read_text(encoding="utf-8")
+    sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
+    mtp_src = QWEN4_MTP_SAIL_PATH.read_text(encoding="utf-8")
+
+    for sym in (
+        "_qwen4_qsa_idx_score_hist_prefill_tiles_kernel",
+        "_qwen4_qsa_idx_radix_thresh_prefill_kernel",
+        "_qwen4_qsa_idx_radix_gather_prefill_kernel",
+        "_qwen4_paged_gqa_verify_sparse_grouped_splitk_kernel",
+        "_qwen4_paged_gqa_verify_reduce_gated_kernel",
+    ):
+        assert sym in ops_src, f"[ZStep-Qwen4-Verify-01] missing {sym} in qwen4_exp_ops.py"
+
+    assert "scores_buf=self.idx_scores_buf," in sail_src
+    assert "partial_out_buf=self.gqa_partial_out," in sail_src
+    assert "resolve_qwen4_longctx_seq_tiers(" in sail_src
+    assert "select_qwen4_longctx_graph(" in sail_src
+    assert "scores_buf=runner.idx_scores_buf," in mtp_src
+    assert "partial_out_buf=runner.gqa_partial_out," in mtp_src
+    assert "resolve_qwen4_longctx_seq_tiers(" in mtp_src
+    assert "select_qwen4_longctx_graph(" in mtp_src

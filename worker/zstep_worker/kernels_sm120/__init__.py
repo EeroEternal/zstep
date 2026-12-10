@@ -158,7 +158,15 @@ def watched_sm120_triton_kernels(
                     ("q4_qsa_idxk_decode", qwen4_ops._qwen4_qsa_idxk_decode_kernel),
                     ("q4_qsa_idxk_varlen", qwen4_ops._qwen4_qsa_idxk_varlen_kernel),
                     ("q4_qsa_top512_mask", qwen4_ops._qsa_score_and_top512_mask_kernel),
+                    ("q4_qsa_score_decode_splitk", qwen4_ops._qsa_score_decode_splitk_kernel),
+                    ("q4_qsa_score_prefill_tiled", qwen4_ops._qsa_score_prefill_tiled_kernel),
+                    ("q4_qsa_select_top512_decode", qwen4_ops._qsa_select_top512_decode_kernel),
+                    ("q4_qsa_select_top512_mask", qwen4_ops._qsa_select_top512_mask_kernel),
                     ("q4_qsa_decode_splitk", qwen4_ops._qwen4_paged_qsa_decode_splitk_kernel),
+                    (
+                        "q4_qsa_decode_compact_splitk",
+                        qwen4_ops._qwen4_paged_qsa_decode_compact_splitk_kernel,
+                    ),
                     (
                         "q4_qsa_prefill_varlen",
                         qwen4_ops._qwen4_paged_qsa_prefill_varlen_gated_kernel,
