@@ -7,7 +7,7 @@
 #     --build-arg ZSTEP_GIT_REV=$(git rev-parse HEAD) \
 #     -t zstep:sm120 .
 
-ARG RUST_IMAGE=rust:1.85-bookworm
+ARG RUST_IMAGE=rust:1.100-bookworm
 ARG BASE_IMAGE=vllm/vllm-openai:v0.31.0
 ARG APPLY_SM120_OVERLAY=1
 ARG ZSTEP_GIT_REV=unknown

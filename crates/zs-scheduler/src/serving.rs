@@ -1933,8 +1933,8 @@ impl ServingEngine {
         // Release worker-side GPU multimodal tensors and mRoPE deltas for any slot whose
         // multimodal sequence has finished, cancelled, or been preempted.
         let dirty_len = self.slot_mm_dirty.len().min(slot_to_active.len());
-        for slot_id in 0..dirty_len {
-            if self.slot_mm_dirty[slot_id] && slot_to_active[slot_id] == usize::MAX {
+        for (slot_id, &active_idx) in slot_to_active.iter().enumerate().take(dirty_len) {
+            if self.slot_mm_dirty[slot_id] && active_idx == usize::MAX {
                 self.execute_encode_multimodal(slot_id as u32, "", 0)?;
                 self.slot_mm_dirty[slot_id] = false;
             }
