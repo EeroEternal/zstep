@@ -1305,6 +1305,7 @@ def linear_attn_prefill_varlen(
     save_chunk_aligned: bool = False,
     has_save_slots: bool | None = None,
     prefill_ws: dict[str, torch.Tensor] | None = None,
+    cu_seqlens_i64: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Varlen prefill for Qwen3_5 / Qwen4 GatedDeltaNet (SM120).
 
@@ -1336,8 +1337,7 @@ def linear_attn_prefill_varlen(
                 and prefill_mode != "triton_wy"
                 and (
                     prefill_mode == "flashinfer"
-                    or eff_max_len > 1024
-                    or total_rows >= 2048
+                    or eff_max_len >= 128
                 )
             )
             device = qkvzba.device
@@ -1391,7 +1391,11 @@ def linear_attn_prefill_varlen(
                     num_seqs,
                     stream_handle,
                 )
-                cu_i64 = query_start_loc[: num_seqs + 1].to(torch.int64)
+                cu_i64 = (
+                    cu_seqlens_i64[: num_seqs + 1]
+                    if cu_seqlens_i64 is not None
+                    else query_start_loc[: num_seqs + 1].to(torch.int64)
+                )
                 state_ckpts: torch.Tensor | None = None
                 ckpt_cu: torch.Tensor | None = None
                 ckpt_every = 0
@@ -2696,7 +2700,7 @@ def sparse_moe_tp8_forward(
                 INTER_LOCAL=inter_local,
                 num_warps=4,
             )
-            _moe_down_combine_gemv_kernel[(rows, 2048 // 32)](
+            _moe_down_combine_gemv_kernel[(rows, 2048 // 16)](
                 moe_inter_buf,
                 eff_w_d,
                 active_topk_ids,
@@ -2707,7 +2711,7 @@ def sparse_moe_tp8_forward(
                 eff_w_d.stride(0),
                 eff_w_d.stride(1),
                 num_active_rows,
-                BLOCK_N=32,
+                BLOCK_N=16,
                 INTER_LOCAL=inter_local,
                 num_warps=2,
             )
@@ -2764,7 +2768,8 @@ def sparse_moe_tp8_forward(
             num_warps=4,
         )
     else:
-        _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // 16)](
+        moe_bn = 64 if (inter_local >= 128 or rows > 32) else 32
+        _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // moe_bn)](
             normed_x,
             eff_w_gu,
             sorted_pair_ids_buf,
@@ -2775,10 +2780,11 @@ def sparse_moe_tp8_forward(
             eff_w_gu.stride(0),
             eff_w_gu.stride(1),
             BLOCK_M=16,
-            BLOCK_N=16,
-            BLOCK_K=64,
+            BLOCK_N=moe_bn,
+            BLOCK_K=128,
             INTER_LOCAL=inter_local,
             num_warps=4,
+            num_stages=3,
         )
         _fused_moe_down_kernel[(max_tiles, 2048 // 64)](
             moe_inter_buf,
@@ -2794,6 +2800,7 @@ def sparse_moe_tp8_forward(
             BLOCK_N=64,
             INTER_LOCAL=inter_local,
             num_warps=4,
+            num_stages=3,
         )
     _moe_combine_top8_and_shared_kernel[(rows, 2048 // 256)](
         pair_out_buf,

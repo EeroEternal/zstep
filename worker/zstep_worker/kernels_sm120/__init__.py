@@ -150,10 +150,14 @@ def watched_sm120_triton_kernels(
                     ("q4_mtp_fuse_res", qwen4_ops._mtp_fuse_residual_broadcast_kernel),
                     ("q4_ple_lookup_decode", qwen4_ops._ple_ngram_lookup_decode_kernel),
                     ("q4_ple_lookup_varlen", qwen4_ops._ple_ngram_lookup_varlen_kernel),
+                    ("q4_ple_mix_decode", qwen4_ops._ple_build_ngram_mix_decode_kernel),
+                    ("q4_ple_mix_varlen", qwen4_ops._ple_build_ngram_mix_varlen_kernel),
+                    ("q4_ple_gather_mix", qwen4_ops._ple_gather_ngram_from_mix_kernel),
                     ("q4_ple_ssqrt_gate", qwen4_ops._ple_signed_sqrt_gate_kernel),
                     ("q4_ple_conv_decode", qwen4_ops._ple_dilated_conv1d_decode_kernel),
                     ("q4_ple_conv_varlen", qwen4_ops._ple_dilated_conv1d_varlen_kernel),
                     ("q4_copy_idxk_tail", qwen4_ops._copy_slot_idx_k_tail_kernel),
+                    ("q4_copy_idxk_tail_batch", qwen4_ops._copy_slot_idx_k_tail_batch_kernel),
                     ("q4_qsa_qkv_prologue", qwen4_ops._qwen4_qsa_qkv_and_idxq_prologue_kernel),
                     ("q4_qsa_idxk_decode", qwen4_ops._qwen4_qsa_idxk_decode_kernel),
                     ("q4_qsa_idxk_varlen", qwen4_ops._qwen4_qsa_idxk_varlen_kernel),
@@ -170,6 +174,10 @@ def watched_sm120_triton_kernels(
                     (
                         "q4_qsa_prefill_varlen",
                         qwen4_ops._qwen4_paged_qsa_prefill_varlen_gated_kernel,
+                    ),
+                    (
+                        "q4_qsa_prefill_compact_gqa",
+                        qwen4_ops._qwen4_paged_qsa_prefill_compact_gqa_kernel,
                     ),
                     ("q4_gather_gdn_groups", qwen4_ops._gather_gdn_groups_kernel),
                 ]
