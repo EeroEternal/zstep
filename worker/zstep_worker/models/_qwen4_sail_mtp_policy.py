@@ -11,7 +11,23 @@ from typing import TypeVar
 
 _GraphT = TypeVar("_GraphT")
 
-QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 64)
+QWEN4_VERIFY_GRAPH_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    12,
+    16,
+    20,
+    24,
+    28,
+    32,
+    36,
+    40,
+    48,
+    56,
+    64,
+)
 QWEN4_MTP_TAIL_BUCKETS: tuple[int, ...] = QWEN4_VERIFY_GRAPH_BUCKETS
 DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE: int = 64
 
@@ -247,10 +263,11 @@ def resolve_sail_sp_hc_min_rows(world_size: int) -> int:
 
     On `TP >= 4` (`128` tokens), 4x-8x HC compute/HBM reduction amortizes the
     extra `all_gather + reduce_scatter` per layer. On `TP == 2`, SP-HC only
-    halves HC work, so gating at `1024` tokens avoids 160 small collectives on
-    short/medium prefills.
+    halves HC work and measured PPU-ZW810E PCCL AG+RS latency breaks even at
+    `2048` tokens (regressing `+18.4 ms` at `1024` tokens), so gating at `2048`
+    avoids 160 collectives on 1K-token prefills.
     """
-    return 1024 if world_size <= 2 else 128
+    return 2048 if world_size <= 2 else 128
 
 
 def compute_sail_ipc_buffer_bytes(

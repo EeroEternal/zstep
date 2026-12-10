@@ -175,6 +175,8 @@ class Qwen4MtpSailDrafter:
         self.draft_tokens_gpu = torch.zeros((max_b, k), dtype=torch.int32, device=self.device)
         self.draft_tokens_cpu = torch.zeros((max_b, k), dtype=torch.int32, pin_memory=True)
         self._draft_done_event = torch.cuda.Event()
+        self._cpu_stage_event = torch.cuda.Event()
+        self._cpu_stage_dirty: bool = False
         self._pending_chunk_tail: dict[int, tuple[int, torch.Tensor]] = {}
 
         self.mtp_full_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -813,6 +815,9 @@ class Qwen4MtpSailDrafter:
         page_table_row: np.ndarray,
         multi_hidden: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._cpu_stage_dirty:
+            self._cpu_stage_event.synchronize()
+            self._cpu_stage_dirty = False
         rows = int(tokens.shape[0])
         runner = self.runner
         self.tokens_cpu[:rows].numpy()[:] = tokens.astype(np.int64, copy=False)
@@ -847,6 +852,8 @@ class Qwen4MtpSailDrafter:
         self.seq_lens_gpu[:1].copy_(self.seq_lens_cpu[:1], non_blocking=True)
         self.qsl_gpu[:2].copy_(self.qsl_cpu[:2], non_blocking=True)
         self.row_seq_ids_gpu[:rows].copy_(self.row_seq_ids_cpu[:rows], non_blocking=True)
+        self._cpu_stage_event.record()
+        self._cpu_stage_dirty = True
 
         return self._forward_mtp(
             tokens_gpu=self.tokens_gpu[:rows],
@@ -1064,6 +1071,9 @@ class Qwen4MtpSailDrafter:
 
         # Fast path: single fused CUDA Graph replay covering Step 0 accept + Steps 1..K-1 tail
         if full_bucket > 0:
+            if self._cpu_stage_dirty:
+                self._cpu_stage_event.synchronize()
+                self._cpu_stage_dirty = False
             b = full_bucket
             width = k + 1
             max_rows = b * width
@@ -1088,15 +1098,23 @@ class Qwen4MtpSailDrafter:
             qsl_c[0] = 0
             blk = runner.page_block_tokens
             max_col = pt_cols - 1
+            deltas_np = getattr(runner, "_slot_mrope_deltas_np", None)
+            has_deltas = deltas_np is not None and bool(np.any(deltas_np))
             for idx_s, (req_slot, mtp_tokens, mtp_positions, pt_row, _, src_rows_np) in enumerate(
                 active_items
             ):
                 m_i = int(mtp_tokens.shape[0])
-                delta = self._slot_mrope_delta(req_slot)
+                delta = (
+                    int(deltas_np[req_slot])
+                    if (has_deltas and 0 <= req_slot < len(deltas_np))
+                    else 0
+                )
                 pos_i32 = mtp_positions.astype(np.int32, copy=False)
                 tok_c[cur : cur + m_i] = mtp_tokens.astype(np.int64, copy=False)
                 pos_c[cur : cur + m_i] = pos_i32
-                rpos_c[cur : cur + m_i] = np.maximum(0, pos_i32 + delta)
+                rpos_c[cur : cur + m_i] = (
+                    np.maximum(0, pos_i32 + delta) if delta != 0 else pos_i32
+                )
                 rs_c[cur : cur + m_i] = req_slot
                 rseq_c[cur : cur + m_i] = idx_s
                 src_r_c[cur : cur + m_i] = src_rows_np
@@ -1110,16 +1128,31 @@ class Qwen4MtpSailDrafter:
                 last_rows_c[idx_s] = cur + m_i - 1
                 cur += m_i
                 qsl_c[idx_s + 1] = cur
-
                 rs_t[idx_s] = req_slot
-                for step in range(1, k):
-                    np_pos = lp + step
-                    tp_col = min(np_pos // blk, max_col)
-                    t_phys = int(pt_row[tp_col])
-                    pos_t[step - 1, idx_s] = np_pos
-                    rpos_t[step - 1, idx_s] = max(0, np_pos + delta)
-                    sm_t[step - 1, idx_s] = t_phys * blk + (np_pos % blk)
-                    sl_t[step - 1, idx_s] = np_pos + 1
+
+            if k > 1:
+                lp_arr = np.asarray(last_positions, dtype=np.int64)
+                steps = np.arange(1, k, dtype=np.int64)[:, None]
+                np_pos = lp_arr[None, :] + steps
+                pos_t[: k - 1, :n_active] = np_pos.astype(np.int32)
+                if has_deltas:
+                    d_arr = np.asarray(
+                        [
+                            int(deltas_np[rs]) if 0 <= rs < len(deltas_np) else 0
+                            for rs in rs_t[:n_active]
+                        ],
+                        dtype=np.int64,
+                    )
+                    rpos_t[: k - 1, :n_active] = np.maximum(0, np_pos + d_arr[None, :]).astype(
+                        np.int32
+                    )
+                else:
+                    rpos_t[: k - 1, :n_active] = pos_t[: k - 1, :n_active]
+                tp_col = np.minimum(np_pos // blk, max_col)
+                seq_idx_arr = np.arange(n_active, dtype=np.int64)[None, :]
+                t_phys = bt_c[seq_idx_arr, tp_col].astype(np.int64)
+                sm_t[: k - 1, :n_active] = t_phys * blk + (np_pos % blk)
+                sl_t[: k - 1, :n_active] = (np_pos + 1).astype(np.int32)
 
             if cur < max_rows:
                 tok_c[cur:max_rows] = 0
@@ -1208,6 +1241,9 @@ class Qwen4MtpSailDrafter:
             self.draft_tokens_gpu[0, 0].copy_(runner.out_tokens_gpu[0, 0])
             self.step_multi_h_buf[:1].copy_(multi_h[-1:])
         else:
+            if self._cpu_stage_dirty:
+                self._cpu_stage_event.synchronize()
+                self._cpu_stage_dirty = False
             total_m = sum(int(item[1].shape[0]) for item in active_items)
             max_last_pos_acc = max_last_pos
 
@@ -1270,6 +1306,8 @@ class Qwen4MtpSailDrafter:
             self.batch_last_rows_gpu[:n_active].copy_(
                 self.batch_last_rows_cpu[:n_active], non_blocking=True
             )
+            self._cpu_stage_event.record()
+            self._cpu_stage_dirty = True
             batched_hidden = torch.cat(hidden_chunks, dim=0)
 
             sample_h, multi_h = self._forward_mtp(
@@ -1316,6 +1354,9 @@ class Qwen4MtpSailDrafter:
         max_col = pt_cols - 1
 
         if k > 1 and tail_bucket > 0 and max_last_pos + k <= max_ctx:
+            if self._cpu_stage_dirty:
+                self._cpu_stage_event.synchronize()
+                self._cpu_stage_dirty = False
             b = tail_bucket
             rs_t = self.tail_req_slots_cpu[:b].numpy()
             bt_t = self.block_table_cpu[:b, :pt_cols].numpy()
@@ -1373,6 +1414,9 @@ class Qwen4MtpSailDrafter:
             active_tail_graph.replay()
             self.draft_tokens_gpu[:n_active, 1:k].copy_(self.tail_draft_out_gpu[:n_active, 1:k])
         elif k > 1:
+            if self._cpu_stage_dirty:
+                self._cpu_stage_event.synchronize()
+                self._cpu_stage_dirty = False
             rs_t = self.tail_req_slots_cpu[:n_active].numpy()
             bt_t = self.block_table_cpu[:n_active, :pt_cols].numpy()
             for i, (req_slot, _, _, pt_row, _, _) in enumerate(active_items):
@@ -1441,6 +1485,7 @@ class Qwen4MtpSailDrafter:
         self.draft_tokens_cpu[:n_active].copy_(self.draft_tokens_gpu[:n_active], non_blocking=True)
         self._draft_done_event.record()
         self._draft_done_event.synchronize()
+        self._cpu_stage_dirty = False
         drafts_np = self.draft_tokens_cpu[:n_active].numpy()
         return {
             active_items[i][0]: [int(drafts_np[i, j]) for j in range(n_drafted_per_seq[i])]

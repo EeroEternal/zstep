@@ -94,7 +94,7 @@ void launch_local_top2_bf16_cuda(
     int vocab_per_rank,
     std::uintptr_t stream_handle) {
     auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
-    local_top2_bf16_kernel<<<static_cast<unsigned>(num_rows), 256, 0, stream>>>(
+    local_top2_bf16_kernel<<<static_cast<unsigned>(num_rows), 512, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(logits_bf16),
         out_top2_vals,
         out_top2_ids,
@@ -605,6 +605,37 @@ void launch_moe_align_block_size_cuda(
         num_pairs,
         max_padded_slots,
         num_experts,
+        block_m);
+    ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_moe_ep_align_block_size_cuda(
+    const int32_t* topk_ids_ptr,
+    const int32_t* expert_to_local_ptr,
+    int32_t* sorted_pair_ids_ptr,
+    int32_t* expert_ids_per_tile_ptr,
+    int32_t* pair_to_slot_ptr,
+    int32_t* num_valid_tiles_ptr,
+    int64_t num_pairs,
+    int64_t max_padded_slots,
+    int64_t max_tiles,
+    int num_global_experts,
+    int num_local_experts,
+    int block_m,
+    std::uintptr_t stream_handle) {
+    auto stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    moe_ep_align_block_size_kernel<<<1, 512, 0, stream>>>(
+        topk_ids_ptr,
+        expert_to_local_ptr,
+        sorted_pair_ids_ptr,
+        expert_ids_per_tile_ptr,
+        pair_to_slot_ptr,
+        num_valid_tiles_ptr,
+        num_pairs,
+        max_padded_slots,
+        max_tiles,
+        num_global_experts,
+        num_local_experts,
         block_m);
     ZSTEP_SAIL_CUDA_CHECK(cudaGetLastError());
 }
