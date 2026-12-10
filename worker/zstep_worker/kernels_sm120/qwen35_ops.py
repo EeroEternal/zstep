@@ -2233,6 +2233,232 @@ def _moe_down_combine_gemv_kernel(
 
 
 @triton.jit
+def _moe_gate_up_silu_fp8_block128_gemv_kernel(
+    x_ptr,
+    w_gate_up_ptr,
+    w_gate_up_scale_ptr,
+    topk_ids_ptr,
+    moe_inter_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    stride_wse,
+    stride_wsn,
+    BLOCK_N: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 256,
+    SCALE_N: tl.constexpr = 2,
+):
+    pair = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    tok = pair // 8
+    expert_id = tl.load(topk_ids_ptr + pair).to(tl.int64)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    if expert_id >= 256:
+        tl.store(
+            moe_inter_ptr + pair * INTER_LOCAL + offs_n,
+            tl.zeros([BLOCK_N], dtype=tl.bfloat16),
+        )
+        return
+
+    n_blk_s = (n_blk * BLOCK_N) // 128
+    w_expert_base = w_gate_up_ptr + expert_id * stride_we
+    ws_expert_base = w_gate_up_scale_ptr + expert_id * stride_wse
+    acc_gate = tl.zeros([BLOCK_N], dtype=tl.float32)
+    acc_up = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for kb in range(0, 16):
+        offs_k = kb * 128 + tl.arange(0, 128)
+        x = tl.load(x_ptr + tok * stride_x_row + offs_k).to(tl.float32)
+        wg = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :]).to(tl.float32)
+        wu = tl.load(
+            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
+        ).to(tl.float32)
+        sg = tl.load(ws_expert_base + n_blk_s * stride_wsn + kb).to(tl.float32)
+        su = tl.load(ws_expert_base + (SCALE_N + n_blk_s) * stride_wsn + kb).to(tl.float32)
+        acc_gate += tl.sum(wg * x[None, :], 1) * sg
+        acc_up += tl.sum(wu * x[None, :], 1) * su
+    act = (acc_gate * tl.sigmoid(acc_gate)) * acc_up
+    tl.store(moe_inter_ptr + pair * INTER_LOCAL + offs_n, act.to(tl.bfloat16))
+
+
+@triton.jit
+def _moe_down_combine_fp8_block128_gemv_kernel(
+    moe_inter_ptr,
+    w_down_ptr,
+    w_down_scale_ptr,
+    topk_ids_ptr,
+    topk_weights_ptr,
+    shared_out_ptr,
+    shared_gate_scale_ptr,
+    out_ptr,
+    stride_we,
+    stride_wn,
+    stride_wse,
+    stride_wsn,
+    num_active_rows,
+    BLOCK_N: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 256,
+):
+    row = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+
+    if row >= num_active_rows:
+        tl.store(out_ptr + row * 2048 + offs_n, tl.zeros([BLOCK_N], dtype=tl.bfloat16))
+        return
+
+    n_blk_s = (n_blk * BLOCK_N) // 128
+    acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+    for k in tl.static_range(0, 8):
+        pair = row * 8 + k
+        expert_id = tl.load(topk_ids_ptr + pair).to(tl.int64)
+        valid = expert_id < 256
+        safe_expert = tl.where(valid, expert_id, 0)
+        weight = tl.where(valid, tl.load(topk_weights_ptr + pair).to(tl.float32), 0.0)
+        pair_acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        ws_exp_base = w_down_scale_ptr + safe_expert * stride_wse + n_blk_s * stride_wsn
+        for k_off in range(0, INTER_LOCAL, 64):
+            offs_k = k_off + tl.arange(0, 64)
+            inter = tl.load(moe_inter_ptr + pair * INTER_LOCAL + offs_k).to(tl.float32)
+            wd = tl.load(
+                w_down_ptr
+                + safe_expert * stride_we
+                + offs_n[:, None] * stride_wn
+                + offs_k[None, :]
+            ).to(tl.float32)
+            sd = tl.load(ws_exp_base + (k_off // 128)).to(tl.float32)
+            pair_acc += tl.sum(wd * inter[None, :], 1) * sd
+        acc += weight * pair_acc
+
+    sh_scale = tl.load(shared_gate_scale_ptr + row).to(tl.float32)
+    sh_val = tl.load(shared_out_ptr + row * 2048 + offs_n).to(tl.float32)
+    tl.store(out_ptr + row * 2048 + offs_n, (acc + sh_scale * sh_val).to(tl.bfloat16))
+
+
+@triton.jit
+def _fused_moe_gate_up_silu_fp8_block128_kernel(
+    x_ptr,
+    w_gate_up_ptr,
+    w_gate_up_scale_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    moe_inter_ptr,
+    stride_x_row,
+    stride_we,
+    stride_wn,
+    stride_wse,
+    stride_wsn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 256,
+    SCALE_N: tl.constexpr = 2,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    col_blk = tl.program_id(1).to(tl.int64)
+
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    pair_ids = tl.load(sorted_pair_ids_ptr + tile_id * BLOCK_M + offs_m).to(tl.int64)
+    valid_m = pair_ids >= 0
+    tok_ids = tl.where(valid_m, pair_ids // 8, 0)
+
+    offs_n = col_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_blk_s = (col_blk * BLOCK_N) // 128
+    w_expert_base = w_gate_up_ptr + expert_id * stride_we
+    ws_expert_base = w_gate_up_scale_ptr + expert_id * stride_wse
+
+    acc_gate = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    acc_up = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+
+    for kb in range(0, 16):
+        offs_k = kb * 128 + tl.arange(0, 128)
+        x_tile = tl.load(
+            x_ptr + tok_ids[:, None] * stride_x_row + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wg_tile = tl.load(w_expert_base + offs_n[:, None] * stride_wn + offs_k[None, :]).to(
+            tl.bfloat16
+        )
+        wu_tile = tl.load(
+            w_expert_base + (INTER_LOCAL + offs_n[:, None]) * stride_wn + offs_k[None, :]
+        ).to(tl.bfloat16)
+        sg = tl.load(ws_expert_base + n_blk_s * stride_wsn + kb).to(tl.float32)
+        su = tl.load(ws_expert_base + (SCALE_N + n_blk_s) * stride_wsn + kb).to(tl.float32)
+        acc_gate += tl.dot(x_tile, tl.trans(wg_tile)) * sg
+        acc_up += tl.dot(x_tile, tl.trans(wu_tile)) * su
+
+    act = (acc_gate * tl.sigmoid(acc_gate)) * acc_up
+    tl.store(
+        moe_inter_ptr + pair_ids[:, None] * INTER_LOCAL + offs_n[None, :],
+        act.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
+def _fused_moe_down_fp8_block128_kernel(
+    moe_inter_ptr,
+    w_down_ptr,
+    w_down_scale_ptr,
+    topk_weights_ptr,
+    sorted_pair_ids_ptr,
+    expert_ids_per_tile_ptr,
+    num_valid_tiles_ptr,
+    pair_out_ptr,
+    stride_we,
+    stride_wn,
+    stride_wse,
+    stride_wsn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    INTER_LOCAL: tl.constexpr = 256,
+):
+    tile_id = tl.program_id(0).to(tl.int64)
+    n_blk = tl.program_id(1).to(tl.int64)
+
+    num_valid = tl.load(num_valid_tiles_ptr).to(tl.int64)
+    if tile_id >= num_valid:
+        return
+
+    expert_id = tl.load(expert_ids_per_tile_ptr + tile_id).to(tl.int64)
+    offs_m = tl.arange(0, BLOCK_M)
+    pair_ids = tl.load(sorted_pair_ids_ptr + tile_id * BLOCK_M + offs_m).to(tl.int64)
+    valid_m = pair_ids >= 0
+    safe_pairs = tl.where(valid_m, pair_ids, 0)
+
+    offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_blk_s = (n_blk * BLOCK_N) // 128
+    ws_exp_base = w_down_scale_ptr + expert_id * stride_wse + n_blk_s * stride_wsn
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for k_off in range(0, INTER_LOCAL, 64):
+        offs_k = k_off + tl.arange(0, 64)
+        inter_tile = tl.load(
+            moe_inter_ptr + safe_pairs[:, None] * INTER_LOCAL + offs_k[None, :],
+            mask=valid_m[:, None],
+            other=0.0,
+        )
+        wd_tile = tl.load(
+            w_down_ptr + expert_id * stride_we + offs_n[:, None] * stride_wn + offs_k[None, :]
+        ).to(tl.bfloat16)
+        sd = tl.load(ws_exp_base + (k_off // 128)).to(tl.float32)
+        acc += tl.dot(inter_tile, tl.trans(wd_tile)) * sd
+
+    weights = tl.load(topk_weights_ptr + safe_pairs, mask=valid_m, other=0.0).to(tl.float32)
+    out_tile = acc * weights[:, None]
+    tl.store(
+        pair_out_ptr + safe_pairs[:, None] * 2048 + offs_n[None, :],
+        out_tile.to(tl.bfloat16),
+        mask=valid_m[:, None],
+    )
+
+
+@triton.jit
 def _skinny_linear_kernel(
     x_ptr,
     w_ptr,
@@ -2333,8 +2559,18 @@ def sparse_moe_tp8_forward(
     pair_out_buf: torch.Tensor,
     moe_out_buf: torch.Tensor,
     num_active_rows: int,
+    w_experts_gate_up_scale: torch.Tensor | None = None,
+    w_experts_down_scale: torch.Tensor | None = None,
+    offload_staging: tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor,
+    ]
+    | None = None,
 ) -> torch.Tensor:
-    """Execute Qwen3_5 / Qwen4 SparseMoeBlock local TP shard (TP in {1,2,4,8}, CUDA-Graph-safe)."""
+    """Execute Qwen3_5 / Qwen4 SparseMoeBlock local TP shard (TP in {1,2,4,8}, BF16 & FP8 block-128)."""
     rows = normed_x.shape[0]
     inter_local = int(w_shared_down.shape[1])
     if inter_local not in (64, 128, 256, 512):
@@ -2356,82 +2592,209 @@ def sparse_moe_tp8_forward(
     )
     torch.matmul(shared_inter_buf[:rows], w_shared_down.t(), out=shared_out_buf[:rows])
 
+    active_topk_ids = topk_ids_buf
+    eff_w_gu = w_experts_gate_up
+    eff_w_d = w_experts_down
+    eff_w_gu_s = w_experts_gate_up_scale
+    eff_w_d_s = w_experts_down_scale
+    if w_experts_gate_up.device.type == "cpu":
+        if offload_staging is None:
+            raise ValueError("Host-offloaded experts require `offload_staging` GPU buffers")
+        staging_gu, staging_gu_s, staging_d, staging_d_s, remapped_ids = offload_staging
+        raw_ids = topk_ids_buf[: rows * 8]
+        valid_mask = raw_ids < 256
+        active_ids = raw_ids[valid_mask]
+        uniq_gpu, inv = torch.unique(active_ids, return_inverse=True)
+        n_uniq = int(uniq_gpu.numel())
+        if n_uniq > 0:
+            uniq_cpu = uniq_gpu.to(device="cpu", dtype=torch.int64)
+            staging_gu[:n_uniq].copy_(
+                w_experts_gate_up.index_select(0, uniq_cpu), non_blocking=True
+            )
+            staging_d[:n_uniq].copy_(
+                w_experts_down.index_select(0, uniq_cpu), non_blocking=True
+            )
+            if (
+                w_experts_gate_up_scale is not None
+                and w_experts_down_scale is not None
+                and staging_gu_s is not None
+                and staging_d_s is not None
+            ):
+                staging_gu_s[:n_uniq].copy_(
+                    w_experts_gate_up_scale.index_select(0, uniq_cpu), non_blocking=True
+                )
+                staging_d_s[:n_uniq].copy_(
+                    w_experts_down_scale.index_select(0, uniq_cpu), non_blocking=True
+                )
+        remapped_slice = remapped_ids[: rows * 8]
+        remapped_slice.fill_(256)
+        if n_uniq > 0:
+            remapped_slice[valid_mask] = inv.to(dtype=remapped_slice.dtype)
+        active_topk_ids = remapped_ids
+        eff_w_gu = staging_gu
+        eff_w_d = staging_d
+        eff_w_gu_s = staging_gu_s
+        eff_w_d_s = staging_d_s
+
+    is_fp8 = eff_w_gu.dtype == torch.float8_e4m3fn
+    if is_fp8:
+        if eff_w_gu_s is None or eff_w_d_s is None:
+            raise ValueError("FP8 block-128 MoE weights require gate_up and down scale tensors")
+        scale_n = max(1, inter_local // 128)
+
     if rows <= MOE_GEMV_MAX_ROWS:
         # With <= 32 routed pairs every 16-row expert tile holds ~1 valid row, so the tiled
         # path wastes most of each tile and launches too few CTAs; per-pair GEMVs skip the
         # align pass and fuse down-projection with the top-8 + shared-expert combine.
-        _moe_gate_up_silu_gemv_kernel[(rows * 8, inter_local // 4)](
-            normed_x,
-            w_experts_gate_up,
-            topk_ids_buf,
-            moe_inter_buf,
-            normed_x.stride(0),
-            w_experts_gate_up.stride(0),
-            w_experts_gate_up.stride(1),
-            BLOCK_N=4,
-            BLOCK_K=512,
-            INTER_LOCAL=inter_local,
-            num_warps=4,
-        )
-        _moe_down_combine_gemv_kernel[(rows, 2048 // 32)](
-            moe_inter_buf,
-            w_experts_down,
-            topk_ids_buf,
-            topk_weights_buf,
-            shared_out_buf,
-            shared_gate_scale_buf,
-            moe_out_buf,
-            w_experts_down.stride(0),
-            w_experts_down.stride(1),
-            num_active_rows,
-            BLOCK_N=32,
-            INTER_LOCAL=inter_local,
-            num_warps=2,
-        )
+        if is_fp8:
+            assert eff_w_gu_s is not None and eff_w_d_s is not None
+            _moe_gate_up_silu_fp8_block128_gemv_kernel[(rows * 8, inter_local // 4)](
+                normed_x,
+                eff_w_gu,
+                eff_w_gu_s,
+                active_topk_ids,
+                moe_inter_buf,
+                normed_x.stride(0),
+                eff_w_gu.stride(0),
+                eff_w_gu.stride(1),
+                eff_w_gu_s.stride(0),
+                eff_w_gu_s.stride(1),
+                BLOCK_N=4,
+                INTER_LOCAL=inter_local,
+                SCALE_N=scale_n,
+                num_warps=4,
+            )
+            _moe_down_combine_fp8_block128_gemv_kernel[(rows, 2048 // 32)](
+                moe_inter_buf,
+                eff_w_d,
+                eff_w_d_s,
+                active_topk_ids,
+                topk_weights_buf,
+                shared_out_buf,
+                shared_gate_scale_buf,
+                moe_out_buf,
+                eff_w_d.stride(0),
+                eff_w_d.stride(1),
+                eff_w_d_s.stride(0),
+                eff_w_d_s.stride(1),
+                num_active_rows,
+                BLOCK_N=32,
+                INTER_LOCAL=inter_local,
+                num_warps=2,
+            )
+        else:
+            _moe_gate_up_silu_gemv_kernel[(rows * 8, inter_local // 4)](
+                normed_x,
+                eff_w_gu,
+                active_topk_ids,
+                moe_inter_buf,
+                normed_x.stride(0),
+                eff_w_gu.stride(0),
+                eff_w_gu.stride(1),
+                BLOCK_N=4,
+                BLOCK_K=512,
+                INTER_LOCAL=inter_local,
+                num_warps=4,
+            )
+            _moe_down_combine_gemv_kernel[(rows, 2048 // 32)](
+                moe_inter_buf,
+                eff_w_d,
+                active_topk_ids,
+                topk_weights_buf,
+                shared_out_buf,
+                shared_gate_scale_buf,
+                moe_out_buf,
+                eff_w_d.stride(0),
+                eff_w_d.stride(1),
+                num_active_rows,
+                BLOCK_N=32,
+                INTER_LOCAL=inter_local,
+                num_warps=2,
+            )
         return moe_out_buf[:rows]
 
     max_tiles = max_moe_tiles_for_rows(rows)
     ext = get_qwen35_cuda_ext()
     stream_handle = torch.cuda.current_stream(normed_x.device).cuda_stream
     ext.launch_moe_align_block_size(
-        topk_ids_buf[: rows * 8],
+        active_topk_ids[: rows * 8],
         sorted_pair_ids_buf[: max_tiles * 16],
         expert_ids_per_tile_buf[:max_tiles],
         num_valid_tiles_buf,
         rows * 8,
         stream_handle,
     )
-    _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // 16)](
-        normed_x,
-        w_experts_gate_up,
-        sorted_pair_ids_buf,
-        expert_ids_per_tile_buf,
-        num_valid_tiles_buf,
-        moe_inter_buf,
-        normed_x.stride(0),
-        w_experts_gate_up.stride(0),
-        w_experts_gate_up.stride(1),
-        BLOCK_M=16,
-        BLOCK_N=16,
-        BLOCK_K=64,
-        INTER_LOCAL=inter_local,
-        num_warps=4,
-    )
-    _fused_moe_down_kernel[(max_tiles, 2048 // 64)](
-        moe_inter_buf,
-        w_experts_down,
-        topk_weights_buf,
-        sorted_pair_ids_buf,
-        expert_ids_per_tile_buf,
-        num_valid_tiles_buf,
-        pair_out_buf,
-        w_experts_down.stride(0),
-        w_experts_down.stride(1),
-        BLOCK_M=16,
-        BLOCK_N=64,
-        INTER_LOCAL=inter_local,
-        num_warps=4,
-    )
+    if is_fp8:
+        assert eff_w_gu_s is not None and eff_w_d_s is not None
+        _fused_moe_gate_up_silu_fp8_block128_kernel[(max_tiles, inter_local // 16)](
+            normed_x,
+            eff_w_gu,
+            eff_w_gu_s,
+            sorted_pair_ids_buf,
+            expert_ids_per_tile_buf,
+            num_valid_tiles_buf,
+            moe_inter_buf,
+            normed_x.stride(0),
+            eff_w_gu.stride(0),
+            eff_w_gu.stride(1),
+            eff_w_gu_s.stride(0),
+            eff_w_gu_s.stride(1),
+            BLOCK_M=16,
+            BLOCK_N=16,
+            INTER_LOCAL=inter_local,
+            SCALE_N=scale_n,
+            num_warps=4,
+        )
+        _fused_moe_down_fp8_block128_kernel[(max_tiles, 2048 // 64)](
+            moe_inter_buf,
+            eff_w_d,
+            eff_w_d_s,
+            topk_weights_buf,
+            sorted_pair_ids_buf,
+            expert_ids_per_tile_buf,
+            num_valid_tiles_buf,
+            pair_out_buf,
+            eff_w_d.stride(0),
+            eff_w_d.stride(1),
+            eff_w_d_s.stride(0),
+            eff_w_d_s.stride(1),
+            BLOCK_M=16,
+            BLOCK_N=64,
+            INTER_LOCAL=inter_local,
+            num_warps=4,
+        )
+    else:
+        _fused_moe_gate_up_silu_kernel[(max_tiles, inter_local // 16)](
+            normed_x,
+            eff_w_gu,
+            sorted_pair_ids_buf,
+            expert_ids_per_tile_buf,
+            num_valid_tiles_buf,
+            moe_inter_buf,
+            normed_x.stride(0),
+            eff_w_gu.stride(0),
+            eff_w_gu.stride(1),
+            BLOCK_M=16,
+            BLOCK_N=16,
+            BLOCK_K=64,
+            INTER_LOCAL=inter_local,
+            num_warps=4,
+        )
+        _fused_moe_down_kernel[(max_tiles, 2048 // 64)](
+            moe_inter_buf,
+            eff_w_d,
+            topk_weights_buf,
+            sorted_pair_ids_buf,
+            expert_ids_per_tile_buf,
+            num_valid_tiles_buf,
+            pair_out_buf,
+            eff_w_d.stride(0),
+            eff_w_d.stride(1),
+            BLOCK_M=16,
+            BLOCK_N=64,
+            INTER_LOCAL=inter_local,
+            num_warps=4,
+        )
     _moe_combine_top8_and_shared_kernel[(rows, 2048 // 256)](
         pair_out_buf,
         shared_out_buf,

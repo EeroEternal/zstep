@@ -246,6 +246,8 @@ class Qwen4LinearLayerWeights:
     w_experts_gate_up: torch.Tensor
     w_experts_down: torch.Tensor
     state_layer_idx: int
+    w_experts_gate_up_scale: torch.Tensor | None = None
+    w_experts_down_scale: torch.Tensor | None = None
 
 
 @dataclass
@@ -260,9 +262,11 @@ class Qwen4QsaLayerWeights:
     w_o_proj: torch.Tensor  # [2048, 512] bf16
     w_router_shared_gu: torch.Tensor  # [392, 2048] bf16
     w_shared_down: torch.Tensor  # [2048, 64] bf16
-    w_experts_gate_up: torch.Tensor  # [256, 128, 2048] bf16
-    w_experts_down: torch.Tensor  # [256, 2048, 64] bf16
+    w_experts_gate_up: torch.Tensor  # [256, 2*inter_local, 2048] bf16 or fp8
+    w_experts_down: torch.Tensor  # [256, 2048, inter_local] bf16 or fp8
     kv_layer_idx: int
+    w_experts_gate_up_scale: torch.Tensor | None = None
+    w_experts_down_scale: torch.Tensor | None = None
 
 
 class _Qwen4SafetensorReader:
@@ -375,7 +379,16 @@ def load_qwen4_moe_weights(
     rank: int,
     world_size: int,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    *,
+    offload_experts_to_host: bool = False,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
     inter_local = 512 // world_size
     c0 = rank * inter_local
     c1 = (rank + 1) * inter_local
@@ -401,41 +414,174 @@ def load_qwen4_moe_weights(
         .contiguous()
     )
 
+    fp8_probe_key = f"{mlp_prefix}experts.0.gate_proj.weight_scale_inv"
+    is_fp8 = fp8_probe_key in reader.weight_map
+    w_experts_gate_up_scale: torch.Tensor | None = None
+    w_experts_down_scale: torch.Tensor | None = None
+
+    if is_fp8:
+        scale_n = max(1, inter_local // 128)
+        s0 = c0 // 128
+        s1 = s0 + scale_n
+        if offload_experts_to_host:
+            w_experts_gate_up = torch.empty(
+                (256, 2 * inter_local, 2048), dtype=torch.float8_e4m3fn, pin_memory=True
+            )
+            w_experts_down = torch.empty(
+                (256, 2048, inter_local), dtype=torch.float8_e4m3fn, pin_memory=True
+            )
+            w_experts_gate_up_scale = torch.empty(
+                (256, 2 * scale_n, 16), dtype=torch.float32, pin_memory=True
+            )
+            w_experts_down_scale = torch.empty(
+                (256, 16, scale_n), dtype=torch.float32, pin_memory=True
+            )
+            for e_idx in range(256):
+                ep = f"{mlp_prefix}experts.{e_idx}."
+                w_experts_gate_up[e_idx, :inter_local].copy_(
+                    reader.get_slice(f"{ep}gate_proj.weight")[c0:c1, :]
+                )
+                w_experts_gate_up[e_idx, inter_local:].copy_(
+                    reader.get_slice(f"{ep}up_proj.weight")[c0:c1, :]
+                )
+                w_experts_down[e_idx].copy_(
+                    reader.get_slice(f"{ep}down_proj.weight")[:, c0:c1]
+                )
+                w_experts_gate_up_scale[e_idx, :scale_n].copy_(
+                    reader.get_slice(f"{ep}gate_proj.weight_scale_inv")[s0:s1, :]
+                )
+                w_experts_gate_up_scale[e_idx, scale_n:].copy_(
+                    reader.get_slice(f"{ep}up_proj.weight_scale_inv")[s0:s1, :]
+                )
+                w_experts_down_scale[e_idx].copy_(
+                    reader.get_slice(f"{ep}down_proj.weight_scale_inv")[:, s0:s1]
+                )
+        else:
+            w_experts_gate_up = torch.empty(
+                (256, 2 * inter_local, 2048), dtype=torch.float8_e4m3fn, device=device
+            )
+            w_experts_down = torch.empty(
+                (256, 2048, inter_local), dtype=torch.float8_e4m3fn, device=device
+            )
+            w_experts_gate_up_scale = torch.empty(
+                (256, 2 * scale_n, 16), dtype=torch.float32, device=device
+            )
+            w_experts_down_scale = torch.empty(
+                (256, 16, scale_n), dtype=torch.float32, device=device
+            )
+            for e_idx in range(256):
+                ep = f"{mlp_prefix}experts.{e_idx}."
+                w_experts_gate_up[e_idx, :inter_local].copy_(
+                    reader.get_slice(f"{ep}gate_proj.weight")[c0:c1, :].to(
+                        device=device, dtype=torch.float8_e4m3fn, non_blocking=True
+                    )
+                )
+                w_experts_gate_up[e_idx, inter_local:].copy_(
+                    reader.get_slice(f"{ep}up_proj.weight")[c0:c1, :].to(
+                        device=device, dtype=torch.float8_e4m3fn, non_blocking=True
+                    )
+                )
+                w_experts_down[e_idx].copy_(
+                    reader.get_slice(f"{ep}down_proj.weight")[:, c0:c1].to(
+                        device=device, dtype=torch.float8_e4m3fn, non_blocking=True
+                    )
+                )
+                w_experts_gate_up_scale[e_idx, :scale_n].copy_(
+                    reader.get_slice(f"{ep}gate_proj.weight_scale_inv")[s0:s1, :].to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
+                )
+                w_experts_gate_up_scale[e_idx, scale_n:].copy_(
+                    reader.get_slice(f"{ep}up_proj.weight_scale_inv")[s0:s1, :].to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
+                )
+                w_experts_down_scale[e_idx].copy_(
+                    reader.get_slice(f"{ep}down_proj.weight_scale_inv")[:, s0:s1].to(
+                        device=device, dtype=torch.float32, non_blocking=True
+                    )
+                )
+        return (
+            w_router_shared_gu,
+            w_shared_down,
+            w_experts_gate_up,
+            w_experts_down,
+            w_experts_gate_up_scale,
+            w_experts_down_scale,
+        )
+
     gu_key = f"{mlp_prefix}experts.gate_up_proj"
     if gu_key in reader.weight_map:
         gu_sl = reader.get_slice(gu_key)
-        eg = gu_sl[:, c0:c1, :].to(device=device, dtype=torch.bfloat16, non_blocking=True)
-        eu = gu_sl[:, 512 + c0 : 512 + c1, :].to(
-            device=device, dtype=torch.bfloat16, non_blocking=True
-        )
-        w_experts_gate_up = torch.cat([eg, eu], dim=1).contiguous()
-        del eg, eu
-        w_experts_down = (
-            reader.get_slice(f"{mlp_prefix}experts.down_proj")[:, :, c0:c1]
-            .to(device=device, dtype=torch.bfloat16, non_blocking=True)
-            .contiguous()
-        )
+        if offload_experts_to_host:
+            w_experts_gate_up = torch.empty(
+                (256, 2 * inter_local, 2048), dtype=torch.bfloat16, pin_memory=True
+            )
+            w_experts_gate_up[:, :inter_local].copy_(gu_sl[:, c0:c1, :])
+            w_experts_gate_up[:, inter_local:].copy_(gu_sl[:, 512 + c0 : 512 + c1, :])
+            w_experts_down = torch.empty(
+                (256, 2048, inter_local), dtype=torch.bfloat16, pin_memory=True
+            )
+            w_experts_down.copy_(reader.get_slice(f"{mlp_prefix}experts.down_proj")[:, :, c0:c1])
+        else:
+            eg = gu_sl[:, c0:c1, :].to(device=device, dtype=torch.bfloat16, non_blocking=True)
+            eu = gu_sl[:, 512 + c0 : 512 + c1, :].to(
+                device=device, dtype=torch.bfloat16, non_blocking=True
+            )
+            w_experts_gate_up = torch.cat([eg, eu], dim=1).contiguous()
+            del eg, eu
+            w_experts_down = (
+                reader.get_slice(f"{mlp_prefix}experts.down_proj")[:, :, c0:c1]
+                .to(device=device, dtype=torch.bfloat16, non_blocking=True)
+                .contiguous()
+            )
     else:
-        gu_parts = []
-        down_parts = []
-        for e_idx in range(256):
-            ep = f"{mlp_prefix}experts.{e_idx}."
-            eg = reader.get_slice(f"{ep}gate_proj.weight")[c0:c1, :].to(
-                device=device, dtype=torch.bfloat16, non_blocking=True
+        if offload_experts_to_host:
+            w_experts_gate_up = torch.empty(
+                (256, 2 * inter_local, 2048), dtype=torch.bfloat16, pin_memory=True
             )
-            eu = reader.get_slice(f"{ep}up_proj.weight")[c0:c1, :].to(
-                device=device, dtype=torch.bfloat16, non_blocking=True
+            w_experts_down = torch.empty(
+                (256, 2048, inter_local), dtype=torch.bfloat16, pin_memory=True
             )
-            gu_parts.append(torch.cat([eg, eu], dim=0))
-            down_parts.append(
-                reader.get_slice(f"{ep}down_proj.weight")[:, c0:c1].to(
+            for e_idx in range(256):
+                ep = f"{mlp_prefix}experts.{e_idx}."
+                w_experts_gate_up[e_idx, :inter_local].copy_(
+                    reader.get_slice(f"{ep}gate_proj.weight")[c0:c1, :]
+                )
+                w_experts_gate_up[e_idx, inter_local:].copy_(
+                    reader.get_slice(f"{ep}up_proj.weight")[c0:c1, :]
+                )
+                w_experts_down[e_idx].copy_(
+                    reader.get_slice(f"{ep}down_proj.weight")[:, c0:c1]
+                )
+        else:
+            gu_parts = []
+            down_parts = []
+            for e_idx in range(256):
+                ep = f"{mlp_prefix}experts.{e_idx}."
+                eg = reader.get_slice(f"{ep}gate_proj.weight")[c0:c1, :].to(
                     device=device, dtype=torch.bfloat16, non_blocking=True
                 )
-            )
-        w_experts_gate_up = torch.stack(gu_parts, dim=0).contiguous()
-        w_experts_down = torch.stack(down_parts, dim=0).contiguous()
+                eu = reader.get_slice(f"{ep}up_proj.weight")[c0:c1, :].to(
+                    device=device, dtype=torch.bfloat16, non_blocking=True
+                )
+                gu_parts.append(torch.cat([eg, eu], dim=0))
+                down_parts.append(
+                    reader.get_slice(f"{ep}down_proj.weight")[:, c0:c1].to(
+                        device=device, dtype=torch.bfloat16, non_blocking=True
+                    )
+                )
+            w_experts_gate_up = torch.stack(gu_parts, dim=0).contiguous()
+            w_experts_down = torch.stack(down_parts, dim=0).contiguous()
 
-    return w_router_shared_gu, w_shared_down, w_experts_gate_up, w_experts_down
+    return (
+        w_router_shared_gu,
+        w_shared_down,
+        w_experts_gate_up,
+        w_experts_down,
+        w_experts_gate_up_scale,
+        w_experts_down_scale,
+    )
 
 
 def load_qwen4_qsa_layer_weights(
@@ -445,6 +591,8 @@ def load_qwen4_qsa_layer_weights(
     world_size: int,
     kv_layer_idx: int,
     device: torch.device,
+    *,
+    offload_experts_to_host: bool = False,
 ) -> Qwen4QsaLayerWeights:
     attn_hc = load_qwen4_hc_weights(
         reader, f"{layer_prefix}attn_hyper_connection.", device, has_inject=True
@@ -457,7 +605,16 @@ def load_qwen4_qsa_layer_weights(
         w_shared_down,
         w_experts_gate_up,
         w_experts_down,
-    ) = load_qwen4_moe_weights(reader, f"{layer_prefix}mlp.", rank, world_size, device)
+        w_experts_gate_up_scale,
+        w_experts_down_scale,
+    ) = load_qwen4_moe_weights(
+        reader,
+        f"{layer_prefix}mlp.",
+        rank,
+        world_size,
+        device,
+        offload_experts_to_host=offload_experts_to_host,
+    )
 
     n_q_local = 16 // world_size
     q_rows = n_q_local * 512
@@ -526,6 +683,8 @@ def load_qwen4_qsa_layer_weights(
         w_experts_gate_up=w_experts_gate_up,
         w_experts_down=w_experts_down,
         kv_layer_idx=kv_layer_idx,
+        w_experts_gate_up_scale=w_experts_gate_up_scale,
+        w_experts_down_scale=w_experts_down_scale,
     )
 
 
@@ -581,10 +740,35 @@ class Qwen4StepRunner:
         self.runtime_config: WorkerRuntimeConfig = (
             runtime_config if runtime_config is not None else WorkerRuntimeConfig.from_env()
         )
-        ple_mode = self.runtime_config.qwen4_ple_offload
-        self.ple_host_offload: bool = (
-            self.world_size == 1 if ple_mode == "auto" else ple_mode == "on"
+        cfg_json = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+        qcfg = cfg_json.get("quantization_config") or cfg_json.get("text_config", {}).get(
+            "quantization_config"
         )
+        self.is_fp8_checkpoint: bool = (
+            isinstance(qcfg, dict) and str(qcfg.get("quant_method", "")).lower() == "fp8"
+        )
+        total_vram_gib = torch.cuda.get_device_properties(self.device).total_memory / (1024.0**3)
+        ple_mode = self.runtime_config.qwen4_ple_offload
+        if ple_mode == "auto":
+            self.ple_host_offload: bool = (
+                self.world_size == 1
+                or (
+                    total_vram_gib < 42.0
+                    and (
+                        self.world_size == 2
+                        or (self.world_size == 4 and not self.is_fp8_checkpoint)
+                    )
+                )
+            )
+        else:
+            self.ple_host_offload = ple_mode == "on"
+        offload_cfg = self.runtime_config.qwen4_expert_offload_layers
+        if offload_cfg >= 0:
+            self.expert_offload_layers: int = min(offload_cfg, self.config.num_hidden_layers)
+        elif self.world_size == 1 and total_vram_gib < 42.0:
+            self.expert_offload_layers = 16 if self.is_fp8_checkpoint else 32
+        else:
+            self.expert_offload_layers = 0
         self.max_model_len: int = min(
             int(self.runtime_config.max_model_len),
             self.config.max_position_embeddings,
@@ -984,6 +1168,34 @@ class Qwen4StepRunner:
         self.num_valid_tiles_buf: torch.Tensor = torch.zeros(
             1, dtype=torch.int32, device=self.device
         )
+        self._expert_offload_staging: (
+            tuple[
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor,
+                torch.Tensor | None,
+                torch.Tensor,
+            ]
+            | None
+        ) = None
+        if self.expert_offload_layers > 0:
+            stage_dtype = torch.float8_e4m3fn if self.is_fp8_checkpoint else torch.bfloat16
+            scale_n = max(1, self.inter_local // 128)
+            self._expert_offload_staging = (
+                torch.empty(
+                    (256, 2 * self.inter_local, 2048), dtype=stage_dtype, device=self.device
+                ),
+                torch.empty((256, 2 * scale_n, 16), dtype=torch.float32, device=self.device)
+                if self.is_fp8_checkpoint
+                else None,
+                torch.empty(
+                    (256, 2048, self.inter_local), dtype=stage_dtype, device=self.device
+                ),
+                torch.empty((256, 16, scale_n), dtype=torch.float32, device=self.device)
+                if self.is_fp8_checkpoint
+                else None,
+                torch.empty_like(self.topk_ids_buf),
+            )
         self.moe_inter_buf: torch.Tensor = torch.empty(
             (mt * 8, self.inter_local), dtype=torch.bfloat16, device=self.device
         )
@@ -1154,6 +1366,9 @@ class Qwen4StepRunner:
                 self.ple = self._load_ple_weights(reader, f"{lp}ple.", layer_i)
 
             ltype = self.config.layer_types[layer_i]
+            offload_this_layer = (
+                layer_i >= self.config.num_hidden_layers - self.expert_offload_layers
+            )
             if ltype == "linear_attention":
                 attn_hc = load_qwen4_hc_weights(
                     reader, f"{lp}attn_hyper_connection.", self.device, has_inject=True
@@ -1166,7 +1381,16 @@ class Qwen4StepRunner:
                     w_shared_down,
                     w_experts_gate_up,
                     w_experts_down,
-                ) = load_qwen4_moe_weights(reader, f"{lp}mlp.", r, ws, self.device)
+                    w_experts_gate_up_scale,
+                    w_experts_down_scale,
+                ) = load_qwen4_moe_weights(
+                    reader,
+                    f"{lp}mlp.",
+                    r,
+                    ws,
+                    self.device,
+                    offload_experts_to_host=offload_this_layer,
+                )
 
                 qkv_sl = reader.get_slice(f"{lp}linear_attn.in_proj_qkv.weight")
                 z_sl = reader.get_slice(f"{lp}linear_attn.in_proj_z.weight")
@@ -1239,12 +1463,22 @@ class Qwen4StepRunner:
                         w_experts_gate_up=w_experts_gate_up,
                         w_experts_down=w_experts_down,
                         state_layer_idx=lin_idx,
+                        w_experts_gate_up_scale=w_experts_gate_up_scale,
+                        w_experts_down_scale=w_experts_down_scale,
                     )
                 )
                 lin_idx += 1
             else:
                 self.layers.append(
-                    load_qwen4_qsa_layer_weights(reader, lp, r, ws, kv_idx, self.device)
+                    load_qwen4_qsa_layer_weights(
+                        reader,
+                        lp,
+                        r,
+                        ws,
+                        kv_idx,
+                        self.device,
+                        offload_experts_to_host=offload_this_layer,
+                    )
                 )
                 kv_idx += 1
 
@@ -1285,17 +1519,39 @@ class Qwen4StepRunner:
             ngram_shard = torch.empty(
                 (total_local_rows, 128), dtype=torch.bfloat16, device=self.device
             )
+        ple_scale_key = f"{ple_prefix}ple_embedding.ngram_embedding.weight_scale"
+        ple_weight_scale_cpu: torch.Tensor | None = None
+        ple_weight_scale_gpu: torch.Tensor | None = None
+        if ple_scale_key in reader.weight_map:
+            ple_weight_scale_cpu = (
+                reader.get_slice(ple_scale_key)[:].to(dtype=torch.float32).reshape(1)
+            )
+            if not self.ple_host_offload:
+                ple_weight_scale_gpu = ple_weight_scale_cpu.to(
+                    device=self.device, non_blocking=True
+                )
         cursor = 0
         for offset_i, s_idx in enumerate(range(start_shard, end_shard)):
             s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
             n_rows = shard_rows[offset_i]
             chunk = reader.get_slice(s_key)[:]
             if self.ple_host_offload:
+                if ple_weight_scale_cpu is not None:
+                    chunk = (chunk.to(dtype=torch.float32) * ple_weight_scale_cpu).to(
+                        dtype=torch.bfloat16
+                    )
+                elif chunk.dtype != torch.bfloat16:
+                    chunk = chunk.to(dtype=torch.bfloat16)
                 ngram_shard[cursor : cursor + n_rows].copy_(chunk)
             else:
-                ngram_shard[cursor : cursor + n_rows].copy_(
-                    chunk.to(device=self.device, dtype=torch.bfloat16, non_blocking=True)
-                )
+                gpu_chunk = chunk.to(device=self.device, non_blocking=True)
+                if ple_weight_scale_gpu is not None:
+                    gpu_chunk = (gpu_chunk.to(dtype=torch.float32) * ple_weight_scale_gpu).to(
+                        dtype=torch.bfloat16
+                    )
+                elif gpu_chunk.dtype != torch.bfloat16:
+                    gpu_chunk = gpu_chunk.to(dtype=torch.bfloat16)
+                ngram_shard[cursor : cursor + n_rows].copy_(gpu_chunk)
             cursor += n_rows
         row_end = row_start + total_local_rows
 
@@ -1713,6 +1969,9 @@ class Qwen4StepRunner:
                 pair_out_buf=self.pair_out_buf,
                 moe_out_buf=self.moe_out_buf,
                 num_active_rows=bucket,
+                w_experts_gate_up_scale=lw.w_experts_gate_up_scale,
+                w_experts_down_scale=lw.w_experts_down_scale,
+                offload_staging=self._expert_offload_staging,
             )
             moe_reduced = moe_local if self.world_size == 1 else reduced
             if self.world_size > 1:
@@ -1997,6 +2256,9 @@ class Qwen4StepRunner:
                 pair_out_buf=self.pair_out_buf,
                 moe_out_buf=self.moe_out_buf,
                 num_active_rows=total_tokens,
+                w_experts_gate_up_scale=lw.w_experts_gate_up_scale,
+                w_experts_down_scale=lw.w_experts_down_scale,
+                offload_staging=self._expert_offload_staging,
             )
             moe_reduced = moe_local if self.world_size == 1 else reduced
             if self.world_size > 1:
@@ -2112,6 +2374,39 @@ class Qwen4StepRunner:
         buckets = [b for b in DECODE_GRAPH_BUCKETS if b <= self.max_graph_bucket]
         if not buckets or buckets[-1] != self.max_graph_bucket:
             buckets.append(self.max_graph_bucket)
+
+        if self.expert_offload_layers > 0:
+            for b in buckets:
+                self.dec_token_ids_gpu[:b].zero_()
+                self.dec_positions_gpu[:b].zero_()
+                self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
+                self.dec_seq_lens_gpu[:b].zero_()
+                self._run_decode_bucket_forward(b)
+            if self.verify_buckets:
+                width = self.num_spec_tokens + 1
+                for b in self.verify_buckets:
+                    rows = b * width
+                    self.token_ids_gpu[:rows].zero_()
+                    self.positions_gpu[:rows].copy_(
+                        torch.arange(rows, dtype=torch.int32, device=self.device) % width
+                    )
+                    self.req_slot_ids_gpu[:rows].fill_(self.dummy_slot)
+                    self.seq_lens_gpu[:b].fill_(width)
+                    self.query_start_loc_gpu[: b + 1].copy_(
+                        torch.arange(b + 1, dtype=torch.int32, device=self.device) * width
+                    )
+                    self.sample_rows_gpu[:rows].copy_(
+                        torch.arange(rows, dtype=torch.int32, device=self.device)
+                    )
+                    self._run_prefill_varlen_forward(
+                        total_tokens=rows,
+                        num_seqs=b,
+                        num_sample_rows=rows,
+                        max_q_len=width,
+                    )
+            torch.cuda.synchronize(self.device)
+            self._barrier()
+            return
 
         graph_pool = torch.cuda.graph_pool_handle()
         capture_stream = torch.cuda.Stream(device=self.device)
@@ -2323,13 +2618,18 @@ class Qwen4StepRunner:
             io_end = self._dec_pt_offset + pt_end
             self.dec_io_gpu[:io_end].copy_(self.dec_io_cpu[parity, :io_end], non_blocking=True)
 
-            self.decode_graphs[bucket].replay()
+            if bucket in self.decode_graphs:
+                self.decode_graphs[bucket].replay()
+                used_decode_graph = True
+            else:
+                self._run_decode_bucket_forward(bucket)
+                used_decode_graph = False
             if self.exec_auditor.enabled:
                 self.exec_auditor.record_graph_step(
                     phase="decode",
                     num_tokens=num_seqs,
                     bucket=bucket,
-                    used_graph=True,
+                    used_graph=used_decode_graph,
                 )
                 ar_algo = (
                     "local_tp1"

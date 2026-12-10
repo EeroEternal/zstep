@@ -380,6 +380,8 @@ class Qwen4MtpDrafter:
             pair_out_buf=runner.pair_out_buf,
             moe_out_buf=runner.moe_out_buf,
             num_active_rows=rows,
+            w_experts_gate_up_scale=self.layer.w_experts_gate_up_scale,
+            w_experts_down_scale=self.layer.w_experts_down_scale,
         )
         if rows == 1:
             runner._all_reduce_decode(moe, output=reduced)
