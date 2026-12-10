@@ -22,7 +22,7 @@ import torch.distributed as dist
 
 _P2P_SYM_SLOT_BYTES = 8 * 1024 * 1024
 _P2P_SYM_TOTAL_BYTES = 8192 + 4 * _P2P_SYM_SLOT_BYTES
-_P2P_MC_SYM_SLOT_BYTES = 16 * 1024 * 1024
+_P2P_MC_SYM_SLOT_BYTES = 32 * 1024 * 1024
 _P2P_MC_SYM_TOTAL_BYTES = 16384 + 4 * _P2P_MC_SYM_SLOT_BYTES
 # Small messages (<=64 KB/rank) run on world_size cores with minimum dispatch overhead;
 # larger messages (>64 KB/rank, up to 16 MB total/slot) run on 32-core multi-core HCCS P2P

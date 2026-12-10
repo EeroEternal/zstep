@@ -4246,6 +4246,11 @@ class DeepSeekV41AscendStepRunner:
             if use_seq_shared and seq_valid_swa is not None and seq_base_swa_slots is not None
             else None
         )
+        base_swa_topk: torch.Tensor | None = (
+            torch.where(valid_swa, base_swa_win_slots, minus_one_i32_scalar)
+            if valid_swa is not None and base_swa_win_slots is not None
+            else None
+        )
         mixed_swa_rel_list = [
             torch.where(r_v_swa, r_b_swa, minus_one_i32_scalar)
             for (_, _, _, _, r_v_swa, r_b_swa, _) in mixed_regions
@@ -4660,17 +4665,32 @@ class DeepSeekV41AscendStepRunner:
                 else:
                     ascend_ops.dense_bf16_gemm(qr, lw.wq_b_bf16.t(), out=q_flat)
                 q = q_flat.view(rows, self.local_heads, self.head_dim)
-            ascend_ops.apply_rope_inplace(
-                q,
-                cos_sin,
-                pos_i32,
-                rope_dim=self.rope_dim,
-                inverse=False,
-                cos_interleave=cos_int,
-                sin_interleave=sin_int,
-                cos_step=cos_step,
-                sin_step=sin_step,
+            # Stage-0 batched forward Q-RoPE fusion is a net win on `mix_seq_shared_mla_v2`
+            # (all-core pass before SyncAll), whereas `mix_sparse_prefill_mla` runs per-query
+            # steps and is faster with the standalone 48-core `apply_rope_inplace` + fused SWA base.
+            defer_q_rope = (
+                use_ascendc
+                and self.rope_dim == 64
+                and self._mix_mla_enabled
+                and self._mla_mix_ws_buf is not None
+                and self.local_heads <= 16
+                and ext_attn is not None
+                and ext_attn.has_mix_seq_shared_mla_v2()
+                and not (use_mixed_shared and mixed_regions)
+                and (use_seq_shared or prefill_seq_specs is not None)
             )
+            if not defer_q_rope:
+                ascend_ops.apply_rope_inplace(
+                    q,
+                    cos_sin,
+                    pos_i32,
+                    rope_dim=self.rope_dim,
+                    inverse=False,
+                    cos_interleave=cos_int,
+                    sin_interleave=sin_int,
+                    cos_step=cos_step,
+                    sin_step=sin_step,
+                )
 
             attn_o = self.attn_out_buf[:rows]
             use_wo_a_i8 = lw.wo_a_i8_groups is not None
@@ -5068,6 +5088,7 @@ class DeepSeekV41AscendStepRunner:
                         mla_slots_i32=seq_mla_safe if use_mix_ss else None,
                         layer_swa_base=layer_swa_base,
                         use_mix_mla=use_mix_ss,
+                        fuse_q_rope=defer_q_rope,
                     )
                     ran_seq_shared = True
 
@@ -5235,6 +5256,7 @@ class DeepSeekV41AscendStepRunner:
                             mla_slots_i32=seq_mla_safe if use_mix_pf else None,
                             layer_swa_base=layer_swa_base,
                             use_mix_mla=use_mix_pf,
+                            fuse_q_rope=defer_q_rope,
                         )
                         all_inv_done = all_inv_done and done_s
                     if prefill_active_end < rows:
@@ -5259,26 +5281,62 @@ class DeepSeekV41AscendStepRunner:
                     )
                     valid_swa = valid_win & (phys_swa_p > 0)
                     base_swa_win_slots = (phys_swa_p * 128 + (safe_wp % 128)).to(torch.int32)
-                layer_swa_topk = torch.where(
-                    valid_swa,
-                    base_swa_win_slots + layer_swa_base,
-                    torch.full_like(base_swa_win_slots, -1),
-                )
-                if lw.compress_ratio > 0 and self.has_mla_compressor:
-                    self.shared_full_topk_buf[:rows, :128].copy_(layer_swa_topk)
-                    max_c_layer = min(
-                        self.index_topk, max_seq_len_bound // max(lw.compress_ratio, 1)
+                    base_swa_topk = torch.where(
+                        valid_swa, base_swa_win_slots, minus_one_i32_scalar
                     )
-                    attn_topk = self.shared_full_topk_buf[:rows, : 128 + max_c_layer]
+                max_c_layer = (
+                    min(self.index_topk, max_seq_len_bound // max(lw.compress_ratio, 1))
+                    if (lw.compress_ratio > 0 and self.has_mla_compressor)
+                    else 0
+                )
+                k_topk_layer = 128 + max_c_layer
+                use_mix_sparse_swa = (
+                    base_swa_topk is not None
+                    and self._mix_sparse_prefill_enabled
+                    and self._mla_mix_ws_buf is not None
+                    and ext_attn is not None
+                    and ext_attn.has_mix_sparse_prefill_mla_v2()
+                    and attn_backend == "auto"
+                    and self.device.type == "npu"
+                    and 0 < self.local_heads <= 64
+                    and 0 < k_topk_layer <= 640
+                    and q.dtype == torch.bfloat16
+                    and attn_o.dtype == torch.bfloat16
+                    and self.kv_arena.dtype == torch.bfloat16
+                    and (
+                        int(self._mla_mix_ws_buf.numel())
+                        * int(self._mla_mix_ws_buf.element_size())
+                    )
+                    >= ascend_ops.mix_sparse_prefill_mla_ws_bytes(
+                        self.local_heads, k_topk_layer
+                    )
+                )
+                if use_mix_sparse_swa:
+                    attn_topk_arg: torch.Tensor | None = (
+                        self.shared_full_topk_buf[:rows, 128 : 128 + max_c_layer]
+                        if max_c_layer > 0
+                        else None
+                    )
+                    swa_base_arg: torch.Tensor | None = base_swa_topk
                 else:
-                    self.swa_topk_buf[:rows].copy_(layer_swa_topk)
-                    attn_topk = self.swa_topk_buf[:rows]
+                    layer_swa_topk = torch.where(
+                        valid_swa,
+                        base_swa_win_slots + layer_swa_base,
+                        minus_one_i32_scalar,
+                    )
+                    if max_c_layer > 0:
+                        self.shared_full_topk_buf[:rows, :128].copy_(layer_swa_topk)
+                        attn_topk_arg = self.shared_full_topk_buf[:rows, :k_topk_layer]
+                    else:
+                        self.swa_topk_buf[:rows].copy_(layer_swa_topk)
+                        attn_topk_arg = self.swa_topk_buf[:rows]
+                    swa_base_arg = None
 
                 res_mla = ascend_ops.sparse_mla_forward(
                     q,
                     self.kv_arena,
                     lw.attn_sink_f32,
-                    attn_topk,
+                    attn_topk_arg,
                     out=attn_o,
                     sm_scale=self.sm_scale,
                     part_o=self.mla_part_o,
@@ -5293,6 +5351,10 @@ class DeepSeekV41AscendStepRunner:
                     heads_per_group=8,
                     mix_ws_buf=self._mla_mix_ws_buf,
                     use_mix_sparse=self._mix_sparse_prefill_enabled,
+                    swa_base_i32=swa_base_arg,
+                    layer_swa_base=layer_swa_base,
+                    k_topk=k_topk_layer,
+                    fuse_q_rope=defer_q_rope,
                 )
                 if isinstance(res_mla, tuple):
                     inv_rope_done = res_mla[1]

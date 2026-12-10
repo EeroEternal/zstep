@@ -308,7 +308,10 @@ impl ServeArgs {
                     "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
                 )
             });
-        let env_backend = std::env::var("ZSTEP_BACKEND").ok();
+        let env_backend = resolve_runtime_backend(
+            std::env::var("ZSTEP_BACKEND").ok().as_deref(),
+            host_has_ascend_npu(),
+        );
         Self::parse_with_runtime_env(
             argv,
             env_api_key.as_deref(),
@@ -611,12 +614,12 @@ impl ServeArgs {
                 }
             }
         };
-        let default_max_spec_batch = if is_dsv41 && speculative_method == SpeculativeMethod::Dspark
-        {
-            12usize
-        } else {
-            0usize
-        };
+        let default_max_spec_batch =
+            if is_dsv41 && speculative_method == SpeculativeMethod::Dspark && !is_ascend_backend {
+                12usize
+            } else {
+                0usize
+            };
         let allow_stochastic_verify = ((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
             || (is_dsv41 && speculative_method == SpeculativeMethod::Dspark))
             && !is_ascend_backend
@@ -1005,6 +1008,26 @@ pub(super) fn is_hy4_flash_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| zs_tokenizer::is_hy4_flash_model_type(&kind))
+}
+
+pub(super) fn host_has_ascend_npu() -> bool {
+    Path::new("/dev/davinci_manager").exists() || Path::new("/dev/davinci0").exists()
+}
+
+pub(super) fn resolve_runtime_backend(
+    env_backend: Option<&str>,
+    has_ascend_npu: bool,
+) -> Option<String> {
+    match env_backend.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) if !v.eq_ignore_ascii_case("auto") => Some(v.to_owned()),
+        other => {
+            if has_ascend_npu {
+                Some("ascend".to_owned())
+            } else {
+                other.map(str::to_owned)
+            }
+        }
+    }
 }
 
 pub(super) fn unique_shm_name(label: &str) -> String {

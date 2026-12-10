@@ -2652,7 +2652,7 @@ extern "C" __global__ __aicore__ void dsv41_qkv_norm_rope_scatter(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 76 * 1024);
+    pipe.InitBuffer(ub, 84 * 1024);
 
     uint32_t off = 0;
     auto qNwBf16 = UbAlloc<bfloat16_t>(ub, q_dim, off);
@@ -2668,10 +2668,33 @@ extern "C" __global__ __aicore__ void dsv41_qkv_norm_rope_scatter(
     auto kvOutBf16 = UbAlloc<bfloat16_t>(ub, kv_dim, off);
     auto qWorkFp32 = UbAlloc<float>(ub, q_dim, off);
     auto csFp32 = UbAlloc<float>(ub, 64, off);
+    auto cRepFp32 = UbAlloc<float>(ub, 64, off);
+    auto sRepFp32 = UbAlloc<float>(ub, 64, off);
+    auto xSwapFp32 = UbAlloc<float>(ub, 64, off);
+    auto signVec = UbAlloc<float>(ub, 64, off);
+    auto cDupOff = UbAlloc<uint32_t>(ub, 64, off);
+    auto sDupOff = UbAlloc<uint32_t>(ub, 64, off);
+    auto swapOff = UbAlloc<uint32_t>(ub, 64, off);
     auto redBuf = UbAlloc<float>(ub, 64, off);
+    auto redOut = UbAlloc<float>(ub, 16, off);
     auto maxBuf = UbAlloc<float>(ub, 8, off);
     auto posBuf = UbAlloc<int32_t>(ub, 8, off);
     auto slotBuf = UbAlloc<int64_t>(ub, 4, off);
+
+    for (int32_t k = 0; k < 32; ++k) {
+        int32_t i0 = 2 * k;
+        int32_t i1 = i0 + 1;
+        cDupOff.SetValue(i0, static_cast<uint32_t>(i0 * 4));
+        cDupOff.SetValue(i1, static_cast<uint32_t>(i0 * 4));
+        sDupOff.SetValue(i0, static_cast<uint32_t>(i1 * 4));
+        sDupOff.SetValue(i1, static_cast<uint32_t>(i1 * 4));
+        swapOff.SetValue(i0, static_cast<uint32_t>(i1 * 4));
+        swapOff.SetValue(i1, static_cast<uint32_t>(i0 * 4));
+        signVec.SetValue(i0, -1.0f);
+        signVec.SetValue(i1, 1.0f);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
 
     AscendC::GlobalTensor<bfloat16_t> qkvG, qNwG, kvNwG, qrOutG, kvArenaG;
     AscendC::GlobalTensor<float> csG, qrScG;
@@ -2723,30 +2746,28 @@ extern "C" __global__ __aicore__ void dsv41_qkv_norm_rope_scatter(
         if (p < 0) p = 0;
         int64_t swa_slot = slotBuf.GetValue(0);
         AscendC::DataCopy(csFp32, csG[static_cast<int64_t>(p) * 64], 64);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
         AscendC::Cast(qFp32, inBf16[0], AscendC::RoundMode::CAST_NONE, q_dim);
         AscendC::Cast(kvFp32, inBf16[q_dim], AscendC::RoundMode::CAST_NONE, kv_dim);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::PipeBarrier<PIPE_V>();
 
-        // 1. Q & KV RMSNorm
+        // 1. Vectorized Q & KV RMSNorm (2-level WholeReduceSum -> 2 scalar reads)
         AscendC::Mul(qSqFp32, qFp32, qFp32, q_dim);
         AscendC::Mul(kvSqFp32, kvFp32, kvFp32, kv_dim);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::WholeReduceSum(redBuf, qSqFp32, 64, n_rep_q, 1, 1, 8);
         AscendC::WholeReduceSum(redBuf[32], kvSqFp32, 64, n_rep_kv, 1, 1, 8);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WholeReduceSum(redOut, redBuf, static_cast<uint64_t>(n_rep_q), 1, 1, 1, 8);
+        AscendC::WholeReduceSum(redOut[8], redBuf[32], static_cast<uint64_t>(n_rep_kv), 1, 1, 1, 8);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
-        float q_sum = 0.0f;
-        for (int32_t i = 0; i < n_rep_q; ++i) {
-            q_sum += redBuf.GetValue(i);
-        }
-        float kv_sum = 0.0f;
-        for (int32_t i = 0; i < n_rep_kv; ++i) {
-            kv_sum += redBuf.GetValue(32 + i);
-        }
+        float q_sum = redOut.GetValue(0);
+        float kv_sum = redOut.GetValue(8);
         float rrms_q = 1.0f / sqrt(q_sum * inv_q + eps);
         float rrms_kv = 1.0f / sqrt(kv_sum * inv_kv + eps);
 
@@ -2760,21 +2781,21 @@ extern "C" __global__ __aicore__ void dsv41_qkv_norm_rope_scatter(
             AscendC::Cast(qOutBf16, qFp32, AscendC::RoundMode::CAST_RINT, q_dim);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         }
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
 
-        // 2. Interleaved YaRN RoPE on last 64 elements of kvFp32
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-        for (int32_t k = 0; k < 32; ++k) {
-            float xe = kvFp32.GetValue(rope_off + 2 * k);
-            float xo = kvFp32.GetValue(rope_off + 2 * k + 1);
-            float c = csFp32.GetValue(2 * k);
-            float s = csFp32.GetValue(2 * k + 1);
-            kvFp32.SetValue(rope_off + 2 * k, xe * c - xo * s);
-            kvFp32.SetValue(rope_off + 2 * k + 1, xe * s + xo * c);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        // 2. 100% Vectorized Interleaved YaRN RoPE on last 64 elements of kvFp32
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+        AscendC::Gather(cRepFp32, csFp32, cDupOff, 0, 64);
+        AscendC::Gather(sRepFp32, csFp32, sDupOff, 0, 64);
+        AscendC::Gather(xSwapFp32, kvFp32[rope_off], swapOff, 0, 64);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(sRepFp32, sRepFp32, signVec, 64);
+        AscendC::Mul(kvFp32[rope_off], kvFp32[rope_off], cRepFp32, 64);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(xSwapFp32, xSwapFp32, sRepFp32, 64);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(kvFp32[rope_off], kvFp32[rope_off], xSwapFp32, 64);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(kvOutBf16, kvFp32, AscendC::RoundMode::CAST_RINT, kv_dim);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
 
@@ -2784,6 +2805,8 @@ extern "C" __global__ __aicore__ void dsv41_qkv_norm_rope_scatter(
         }
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID1);
         AscendC::DataCopy(kvArenaG[swa_slot * kv_dim], kvOutBf16, kv_dim);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
 
         if (write_qr_quant) {
             AscendC::Abs(qSqFp32, qFp32, q_dim);
@@ -2846,7 +2869,7 @@ extern "C" __global__ __aicore__ void dsv41_kv_norm_rope_scatter(
 
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub;
-    pipe.InitBuffer(ub, 32 * 1024);
+    pipe.InitBuffer(ub, 40 * 1024);
 
     uint32_t off = 0;
     auto nwBf16 = UbAlloc<bfloat16_t>(ub, D, off);
@@ -2856,9 +2879,32 @@ extern "C" __global__ __aicore__ void dsv41_kv_norm_rope_scatter(
     auto sqFp32 = UbAlloc<float>(ub, D, off);
     auto outBf16 = UbAlloc<bfloat16_t>(ub, D, off);
     auto csFp32 = UbAlloc<float>(ub, 64, off);
+    auto cRepFp32 = UbAlloc<float>(ub, 64, off);
+    auto sRepFp32 = UbAlloc<float>(ub, 64, off);
+    auto xSwapFp32 = UbAlloc<float>(ub, 64, off);
+    auto signVec = UbAlloc<float>(ub, 64, off);
+    auto cDupOff = UbAlloc<uint32_t>(ub, 64, off);
+    auto sDupOff = UbAlloc<uint32_t>(ub, 64, off);
+    auto swapOff = UbAlloc<uint32_t>(ub, 64, off);
     auto redBuf = UbAlloc<float>(ub, 32, off);
+    auto redOut = UbAlloc<float>(ub, 8, off);
     auto posBuf = UbAlloc<int32_t>(ub, 8, off);
     auto slotBuf = UbAlloc<int64_t>(ub, 4, off);
+
+    for (int32_t k = 0; k < 32; ++k) {
+        int32_t i0 = 2 * k;
+        int32_t i1 = i0 + 1;
+        cDupOff.SetValue(i0, static_cast<uint32_t>(i0 * 4));
+        cDupOff.SetValue(i1, static_cast<uint32_t>(i0 * 4));
+        sDupOff.SetValue(i0, static_cast<uint32_t>(i1 * 4));
+        sDupOff.SetValue(i1, static_cast<uint32_t>(i1 * 4));
+        swapOff.SetValue(i0, static_cast<uint32_t>(i1 * 4));
+        swapOff.SetValue(i1, static_cast<uint32_t>(i0 * 4));
+        signVec.SetValue(i0, -1.0f);
+        signVec.SetValue(i1, 1.0f);
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
+    AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID3);
 
     AscendC::GlobalTensor<bfloat16_t> xG, nwG, arenaG;
     AscendC::GlobalTensor<float> csG;
@@ -2895,43 +2941,46 @@ extern "C" __global__ __aicore__ void dsv41_kv_norm_rope_scatter(
         if (p < 0) p = 0;
         int64_t dst_slot = slotBuf.GetValue(0);
         AscendC::DataCopy(csFp32, csG[static_cast<int64_t>(p) * 64], 64);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
 
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID1);
         AscendC::Cast(xFp32, inBf16, AscendC::RoundMode::CAST_NONE, D);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Mul(sqFp32, xFp32, xFp32, D);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::WholeReduceSum(redBuf, sqFp32, 64, n_rep, 1, 1, 8);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WholeReduceSum(redOut, redBuf, static_cast<uint64_t>(n_rep), 1, 1, 1, 8);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID0);
 
-        float sum = 0.0f;
-        for (int32_t i = 0; i < n_rep; ++i) {
-            sum += redBuf.GetValue(i);
-        }
+        float sum = redOut.GetValue(0);
         float rrms = 1.0f / sqrt(sum * inv_d + eps);
         AscendC::Muls(xFp32, xFp32, rrms, D);
         AscendC::PipeBarrier<PIPE_V>();
         AscendC::Mul(xFp32, xFp32, nwFp32, D);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
+        AscendC::PipeBarrier<PIPE_V>();
 
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID1);
-        for (int32_t k = 0; k < 32; ++k) {
-            float xe = xFp32.GetValue(rope_off + 2 * k);
-            float xo = xFp32.GetValue(rope_off + 2 * k + 1);
-            float c = csFp32.GetValue(2 * k);
-            float s = csFp32.GetValue(2 * k + 1);
-            xFp32.SetValue(rope_off + 2 * k, xe * c - xo * s);
-            xFp32.SetValue(rope_off + 2 * k + 1, xe * s + xo * c);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_V>(EVENT_ID0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID2);
+        AscendC::Gather(cRepFp32, csFp32, cDupOff, 0, 64);
+        AscendC::Gather(sRepFp32, csFp32, sDupOff, 0, 64);
+        AscendC::Gather(xSwapFp32, xFp32[rope_off], swapOff, 0, 64);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(sRepFp32, sRepFp32, signVec, 64);
+        AscendC::Mul(xFp32[rope_off], xFp32[rope_off], cRepFp32, 64);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Mul(xSwapFp32, xSwapFp32, sRepFp32, 64);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Add(xFp32[rope_off], xFp32[rope_off], xSwapFp32, 64);
+        AscendC::PipeBarrier<PIPE_V>();
         AscendC::Cast(outBf16, xFp32, AscendC::RoundMode::CAST_RINT, D);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
         AscendC::DataCopy(arenaG[dst_slot * D], outBf16, D);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EVENT_ID0);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID0);
@@ -4792,12 +4841,12 @@ extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allreduce_bf16(
 }
 
 // Multi-core HCCS P2P AllGather & ReduceScatter (`world_size * k_sub <= 32` AIV blocks).
-// Uses a dedicated symmetric buffer (`16 KB` flags + `4 x 16 MB` ring slots) and disjoint
+// Uses a dedicated symmetric buffer (`16 KB` flags + `4 x 32 MB` ring slots) and disjoint
 // `32`-entry epoch table so `k_sub`-fixed calls stay in strict lockstep without colliding
 // with single-core (`k_sub == 1`) P2P calls or requiring intra-die barriers.
 constexpr int64_t ZSTEP_P2P_MC_FLAG_SLOT_BYTES = 4096;  // 32 blocks * 128B stride
 constexpr int64_t ZSTEP_P2P_MC_DATA_BASE_OFF   = 16384; // 4 flag slots * 4096B
-constexpr int64_t ZSTEP_P2P_MC_DATA_SLOT_BYTES = 16 * 1024 * 1024;
+constexpr int64_t ZSTEP_P2P_MC_DATA_SLOT_BYTES = 32 * 1024 * 1024;
 
 extern "C" __global__ __aicore__ void dsv41_hccs_p2p_allgather_mc(
     GM_ADDR local_in_gm,
@@ -5821,9 +5870,9 @@ extern "C" __global__ __aicore__ void dsv41_mhc_gemv_part(
     if (splits <= 1 || bid >= M * splits) {
         return;
     }
+    int32_t cols_per = 24 / splits;
     int32_t r = bid / splits;
     int32_t sp = bid % splits;
-    int32_t cols_per = 24 / splits;
     int32_t n_beg = sp * cols_per;
 
     AscendC::TPipe pipe;

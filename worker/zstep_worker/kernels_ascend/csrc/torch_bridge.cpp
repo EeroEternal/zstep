@@ -1686,7 +1686,7 @@ void zstep_launch_engram_gated_residual(
         norm_eps);
 }
 
-void zstep_launch_mix_seq_shared_mla(
+void zstep_launch_mix_seq_shared_mla_v2(
     void* q,
     void* kv_arena,
     void* swa_rel,
@@ -1704,6 +1704,7 @@ void zstep_launch_mix_seq_shared_mla(
     int32_t C_mla,
     int64_t layer_swa_base,
     float sm_scale,
+    int32_t apply_q_rope,
     void* stream)
 {
     int32_t K_seq = W_ext + C_mla;
@@ -1733,10 +1734,36 @@ void zstep_launch_mix_seq_shared_mla(
         W_ext,
         C_mla,
         layer_swa_base,
-        sm_scale);
+        sm_scale,
+        apply_q_rope);
 }
 
-void zstep_launch_mix_sparse_prefill_mla(
+void zstep_launch_mix_seq_shared_mla(
+    void* q,
+    void* kv_arena,
+    void* swa_rel,
+    void* mla_slots,
+    void* valid,
+    void* sink,
+    void* cos_sin,
+    void* positions,
+    void* out,
+    void* workspace,
+    int32_t B,
+    int32_t W,
+    int32_t H,
+    int32_t W_ext,
+    int32_t C_mla,
+    int64_t layer_swa_base,
+    float sm_scale,
+    void* stream)
+{
+    zstep_launch_mix_seq_shared_mla_v2(
+        q, kv_arena, swa_rel, mla_slots, valid, sink, cos_sin, positions, out, workspace,
+        B, W, H, W_ext, C_mla, layer_swa_base, sm_scale, 0, stream);
+}
+
+void zstep_launch_mix_sparse_prefill_mla_v2(
     void* q,
     void* kv_arena,
     void* topk_idxs,
@@ -1745,10 +1772,15 @@ void zstep_launch_mix_sparse_prefill_mla(
     void* positions,
     void* out,
     void* workspace,
+    void* swa_base,
     int32_t S,
     int32_t H,
     int32_t K_topk,
+    int32_t swa_len,
+    int32_t mla_stride,
+    int64_t layer_swa_base,
     float sm_scale,
+    int32_t apply_q_rope,
     void* stream)
 {
     if (S <= 0 || H <= 0 || H > 64 || K_topk <= 0 || K_topk > 640 || workspace == nullptr) {
@@ -1769,10 +1801,35 @@ void zstep_launch_mix_sparse_prefill_mla(
         positions,
         out,
         workspace,
+        swa_base,
         S,
         H,
         K_topk,
-        sm_scale);
+        swa_len,
+        mla_stride,
+        layer_swa_base,
+        sm_scale,
+        apply_q_rope);
+}
+
+void zstep_launch_mix_sparse_prefill_mla(
+    void* q,
+    void* kv_arena,
+    void* topk_idxs,
+    void* sink,
+    void* cos_sin,
+    void* positions,
+    void* out,
+    void* workspace,
+    int32_t S,
+    int32_t H,
+    int32_t K_topk,
+    float sm_scale,
+    void* stream)
+{
+    zstep_launch_mix_sparse_prefill_mla_v2(
+        q, kv_arena, topk_idxs, sink, cos_sin, positions, out, workspace, nullptr,
+        S, H, K_topk, 0, K_topk, 0, sm_scale, 0, stream);
 }
 
 // ============================================================================
