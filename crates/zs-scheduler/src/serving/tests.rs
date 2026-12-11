@@ -82,8 +82,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
             prefilled_tokens: 1,
             computed_prompt_tokens: 1,
             cached_prefix_tokens: 0,
-        initial_uncached_prompt_tokens: 0,
-        chunk_share_ceded_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -516,8 +516,8 @@ fn decode_continues_for_all_respects_inflight_prefill_and_waiting() {
             cache_key_tokens: None,
             multimodal: None,
             cached_prefix_tokens: 0,
-        initial_uncached_prompt_tokens: 0,
-        chunk_share_ceded_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -700,8 +700,8 @@ fn inadmissible_waiting_request_keeps_overlap_open_until_retirement() {
             prefilled_tokens: 16,
             computed_prompt_tokens: 16,
             cached_prefix_tokens: 0,
-        initial_uncached_prompt_tokens: 0,
-        chunk_share_ceded_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -1898,8 +1898,8 @@ fn ordered_partial_prefill_indices_uses_srpt_with_starvation_promotion() {
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
             cached_prefix_tokens: 0,
-        initial_uncached_prompt_tokens: 0,
-        chunk_share_ceded_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -1967,8 +1967,8 @@ fn pp_1f1b_cohorts_ready_requires_four_prompt_complete_sequences_with_headroom()
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
             cached_prefix_tokens: 0,
-        initial_uncached_prompt_tokens: 0,
-        chunk_share_ceded_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2699,7 +2699,10 @@ fn chunk_share_cap_respects_floor_alignment_and_cumulative_allowance() {
     assert_eq!(cap4, 8192);
 
     // Disabled chunk sharing (ratio=0.0) -> always full pass.
-    assert_eq!(compute_chunk_share_cap(8192, 65_536, 0, 2048, 0.0, 0.1, 4), 8192);
+    assert_eq!(
+        compute_chunk_share_cap(8192, 65_536, 0, 2048, 0.0, 0.1, 4),
+        8192
+    );
 }
 
 #[test]

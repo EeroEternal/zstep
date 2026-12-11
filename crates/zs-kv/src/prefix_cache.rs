@@ -721,7 +721,13 @@ impl PrefixTree {
         extension_tokens: &[i32],
         new_node_blocks: Vec<BlockLease>,
     ) -> Result<PrefixLease, KvError> {
-        self.extend_prefix_with_options(existing_lease, extension_tokens, new_node_blocks, None, true)
+        self.extend_prefix_with_options(
+            existing_lease,
+            extension_tokens,
+            new_node_blocks,
+            None,
+            true,
+        )
     }
 
     /// Insert DRAM-reloaded prefix blocks, tagging `swa_valid = false` when Host DRAM skipped
@@ -1599,7 +1605,11 @@ mod swa_safe_lru_tests {
         // Once the trailing block is computed freshly with swa_valid = true, exact L1 SWA hit returns 3!
         let base2 = tree.match_full_prefix_bounded(&prompt, 2);
         let refreshed = tree
-            .extend_prefix(base2, &prompt[8..12], vec![pool.allocate(1).expect("fresh")])
+            .extend_prefix(
+                base2,
+                &prompt[8..12],
+                vec![pool.allocate(1).expect("fresh")],
+            )
             .expect("refresh trailing");
         assert_eq!(refreshed.matched_nodes(), 3);
         drop(refreshed);

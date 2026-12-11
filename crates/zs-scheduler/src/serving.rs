@@ -2235,12 +2235,13 @@ impl ServingEngine {
             let matched_nodes = tree.peek_full_prefix_bounded(prompt_tokens, max_nodes);
             (bt, matched_nodes, matched_nodes * bt)
         };
-        let (avail_dram_blocks, swa_skip_replay_blocks) = self.dram_cache.as_ref().map_or((0, 0), |d| {
-            (
-                d.peek_continuation_blocks(prompt_tokens, hbm_matched_tokens),
-                d.swa_skip_replay_blocks(),
-            )
-        });
+        let (avail_dram_blocks, swa_skip_replay_blocks) =
+            self.dram_cache.as_ref().map_or((0, 0), |d| {
+                (
+                    d.peek_continuation_blocks(prompt_tokens, hbm_matched_tokens),
+                    d.swa_skip_replay_blocks(),
+                )
+            });
         if avail_dram_blocks == 0 {
             return Ok(0);
         }
@@ -2326,7 +2327,9 @@ impl ServingEngine {
                 .map_err(|err| EngineError::Protocol(err.to_string()))?;
             let canonical_pages = promoted.block_ids();
             for &old_pid in promoted.replaced_block_ids() {
-                self.ledger.release_shared_ref(old_pid).map_err(ledger_err)?;
+                self.ledger
+                    .release_shared_ref(old_pid)
+                    .map_err(ledger_err)?;
             }
             for pid in reloaded_ids {
                 if canonical_pages.contains(&pid) && !promoted.has_retained_block(pid) {
