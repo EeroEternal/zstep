@@ -81,6 +81,7 @@ struct AppState {
     created_at: u64,
     started: Instant,
     request_counter: AtomicU64,
+    kv_events_dropped: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -2087,6 +2088,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         created_at: now_secs(),
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
 
     // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens
@@ -2287,21 +2289,29 @@ fn launch_engine(
                     let _ = launch_done_tx.send(());
                     return;
                 }
+                engine
+                    .set_prefix_soft_pin_max_depth_tokens(args.dram_tier.soft_pin_max_depth_tokens);
                 if let Some(ref endpoint) = args.kv_events_endpoint {
                     let topic = args
                         .kv_events_topic
                         .clone()
                         .unwrap_or_else(|| format!("{}/0", args.served_model_name));
-                    let publisher = KvEventPublisher::spawn(endpoint.clone(), topic, &tokio_handle);
+                    let publisher = KvEventPublisher::spawn(
+                        endpoint.clone(),
+                        topic,
+                        args.page_block_tokens,
+                        Arc::clone(&state.kv_events_dropped),
+                        &tokio_handle,
+                    );
                     engine.set_prefix_event_sink(Some(publisher.sink()));
                 }
                 let swa_pages = args.resolved_swa_kv_pages();
                 if is_dsv41 && swa_pages > 0 {
-                    if args.dram_tier.is_enabled() {
+                    if args.dram_tier.is_enabled() && args.dram_tier.swa_skip_replay_blocks == 0 {
                         let _ = engine.shutdown();
                         if !state.shutdown_requested.load(Ordering::Acquire) {
                             eprintln!(
-                                "zstep_serve: ZSTEP_SWA_KV_PAGES ({swa_pages}) cannot be combined with --dram-kv-blocks > 0"
+                                "zstep_serve: ZSTEP_SWA_KV_PAGES ({swa_pages}) cannot be combined with --dram-kv-blocks > 0 when ZSTEP_DRAM_SKIP_SWA=0"
                             );
                             state.set_phase(EngineState::Faulted);
                         }

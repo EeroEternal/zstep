@@ -180,6 +180,7 @@ class WorkerRuntimeConfig:
     max_model_len: int = 32768
     num_recurrent_checkpoints: int = 0
     dram_kv_blocks: int = 0
+    dram_skip_swa: bool = True
     kv_dram_codec: str = "none"
     swa_kv_pages: int = 0
     enable_sm_h2d: bool = True
@@ -340,6 +341,7 @@ class WorkerRuntimeConfig:
         dram_kv_blocks = env_int("ZSTEP_DRAM_KV_BLOCKS", 0, environ=env)
         if dram_kv_blocks < 0:
             raise ValueError(f"ZSTEP_DRAM_KV_BLOCKS must be >= 0 (got {dram_kv_blocks})")
+        dram_skip_swa = env_flag("ZSTEP_DRAM_SKIP_SWA", default=True, environ=env)
         kv_dram_codec = (
             env.get("ZSTEP_KV_DRAM_CODEC", "none").strip().lower() or "none"
         )
@@ -465,6 +467,7 @@ class WorkerRuntimeConfig:
             max_model_len=max_model_len,
             num_recurrent_checkpoints=num_recurrent_checkpoints,
             dram_kv_blocks=dram_kv_blocks,
+            dram_skip_swa=dram_skip_swa,
             kv_dram_codec=kv_dram_codec,
             swa_kv_pages=swa_kv_pages,
             enable_sm_h2d=enable_sm_h2d,

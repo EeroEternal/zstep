@@ -34,6 +34,9 @@ CU_MEM_HANDLE_TYPE_NONE: int = 0
 CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR: int = 1
 CU_MEM_ALLOC_GRANULARITY_RECOMMENDED: int = 1
 CU_MEM_ACCESS_FLAGS_PROT_READWRITE: int = 3
+# CUDA 12.8+/13.0+ cuMemcpyBatchAsync requires numAttrs >= 1 with
+# srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM (1) (0 is INVALID).
+CU_MEMCPY_SRC_ACCESS_ORDER_STREAM: int = 1
 DEFAULT_VMM_BASE_VA: int = 0x0800_0000_0000
 DEFAULT_VMM_RANK_STRIDE: int = 1 << 40
 
@@ -43,6 +46,26 @@ class CUmemLocation(ctypes.Structure):
         ("type", ctypes.c_int),
         ("id", ctypes.c_int),
     ]
+
+
+class CUmemcpyAttributes(ctypes.Structure):
+    _fields_ = [
+        ("srcAccessOrder", ctypes.c_int),
+        ("srcLocHint", CUmemLocation),
+        ("dstLocHint", CUmemLocation),
+        ("flags", ctypes.c_uint),
+    ]
+
+
+_DEFAULT_BATCH_ATTRS = (CUmemcpyAttributes * 1)(
+    CUmemcpyAttributes(
+        srcAccessOrder=CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+        srcLocHint=CUmemLocation(0, 0),
+        dstLocHint=CUmemLocation(0, 0),
+        flags=0,
+    )
+)
+_DEFAULT_BATCH_ATTR_IDXS = (ctypes.c_size_t * 1)(0)
 
 
 class CUmemAllocationProp(ctypes.Structure):
@@ -398,7 +421,9 @@ class CudaDriverGuard:
         if count == 0:
             return "noop"
 
-        if self._cu_memcpy_batch_async is not None:
+        # CUDA 12.8+/13.0+ cuMemcpyBatchAsync forbids the legacy NULL stream (0);
+        # fall back to per-segment cuMemcpyAsync for stream==0 without disabling batch mode.
+        if self._cu_memcpy_batch_async is not None and int(stream) != 0:
             dst_arr = (ctypes.c_uint64 * count)(*(int(x) for x in dsts))
             src_arr = (ctypes.c_uint64 * count)(*(int(x) for x in srcs))
             size_arr = (ctypes.c_size_t * count)(*(int(x) for x in sizes))
@@ -409,9 +434,9 @@ class CudaDriverGuard:
                         src_arr,
                         size_arr,
                         count,
-                        None,
-                        None,
-                        0,
+                        _DEFAULT_BATCH_ATTRS,
+                        _DEFAULT_BATCH_ATTR_IDXS,
+                        1,
                         ctypes.c_void_p(int(stream)),
                     )
                 )
@@ -427,9 +452,9 @@ class CudaDriverGuard:
                         src_arr,
                         size_arr,
                         count,
-                        None,
-                        None,
-                        0,
+                        _DEFAULT_BATCH_ATTRS,
+                        _DEFAULT_BATCH_ATTR_IDXS,
+                        1,
                         ctypes.byref(fail_idx),
                         ctypes.c_void_p(int(stream)),
                     )

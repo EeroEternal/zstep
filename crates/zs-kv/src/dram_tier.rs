@@ -1,21 +1,15 @@
 // Copyright (c) 2026 zstep Contributors
 // SPDX-License-Identifier: MIT
 
-//! Exclusive Host DRAM KV tier with Victim Chain demotion and 10% HBM Loading Area
-//! (Issue #40 Proposals 1 & 2).
-//!
-//! Architecture:
-//! - **Exclusive DRAM**: a cached prefix block resides in either HBM [`crate::PrefixTree`]
-//!   *or* [`DramPrefixCache`], never duplicated in both.
-//! - **Victim Chain**: HBM LRU victims are demoted into Host DRAM via D2H `KvTransfer`
-//!   while their HBM [`crate::BlockLease`] remains pinned; the HBM lease is returned to the
-//!   HBM [`crate::BlockPool`] only after the worker completes the D2H transfer.
-//! - **10% HBM Loading Area**: reserves `loading_area_pages` of HBM capacity exclusively for
-//!   DRAM → HBM reloads (`pending → loading → ready`), preventing reload/eviction deadlocks.
+//! Exclusive Host DRAM KV tier with Victim Chain demotion, 10% HBM Loading Area,
+//! chained `sha256_cbor` prefix hashing, `O(log N)` two-tier Soft-Pin Shared Root
+//! eviction (`EvolvingInfra` mem-v2.6), and L2 KV event emission.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use crate::KvError;
+use crate::{
+    DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvError, KvMedium, kv_hash,
+};
 
 /// Default fraction of total HBM KV pages reserved as the DRAM → HBM Loading Area.
 pub const DEFAULT_LOADING_AREA_RATIO: f64 = 0.10;
@@ -28,6 +22,12 @@ pub struct DramTierConfig {
     /// Fraction of total HBM KV pages reserved exclusively for DRAM → HBM reloads
     /// (`(0.0, 0.5]`, default `0.10`). Ignored when `num_dram_blocks == 0`.
     pub loading_area_ratio: f64,
+    /// Prefix depth threshold (tokens) below which DRAM blocks are soft-pinned so
+    /// ephemeral deep leaves are evicted before shared trie roots (`0` = strict LRU).
+    pub soft_pin_max_depth_tokens: usize,
+    /// Trailing `block_tokens` pages backed off and replayed on SWA-skipped DRAM reloads
+    /// (`0` = DRAM stores exact SWA or model has no SWA; `1` = DeepSeek-V4.1 SWA-skip L2).
+    pub swa_skip_replay_blocks: usize,
 }
 
 impl Default for DramTierConfig {
@@ -35,6 +35,8 @@ impl Default for DramTierConfig {
         Self {
             num_dram_blocks: 0,
             loading_area_ratio: DEFAULT_LOADING_AREA_RATIO,
+            soft_pin_max_depth_tokens: DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS,
+            swa_skip_replay_blocks: 0,
         }
     }
 }
@@ -57,7 +59,19 @@ impl DramTierConfig {
         Ok(Self {
             num_dram_blocks,
             loading_area_ratio,
+            soft_pin_max_depth_tokens: DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS,
+            swa_skip_replay_blocks: 0,
         })
+    }
+
+    pub const fn with_soft_pin_max_depth_tokens(mut self, max_depth_tokens: usize) -> Self {
+        self.soft_pin_max_depth_tokens = max_depth_tokens;
+        self
+    }
+
+    pub const fn with_swa_skip_replay_blocks(mut self, replay_blocks: usize) -> Self {
+        self.swa_skip_replay_blocks = replay_blocks;
+        self
     }
 
     #[inline]
@@ -90,31 +104,42 @@ pub struct KvTransferOp {
 pub struct DramTierStats {
     pub dram_capacity_blocks: usize,
     pub dram_occupied_blocks: usize,
+    pub dram_soft_pinned_blocks: usize,
     pub loading_area_pages: usize,
     pub dram_offloads_blocks: u64,
     pub dram_reloads_blocks: u64,
     pub dram_evictions_blocks: u64,
+    pub dram_soft_pin_evictions_blocks: u64,
     pub dram_hits_tokens: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct DramEntry {
     dram_slot_id: i32,
     last_access_tick: u64,
+    soft_pinned: bool,
 }
 
-/// Exclusive Host DRAM prefix block index with strict LRU eviction and slot recycling.
+/// Exclusive Host DRAM prefix block index keyed by 256-bit chained `sha256_cbor` hashes
+/// with `O(log N)` two-tier Soft-Pin Shared Root LRU eviction and L2 event emission.
 pub struct DramPrefixCache {
     block_tokens: usize,
     capacity_blocks: usize,
     loading_area_pages: usize,
-    entries: HashMap<Vec<i32>, DramEntry>,
+    soft_pin_max_depth_tokens: usize,
+    swa_skip_replay_blocks: usize,
+    root_hash: [u8; 32],
+    entries: HashMap<[u8; 32], DramEntry>,
+    unpinned_lru: BTreeSet<(u64, [u8; 32])>,
+    pinned_lru: BTreeSet<(u64, [u8; 32])>,
     free_slots: Vec<i32>,
     access_clock: u64,
     offloads_blocks: u64,
     reloads_blocks: u64,
     evictions_blocks: u64,
+    soft_pin_evictions_blocks: u64,
     hits_tokens: u64,
+    event_sink: Option<KvCacheEventSink>,
 }
 
 impl DramPrefixCache {
@@ -122,6 +147,20 @@ impl DramPrefixCache {
         block_tokens: u32,
         total_hbm_pages: usize,
         config: DramTierConfig,
+    ) -> Result<Self, KvError> {
+        Self::with_seed(
+            block_tokens,
+            total_hbm_pages,
+            config,
+            &kv_hash::env_kv_hash_seed(),
+        )
+    }
+
+    pub fn with_seed(
+        block_tokens: u32,
+        total_hbm_pages: usize,
+        config: DramTierConfig,
+        hash_seed: &str,
     ) -> Result<Self, KvError> {
         if block_tokens == 0 {
             return Err(KvError::InvalidGeometry(
@@ -140,14 +179,26 @@ impl DramPrefixCache {
             block_tokens: block_tokens as usize,
             capacity_blocks: validated.num_dram_blocks,
             loading_area_pages,
+            soft_pin_max_depth_tokens: config.soft_pin_max_depth_tokens,
+            swa_skip_replay_blocks: config.swa_skip_replay_blocks,
+            root_hash: kv_hash::none_hash_for_seed(hash_seed),
             entries: HashMap::with_capacity(validated.num_dram_blocks),
+            unpinned_lru: BTreeSet::new(),
+            pinned_lru: BTreeSet::new(),
             free_slots,
             access_clock: 0,
             offloads_blocks: 0,
             reloads_blocks: 0,
             evictions_blocks: 0,
+            soft_pin_evictions_blocks: 0,
             hits_tokens: 0,
+            event_sink: None,
         })
+    }
+
+    /// Attach a non-blocking [`KvCacheEventSink`] for L2 `BlockStored` / `BlockRemoved` events.
+    pub fn set_event_sink(&mut self, sink: Option<KvCacheEventSink>) {
+        self.event_sink = sink;
     }
 
     #[inline]
@@ -158,6 +209,11 @@ impl DramPrefixCache {
     #[inline]
     pub fn loading_area_pages(&self) -> usize {
         self.loading_area_pages
+    }
+
+    #[inline]
+    pub fn swa_skip_replay_blocks(&self) -> usize {
+        self.swa_skip_replay_blocks
     }
 
     #[inline]
@@ -174,10 +230,12 @@ impl DramPrefixCache {
         DramTierStats {
             dram_capacity_blocks: self.capacity_blocks,
             dram_occupied_blocks: self.entries.len(),
+            dram_soft_pinned_blocks: self.pinned_lru.len(),
             loading_area_pages: self.loading_area_pages,
             dram_offloads_blocks: self.offloads_blocks,
             dram_reloads_blocks: self.reloads_blocks,
             dram_evictions_blocks: self.evictions_blocks,
+            dram_soft_pin_evictions_blocks: self.soft_pin_evictions_blocks,
             dram_hits_tokens: self.hits_tokens,
         }
     }
@@ -185,6 +243,27 @@ impl DramPrefixCache {
     fn next_tick(&mut self) -> u64 {
         self.access_clock = self.access_clock.wrapping_add(1);
         self.access_clock
+    }
+
+    fn chain_hash_prefix(&self, tokens: &[i32]) -> [u8; 32] {
+        let mut h = self.root_hash;
+        for chunk in tokens.chunks_exact(self.block_tokens) {
+            h = kv_hash::block_hash(&h, chunk);
+        }
+        h
+    }
+
+    fn should_soft_pin(&self, depth_tokens: usize, caller_soft_pin: bool) -> bool {
+        self.soft_pin_max_depth_tokens > 0
+            && (caller_soft_pin || depth_tokens <= self.soft_pin_max_depth_tokens)
+    }
+
+    fn lru_set_mut(&mut self, soft_pinned: bool) -> &mut BTreeSet<(u64, [u8; 32])> {
+        if soft_pinned {
+            &mut self.pinned_lru
+        } else {
+            &mut self.unpinned_lru
+        }
     }
 
     /// Read-only probe: count contiguous DRAM-resident blocks immediately following
@@ -199,12 +278,14 @@ impl DramPrefixCache {
             return 0;
         }
         let max_prefix_len = prompt_tokens.len() - 1;
+        let mut h = self.chain_hash_prefix(&prompt_tokens[..hbm_matched_tokens]);
         let mut blocks = 0usize;
-        let mut end = hbm_matched_tokens + self.block_tokens;
-        while end <= max_prefix_len {
-            if self.entries.contains_key(&prompt_tokens[..end]) {
+        let mut start = hbm_matched_tokens;
+        while start + self.block_tokens <= max_prefix_len {
+            h = kv_hash::block_hash(&h, &prompt_tokens[start..start + self.block_tokens]);
+            if self.entries.contains_key(&h) {
                 blocks += 1;
-                end += self.block_tokens;
+                start += self.block_tokens;
             } else {
                 break;
             }
@@ -212,36 +293,72 @@ impl DramPrefixCache {
         blocks
     }
 
-    /// Demote an HBM victim block into Exclusive Host DRAM.
+    /// Demote an HBM victim block into Exclusive Host DRAM using its precomputed chained hash.
     ///
     /// Returns `Some(KvTransferOp { is_h2d: false, .. })` when a D2H copy is required, or
-    /// `None` if the exact prefix path is already resident in DRAM (refreshes LRU tick).
-    pub fn admit_victim(&mut self, token_path: Vec<i32>, hbm_page_id: i32) -> Option<KvTransferOp> {
+    /// `None` if the exact prefix block is already resident in DRAM (refreshes LRU tick).
+    pub fn admit_victim_meta(
+        &mut self,
+        block_hash: [u8; 32],
+        depth_tokens: usize,
+        caller_soft_pin: bool,
+        hbm_page_id: i32,
+    ) -> Option<KvTransferOp> {
         let tick = self.next_tick();
-        if let Some(existing) = self.entries.get_mut(&token_path) {
+        let want_soft_pin = self.should_soft_pin(depth_tokens, caller_soft_pin);
+        if let Some(existing) = self.entries.get_mut(&block_hash) {
+            let old_tick = existing.last_access_tick;
+            let old_pin = existing.soft_pinned;
+            let new_pin = old_pin || want_soft_pin;
             existing.last_access_tick = tick;
+            existing.soft_pinned = new_pin;
+            self.lru_set_mut(old_pin).remove(&(old_tick, block_hash));
+            self.lru_set_mut(new_pin).insert((tick, block_hash));
             return None;
         }
+
+        let mut evicted_ext_hash: Option<[u8; 8]> = None;
         let dram_slot_id = if let Some(slot) = self.free_slots.pop() {
             slot
-        } else {
-            let lru_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_access_tick)
-                .map(|(k, _)| k.clone())?;
-            let evicted = self.entries.remove(&lru_key)?;
+        } else if let Some((_, victim_hash)) = self.unpinned_lru.pop_first() {
+            let evicted = self.entries.remove(&victim_hash)?;
             self.evictions_blocks += 1;
+            evicted_ext_hash = Some(kv_hash::external_hash(&victim_hash));
             evicted.dram_slot_id
+        } else if let Some((_, victim_hash)) = self.pinned_lru.pop_first() {
+            let evicted = self.entries.remove(&victim_hash)?;
+            self.evictions_blocks += 1;
+            self.soft_pin_evictions_blocks += 1;
+            evicted_ext_hash = Some(kv_hash::external_hash(&victim_hash));
+            evicted.dram_slot_id
+        } else {
+            return None;
         };
+
         self.entries.insert(
-            token_path,
+            block_hash,
             DramEntry {
                 dram_slot_id,
                 last_access_tick: tick,
+                soft_pinned: want_soft_pin,
             },
         );
+        self.lru_set_mut(want_soft_pin).insert((tick, block_hash));
         self.offloads_blocks += 1;
+
+        if let Some(sink) = self.event_sink.as_ref() {
+            if let Some(removed_ext) = evicted_ext_hash {
+                sink(KvCacheEvent::Removed {
+                    block_hashes: vec![removed_ext],
+                    medium: KvMedium::L2,
+                });
+            }
+            sink(KvCacheEvent::Stored {
+                block_hashes: vec![kv_hash::external_hash(&block_hash)],
+                medium: KvMedium::L2,
+            });
+        }
+
         Some(KvTransferOp {
             hbm_page_id,
             dram_slot_id,
@@ -249,11 +366,32 @@ impl DramPrefixCache {
         })
     }
 
-    /// Roll back a DRAM admission if the worker's D2H `KvTransfer` fails before completion.
-    pub fn rollback_failed_offload(&mut self, token_path: &[i32]) {
-        if let Some(removed) = self.entries.remove(token_path) {
+    /// Demote an HBM victim block into Exclusive Host DRAM by token path (computes chained hash).
+    pub fn admit_victim(&mut self, token_path: Vec<i32>, hbm_page_id: i32) -> Option<KvTransferOp> {
+        let depth_tokens = token_path.len();
+        let hash = self.chain_hash_prefix(&token_path);
+        self.admit_victim_meta(hash, depth_tokens, false, hbm_page_id)
+    }
+
+    /// Roll back a DRAM admission by chained hash if the worker's D2H `KvTransfer` fails.
+    pub fn rollback_failed_offload_hash(&mut self, block_hash: [u8; 32]) {
+        if let Some(removed) = self.entries.remove(&block_hash) {
+            self.lru_set_mut(removed.soft_pinned)
+                .remove(&(removed.last_access_tick, block_hash));
             self.free_slots.push(removed.dram_slot_id);
+            if let Some(sink) = self.event_sink.as_ref() {
+                sink(KvCacheEvent::Removed {
+                    block_hashes: vec![kv_hash::external_hash(&block_hash)],
+                    medium: KvMedium::L2,
+                });
+            }
         }
+    }
+
+    /// Roll back a DRAM admission by token path if the worker's D2H `KvTransfer` fails.
+    pub fn rollback_failed_offload(&mut self, token_path: &[i32]) {
+        let hash = self.chain_hash_prefix(token_path);
+        self.rollback_failed_offload_hash(hash);
     }
 
     /// Pop up to `max_blocks` contiguous DRAM blocks following `hbm_matched_tokens` for
@@ -266,22 +404,37 @@ impl DramPrefixCache {
         prompt_tokens: &[i32],
         hbm_matched_tokens: usize,
         max_blocks: usize,
-    ) -> Vec<(Vec<i32>, i32)> {
+    ) -> Vec<([u8; 32], i32)> {
         if max_blocks == 0 || prompt_tokens.len() <= hbm_matched_tokens + 1 {
             return Vec::new();
         }
         let max_prefix_len = prompt_tokens.len() - 1;
+        let mut h = self.chain_hash_prefix(&prompt_tokens[..hbm_matched_tokens]);
         let mut taken = Vec::new();
-        let mut end = hbm_matched_tokens + self.block_tokens;
-        while taken.len() < max_blocks && end <= max_prefix_len {
-            let key = &prompt_tokens[..end];
-            if let Some(entry) = self.entries.remove(key) {
+        let mut removed_ext_hashes = Vec::new();
+        let mut start = hbm_matched_tokens;
+        while taken.len() < max_blocks && start + self.block_tokens <= max_prefix_len {
+            h = kv_hash::block_hash(&h, &prompt_tokens[start..start + self.block_tokens]);
+            if let Some(entry) = self.entries.remove(&h) {
+                self.lru_set_mut(entry.soft_pinned)
+                    .remove(&(entry.last_access_tick, h));
                 self.reloads_blocks += 1;
                 self.hits_tokens += self.block_tokens as u64;
-                taken.push((key.to_vec(), entry.dram_slot_id));
-                end += self.block_tokens;
+                if self.event_sink.is_some() {
+                    removed_ext_hashes.push(kv_hash::external_hash(&h));
+                }
+                taken.push((h, entry.dram_slot_id));
+                start += self.block_tokens;
             } else {
                 break;
+            }
+        }
+        if !removed_ext_hashes.is_empty() {
+            if let Some(sink) = self.event_sink.as_ref() {
+                sink(KvCacheEvent::Removed {
+                    block_hashes: removed_ext_hashes,
+                    medium: KvMedium::L2,
+                });
             }
         }
         taken
@@ -295,6 +448,8 @@ impl DramPrefixCache {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
 
     #[test]
@@ -313,7 +468,9 @@ mod tests {
 
     #[test]
     fn exclusive_dram_victim_demotion_lru_eviction_and_reload() {
-        let cfg = DramTierConfig::enabled(2, 0.10).expect("valid");
+        let cfg = DramTierConfig::enabled(2, 0.10)
+            .expect("valid")
+            .with_soft_pin_max_depth_tokens(0);
         let mut dram = DramPrefixCache::new(4, 20, cfg).expect("dram cache");
         assert_eq!(dram.loading_area_pages(), 2);
 
@@ -355,6 +512,84 @@ mod tests {
     }
 
     #[test]
+    fn soft_pin_shared_roots_evicts_deep_ephemeral_leaves_first() {
+        let cfg = DramTierConfig::enabled(2, 0.10)
+            .expect("valid")
+            .with_soft_pin_max_depth_tokens(4);
+        let mut dram = DramPrefixCache::new(4, 16, cfg).expect("dram");
+
+        // Block 1: shallow shared root (depth 4 <= 4) admitted FIRST (older tick!).
+        let root_path = vec![1, 2, 3, 4];
+        assert!(dram.admit_victim(root_path.clone(), 10).is_some());
+        // Block 2: deep ephemeral leaf (depth 8 > 4) admitted SECOND (newer tick!).
+        let deep_path = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        assert!(dram.admit_victim(deep_path.clone(), 11).is_some());
+        assert_eq!(dram.stats().dram_soft_pinned_blocks, 1);
+
+        // Insert a 3rd deep leaf -> MUST evict the newer ephemeral leaf, preserving older root!
+        let deep_path2 = vec![1, 2, 3, 4, 9, 10, 11, 12];
+        assert!(dram.admit_victim(deep_path2.clone(), 12).is_some());
+        assert_eq!(dram.stats().dram_evictions_blocks, 1);
+        assert_eq!(dram.stats().dram_soft_pin_evictions_blocks, 0);
+        assert_eq!(dram.peek_continuation_blocks(&[1, 2, 3, 4, 99], 0), 1);
+        assert_eq!(
+            dram.peek_continuation_blocks(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 0),
+            1
+        );
+        assert_eq!(
+            dram.peek_continuation_blocks(&[1, 2, 3, 4, 9, 10, 11, 12, 99], 0),
+            2
+        );
+    }
+
+    #[test]
+    fn emits_l2_stored_and_removed_events() {
+        let events: Arc<Mutex<Vec<KvCacheEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let cfg = DramTierConfig::enabled(1, 0.10).expect("valid");
+        let mut dram = DramPrefixCache::new(4, 16, cfg).expect("dram");
+        dram.set_event_sink(Some(Arc::new(move |ev| {
+            captured.lock().expect("lock").push(ev);
+        })));
+
+        assert!(dram.admit_victim(vec![1, 2, 3, 4], 1).is_some());
+        assert!(dram.admit_victim(vec![5, 6, 7, 8], 2).is_some());
+        let taken = dram.take_continuation_for_reload(&[5, 6, 7, 8, 9], 0, 1);
+        assert_eq!(taken.len(), 1);
+
+        let log = events.lock().expect("lock");
+        assert_eq!(log.len(), 4);
+        assert!(matches!(
+            &log[0],
+            KvCacheEvent::Stored {
+                medium: KvMedium::L2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &log[1],
+            KvCacheEvent::Removed {
+                medium: KvMedium::L2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &log[2],
+            KvCacheEvent::Stored {
+                medium: KvMedium::L2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &log[3],
+            KvCacheEvent::Removed {
+                medium: KvMedium::L2,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn partial_hbm_match_plus_dram_continuation_promotes_suffix_into_prefix_tree() {
         use crate::{BlockPool, CacheGroupKind, PrefixTree};
 
@@ -380,7 +615,12 @@ mod tests {
         assert_eq!(victims.len(), 1);
         assert_eq!(victims[0].token_path, prompt[..12]);
         let op = dram
-            .admit_victim(victims[0].token_path.clone(), victims[0].lease.ids()[0])
+            .admit_victim_meta(
+                victims[0].block_hash,
+                victims[0].depth_tokens,
+                victims[0].soft_pinned,
+                victims[0].lease.ids()[0],
+            )
             .expect("d2h op");
         assert!(!op.is_h2d);
         drop(victims);

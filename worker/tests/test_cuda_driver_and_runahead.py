@@ -65,14 +65,20 @@ class _FakeCudaLibs:
         self.pydll.cuEventQuery = _FakeFunc(self._event_query)
         self.pydll.cuStreamWaitEvent = _FakeFunc(self._stream_wait_event)
 
-    def _batch_v2(self, dsts, srcs, sizes, count, _attrs, _attr_idxs, _num_attrs, stream) -> int:
+    def _batch_v2(self, dsts, srcs, sizes, count, attrs, attr_idxs, num_attrs, stream) -> int:
+        assert int(num_attrs) >= 1, "CUDA 13 cuMemcpyBatchAsync_v2 requires numAttrs >= 1"
+        assert int(attr_idxs[0]) == 0
+        assert int(attrs[0].srcAccessOrder) == 1
         triples = [(int(dsts[i]), int(srcs[i]), int(sizes[i])) for i in range(count)]
         self.calls.append(("CDLL", "cuMemcpyBatchAsync_v2", (triples, int(stream.value or 0))))
         return self.batch_return_code
 
     def _batch_v1(
-        self, dsts, srcs, sizes, count, _attrs, _attr_idxs, _num_attrs, _fail_idx, stream
+        self, dsts, srcs, sizes, count, attrs, attr_idxs, num_attrs, _fail_idx, stream
     ) -> int:
+        assert int(num_attrs) >= 1, "CUDA 12.8+ cuMemcpyBatchAsync requires numAttrs >= 1"
+        assert int(attr_idxs[0]) == 0
+        assert int(attrs[0].srcAccessOrder) == 1
         triples = [(int(dsts[i]), int(srcs[i]), int(sizes[i])) for i in range(count)]
         self.calls.append(("CDLL", "cuMemcpyBatchAsync", (triples, int(stream.value or 0))))
         return self.batch_return_code
@@ -174,8 +180,16 @@ def test_cuda_driver_guard_raises_on_driver_error() -> None:
     libs = _FakeCudaLibs(batch_version=1, batch_return_code=700)
     guard = CudaDriverGuard(libs.cdll, libs.pydll)
     with pytest.raises(CudaDriverError) as exc_info:
-        guard.memcpy_batch_async([1], [2], [4], stream=0)
+        guard.memcpy_batch_async([1], [2], [4], stream=0x1000)
     assert exc_info.value.code == 700
+
+
+def test_cuda_driver_guard_falls_back_on_legacy_null_stream_without_disabling_batch() -> None:
+    libs = _FakeCudaLibs(batch_version=2)
+    guard = CudaDriverGuard(libs.cdll, libs.pydll)
+    assert guard.memcpy_batch_async([10], [20], [64], stream=0) == "async_loop"
+    assert guard.has_batch_memcpy is True
+    assert guard.memcpy_batch_async([10], [20], [64], stream=0x2000) == "batch_v2"
 
 
 def test_host_dram_kv_tier_driver_batch_pointer_math_and_event_ordering() -> None:
