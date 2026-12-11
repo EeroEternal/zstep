@@ -78,6 +78,13 @@ from zstep_worker.models._deepseek_v41_common import (
 from zstep_worker.models._deepseek_v41_vllm_patches import (
     apply_vllm_sm120_dsv41_patches,
 )
+from zstep_worker.multimodal import (
+    DeepSeekV41VisionConfig,
+    DeepSeekV41VisionTower,
+    SlotMultimodalState,
+    load_staged_manifest,
+    merge_deepseek_multimodal_prefill,
+)
 from zstep_worker.numa_pin import pin_process_to_device_numa
 from zstep_worker.p2p_probe import P2pTopologyReport, configure_adaptive_p2p_env
 from zstep_worker.sampler import SlotPenaltyState
@@ -87,6 +94,7 @@ from zstep_worker.shm_bridge import (
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
     STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_MULTIMODAL,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -711,6 +719,29 @@ class DeepSeekV41StepRunner:
         self.vocab_size: int = vocab_size
         self.vocab_per_rank: int = vocab_size // self.tp_size
         self.hidden_size: int = int(self.vllm_config.model_config.get_hidden_size())
+
+        self.vision_cfg: DeepSeekV41VisionConfig | None = (
+            None
+            if self.runtime_config.disable_vision or not self.is_first_pp
+            else DeepSeekV41VisionConfig.from_model_dir(self.model_dir)
+        )
+        self.image_token_id: int = (
+            self.vision_cfg.image_token_id if self.vision_cfg is not None else -1
+        )
+        self.vision_tower: DeepSeekV41VisionTower | None = (
+            DeepSeekV41VisionTower.load_from_model_dir(
+                self.model_dir,
+                self.vision_cfg,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            if self.vision_cfg is not None
+            else None
+        )
+        self._slot_mm_states: dict[int, SlotMultimodalState] = {}
+        self._slot_mm_fresh: set[int] = set()
+        self._mm_start_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
+        self._mm_end_event: torch.cuda.Event = torch.cuda.Event(enable_timing=True)
 
         # Load cached FlashInfer autotune configs if present in ~/.cache/flashinfer
         # (intentionally skips ~/.cache/vllm/.../zstep_dsv41_sm120_autotune.json because
@@ -3786,6 +3817,51 @@ class DeepSeekV41StepRunner:
         if v_bucket > num_seqs:
             sl_cpu_np[num_seqs:v_bucket] = width
 
+    @staticmethod
+    def _remap_image_sentinel_ids(
+        token_ids: torch.Tensor,
+        *,
+        image_token_id: int,
+        sentinel_base_id: int | None,
+    ) -> torch.Tensor:
+        """Map DeepSeek-V4.1 `image_token_id` placeholders to vLLM's image sentinel ID range
+        using a single zero-sync device `torch.where` kernel so Engram n-gram masking and
+        `bias_vl` MoE routing activate consistently across vLLM versions."""
+        if image_token_id < 0 or sentinel_base_id is None or sentinel_base_id == image_token_id:
+            return token_ids
+        sentinel_val = torch.tensor(
+            int(sentinel_base_id), dtype=token_ids.dtype, device=token_ids.device
+        )
+        return torch.where(token_ids == image_token_id, sentinel_val, token_ids)
+
+    @torch.inference_mode()
+    def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
+        """Execute `StepOpcode::EncodeMultimodal`: run DeepSeek-V4.1 ViT + Aligner for one slot."""
+        req_slot = int(header.num_seqs)
+        path_len = int(header.num_encoder_tokens)
+        cached_prefix = int(header.num_decoder_rows)
+        if path_len == 0:
+            self._slot_mm_states.pop(req_slot, None)
+            self._slot_mm_fresh.discard(req_slot)
+            return 1
+        if not self.is_first_pp:
+            return 1
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "received StepOpcode::EncodeMultimodal on a text-only DeepSeekV41StepRunner"
+            )
+        manifest_path = plan.mm_manifest_path(path_len)
+        manifest = load_staged_manifest(manifest_path)
+        self._mm_start_event.record()
+        state = self.vision_tower.encode_manifest(
+            manifest, cached_prefix_tokens=cached_prefix
+        )
+        self._mm_end_event.record()
+        self._mm_end_event.synchronize()
+        self._slot_mm_states[req_slot] = state
+        self._slot_mm_fresh.add(req_slot)
+        return max(1, int(self._mm_start_event.elapsed_time(self._mm_end_event) * 1000.0))
+
     @torch.inference_mode()
     def execute(
         self, plan: StepPlanView, header: StepHeader
@@ -3826,6 +3902,7 @@ class DeepSeekV41StepRunner:
         is_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         is_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
         is_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+        is_multimodal = (header.flags & STEP_FLAG_MULTIMODAL) != 0
         use_dev_tok = (
             self.pp_size == 1
             and is_decode
@@ -4664,6 +4741,19 @@ class DeepSeekV41StepRunner:
                     self.swa_slot_mapping_cpu[:total_tokens], non_blocking=True
                 )
 
+            if not is_decode:
+                for s_i in range(num_seqs):
+                    beg = int(q_start_np[s_i])
+                    if int(pos_np[beg]) == 0:
+                        s_slot = int(slot_np[beg])
+                        if s_slot in self._slot_mm_fresh:
+                            self._slot_mm_fresh.discard(s_slot)
+                        elif not is_multimodal:
+                            self._slot_mm_states.pop(s_slot, None)
+
+            use_mm_prefill = bool(
+                is_multimodal and not is_decode and self.is_first_pp and self._slot_mm_states
+            )
             max_q_len = int(q_lens.max())
             min_q_len = int(q_lens.min())
             max_s_len = int(seq_lens_np.max())
@@ -4672,7 +4762,7 @@ class DeepSeekV41StepRunner:
             )
             cand_pw_b = (
                 None
-                if is_eager_verify
+                if (is_eager_verify or use_mm_prefill)
                 else self._select_piecewise_bucket(total_tokens)
             )
             if (
@@ -4685,12 +4775,14 @@ class DeepSeekV41StepRunner:
             pw_b = cand_pw_b
             use_pp2_prefill = (
                 pw_b is None
+                and not use_mm_prefill
                 and self.pp_size > 1
                 and total_tokens >= 2048
                 and not is_decode
             )
             use_tbo = (
                 pw_b is None
+                and not use_mm_prefill
                 and not use_pp2_prefill
                 and (
                     (min_q_len > 1 and max_q_len >= 512)
@@ -4899,6 +4991,41 @@ class DeepSeekV41StepRunner:
                                 intermediate_tensors=pp_inter,
                                 lookback_token_ids=self.lookback_gpu[:num_seqs],
                             )
+                        elif use_mm_prefill:
+                            from vllm.models.deepseek_v41.nvidia import model as dsv41_model
+
+                            raw_toks = self.token_ids_gpu[:total_tokens]
+                            mm_emb = dsv4_core.embed_input_ids(raw_toks).contiguous()
+                            merge_deepseek_multimodal_prefill(
+                                slot_states=self._slot_mm_states,
+                                emb=mm_emb,
+                                q_start_np=q_start_np,
+                                slot_np=slot_np,
+                                pos_np=pos_np,
+                            )
+                            sentinel_base = getattr(dsv41_model, "IMAGE_SENTINEL_BASE_ID", None)
+                            mm_ids = self._remap_image_sentinel_ids(
+                                raw_toks,
+                                image_token_id=self.image_token_id,
+                                sentinel_base_id=sentinel_base,
+                            )
+                            mm_lb = self._remap_image_sentinel_ids(
+                                self.lookback_gpu[:num_seqs],
+                                image_token_id=self.image_token_id,
+                                sentinel_base_id=sentinel_base,
+                            )
+                            model_output = self.model(
+                                input_ids=mm_ids,
+                                positions=self.positions_gpu[:total_tokens],
+                                inputs_embeds=mm_emb,
+                                lookback_token_ids=mm_lb,
+                            )
+                            if self.pp_size > 1 and self.is_first_pp:
+                                for req in self._pp_send_intermediate(
+                                    model_output["hidden_states"],
+                                    model_output["pre_mix"],
+                                ):
+                                    req.wait()
                         else:
                             model_output = self.model(
                                 input_ids=self.token_ids_gpu[:total_tokens],

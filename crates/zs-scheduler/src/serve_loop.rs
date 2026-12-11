@@ -1359,8 +1359,8 @@ fn online_step(
             online.published_ahead = Some((next_sid, next_promise));
         } else if ahead_promise.is_none()
             && !engine.device_token_overlap
-            && !(engine.speculative.enabled()
-                && !engine.speculative.is_batch_bypassed(online.active.len()))
+            && (!engine.speculative.enabled()
+                || engine.speculative.is_batch_bypassed(online.active.len()))
             && !stop_overlap
             && decode_extra_kv_pages_needed(&online.active, page_block_tokens, 1)
                 <= engine.reclaimable_kv_pages()

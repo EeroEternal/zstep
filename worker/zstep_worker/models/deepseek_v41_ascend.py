@@ -60,6 +60,13 @@ from zstep_worker.models._fp8_scale_utils import (
 from zstep_worker.models.deepseek_v41_ascend_dspark import (
     DeepSeekV41AscendDSparkDrafter,
 )
+from zstep_worker.multimodal import (
+    DeepSeekV41VisionConfig,
+    DeepSeekV41VisionTower,
+    SlotMultimodalState,
+    load_staged_manifest,
+    merge_deepseek_multimodal_prefill,
+)
 from zstep_worker.numa_pin import pin_process_to_device_numa
 from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
@@ -67,6 +74,7 @@ from zstep_worker.shm_bridge import (
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
     STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_MULTIMODAL,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -178,6 +186,7 @@ class _AscendLayerWeights:
     wo_a_nz_groups: tuple[torch.Tensor, ...] | None = None
     hc_attn_fn_kn_nd: torch.Tensor | None = None
     hc_ffn_fn_kn_nd: torch.Tensor | None = None
+    gate_bias_vl_f32: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -794,6 +803,14 @@ class DeepSeekV41AscendStepRunner:
         )
 
         # Load real safetensors weights or explicit synthetic benchmark weights
+        self.vision_cfg: DeepSeekV41VisionConfig | None = (
+            None
+            if self.runtime_config.disable_vision
+            else DeepSeekV41VisionConfig.from_model_dir(self.model_dir)
+        )
+        self.image_token_id: int = (
+            self.vision_cfg.image_token_id if self.vision_cfg is not None else -1
+        )
         self.is_synthetic_weights: bool = False
         idx_path = self.model_dir / "model.safetensors.index.json"
         if idx_path.is_file():
@@ -806,6 +823,19 @@ class DeepSeekV41AscendStepRunner:
                 f"model.safetensors.index.json not found in {self.model_dir} "
                 "(set ZSTEP_ASCEND_ALLOW_SYNTHETIC_WEIGHTS=1 only for explicit synthetic tests)"
             )
+
+        self.vision_tower: DeepSeekV41VisionTower | None = (
+            DeepSeekV41VisionTower.load_from_model_dir(
+                self.model_dir,
+                self.vision_cfg,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            if (self.vision_cfg is not None and not self.is_synthetic_weights)
+            else None
+        )
+        self._slot_mm_states: dict[int, SlotMultimodalState] = {}
+        self._slot_mm_fresh: set[int] = set()
 
         gc.collect()
         torch.npu.empty_cache()
@@ -829,6 +859,8 @@ class DeepSeekV41AscendStepRunner:
         self._penalty_state: SlotPenaltyState | None = None
         self.start_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+        self._mm_start_event = torch.npu.Event(enable_timing=True)
+        self._mm_end_event = torch.npu.Event(enable_timing=True)
         self._obs_path: Path | None = (
             Path(self.ascend_cfg.observe_path)
             if self.rank == 0 and self.ascend_cfg.observe_path
@@ -865,6 +897,7 @@ class DeepSeekV41AscendStepRunner:
                 f"tiers={','.join(str(t) for t in self.decode_graph_tiers) or 'none'}, "
                 f"buckets={','.join(str(b) for b in getattr(self, '_captured_buckets', ())) or 'none'}, "
                 f"v_buckets={','.join(str(b) for b in getattr(self, '_captured_verify_buckets', ())) or 'none'}, "
+                f"vision={int(self.vision_tower is not None)}, "
                 f"synthetic={self.is_synthetic_weights}, "
                 f"HBM free={free_b / (1024**3):.2f}/{tot_b / (1024**3):.2f} GiB)",
                 flush=True,
@@ -1179,6 +1212,8 @@ class DeepSeekV41AscendStepRunner:
                     expected_compressed_vocab=self.engram_compressed_vocab,
                 )
                 self.engram_token_map_cpu = torch.from_numpy(tok_map_np)
+                if 0 <= self.image_token_id < self.engram_token_map_cpu.shape[0]:
+                    self.engram_token_map_cpu[self.image_token_id] = -1
                 self.engram_mult_cpu = torch.from_numpy(mult_np)
                 self.engram_primes_cpu = torch.from_numpy(primes_np)
                 self.engram_offsets_cpu = torch.from_numpy(offsets_np)
@@ -2010,6 +2045,13 @@ class DeepSeekV41AscendStepRunner:
                         gate_bias_f32=_get_tensor(f"{p}.ffn.gate.bias")
                         .to(torch.float32)
                         .to(self.device),
+                        gate_bias_vl_f32=(
+                            _get_tensor(f"{p}.ffn.gate.bias_vl")
+                            .to(torch.float32)
+                            .to(self.device)
+                            if f"{p}.ffn.gate.bias_vl" in weight_map
+                            else None
+                        ),
                         shared_w13_bf16=shared_w13,
                         shared_w2_bf16=shared_w2,
                         experts_w13_bf16=None,
@@ -3241,6 +3283,7 @@ class DeepSeekV41AscendStepRunner:
         rows: int,
         num_seqs: int,
         sp_slice: tuple[int, int] | None = None,
+        is_image_mask: torch.Tensor | None = None,
     ) -> None:
         assert (
             self.engram_token_map_npu is not None
@@ -3333,12 +3376,18 @@ class DeepSeekV41AscendStepRunner:
                 ascend_ops.dense_bf16_gemm(
                     red_emb[tok_beg : tok_beg + valid_sp], eng.wkv_bf16.t(), out=kv_proj
                 )
+                if is_image_mask is not None:
+                    kv_proj.masked_fill_(
+                        is_image_mask[tok_beg : tok_beg + valid_sp].unsqueeze(1), 0.0
+                    )
                 ascend_ops.engram_gated_residual_npu(
                     h_stream[:valid_sp], kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
                 )
             return
         kv_proj = self.engram_kv_buf[:rows]
         ascend_ops.dense_bf16_gemm(red_emb, eng.wkv_bf16.t(), out=kv_proj)
+        if is_image_mask is not None:
+            kv_proj.masked_fill_(is_image_mask.unsqueeze(1), 0.0)
         ascend_ops.engram_gated_residual_npu(
             h_stream, kv_proj, eng.qk_prod_f32, norm_eps=self.norm_eps
         )
@@ -3974,6 +4023,8 @@ class DeepSeekV41AscendStepRunner:
         uniform_width: int = 1,
         qsl_np: np.ndarray | None = None,
         pos_np: np.ndarray | None = None,
+        slot_np: np.ndarray | None = None,
+        is_multimodal: bool = False,
         mixed_spec: tuple[int, int, int, int] | None = None,
         allow_flash_on_demand: bool = False,
     ) -> torch.Tensor:
@@ -4023,10 +4074,26 @@ class DeepSeekV41AscendStepRunner:
         valid_sp = max(0, min(rows, tok_end) - tok_beg) if use_sp8 else rows
         mhc_rows = m_chunk if use_sp8 else rows
 
-        toks_i64 = self.token_ids_npu[:rows].to(torch.int64).clamp(
-            min=0, max=self.vocab_size - 1
-        )
+        raw_toks = self.token_ids_npu[:rows]
+        toks_i64 = raw_toks.to(torch.int64).clamp(min=0, max=self.vocab_size - 1)
         emb = F.embedding(toks_i64, self.embed_weight)
+        is_image_mask: torch.Tensor | None = None
+        if (
+            is_multimodal
+            and self.image_token_id >= 0
+            and qsl_np is not None
+            and slot_np is not None
+            and pos_np is not None
+        ):
+            if self._slot_mm_states:
+                merge_deepseek_multimodal_prefill(
+                    slot_states=self._slot_mm_states,
+                    emb=emb,
+                    q_start_np=qsl_np,
+                    slot_np=slot_np,
+                    pos_np=pos_np,
+                )
+            is_image_mask = raw_toks == self.image_token_id
         if use_sp8:
             if valid_sp > 0:
                 self.h_stream_buf[0][:valid_sp].copy_(
@@ -4422,6 +4489,7 @@ class DeepSeekV41AscendStepRunner:
                     rows=rows,
                     num_seqs=eff_num_seqs,
                     sp_slice=(tok_beg, valid_sp) if use_sp8 else None,
+                    is_image_mask=is_image_mask,
                 )
 
             if (
@@ -5564,9 +5632,18 @@ class DeepSeekV41AscendStepRunner:
                 x_slice = x_norm_mhc
                 sh_sp = self.shared_out_buf[:m_chunk]
                 valid_sp_rows = max(0, min(m_chunk, rows - tok_beg))
+                has_vl_bias = is_image_mask is not None and lw.gate_bias_vl_f32 is not None
+                sp_img_mask: torch.Tensor | None = None
+                if has_vl_bias and is_image_mask is not None:
+                    sp_img_mask = torch.zeros((m_chunk,), dtype=torch.bool, device=self.device)
+                    if valid_sp_rows > 0:
+                        sp_img_mask[:valid_sp_rows].copy_(
+                            is_image_mask[tok_beg : tok_beg + valid_sp_rows]
+                        )
                 router_done = False
                 if (
-                    use_fused_w8a8_sh
+                    not has_vl_bias
+                    and use_fused_w8a8_sh
                     and ext_attn is not None
                     and ext_attn.has_swiglu_quant_router_topk()
                     and qx_slice is not None
@@ -5660,6 +5737,8 @@ class DeepSeekV41AscendStepRunner:
                         lw.gate_bias_f32,
                         top_k=lw.top_k,
                         route_scale=self.routed_scaling_factor,
+                        gate_bias_vl=lw.gate_bias_vl_f32 if has_vl_bias else None,
+                        is_image_mask=sp_img_mask,
                     )
                     if tok_beg >= rows:
                         topk_w_s = torch.zeros_like(topk_w_s)
@@ -5970,6 +6049,8 @@ class DeepSeekV41AscendStepRunner:
                     expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
                     run_shared=False,
                     y_pad_buf=self._moe_y_pad_buf,
+                    gate_bias_vl=lw.gate_bias_vl_f32 if is_image_mask is not None else None,
+                    is_image_mask=None,
                 )
                 if self._aux_stream is not None and self._aux_ev_done is not None:
                     torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
@@ -6007,6 +6088,8 @@ class DeepSeekV41AscendStepRunner:
                     expert_start_id=self.expert_start_id if self.moe_ep_size > 1 else 0,
                     expert_end_id=self.expert_end_id if self.moe_ep_size > 1 else 0,
                     run_shared=(self.ep_rank == 0),
+                    gate_bias_vl=lw.gate_bias_vl_f32 if is_image_mask is not None else None,
+                    is_image_mask=is_image_mask,
                 )
                 moe_red = self.sub_red_buf[:rows]
                 self.comm.all_reduce_bf16(moe_local, output=moe_red)
@@ -6766,6 +6849,32 @@ class DeepSeekV41AscendStepRunner:
             self.decode_graphs[bucket] = graph
         torch.npu.synchronize(self.device)
 
+    @torch.inference_mode()
+    def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
+        """Execute `StepOpcode::EncodeMultimodal`: run DeepSeek-V4.1 ViT + Aligner for one slot."""
+        req_slot = int(header.num_seqs)
+        path_len = int(header.num_encoder_tokens)
+        cached_prefix = int(header.num_decoder_rows)
+        if path_len == 0:
+            self._slot_mm_states.pop(req_slot, None)
+            self._slot_mm_fresh.discard(req_slot)
+            return 1
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "received StepOpcode::EncodeMultimodal on a text-only DeepSeekV41AscendStepRunner"
+            )
+        manifest_path = plan.mm_manifest_path(path_len)
+        manifest = load_staged_manifest(manifest_path)
+        self._mm_start_event.record()
+        state = self.vision_tower.encode_manifest(
+            manifest, cached_prefix_tokens=cached_prefix
+        )
+        self._mm_end_event.record()
+        self._mm_end_event.synchronize()
+        self._slot_mm_states[req_slot] = state
+        self._slot_mm_fresh.add(req_slot)
+        return max(1, int(self._mm_start_event.elapsed_time(self._mm_end_event) * 1000.0))
+
     def execute(self, plan: StepPlanView, header: StepHeader) -> tuple[list[SeqResult], int]:
         launched = self.launch(plan, header)
         return self.finish(launched)
@@ -6787,8 +6896,11 @@ class DeepSeekV41AscendStepRunner:
         use_sampling = (header.flags & STEP_FLAG_SAMPLING) != 0
         use_penalty = (header.flags & STEP_FLAG_PENALTY) != 0
         use_logit_mask = (header.flags & STEP_FLAG_LOGIT_MASK) != 0
+        is_multimodal = (header.flags & STEP_FLAG_MULTIMODAL) != 0
 
-        if self.use_dp_attn and not (use_sampling or use_penalty or use_logit_mask):
+        if self.use_dp_attn and not (
+            use_sampling or use_penalty or use_logit_mask or is_multimodal
+        ):
             return self._launch_dp2(plan, header, parity)
 
         tok_np = plan.token_ids(total_tokens)
@@ -6961,11 +7073,22 @@ class DeepSeekV41AscendStepRunner:
                 bt_width=self.bt_width,
             )
         )
+        if not is_decode_only:
+            for s_i in range(num_seqs):
+                beg = int(q_start_np[s_i])
+                if int(pos_np[beg]) == 0:
+                    s_slot = int(slot_np[beg])
+                    if s_slot in self._slot_mm_fresh:
+                        self._slot_mm_fresh.discard(s_slot)
+                    elif not is_multimodal:
+                        self._slot_mm_states.pop(s_slot, None)
         graph: torch.npu.NPUGraph | None = None
         bucket = total_tokens
         ragged_pad_idx_t: torch.Tensor | None = None
         obs_key = ""
-        if is_uniform_verify or is_ragged_verify:
+        if is_multimodal:
+            graph = None
+        elif is_uniform_verify or is_ragged_verify:
             cand_vb = next(
                 (b for b in getattr(self, "_captured_verify_buckets", ()) if b >= num_seqs),
                 None,
@@ -7102,8 +7225,10 @@ class DeepSeekV41AscendStepRunner:
                 num_seqs=num_seqs,
                 max_seq_len_bound=max_seq_len_bound,
                 uniform_width=uniform_w,
-                qsl_np=None if uniform_w >= 1 else q_start_np,
-                pos_np=None if uniform_w >= 1 else pos_np,
+                qsl_np=None if (uniform_w >= 1 and not is_multimodal) else q_start_np,
+                pos_np=None if (uniform_w >= 1 and not is_multimodal) else pos_np,
+                slot_np=slot_np if is_multimodal else None,
+                is_multimodal=is_multimodal,
                 allow_flash_on_demand=(self.flash_offload is not None),
             )
             if self.dspark_main_x_buf is not None:

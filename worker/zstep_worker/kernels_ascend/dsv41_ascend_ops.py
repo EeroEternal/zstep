@@ -4792,8 +4792,11 @@ def dsv41_router_topk(
     *,
     top_k: int,
     route_scale: float,
+    gate_bias_vl: torch.Tensor | None = None,
+    is_image_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """DeepSeek-V4.1-Flash MoE router (`sqrt(softplus(logits))` + bias-corrected top-k, FP32)."""
+    use_vl_bias = gate_bias_vl is not None and is_image_mask is not None
     if x_norm.device.type == "npu":
         gw_bf16 = (
             gate_weight_f32
@@ -4806,7 +4809,7 @@ def dsv41_router_topk(
             else dense_bf16_gemm(x_norm, gw_bf16.t())
         )
         num_e = int(logits_bf16.shape[1])
-        if num_e % 64 == 0 and num_e <= 512 and top_k <= 16:
+        if (not use_vl_bias) and num_e % 64 == 0 and num_e <= 512 and top_k <= 16:
             ext = get_ascend_ops_extension()
             if ext is not None and hasattr(ext._lib, "zstep_launch_router_topk_bf16"):
                 topk_w = torch.empty(
@@ -4830,7 +4833,16 @@ def dsv41_router_topk(
     else:
         logits = torch.matmul(x_norm.float(), gate_weight_f32.t())
     scores = torch.sqrt(F.softplus(logits, beta=1.0, threshold=20.0))
-    biased = scores + gate_bias_f32.unsqueeze(0)
+    if use_vl_bias:
+        assert gate_bias_vl is not None and is_image_mask is not None
+        row_bias = torch.where(
+            is_image_mask.unsqueeze(1),
+            gate_bias_vl.unsqueeze(0),
+            gate_bias_f32.unsqueeze(0),
+        )
+        biased = scores + row_bias
+    else:
+        biased = scores + gate_bias_f32.unsqueeze(0)
     _, topk_ids = torch.topk(biased, k=top_k, dim=-1, largest=True, sorted=False)
     topk_w = torch.gather(scores, 1, topk_ids)
     topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1.0e-20)) * route_scale
@@ -4904,6 +4916,8 @@ def dsv41_moe_forward(
     expert_end_id: int = 0,
     run_shared: bool = True,
     y_pad_buf: torch.Tensor | None = None,
+    gate_bias_vl: torch.Tensor | None = None,
+    is_image_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sparse MoE forward on Ascend 910C (shared expert + routed experts).
 
@@ -4918,6 +4932,8 @@ def dsv41_moe_forward(
         gate_bias_f32,
         top_k=top_k,
         route_scale=route_scale,
+        gate_bias_vl=gate_bias_vl,
+        is_image_mask=is_image_mask,
     )
 
     # Shared expert (dense Cube GEMM; on EP > 1 only ep_rank == 0 adds it once)

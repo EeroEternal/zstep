@@ -18,6 +18,7 @@ provides dedicated Ascend C kernels for:
 from __future__ import annotations
 
 import ctypes
+from typing import Any
 
 import torch
 
@@ -56,6 +57,190 @@ def build_qwen4_neox_cos_sin_table(
     table[:, :half] = cos
     table[:, half:] = sin
     return table.to(device=device, non_blocking=False).contiguous()
+
+
+def _gemma_rmsnorm_neox_rope64(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cos_row: torch.Tensor,
+    sin_row: torch.Tensor,
+    *,
+    eps: float,
+) -> torch.Tensor:
+    """Apply GemmaRMSNorm (`1 + w`), BF16 round, and partial NeoX RoPE(64) on `[..., D]`."""
+    x_f = x.float()
+    inv_rms = torch.rsqrt((x_f * x_f).mean(dim=-1, keepdim=True) + eps)
+    normed = (x_f * inv_rms * (1.0 + weight.float())).to(torch.bfloat16).float()
+    c = cos_row.float()
+    s = sin_row.float()
+    while c.ndim < normed.ndim:
+        c = c.unsqueeze(-2)
+        s = s.unsqueeze(-2)
+    x_lo = normed[..., :32]
+    x_hi = normed[..., 32:64]
+    rot_lo = x_lo * c - x_hi * s
+    rot_hi = x_hi * c + x_lo * s
+    return torch.cat([rot_lo, rot_hi, normed[..., 64:]], dim=-1).to(torch.bfloat16)
+
+
+def qwen4_qsa_prologue_multimodal(
+    qkv_idx: torch.Tensor,
+    q_norm_w: torch.Tensor,
+    k_norm_w: torch.Tensor,
+    idx_q_norm_w: torch.Tensor,
+    idx_k_norm_w: torch.Tensor,
+    cos_sin_table: torch.Tensor,
+    positions: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    qsl: torch.Tensor,
+    req_slots: torch.Tensor,
+    q_out: torch.Tensor,
+    gate_out: torch.Tensor,
+    idx_q_out: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    idx_k_tails: torch.Tensor,
+    idx_k_comp_cache: torch.Tensor,
+    *,
+    num_seqs: int,
+    n_q: int,
+    n_kv: int = 1,
+    eps: float = 1.0e-6,
+    is_decode: bool = False,
+    save_idx_k_tails: torch.Tensor | None = None,
+    mm_cos_row: torch.Tensor | None = None,
+    mm_sin_row: torch.Tensor | None = None,
+    rope_positions: torch.Tensor | None = None,
+    pos_np: Any | None = None,
+    rope_pos_np: Any | None = None,
+    slot_mapping_np: Any | None = None,
+    qsl_np: Any | None = None,
+    req_slots_np: Any | None = None,
+) -> None:
+    """Pure-PyTorch Qwen4 QSA prologue supporting per-row 3D mRoPE (`mm_cos_row`/`mm_sin_row`)
+    and post-vision decode/verify 1D mRoPE delta (`rope_positions`) with exact Ascend C parity."""
+    rows = int(qkv_idx.shape[0])
+    if rows == 0 or num_seqs == 0:
+        return
+    use_row_cs = mm_cos_row is not None and mm_sin_row is not None
+    if use_row_cs:
+        assert mm_cos_row is not None and mm_sin_row is not None
+        cos_row = mm_cos_row[:rows]
+        sin_row = mm_sin_row[:rows]
+    else:
+        eff_rp = (
+            rope_positions[:rows] if rope_positions is not None else positions[:rows]
+        ).to(torch.int64).clamp(min=0, max=int(cos_sin_table.shape[0]) - 1)
+        cs = cos_sin_table.index_select(0, eff_rp)
+        cos_row = cs[:, :32]
+        sin_row = cs[:, 32:64]
+
+    k_col = n_q * 512
+    v_col = k_col + n_kv * 256
+    iq_col = v_col + n_kv * 256
+    ik_col = iq_col + 512
+
+    q_gate = qkv_idx[:, :k_col].view(rows, n_q, 2, 256)
+    q_raw = q_gate[:, :, 0, :]
+    gate_out.copy_(q_gate[:, :, 1, :])
+    q_out.copy_(_gemma_rmsnorm_neox_rope64(q_raw, q_norm_w, cos_row, sin_row, eps=eps))
+
+    k_raw = qkv_idx[:, k_col:v_col].view(rows, n_kv, 256)
+    v_raw = qkv_idx[:, v_col:iq_col].view(rows, n_kv, 256)
+    k_rot = _gemma_rmsnorm_neox_rope64(k_raw, k_norm_w, cos_row, sin_row, eps=eps)
+
+    valid_mask = slot_mapping[:rows] >= 0
+    valid_rows = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+    if valid_rows.numel() > 0:
+        valid_slots = slot_mapping.index_select(0, valid_rows).to(torch.int64)
+        if n_kv == 1:
+            k_flat = k_cache.view(-1, 256)
+            v_flat = v_cache.view(-1, 256)
+            k_flat.index_copy_(0, valid_slots, k_rot.index_select(0, valid_rows)[:, 0, :])
+            v_flat.index_copy_(0, valid_slots, v_raw.index_select(0, valid_rows)[:, 0, :])
+        else:
+            for kh in range(n_kv):
+                k_flat = k_cache[kh].view(-1, 256)
+                v_flat = v_cache[kh].view(-1, 256)
+                k_flat.index_copy_(0, valid_slots, k_rot.index_select(0, valid_rows)[:, kh, :])
+                v_flat.index_copy_(0, valid_slots, v_raw.index_select(0, valid_rows)[:, kh, :])
+
+    iq_raw = qkv_idx[:, iq_col:ik_col].view(rows, 4, 128)
+    idx_q_out.copy_(_gemma_rmsnorm_neox_rope64(iq_raw, idx_q_norm_w, cos_row, sin_row, eps=eps))
+
+    idx_k_raw = qkv_idx[:, ik_col : ik_col + 128]
+    pos_arr = pos_np if pos_np is not None else positions[:rows].detach().to("cpu").numpy()
+    rope_arr = (
+        rope_pos_np
+        if rope_pos_np is not None
+        else (
+            rope_positions[:rows].detach().to("cpu").numpy()
+            if rope_positions is not None
+            else pos_arr
+        )
+    )
+    slot_map_arr = (
+        slot_mapping_np
+        if slot_mapping_np is not None
+        else slot_mapping[:rows].detach().to("cpu").numpy()
+    )
+    req_slots_arr = (
+        req_slots_np
+        if req_slots_np is not None
+        else req_slots[:num_seqs].detach().to("cpu").numpy()
+    )
+    if is_decode:
+        qsl_arr = list(range(num_seqs + 1))
+    elif qsl_np is not None:
+        qsl_arr = [int(qsl_np[i]) for i in range(num_seqs + 1)]
+    else:
+        qsl_arr = [int(x) for x in qsl[: num_seqs + 1].detach().to("cpu").numpy()]
+
+    max_cs_idx = int(cos_sin_table.shape[0]) - 1
+    for s_i in range(num_seqs):
+        q0 = int(qsl_arr[s_i])
+        q1 = int(qsl_arr[s_i + 1])
+        q_len = q1 - q0
+        if q_len <= 0:
+            continue
+        req_slot = int(req_slots_arr[s_i])
+        tail = idx_k_tails[req_slot].clone()
+        for rel in range(q_len):
+            t = q0 + rel
+            kv_slot = int(slot_map_arr[t])
+            pos = int(pos_arr[t])
+            if kv_slot >= 0:
+                rem = pos & 3
+                if rem < 3:
+                    tail[rem].copy_(idx_k_raw[t])
+                else:
+                    k_mean = (
+                        (
+                            tail[0].float()
+                            + tail[1].float()
+                            + tail[2].float()
+                            + idx_k_raw[t].float()
+                        )
+                        * 0.25
+                    ).to(torch.bfloat16)
+                    if use_row_cs:
+                        cs_row = max(q0, t - 3)
+                        c_b = cos_row[cs_row]
+                        s_b = sin_row[cs_row]
+                    else:
+                        first_rp = max(0, min(max_cs_idx, int(rope_arr[t]) - 3))
+                        cs_b = cos_sin_table[first_rp]
+                        c_b = cs_b[:32]
+                        s_b = cs_b[32:64]
+                    k_comp = _gemma_rmsnorm_neox_rope64(
+                        k_mean, idx_k_norm_w, c_b, s_b, eps=eps
+                    )
+                    phys_page = kv_slot >> 4
+                    blk_in_page = (pos >> 2) & 3
+                    idx_k_comp_cache[phys_page, blk_in_page].copy_(k_comp)
+            if save_idx_k_tails is not None and rel < q_len - 1 and rel < 4:
+                save_idx_k_tails[s_i * 4 + rel].copy_(tail)
+        idx_k_tails[req_slot].copy_(tail)
 
 
 class Qwen4AscendOps:

@@ -118,6 +118,10 @@ def _collect_deepseek_vision_keys(model_dir: Path) -> dict[str, tuple[Path, str]
         return None
 
     index_path = model_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        quant_index = model_dir / "quant_model_weights.safetensors.index.json"
+        if quant_index.is_file():
+            index_path = quant_index
     out: dict[str, tuple[Path, str]] = {}
     if index_path.is_file():
         idx = json.loads(index_path.read_text(encoding="utf-8"))

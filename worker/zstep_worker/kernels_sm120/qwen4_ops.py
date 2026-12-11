@@ -1223,6 +1223,7 @@ def copy_slot_idx_k_tail_batch(
 def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     qkv_idx_ptr,
     positions_ptr,
+    rope_positions_ptr,
     req_slot_ids_ptr,
     page_table_ptr,
     q_norm_w_ptr,
@@ -1251,6 +1252,7 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     # [idx_q_off + 512 : idx_q_off + 640]         idx_k_raw (128)
     row = tl.program_id(0).to(tl.int64)
     pos = tl.load(positions_ptr + row).to(tl.int64)
+    rope_pos = tl.load(rope_positions_ptr + row).to(tl.int64)
     slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
 
     d_full = tl.arange(0, 256)
@@ -1260,8 +1262,8 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
     kw = 1.0 + tl.load(k_norm_w_ptr + d_full).to(tl.float32)
     iqw = 1.0 + tl.load(idx_q_norm_w_ptr + d128).to(tl.float32)
 
-    cos_h = tl.load(cos_cache_ptr + pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
-    sin_h = tl.load(sin_cache_ptr + pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    cos_h = tl.load(cos_cache_ptr + rope_pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    sin_h = tl.load(sin_cache_ptr + rope_pos * 32 + d_half).to(tl.bfloat16).to(tl.float32)
 
     base = qkv_idx_ptr + row * stride_in_row
     q_row_stride = N_Q_LOCAL * 256
@@ -1319,6 +1321,7 @@ def _qwen4_qsa_qkv_and_idxq_prologue_kernel(
 def _qwen4_qsa_idxk_decode_kernel(
     qkv_idx_ptr,
     positions_ptr,
+    rope_positions_ptr,
     req_slot_ids_ptr,
     page_table_ptr,
     idx_k_norm_w_ptr,
@@ -1338,6 +1341,7 @@ def _qwen4_qsa_idxk_decode_kernel(
     if row >= num_active_rows:
         return
     pos = tl.load(positions_ptr + row).to(tl.int64)
+    rope_pos = tl.load(rope_positions_ptr + row).to(tl.int64)
     slot = tl.load(req_slot_ids_ptr + row).to(tl.int64)
     d128 = tl.arange(0, 128)
     d_half = tl.arange(0, 32)
@@ -1354,9 +1358,8 @@ def _qwen4_qsa_idxk_decode_kernel(
         tl.store(tail_base + rem * 128 + d128, k_raw)
         return
 
-    # `rem == 3`: complete aligned 4-token block `blk = pos // 4` (`block_start = blk * 4`)
+    # `rem == 3`: complete aligned 4-token block `blk = pos // 4`
     blk = pos // 4
-    blk_start = blk * 4
     t0 = tl.load(tail_base + 0 + d128).to(tl.float32)
     t1 = tl.load(tail_base + 128 + d128).to(tl.float32)
     t2 = tl.load(tail_base + 256 + d128).to(tl.float32)
@@ -1371,8 +1374,9 @@ def _qwen4_qsa_idxk_decode_kernel(
     dst_ptr = idx_k_comp_cache_ptr + phys_page * stride_comp_page + blk_in_page * 128
 
     tl.store(dst_ptr + d128, (k_mean * inv_rms * ikw).to(tl.bfloat16))
-    cos_b = tl.load(cos_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
-    sin_b = tl.load(sin_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    blk_rope_start = tl.maximum(rope_pos - 3, 0)
+    cos_b = tl.load(cos_cache_ptr + blk_rope_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+    sin_b = tl.load(sin_cache_ptr + blk_rope_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
     k_lo = tl.load(dst_ptr + d_half).to(tl.float32)
     k_hi = tl.load(dst_ptr + 32 + d_half).to(tl.float32)
     tl.store(dst_ptr + d_half, (k_lo * cos_b - k_hi * sin_b).to(tl.bfloat16))
@@ -1384,6 +1388,7 @@ def _qwen4_qsa_idxk_varlen_kernel(
     qkv_idx_ptr,
     query_start_loc_ptr,
     positions_ptr,
+    rope_positions_ptr,
     req_slot_ids_ptr,
     page_table_ptr,
     idx_k_norm_w_ptr,
@@ -1402,6 +1407,8 @@ def _qwen4_qsa_idxk_varlen_kernel(
     num_cached_slots,
     HAS_CKPT: tl.constexpr,
     IDX_K_OFFSET: tl.constexpr = 2048,
+    USE_ROW_COS_SIN: tl.constexpr = False,
+    HAS_ROPE_POS: tl.constexpr = False,
 ):
     seq_idx = tl.program_id(0).to(tl.int64)
     q_start = tl.load(query_start_loc_ptr + seq_idx).to(tl.int64)
@@ -1411,6 +1418,10 @@ def _qwen4_qsa_idxk_varlen_kernel(
 
     slot = tl.load(req_slot_ids_ptr + q_start).to(tl.int64)
     start_pos = tl.load(positions_ptr + q_start).to(tl.int32)
+    start_pos_i64 = start_pos.to(tl.int64)
+    rope_delta = (
+        tl.load(rope_positions_ptr + q_start).to(tl.int64) - start_pos_i64 if HAS_ROPE_POS else 0
+    )
     d128 = tl.arange(0, 128)
     d_half = tl.arange(0, 32)
     ikw = 1.0 + tl.load(idx_k_norm_w_ptr + d128).to(tl.float32)
@@ -1456,8 +1467,13 @@ def _qwen4_qsa_idxk_varlen_kernel(
             phys_page = tl.load(page_table_ptr + slot * stride_pt_slot + page_idx).to(tl.int64)
             dst_ptr = idx_k_comp_cache_ptr + phys_page * stride_comp_page + blk_in_page * 128
             tl.store(dst_ptr + d128, (k_mean * inv_rms * ikw).to(tl.bfloat16))
-            cos_b = tl.load(cos_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
-            sin_b = tl.load(sin_cache_ptr + blk_start * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+            cos_idx = (
+                tl.maximum(q_start, q_start + (blk_start - start_pos_i64))
+                if USE_ROW_COS_SIN
+                else tl.maximum(0, blk_start + rope_delta)
+            )
+            cos_b = tl.load(cos_cache_ptr + cos_idx * 32 + d_half).to(tl.bfloat16).to(tl.float32)
+            sin_b = tl.load(sin_cache_ptr + cos_idx * 32 + d_half).to(tl.bfloat16).to(tl.float32)
             k_lo = tl.load(dst_ptr + d_half).to(tl.float32)
             k_hi = tl.load(dst_ptr + 32 + d_half).to(tl.float32)
             tl.store(dst_ptr + d_half, (k_lo * cos_b - k_hi * sin_b).to(tl.bfloat16))
@@ -1481,6 +1497,7 @@ def _qwen4_qsa_idxk_blocks_parallel_kernel(
     qkv_idx_ptr,
     query_start_loc_ptr,
     positions_ptr,
+    rope_positions_ptr,
     req_slot_ids_ptr,
     page_table_ptr,
     idx_k_norm_w_ptr,
@@ -1494,6 +1511,8 @@ def _qwen4_qsa_idxk_blocks_parallel_kernel(
     stride_comp_page,
     eps,
     IDX_K_OFFSET: tl.constexpr = 2048,
+    USE_ROW_COS_SIN: tl.constexpr = False,
+    HAS_ROPE_POS: tl.constexpr = False,
 ):
     # Parallel Block-4 compressed-K writer for non-checkpointed varlen prefill:
     # grid = (cdiv(max_q_len, 4) + 1, num_seqs). Each CTA compresses one independent 4-token block.
@@ -1506,6 +1525,9 @@ def _qwen4_qsa_idxk_blocks_parallel_kernel(
         return
 
     start_pos = tl.load(positions_ptr + q_start).to(tl.int64)
+    rope_delta = (
+        tl.load(rope_positions_ptr + q_start).to(tl.int64) - start_pos if HAS_ROPE_POS else 0
+    )
     end_pos = start_pos + q_len - 1
     first_blk = start_pos // 4
     blk = first_blk + blk_rel
@@ -1584,8 +1606,13 @@ def _qwen4_qsa_idxk_blocks_parallel_kernel(
     k_hi = (km_hi * inv_rms * ikw_hi).to(tl.bfloat16).to(tl.float32)
     k_rest = (km_rest * inv_rms * ikw_rest).to(tl.bfloat16)
 
-    cos_b = tl.load(cos_cache_ptr + blk_start * 32 + d_lo).to(tl.bfloat16).to(tl.float32)
-    sin_b = tl.load(sin_cache_ptr + blk_start * 32 + d_lo).to(tl.bfloat16).to(tl.float32)
+    cos_idx = (
+        tl.maximum(q_start, q_start + (blk_start - start_pos))
+        if USE_ROW_COS_SIN
+        else tl.maximum(0, blk_start + rope_delta)
+    )
+    cos_b = tl.load(cos_cache_ptr + cos_idx * 32 + d_lo).to(tl.bfloat16).to(tl.float32)
+    sin_b = tl.load(sin_cache_ptr + cos_idx * 32 + d_lo).to(tl.bfloat16).to(tl.float32)
 
     page_idx = blk // 4
     blk_in_page = blk % 4
@@ -1658,14 +1685,17 @@ def qwen4_qsa_prologue_decode(
     eps: float,
     n_q_local: int = 2,
     n_kv_local: int = 1,
+    rope_positions: torch.Tensor | None = None,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0:
         return
+    eff_rope_pos = rope_positions if rope_positions is not None else positions
     idx_k_offset = n_q_local * 512 + n_kv_local * 512 + 512
     _qwen4_qsa_qkv_and_idxq_prologue_kernel[(rows,)](
         qkv_idx,
         positions,
+        eff_rope_pos,
         req_slot_ids,
         page_table,
         q_norm_w,
@@ -1690,6 +1720,7 @@ def qwen4_qsa_prologue_decode(
     _qwen4_qsa_idxk_decode_kernel[(rows,)](
         qkv_idx,
         positions,
+        eff_rope_pos,
         req_slot_ids,
         page_table,
         idx_k_norm_w,
@@ -1736,14 +1767,19 @@ def qwen4_qsa_prologue_varlen(
     n_q_local: int = 2,
     n_kv_local: int = 1,
     max_q_len: int = 0,
+    rope_positions: torch.Tensor | None = None,
+    use_row_cos_sin: bool = False,
 ) -> None:
     rows = qkv_idx.shape[0]
     if rows == 0 or num_seqs == 0:
         return
+    eff_rope_pos = rope_positions if rope_positions is not None else positions
+    has_rope_pos = (rope_positions is not None) and (not use_row_cos_sin)
     idx_k_offset = n_q_local * 512 + n_kv_local * 512 + 512
     _qwen4_qsa_qkv_and_idxq_prologue_kernel[(rows,)](
         qkv_idx,
         positions,
+        eff_rope_pos,
         req_slot_ids,
         page_table,
         q_norm_w,
@@ -1776,6 +1812,7 @@ def qwen4_qsa_prologue_varlen(
             qkv_idx,
             query_start_loc,
             positions,
+            eff_rope_pos,
             req_slot_ids,
             page_table,
             idx_k_norm_w,
@@ -1789,6 +1826,8 @@ def qwen4_qsa_prologue_varlen(
             idx_k_comp_cache.stride(0),
             eps,
             IDX_K_OFFSET=idx_k_offset,
+            USE_ROW_COS_SIN=use_row_cos_sin,
+            HAS_ROPE_POS=has_rope_pos,
             num_warps=4,
         )
         _qwen4_qsa_idxk_update_tail_kernel[(num_seqs,)](
@@ -1809,6 +1848,7 @@ def qwen4_qsa_prologue_varlen(
         qkv_idx,
         query_start_loc,
         positions,
+        eff_rope_pos,
         req_slot_ids,
         page_table,
         idx_k_norm_w,
@@ -1827,6 +1867,8 @@ def qwen4_qsa_prologue_varlen(
         cached_idx_k_tail.shape[0] if has_ckpt else 0,
         HAS_CKPT=has_ckpt,
         IDX_K_OFFSET=idx_k_offset,
+        USE_ROW_COS_SIN=use_row_cos_sin,
+        HAS_ROPE_POS=has_rope_pos,
         num_warps=4,
     )
 

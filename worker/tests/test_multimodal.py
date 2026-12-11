@@ -254,9 +254,10 @@ def test_qwen4_mrope_cos_sin_interleaved_equivalence() -> None:
 
     from zstep_worker.multimodal import build_qwen4_mrope_cos_sin_for_rows
 
-    cos_table = torch.arange(64, dtype=torch.float32).repeat(32, 1) + torch.arange(
+    half_cos = torch.arange(32, dtype=torch.float32).repeat(32, 1) + torch.arange(
         32, dtype=torch.float32
     ).unsqueeze(1) * 100.0
+    cos_table = torch.cat([half_cos, half_cos], dim=-1)
     sin_table = -cos_table
     # For a text token with identical (t, h, w) = (7, 7, 7), mRoPE must equal 1D RoPE at pos 7.
     mrope_pos = torch.tensor([[7, 2], [7, 5], [7, 9]], dtype=torch.int32)
@@ -272,3 +273,159 @@ def test_qwen4_mrope_cos_sin_interleaved_equivalence() -> None:
     assert cos_row[1, 2].item() == cos_table[9, 2].item()
     assert cos_row[1, 31].item() == cos_table[5, 31].item()
     assert torch.equal(cos_row[:, :32], cos_row[:, 32:])
+
+    # `half_dim_table=True` (used by SM120 `[max_pos, 32]` and Ascend `[max_pos, 64]` split
+    # cos/sin tables) must match the first 32 columns of the full-width mRoPE output bit-for-bit.
+    cos_half, sin_half = build_qwen4_mrope_cos_sin_for_rows(
+        cos_table[:, :32].contiguous(),
+        sin_table[:, :32].contiguous(),
+        mrope_pos,
+        (11, 11, 10),
+        True,
+        half_dim_table=True,
+    )
+    assert cos_half.shape == (2, 32)
+    assert torch.equal(cos_half, cos_row[:, :32])
+    assert torch.equal(sin_half, sin_row[:, :32])
+
+
+def test_all_multimodal_capable_runners_define_encode_multimodal() -> None:
+    """AST guard: every runner advertising `supports_multimodal` in `CAPABILITY_MATRIX` must
+    define `encode_multimodal` and wire `STEP_FLAG_MULTIMODAL` (zero runtime/GPU dependency)."""
+    import ast
+
+    from zstep_worker.capabilities import CAPABILITY_MATRIX
+
+    models_dir = Path(__file__).resolve().parents[1] / "zstep_worker" / "models"
+    runner_files = {
+        "DeepSeekV41SailStepRunner": models_dir / "deepseek_v41_sail.py",
+        "Qwen4ExpSailStepRunner": models_dir / "qwen4_exp_sail.py",
+        "DeepSeekV41StepRunner": models_dir / "deepseek_v41.py",
+        "Qwen4StepRunner": models_dir / "qwen4_sm120.py",
+        "DeepSeekV41AscendStepRunner": models_dir / "deepseek_v41_ascend.py",
+        "Qwen4AscendStepRunner": models_dir / "qwen4_ascend.py",
+    }
+
+    multimodal_runners = {
+        cap.runner_class for cap in CAPABILITY_MATRIX if cap.supports_multimodal
+    }
+    assert multimodal_runners == set(runner_files.keys())
+
+    for runner_cls, path in runner_files.items():
+        source = path.read_text(encoding="utf-8")
+        assert "STEP_FLAG_MULTIMODAL" in source, f"{runner_cls} missing STEP_FLAG_MULTIMODAL"
+        tree = ast.parse(source, filename=str(path))
+        cls_node = next(
+            (
+                node
+                for node in tree.body
+                if isinstance(node, ast.ClassDef) and node.name == runner_cls
+            ),
+            None,
+        )
+        assert cls_node is not None, f"{runner_cls} not found in {path.name}"
+        method_names = {
+            item.name for item in cls_node.body if isinstance(item, ast.FunctionDef)
+        }
+        assert "encode_multimodal" in method_names, (
+            f"{runner_cls} in {path.name} advertises supports_multimodal "
+            "but does not define encode_multimodal"
+        )
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch not installed in CPU CI venv")
+def test_ascend_qsa_prologue_multimodal_and_dsv41_vl_routing_cpu() -> None:
+    import torch
+
+    from zstep_worker.kernels_ascend.dsv41_ascend_ops import dsv41_router_topk
+    from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
+        build_qwen4_neox_cos_sin_table,
+        qwen4_qsa_prologue_multimodal,
+    )
+    from zstep_worker.models.deepseek_v41 import DeepSeekV41StepRunner
+
+    # 1. Pure-PyTorch Ascend QSA multimodal prologue: Q/K/V scatter + Block-4 idx_k compression.
+    rows, n_q, n_kv = 4, 2, 1
+    qkv_dim = n_q * 512 + n_kv * 512 + 640
+    torch.manual_seed(0)
+    qkv_idx = torch.randn((rows, qkv_dim), dtype=torch.bfloat16)
+    q_norm_w = torch.zeros(256, dtype=torch.bfloat16)
+    k_norm_w = torch.zeros(256, dtype=torch.bfloat16)
+    iq_norm_w = torch.zeros(128, dtype=torch.bfloat16)
+    ik_norm_w = torch.zeros(128, dtype=torch.bfloat16)
+    cos_sin = build_qwen4_neox_cos_sin_table(32, device=torch.device("cpu"))
+    positions = torch.arange(rows, dtype=torch.int32)
+    slot_mapping = torch.arange(rows, dtype=torch.int64)
+    qsl = torch.tensor([0, rows], dtype=torch.int32)
+    req_slots = torch.tensor([0], dtype=torch.int32)
+    q_out = torch.zeros((rows, n_q, 256), dtype=torch.bfloat16)
+    gate_out = torch.zeros((rows, n_q, 256), dtype=torch.bfloat16)
+    iq_out = torch.zeros((rows, 4, 128), dtype=torch.bfloat16)
+    k_cache = torch.zeros((2, 16, 256), dtype=torch.bfloat16)
+    v_cache = torch.zeros((2, 16, 256), dtype=torch.bfloat16)
+    idx_k_tails = torch.zeros((2, 3, 128), dtype=torch.bfloat16)
+    save_tails = torch.zeros((4, 3, 128), dtype=torch.bfloat16)
+    idx_k_comp = torch.zeros((2, 4, 128), dtype=torch.bfloat16)
+
+    qwen4_qsa_prologue_multimodal(
+        qkv_idx,
+        q_norm_w,
+        k_norm_w,
+        iq_norm_w,
+        ik_norm_w,
+        cos_sin,
+        positions,
+        slot_mapping,
+        qsl,
+        req_slots,
+        q_out,
+        gate_out,
+        iq_out,
+        k_cache,
+        v_cache,
+        idx_k_tails,
+        idx_k_comp,
+        num_seqs=1,
+        n_q=n_q,
+        n_kv=n_kv,
+        save_idx_k_tails=save_tails,
+        mm_cos_row=cos_sin[:rows, :32],
+        mm_sin_row=cos_sin[:rows, 32:64],
+    )
+    assert torch.isfinite(q_out).all()
+    assert torch.isfinite(k_cache[0, :rows]).all()
+    assert torch.equal(v_cache[0, :rows], qkv_idx[:, n_q * 512 + 256 : n_q * 512 + 512])
+    assert idx_k_comp[0, 0].abs().sum().item() > 0.0
+    assert torch.equal(save_tails[0, 0], qkv_idx[0, -128:])
+
+    # 2. Ascend DeepSeek-V4.1 MoE router must route image rows using `gate_bias_vl`.
+    x_norm = torch.zeros((2, 4), dtype=torch.bfloat16)
+    gate_w = torch.zeros((4, 4), dtype=torch.float32)
+    bias_txt = torch.tensor([10.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+    bias_vl = torch.tensor([0.0, 0.0, 0.0, 10.0], dtype=torch.float32)
+    img_mask = torch.tensor([False, True], dtype=torch.bool)
+    _, topk_ids = dsv41_router_topk(
+        x_norm,
+        gate_w,
+        bias_txt,
+        top_k=1,
+        route_scale=1.0,
+        gate_bias_vl=bias_vl,
+        is_image_mask=img_mask,
+    )
+    assert topk_ids.tolist() == [[0], [3]]
+
+    # 3. SM120 DeepSeek-V4.1 image sentinel remapping maps 129264 -> sentinel_base when different.
+    toks = torch.tensor([10, 129264, 25], dtype=torch.int32)
+    mapped = DeepSeekV41StepRunner._remap_image_sentinel_ids(
+        toks,
+        image_token_id=129264,
+        sentinel_base_id=1000000,
+    )
+    assert mapped.tolist() == [10, 1000000, 25]
+    unmapped = DeepSeekV41StepRunner._remap_image_sentinel_ids(
+        toks,
+        image_token_id=129264,
+        sentinel_base_id=129264,
+    )
+    assert unmapped.tolist() == [10, 129264, 25]
