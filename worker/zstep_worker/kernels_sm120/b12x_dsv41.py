@@ -1251,10 +1251,13 @@ def install_mxfp4_engram_patches() -> bool:
     try:
         from vllm.config import get_current_vllm_config
         from vllm.models.deepseek_v41.common import engram as c_engram
-        from vllm.models.deepseek_v41.nvidia import engram as nv_engram
         from vllm.triton_utils import tl, triton
     except ImportError:
         return False
+    try:
+        from vllm.models.deepseek_v41.nvidia import engram as nv_engram
+    except ImportError:
+        nv_engram = None
 
     if getattr(c_engram, "_zstep_mxfp4_engram_patched", False):
         return True
@@ -1356,36 +1359,26 @@ def install_mxfp4_engram_patches() -> bool:
 
     orig_base_alloc = c_engram.ParallelEngramEmbedding._allocate_weights
     orig_base_lookup = c_engram.ParallelEngramEmbedding.lookup
-    orig_nv_alloc = nv_engram.ParallelEngramEmbedding._allocate_weights
+    orig_nv_alloc = (
+        nv_engram.ParallelEngramEmbedding._allocate_weights if nv_engram is not None else None
+    )
 
-    def _patched_base_alloc(self: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        if not _is_mxfp4_engram_active():
-            return orig_base_alloc(self)
-        self._zstep_is_mxfp4 = True
-        return (
-            torch.empty(self.part_num_embeddings, self.dim // 2, dtype=torch.uint8),
-            torch.empty(
-                self.part_num_embeddings, self.dim // self.block_size, dtype=torch.uint8
-            ),
-        )
-
-    def _patched_nv_alloc(self: Any) -> tuple[torch.Tensor, torch.Tensor]:
-        if not _is_mxfp4_engram_active():
-            return orig_nv_alloc(self)
-        self._zstep_is_mxfp4 = True
-        if not self.cpu_offload:
-            return _patched_base_alloc(self)
+    def _alloc_mxfp4_cpu_storage(self: Any, mod: Any) -> tuple[torch.Tensor, torch.Tensor]:
         half_dim = self.dim // 2
-        if self.use_thp:
-            weight_bytes = self.part_num_embeddings * half_dim
-            scale_bytes = self.part_num_embeddings * (self.dim // self.block_size)
-            packed = nv_engram._allocate_huge_page_storage(weight_bytes + scale_bytes)
-            if packed is not None:
-                self._packed = packed
-                return (
-                    packed[:weight_bytes].view(torch.uint8).view(-1, half_dim),
-                    packed[weight_bytes:].view(torch.uint8).view(-1, self.dim // self.block_size),
-                )
+        if getattr(self, "use_thp", False):
+            thp_alloc = getattr(mod, "_allocate_huge_page_storage", None)
+            if callable(thp_alloc):
+                weight_bytes = self.part_num_embeddings * half_dim
+                scale_bytes = self.part_num_embeddings * (self.dim // self.block_size)
+                packed = thp_alloc(weight_bytes + scale_bytes)
+                if packed is not None:
+                    self._packed = packed
+                    return (
+                        packed[:weight_bytes].view(torch.uint8).view(-1, half_dim),
+                        packed[weight_bytes:]
+                        .view(torch.uint8)
+                        .view(-1, self.dim // self.block_size),
+                    )
         return (
             torch.empty(
                 self.part_num_embeddings,
@@ -1402,6 +1395,28 @@ def install_mxfp4_engram_patches() -> bool:
                 pin_memory=True,
             ),
         )
+
+    def _patched_base_alloc(self: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        if not _is_mxfp4_engram_active():
+            return orig_base_alloc(self)
+        self._zstep_is_mxfp4 = True
+        if getattr(self, "cpu_offload", False):
+            return _alloc_mxfp4_cpu_storage(self, c_engram)
+        return (
+            torch.empty(self.part_num_embeddings, self.dim // 2, dtype=torch.uint8),
+            torch.empty(
+                self.part_num_embeddings, self.dim // self.block_size, dtype=torch.uint8
+            ),
+        )
+
+    def _patched_nv_alloc(self: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        assert orig_nv_alloc is not None and nv_engram is not None
+        if not _is_mxfp4_engram_active():
+            return orig_nv_alloc(self)
+        self._zstep_is_mxfp4 = True
+        if not self.cpu_offload:
+            return _patched_base_alloc(self)
+        return _alloc_mxfp4_cpu_storage(self, nv_engram)
 
     def _patched_base_lookup(
         self: Any, indices: torch.Tensor, out: torch.Tensor, background: bool = False
@@ -1435,7 +1450,8 @@ def install_mxfp4_engram_patches() -> bool:
 
     c_engram.ParallelEngramEmbedding._allocate_weights = _patched_base_alloc
     c_engram.ParallelEngramEmbedding.lookup = _patched_base_lookup
-    nv_engram.ParallelEngramEmbedding._allocate_weights = _patched_nv_alloc
+    if nv_engram is not None:
+        nv_engram.ParallelEngramEmbedding._allocate_weights = _patched_nv_alloc
     return True
 
 
@@ -1533,33 +1549,18 @@ def install_sm120_dsa_indexer_patches() -> bool:
                     if isinstance(q_quant, tuple)
                     else (q_quant, None)
                 )
-                return sai.sparse_attn_indexer(
+                from zstep_worker.kernels_sm120.candidate_mqa import (
+                    call_sparse_attn_indexer_compat,
+                )
+
+                return call_sparse_attn_indexer_compat(
+                    sai.sparse_attn_indexer,
+                    self,
                     hidden_states,
-                    sai._encode_layer_name(self.k_cache.prefix),
-                    self.k_cache.kv_cache,
                     q_vals,
                     q_sc,
                     k,
                     weights,
-                    self.quant_block_size,
-                    self.scale_fmt,
-                    self.topk_tokens,
-                    self.head_dim,
-                    self.max_model_len,
-                    self.max_total_seq_len,
-                    self.topk_indices_buffer,
-                    self.skip_k_cache_insert,
-                    self.use_pcp,
-                    sai._encode_layer_name(self.dense_mha_metadata_layer_name),
-                    False,
-                    self.dcp_rank,
-                    self.dcp_world_size,
-                    self.cp_kv_cache_interleave_size,
-                    getattr(self, "skip_topk_buffer_clear", False),
-                    self.candidate_blocks,
-                    self.candidate_block_size,
-                    False,
-                    getattr(self, "topk_backend", "auto"),
                 )
             return orig_forward_cuda(self, hidden_states, q_quant, k, weights)
 
@@ -1769,13 +1770,18 @@ def install_sm120_dsa_indexer_patches() -> bool:
                         q_slice_cast = q_slice
                         k_quant_cast = k_quant
                         k_scale_cast = k_scale.view(torch.float32).squeeze(-1)
-                    logits = fp8_fp4_mqa_logits(
+                    from zstep_worker.kernels_sm120.candidate_mqa import (
+                        compute_prefill_mqa_logits_compat,
+                    )
+
+                    logits, row_starts, row_ends = compute_prefill_mqa_logits_compat(
+                        fp8_fp4_mqa_logits,
                         (q_slice_cast, q_scale_slice),
                         (k_quant_cast, k_scale_cast),
                         weights[chunk.token_start : chunk.token_end],
                         cu_seqlen_ks,
                         cu_seqlen_ke,
-                        clean_logits=False,
+                        getattr(chunk, "max_seqlen_k", None),
                     )
                     num_rows = logits.shape[0]
                     if candidate_blocks is not None:
@@ -1785,8 +1791,8 @@ def install_sm120_dsa_indexer_patches() -> bool:
                         if self.candidate_write:
                             _select_candidate_blocks(
                                 logits,
-                                cu_seqlen_ks,
-                                cu_seqlen_ke,
+                                row_starts,
+                                row_ends,
                                 chunk_candidates.shape[1],
                                 self.candidate_block_size,
                                 chunk_candidates,
@@ -1794,15 +1800,17 @@ def install_sm120_dsa_indexer_patches() -> bool:
                         else:
                             _apply_candidate_mask(
                                 logits,
-                                cu_seqlen_ks,
-                                cu_seqlen_ke,
+                                row_starts,
+                                row_ends,
                                 chunk_candidates,
                                 self.candidate_block_size,
                             )
                     ops.top_k_per_row_prefill(
                         logits,
-                        cu_seqlen_ks,
-                        cu_seqlen_ke,
+                        torch.zeros_like(row_ends)
+                        if row_starts is None
+                        else row_starts,
+                        row_ends,
                         prefill_topk,
                         num_rows,
                         logits.stride(0),
@@ -2787,7 +2795,7 @@ def _prepare_sm120_mhc_overlap(
                 ar = ar_ref() if callable(ar_ref) else None
                 use_c8 = bool(
                     reduce_results
-                    and n in (1, 2, 4)
+                    and n in (1, 2)
                     and ar is not None
                     and not getattr(ar, "_closed", True)
                     and getattr(ar, "_use_shm_v5", False)
@@ -2803,7 +2811,7 @@ def _prepare_sm120_mhc_overlap(
                 use_dec_ar = bool(
                     reduce_results
                     and not use_c8
-                    and 5 <= n <= 128
+                    and 3 <= n <= 128
                     and ar_dec is not None
                     and not getattr(ar_dec, "_closed", True)
                     and getattr(ar_dec, "_use_shm_v5", False)

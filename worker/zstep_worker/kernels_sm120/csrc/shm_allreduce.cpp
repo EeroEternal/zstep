@@ -179,6 +179,24 @@ void launch_local_top2_bf16_cuda(
     int vocab_per_rank,
     std::uintptr_t stream_handle);
 
+void launch_dspark_markov_top2_bf16_cuda(
+    const void* w1_embed,
+    const void* w2_shard,
+    const void* base_logits,
+    const int32_t* prev_tok,
+    void* markov_emb_out,
+    float* p_vals,
+    int32_t* p_ids,
+    int32_t* done_cnt,
+    float* out_vals,
+    int32_t* out_ids,
+    int num_rows,
+    int64_t base_row_stride,
+    int64_t prev_tok_stride,
+    int64_t markov_emb_stride,
+    int vocab_per_rank,
+    std::uintptr_t stream_handle);
+
 void launch_tp8_argmax_gather_shm_cuda(
     const float* local_top2_vals,
     const int32_t* local_top2_ids,
@@ -845,8 +863,8 @@ void launch_ar_mhc_decode(
     std::uintptr_t st) {
     TORCH_CHECK(
         x.is_cuda() && r.is_cuda() && x.is_contiguous() && r.is_contiguous()
-            && x.size(0) >= 5 && x.size(0) <= 128 && x.size(1) == 5120
-            && r.size(0) == x.size(0) && mh != 0 && ph != 0 && ct.numel() >= 64
+            && x.size(0) >= 3 && x.size(0) <= 128 && x.size(1) == 5120
+            && r.size(0) == x.size(0) && mh != 0 && ph != 0 && ct.numel() >= 144
             && rk >= 0 && rk < 8,
         "invalid decode AR+mHC args");
     launch_ar_mhc_decode_cuda(
@@ -896,6 +914,79 @@ void launch_local_top2_bf16(
         out_top2_ids.data_ptr<int32_t>(),
         num_rows,
         logits_bf16.stride(0),
+        static_cast<int>(vocab_per_rank),
+        stream_handle);
+}
+
+void launch_dspark_markov_top2_bf16(
+    torch::Tensor w1_embed,
+    torch::Tensor w2_shard,
+    torch::Tensor base_logits,
+    torch::Tensor prev_tok,
+    torch::Tensor markov_emb_out,
+    torch::Tensor p_vals,
+    torch::Tensor p_ids,
+    torch::Tensor done_cnt,
+    torch::Tensor out_top2_vals,
+    torch::Tensor out_top2_ids,
+    std::uintptr_t stream_handle) {
+    TORCH_CHECK(w1_embed.is_cuda() && w1_embed.is_contiguous()
+                    && w1_embed.scalar_type() == at::kBFloat16
+                    && w1_embed.dim() == 2 && w1_embed.size(1) == 256,
+                "w1_embed must be contiguous [V, 256] bfloat16");
+    TORCH_CHECK(w2_shard.is_cuda() && w2_shard.is_contiguous()
+                    && w2_shard.scalar_type() == at::kBFloat16
+                    && w2_shard.dim() == 2 && w2_shard.size(1) == 256,
+                "w2_shard must be contiguous [V_shard, 256] bfloat16");
+    TORCH_CHECK(base_logits.is_cuda() && base_logits.scalar_type() == at::kBFloat16
+                    && base_logits.dim() == 2 && base_logits.stride(1) == 1,
+                "base_logits must be 2D row-inner-contiguous bfloat16");
+    TORCH_CHECK(prev_tok.is_cuda() && prev_tok.scalar_type() == at::kInt
+                    && prev_tok.dim() == 1 && prev_tok.size(0) == base_logits.size(0),
+                "prev_tok must be 1D int32 matching base_logits rows");
+    const int64_t num_rows = base_logits.size(0);
+    const int64_t vocab_per_rank = w2_shard.size(0);
+    TORCH_CHECK(base_logits.size(1) == vocab_per_rank && vocab_per_rank >= 2,
+                "base_logits vocab mismatch");
+    const int64_t split_v = (num_rows <= 4) ? 156 : 64;
+    TORCH_CHECK(p_vals.is_cuda() && p_vals.is_contiguous() && p_vals.numel() >= num_rows * split_v * 2,
+                "p_vals too small");
+    TORCH_CHECK(p_ids.is_cuda() && p_ids.is_contiguous() && p_ids.numel() >= num_rows * split_v * 2,
+                "p_ids too small");
+    TORCH_CHECK(done_cnt.is_cuda() && done_cnt.is_contiguous() && done_cnt.numel() >= num_rows,
+                "done_cnt too small");
+    TORCH_CHECK(out_top2_vals.is_contiguous() && out_top2_vals.numel() >= num_rows * 2,
+                "out_top2_vals too small");
+    TORCH_CHECK(out_top2_ids.is_contiguous() && out_top2_ids.numel() >= num_rows * 2,
+                "out_top2_ids too small");
+    void* emb_ptr = nullptr;
+    int64_t emb_stride = 256;
+    if (markov_emb_out.numel() > 0) {
+        TORCH_CHECK(markov_emb_out.is_cuda() && markov_emb_out.scalar_type() == at::kBFloat16
+                        && markov_emb_out.dim() == 2 && markov_emb_out.size(0) == num_rows
+                        && markov_emb_out.size(1) == 256 && markov_emb_out.stride(1) == 1,
+                    "markov_emb_out must be [num_rows, 256] bfloat16");
+        emb_ptr = markov_emb_out.data_ptr();
+        emb_stride = markov_emb_out.stride(0);
+    }
+    if (num_rows == 0) {
+        return;
+    }
+    launch_dspark_markov_top2_bf16_cuda(
+        w1_embed.data_ptr(),
+        w2_shard.data_ptr(),
+        base_logits.data_ptr(),
+        prev_tok.data_ptr<int32_t>(),
+        emb_ptr,
+        p_vals.data_ptr<float>(),
+        p_ids.data_ptr<int32_t>(),
+        done_cnt.data_ptr<int32_t>(),
+        out_top2_vals.data_ptr<float>(),
+        out_top2_ids.data_ptr<int32_t>(),
+        static_cast<int>(num_rows),
+        base_logits.stride(0),
+        prev_tok.stride(0),
+        emb_stride,
         static_cast<int>(vocab_per_rank),
         stream_handle);
 }

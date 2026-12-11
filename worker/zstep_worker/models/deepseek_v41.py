@@ -573,7 +573,10 @@ class DeepSeekV41StepRunner:
         dsv41_model_mod = None
         orig_drop_ckpt_cache = None
         if engram_cpu_offload:
-            from vllm.models.deepseek_v41.nvidia import engram as dsv41_engram
+            try:
+                from vllm.models.deepseek_v41.nvidia import engram as dsv41_engram
+            except ImportError:
+                from vllm.models.deepseek_v41.common import engram as dsv41_engram
             from vllm.models.deepseek_v41.nvidia import model as dsv41_model_mod
 
             # Preserve OS page-cache residency of the 475 GiB checkpoint when host RAM
@@ -607,7 +610,7 @@ class DeepSeekV41StepRunner:
                         dp_shared_memory=bool(engram_cfg.dp_shared_memory),
                         use_thp=engram_cfg.use_thp if use_cpu_offload else False,
                     )
-                    if use_cpu_offload:
+                    if use_cpu_offload and hasattr(emb, "_num_sms"):
                         # Cap background `_prefetch_stream` grid to 8 CTAs (5% of 156 SMs) so UVA
                         # gathers finish behind Layers 0..13 without stealing SMs from Layer-0 MoE/MegaGate.
                         emb._num_sms = min(int(emb._num_sms), 16)
@@ -651,8 +654,14 @@ class DeepSeekV41StepRunner:
         if engram_hash is not None:
             engram_hash.use_slot_cache = False
             self.engram_depth: int = int(engram_hash.lookback_depth)
+            import inspect
+
+            self._engram_hash_takes_slot_cache: bool = (
+                len(inspect.signature(engram_hash.forward).parameters) >= 8
+            )
         else:
             self.engram_depth = 3
+            self._engram_hash_takes_slot_cache = False
 
         vocab_size = int(self.vllm_config.model_config.get_vocab_size())
         if vocab_size % self.tp_size != 0:
@@ -2147,7 +2156,14 @@ class DeepSeekV41StepRunner:
             dsv4_core.embed_input_ids(input_ids_full[:mid]).contiguous(),
             dsv4_core.embed_input_ids(input_ids_full[mid:]).contiguous(),
         ]
-        if dsv4_core.use_mega_moe:
+        use_mega_moe = bool(
+            getattr(
+                dsv4_core,
+                "use_mega_moe",
+                getattr(dsv4_core, "use_native_mega_moe", False),
+            )
+        )
+        if use_mega_moe:
             input_ids_full = input_ids_full.to(torch.int64)
 
         # Compute Engram n-gram hashes once on the full contiguous token stream.
@@ -2158,23 +2174,33 @@ class DeepSeekV41StepRunner:
             image_mask = dsv41_model.image_sentinel_mask(input_ids_full)
             engram_mask = ~image_mask
             lb_gpu = self.lookback_gpu[:num_seqs]
-            engram_hashes = dsv4_core.engram_hash(
-                input_ids_full,
-                positions_full,
-                self.query_start_loc_gpu[: num_seqs + 1],
-                image_mask,
-                lb_gpu,
-                dsv41_model.image_sentinel_mask(lb_gpu),
-                swa_slot_map_full,
-                self.swa_bt_gpu[:num_seqs],
-            )
+            if self._engram_hash_takes_slot_cache:
+                engram_hashes = dsv4_core.engram_hash(
+                    input_ids_full,
+                    positions_full,
+                    self.query_start_loc_gpu[: num_seqs + 1],
+                    image_mask,
+                    lb_gpu,
+                    dsv41_model.image_sentinel_mask(lb_gpu),
+                    swa_slot_map_full,
+                    self.swa_bt_gpu[:num_seqs],
+                )
+            else:
+                engram_hashes = dsv4_core.engram_hash(
+                    input_ids_full,
+                    positions_full,
+                    self.query_start_loc_gpu[: num_seqs + 1],
+                    image_mask,
+                    lb_gpu,
+                    dsv41_model.image_sentinel_mask(lb_gpu),
+                )
             gathered_hashes = dsv41_model.gather_engram_hashes(
                 engram_hashes, dp_shared_memory=dsv4_core.engram_dp_shared_memory
             )
 
         poss = [positions_full[:mid], positions_full[mid:]]
         ids_u = [input_ids_full[:mid], input_ids_full[mid:]]
-        if dsv4_core.use_mega_moe:
+        if use_mega_moe:
             img_base = (
                 dsv41_model.IMAGE_SENTINEL_BASE_ID
                 if getattr(dsv4_core.config, "vision_n_layers", 0) > 0
@@ -3197,10 +3223,10 @@ class DeepSeekV41StepRunner:
             n_lyr, max_ng = eh.multipliers.shape
             h_cols = (max_ng - 1) * eh.primes.shape[-1]
 
-            def _pw_eh(ids, pos, qsl, dead, lb, lb_dead, sm, bt):
+            def _pw_eh(ids, pos, qsl, dead, lb, lb_dead, *extra):
                 cap = BreakableCUDAGraphCapture.current()
                 if cap is None or not cap._capturing or not in_piecewise_cudagraph():
-                    return orig_eh(ids, pos, qsl, dead, lb, lb_dead, sm, bt)
+                    return orig_eh(ids, pos, qsl, dead, lb, lb_dead, *extra)
                 b_toks = int(ids.shape[0])
                 out = ids.new_full((b_toks, n_lyr, h_cols), DEAD_ID, dtype=torch.int32)
                 w_ids, w_pos, w_dead, w_out = (
@@ -3215,10 +3241,16 @@ class DeepSeekV41StepRunner:
                     swa = get_forward_context().attn_metadata[eh_prefix]
                     n = self._pw_live_num_tokens or int(swa.num_decode_tokens + swa.num_prefill_tokens)
                     live_lb = self._pw_live_lookback if self._pw_live_lookback is not None else lb
-                    res = orig_eh(
-                        w_ids[:n], w_pos[:n], swa.query_start_loc, w_dead[:n],
-                        live_lb, image_sentinel_mask(live_lb), swa.slot_mapping, swa.block_table,
-                    )
+                    if self._engram_hash_takes_slot_cache:
+                        res = orig_eh(
+                            w_ids[:n], w_pos[:n], swa.query_start_loc, w_dead[:n],
+                            live_lb, image_sentinel_mask(live_lb), swa.slot_mapping, swa.block_table,
+                        )
+                    else:
+                        res = orig_eh(
+                            w_ids[:n], w_pos[:n], swa.query_start_loc, w_dead[:n],
+                            live_lb, image_sentinel_mask(live_lb),
+                        )
                     w_out[:n].copy_(res)
                     if n < b_toks:
                         w_out[n:].fill_(DEAD_ID)
@@ -3227,6 +3259,8 @@ class DeepSeekV41StepRunner:
                 return out
 
             cast(Any, eh).forward = _pw_eh
+
+        from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
         for lyr in inner_model.layers:
             attn = getattr(lyr, "attn", None)
@@ -3250,8 +3284,12 @@ class DeepSeekV41StepRunner:
                     return _orig(h, qr, kv, qr_s, kv_s, idx_w, pos, out)
                 return _pw_paa
 
-            attn._prepare_and_attn = _make_paa(orig_paa)
-            attn._prepare_and_attn_fn = attn._prepare_and_attn_eager
+            pw_paa = _make_paa(orig_paa)
+            if hasattr(attn, "_prepare_and_attn_eager"):
+                attn._prepare_and_attn = pw_paa
+                attn._prepare_and_attn_fn = attn._prepare_and_attn_eager
+            else:
+                attn._prepare_and_attn = eager_break_during_capture(pw_paa)
 
     @torch.inference_mode()
     def _capture_piecewise_prefill_graphs(

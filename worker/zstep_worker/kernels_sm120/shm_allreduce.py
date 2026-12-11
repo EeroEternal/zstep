@@ -70,7 +70,7 @@ def get_host_mapped_allreduce_extension():
     if _EXTENSION is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _EXTENSION = load_inline(
-            name="zstep_shm_allreduce_sm120_v36_ext",
+            name="zstep_shm_allreduce_sm120_v37_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -92,6 +92,7 @@ def get_host_mapped_allreduce_extension():
                 "launch_ar_mhc_cluster8",
                 "launch_ar_mhc_decode",
                 "launch_local_top2_bf16",
+                "launch_dspark_markov_top2_bf16",
                 "launch_tp8_argmax_gather_shm",
                 "launch_dspark_verify_prep",
             ],
@@ -340,7 +341,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
                 self._registered = True
 
             self.control: torch.Tensor = torch.zeros(
-                MAX_BLOCKS, dtype=torch.int64, device=device
+                max(MAX_BLOCKS, 160), dtype=torch.int64, device=device
             )
         except BaseException:
             self.close(abort=True)
@@ -904,6 +905,36 @@ class HostMappedShmArgmax:
             num_rows,
             stream_handle,
         )
+        self._extension.launch_tp8_argmax_gather_shm(
+            local_top2_vals_buf,
+            local_top2_ids_buf,
+            out_tokens,
+            out_logprob_bits,
+            self.step_counter,
+            self._dev_addr,
+            num_rows,
+            self.max_rows_per_step,
+            self.rank,
+            self.world_size,
+            vocab_per_rank,
+            1 if all_ranks else 0,
+            stream_handle,
+        )
+
+    def gather_top2_from_local(
+        self,
+        num_rows: int,
+        *,
+        local_top2_vals_buf: torch.Tensor,
+        local_top2_ids_buf: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprob_bits: torch.Tensor,
+        vocab_per_rank: int,
+        all_ranks: bool = False,
+    ) -> None:
+        if num_rows <= 0:
+            return
+        stream_handle = torch.cuda.current_stream(self.device).cuda_stream
         self._extension.launch_tp8_argmax_gather_shm(
             local_top2_vals_buf,
             local_top2_ids_buf,

@@ -129,6 +129,20 @@ class DeepSeekV41DSparkDrafter:
         self.step_logits_buf: torch.Tensor = torch.empty(
             (max_b, vpr), dtype=torch.bfloat16, device=runner.device
         )
+        self.markov_partial_vals: torch.Tensor = torch.empty(
+            (max_b * 156 * 2,), dtype=torch.float32, device=runner.device
+        )
+        self.markov_partial_ids: torch.Tensor = torch.empty(
+            (max_b * 156 * 2,), dtype=torch.int32, device=runner.device
+        )
+        self.markov_done_cnt: torch.Tensor = torch.zeros(
+            (max_b,), dtype=torch.int32, device=runner.device
+        )
+        self._empty_markov_emb: torch.Tensor = torch.empty(
+            (0, self.markov_w1_weight.shape[1]),
+            dtype=self.markov_w1_weight.dtype,
+            device=runner.device,
+        )
         self.draft_out_tokens_gpu: torch.Tensor = torch.zeros(
             (k, max_b, 2), dtype=torch.int32, device=runner.device
         )
@@ -167,6 +181,16 @@ class DeepSeekV41DSparkDrafter:
             (2, max_b), dtype=torch.int32, pin_memory=True
         )
         self._ext = get_host_mapped_allreduce_extension()
+        self._can_use_fused_markov: bool = (
+            self.markov_w1_weight.dtype == torch.bfloat16
+            and self.markov_w1_weight.shape[1] == 256
+            and self.markov_w1_weight.is_contiguous()
+            and self.markov_w2_shard.dtype == torch.bfloat16
+            and self.markov_w2_shard.shape[1] == 256
+            and self.markov_w2_shard.is_contiguous()
+            and vpr % 8 == 0
+            and hasattr(self._ext, "launch_dspark_markov_top2_bf16")
+        )
         self.draft_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.ctx_store_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.ctx_store_long_graphs: dict[int, torch.cuda.CUDAGraph] = {}
@@ -190,26 +214,59 @@ class DeepSeekV41DSparkDrafter:
         local_vals = runner.local_max_vals_buf[:b]
         local_ids = runner.local_max_ids_buf[:b]
         prev_tok = self.draft_tokens_gpu[0:rows:k]
-        for step_idx in range(k):
-            markov_vec = self.markov_embeds_buf[:b, step_idx, :]
-            torch.index_select(self.markov_w1_weight, 0, prev_tok, out=markov_vec)
-            torch.addmm(
-                base_logits[:, step_idx, :],
-                markov_vec,
-                w2_t,
-                out=step_logits,
-            )
-            runner.argmax_channel.gather_top2_from_logits(
-                step_logits,
-                local_top2_vals_buf=local_vals,
-                local_top2_ids_buf=local_ids,
-                out_tokens=self.draft_out_tokens_gpu[step_idx, :b],
-                out_logprob_bits=self.draft_out_logprobs_gpu[step_idx, :b],
-                vocab_per_rank=vpr,
-                all_ranks=True,
-            )
-            prev_tok = self.draft_out_tokens_gpu[step_idx, :b, 0]
-        if self.has_confidence_head and self.conf_threshold > 0.0:
+        need_conf = self.has_confidence_head and self.conf_threshold > 0.0
+        if b <= 12 and self._can_use_fused_markov:
+            stream_handle = torch.cuda.current_stream(runner.device).cuda_stream
+            for step_idx in range(k):
+                emb_out = (
+                    self.markov_embeds_buf[:b, step_idx, :]
+                    if need_conf
+                    else self._empty_markov_emb
+                )
+                self._ext.launch_dspark_markov_top2_bf16(
+                    self.markov_w1_weight,
+                    self.markov_w2_shard,
+                    base_logits[:, step_idx, :],
+                    prev_tok,
+                    emb_out,
+                    self.markov_partial_vals,
+                    self.markov_partial_ids,
+                    self.markov_done_cnt,
+                    local_vals,
+                    local_ids,
+                    stream_handle,
+                )
+                runner.argmax_channel.gather_top2_from_local(
+                    b,
+                    local_top2_vals_buf=local_vals,
+                    local_top2_ids_buf=local_ids,
+                    out_tokens=self.draft_out_tokens_gpu[step_idx, :b],
+                    out_logprob_bits=self.draft_out_logprobs_gpu[step_idx, :b],
+                    vocab_per_rank=vpr,
+                    all_ranks=True,
+                )
+                prev_tok = self.draft_out_tokens_gpu[step_idx, :b, 0]
+        else:
+            for step_idx in range(k):
+                markov_vec = self.markov_embeds_buf[:b, step_idx, :]
+                torch.index_select(self.markov_w1_weight, 0, prev_tok, out=markov_vec)
+                torch.addmm(
+                    base_logits[:, step_idx, :],
+                    markov_vec,
+                    w2_t,
+                    out=step_logits,
+                )
+                runner.argmax_channel.gather_top2_from_logits(
+                    step_logits,
+                    local_top2_vals_buf=local_vals,
+                    local_top2_ids_buf=local_ids,
+                    out_tokens=self.draft_out_tokens_gpu[step_idx, :b],
+                    out_logprob_bits=self.draft_out_logprobs_gpu[step_idx, :b],
+                    vocab_per_rank=vpr,
+                    all_ranks=True,
+                )
+                prev_tok = self.draft_out_tokens_gpu[step_idx, :b, 0]
+        if need_conf:
             conf = self.model.compute_confidence(
                 head_hidden,
                 self.markov_embeds_buf[:b].reshape(rows, -1),

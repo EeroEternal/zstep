@@ -19,6 +19,8 @@ winning compact indices back to request-local key IDs.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import inspect
 import logging
 import os
 import types
@@ -503,6 +505,145 @@ def run_candidate_sparse_prefill_topk(
     return True
 
 
+def call_sparse_attn_indexer_compat(
+    fn: Callable[..., torch.Tensor],
+    indexer_mod: Any,
+    hidden_states: torch.Tensor,
+    q_vals: torch.Tensor,
+    q_sc: torch.Tensor | None,
+    k: torch.Tensor | None,
+    weights: torch.Tensor,
+) -> torch.Tensor:
+    """Invoke `sparse_attn_indexer` across both vLLM 0.31.0 and vLLM 0.34.0+ signatures."""
+    import vllm.model_executor.layers.sparse_attn_indexer as sai
+
+    params = inspect.signature(fn).parameters
+    encode_name = getattr(sai, "_encode_layer_name", lambda name: name)
+    cp_interleave = getattr(
+        indexer_mod,
+        "cp_kv_cache_interleave_size",
+        getattr(
+            getattr(indexer_mod, "_parallel_config", None),
+            "cp_kv_cache_interleave_size",
+            1,
+        ),
+    )
+    if "pcp_shard_decode_requests" in params:
+        kwargs: dict[str, Any] = {
+            "candidate_blocks": indexer_mod.candidate_blocks,
+            "candidate_block_size": indexer_mod.candidate_block_size,
+            "candidate_write": getattr(indexer_mod, "candidate_write", False),
+            "topk_backend": getattr(indexer_mod, "topk_backend", "auto"),
+        }
+        if "logits_dtype" in params:
+            kwargs["logits_dtype"] = getattr(indexer_mod, "logits_dtype", torch.float32)
+        if "dcp_direct_topk_max_rows" in params:
+            kwargs["dcp_direct_topk_max_rows"] = getattr(
+                indexer_mod, "dcp_direct_topk_max_rows", 0
+            )
+        return fn(
+            hidden_states,
+            encode_name(indexer_mod.k_cache.prefix),
+            indexer_mod.k_cache.kv_cache,
+            q_vals,
+            q_sc,
+            k,
+            weights,
+            indexer_mod.quant_block_size,
+            indexer_mod.scale_fmt,
+            indexer_mod.topk_tokens,
+            indexer_mod.head_dim,
+            indexer_mod.max_model_len,
+            indexer_mod.max_total_seq_len,
+            indexer_mod.topk_indices_buffer,
+            indexer_mod.skip_k_cache_insert,
+            indexer_mod.use_pcp,
+            getattr(indexer_mod, "pcp_shard_decode_requests", False),
+            encode_name(indexer_mod.dense_mha_metadata_layer_name),
+            getattr(indexer_mod, "use_fp4_cache", False),
+            indexer_mod.dcp_rank,
+            indexer_mod.dcp_world_size,
+            cp_interleave,
+            getattr(indexer_mod, "skip_topk_buffer_clear", False),
+            **kwargs,
+        )
+    return fn(
+        hidden_states,
+        encode_name(indexer_mod.k_cache.prefix),
+        indexer_mod.k_cache.kv_cache,
+        q_vals,
+        q_sc,
+        k,
+        weights,
+        indexer_mod.quant_block_size,
+        indexer_mod.scale_fmt,
+        indexer_mod.topk_tokens,
+        indexer_mod.head_dim,
+        indexer_mod.max_model_len,
+        indexer_mod.max_total_seq_len,
+        indexer_mod.topk_indices_buffer,
+        indexer_mod.skip_k_cache_insert,
+        indexer_mod.use_pcp,
+        encode_name(indexer_mod.dense_mha_metadata_layer_name),
+        getattr(indexer_mod, "use_fp4_cache", False),
+        indexer_mod.dcp_rank,
+        indexer_mod.dcp_world_size,
+        cp_interleave,
+        getattr(indexer_mod, "skip_topk_buffer_clear", False),
+        indexer_mod.candidate_blocks,
+        indexer_mod.candidate_block_size,
+        getattr(indexer_mod, "candidate_write", False),
+        getattr(indexer_mod, "topk_backend", "auto"),
+    )
+
+
+_FP8_FP4_MQA_SUPPORTS_MAX_SEQLEN_K: bool | None = None
+
+
+def compute_prefill_mqa_logits_compat(
+    fp8_fp4_mqa_logits_fn: Any,
+    q: tuple[torch.Tensor, torch.Tensor | None],
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    max_seqlen_k: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Call ``fp8_fp4_mqa_logits`` across vLLM 0.31.0 (uncompressed) and 0.34.0+ (compressed).
+
+    Returns ``(logits, row_starts_or_none, row_ends)`` where ``row_starts_or_none``
+    is ``None`` (left-aligned rows starting at column 0) on vLLM 0.34.0+ and
+    ``cu_seqlen_ks`` on vLLM 0.31.0.
+    """
+    global _FP8_FP4_MQA_SUPPORTS_MAX_SEQLEN_K
+    if _FP8_FP4_MQA_SUPPORTS_MAX_SEQLEN_K is None:
+        _FP8_FP4_MQA_SUPPORTS_MAX_SEQLEN_K = (
+            "max_seqlen_k" in inspect.signature(fp8_fp4_mqa_logits_fn).parameters
+        )
+    if _FP8_FP4_MQA_SUPPORTS_MAX_SEQLEN_K:
+        eff_max_k = (
+            int(max_seqlen_k) if max_seqlen_k is not None else int(kv[0].shape[0])
+        )
+        logits = fp8_fp4_mqa_logits_fn(
+            q,
+            kv,
+            weights,
+            cu_seqlen_ks,
+            cu_seqlen_ke,
+            eff_max_k,
+        )
+        return logits, None, cu_seqlen_ke - cu_seqlen_ks
+    logits = fp8_fp4_mqa_logits_fn(
+        q,
+        kv,
+        weights,
+        cu_seqlen_ks,
+        cu_seqlen_ke,
+        clean_logits=False,
+    )
+    return logits, cu_seqlen_ks, cu_seqlen_ke
+
+
 def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
     """Patch vLLM's stock ``sparse_attn_indexer`` prefill loop for SM120 candidate-sparse FP8 MQA.
 
@@ -518,8 +659,14 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
         return True
 
     orig_sparse_attn_indexer = sai.sparse_attn_indexer
+    has_pcp_shard = (
+        "pcp_shard_decode_requests" in inspect.signature(orig_sparse_attn_indexer).parameters
+    )
 
-    def _patched_sparse_attn_indexer(
+    def _run_candidate_mqa_core(
+        orig_args: tuple[Any, ...],
+        orig_kwargs: dict[str, Any],
+        *,
         hidden_states: torch.Tensor,
         k_cache_prefix: Any,
         kv_cache: torch.Tensor,
@@ -536,17 +683,22 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
         topk_indices_buffer: torch.Tensor,
         skip_k_cache_insert: bool,
         use_pcp: bool,
+        pcp_shard_decode_requests: bool,
         dense_mha_metadata_layer_name: Any,
-        use_fp4_cache: bool = False,
-        dcp_rank: int = 0,
-        dcp_world_size: int = 1,
-        cp_kv_cache_interleave_size: int = 1,
-        skip_topk_buffer_clear: bool = False,
-        candidate_blocks: torch.Tensor | None = None,
-        candidate_block_size: int = 0,
-        candidate_write: bool = False,
-        topk_backend: str = "auto",
+        use_fp4_cache: bool,
+        dcp_rank: int,
+        dcp_world_size: int,
+        cp_kv_cache_interleave_size: int,
+        skip_topk_buffer_clear: bool,
+        candidate_blocks: torch.Tensor | None,
+        candidate_block_size: int,
+        candidate_write: bool,
+        topk_backend: str,
+        extra_kwargs: dict[str, Any],
     ) -> torch.Tensor:
+        def _call_orig_fallback() -> torch.Tensor:
+            return orig_sparse_attn_indexer(*orig_args, **orig_kwargs)
+
         # Only intercept FP8 candidate-masked (non-write) prefill with dcp=1, use_pcp=False.
         if (
             use_fp4_cache
@@ -558,34 +710,7 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
             or head_dim != 128
             or torch.cuda.is_current_stream_capturing()
         ):
-            return orig_sparse_attn_indexer(
-                hidden_states,
-                k_cache_prefix,
-                kv_cache,
-                q_quant,
-                q_scale,
-                k,
-                weights,
-                quant_block_size,
-                scale_fmt,
-                topk_tokens,
-                head_dim,
-                max_model_len,
-                total_seq_lens,
-                topk_indices_buffer,
-                skip_k_cache_insert,
-                use_pcp,
-                dense_mha_metadata_layer_name,
-                use_fp4_cache,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
-                skip_topk_buffer_clear,
-                candidate_blocks,
-                candidate_block_size,
-                candidate_write,
-                topk_backend,
-            )
+            return _call_orig_fallback()
 
         from vllm import _custom_ops as ops
         from vllm.config import CUDAGraphMode
@@ -597,66 +722,12 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
         forward_context = get_forward_context()
         attn_metadata = forward_context.attn_metadata
         if not isinstance(attn_metadata, dict):
-            return orig_sparse_attn_indexer(
-                hidden_states,
-                k_cache_prefix,
-                kv_cache,
-                q_quant,
-                q_scale,
-                k,
-                weights,
-                quant_block_size,
-                scale_fmt,
-                topk_tokens,
-                head_dim,
-                max_model_len,
-                total_seq_lens,
-                topk_indices_buffer,
-                skip_k_cache_insert,
-                use_pcp,
-                dense_mha_metadata_layer_name,
-                use_fp4_cache,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
-                skip_topk_buffer_clear,
-                candidate_blocks,
-                candidate_block_size,
-                candidate_write,
-                topk_backend,
-            )
+            return _call_orig_fallback()
 
         resolved_prefix = _resolve_layer_name(k_cache_prefix)
         attn_meta = attn_metadata.get(resolved_prefix)
         if attn_meta is None or getattr(attn_meta, "prefill", None) is None:
-            return orig_sparse_attn_indexer(
-                hidden_states,
-                k_cache_prefix,
-                kv_cache,
-                q_quant,
-                q_scale,
-                k,
-                weights,
-                quant_block_size,
-                scale_fmt,
-                topk_tokens,
-                head_dim,
-                max_model_len,
-                total_seq_lens,
-                topk_indices_buffer,
-                skip_k_cache_insert,
-                use_pcp,
-                dense_mha_metadata_layer_name,
-                use_fp4_cache,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
-                skip_topk_buffer_clear,
-                candidate_blocks,
-                candidate_block_size,
-                candidate_write,
-                topk_backend,
-            )
+            return _call_orig_fallback()
 
         prefill_metadata = attn_meta.prefill
         has_decode = getattr(attn_meta, "decode", None) is not None
@@ -664,67 +735,13 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
             c.local_total_seq_lens > candidate_blocks.shape[1] * 8
             for c in prefill_metadata.chunks
         ):
-            return orig_sparse_attn_indexer(
-                hidden_states,
-                k_cache_prefix,
-                kv_cache,
-                q_quant,
-                q_scale,
-                k,
-                weights,
-                quant_block_size,
-                scale_fmt,
-                topk_tokens,
-                head_dim,
-                max_model_len,
-                total_seq_lens,
-                topk_indices_buffer,
-                skip_k_cache_insert,
-                use_pcp,
-                dense_mha_metadata_layer_name,
-                use_fp4_cache,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
-                skip_topk_buffer_clear,
-                candidate_blocks,
-                candidate_block_size,
-                candidate_write,
-                topk_backend,
-            )
+            return _call_orig_fallback()
 
         if _PIECEWISE_POLICY_HOOK is not None and resolve_candidate_mqa_backend(
             batch_tokens=int(hidden_states.shape[0]),
             seq_len=max(int(c.local_total_seq_lens) for c in prefill_metadata.chunks),
         ) == DENSE_MQA_BACKEND:
-            return orig_sparse_attn_indexer(
-                hidden_states,
-                k_cache_prefix,
-                kv_cache,
-                q_quant,
-                q_scale,
-                k,
-                weights,
-                quant_block_size,
-                scale_fmt,
-                topk_tokens,
-                head_dim,
-                max_model_len,
-                total_seq_lens,
-                topk_indices_buffer,
-                skip_k_cache_insert,
-                use_pcp,
-                dense_mha_metadata_layer_name,
-                use_fp4_cache,
-                dcp_rank,
-                dcp_world_size,
-                cp_kv_cache_interleave_size,
-                skip_topk_buffer_clear,
-                candidate_blocks,
-                candidate_block_size,
-                candidate_write,
-                topk_backend,
-            )
+            return _call_orig_fallback()
 
         # Prefill (and mixed prefill+decode) on candidate-masked FP8 layer with seq_len > 16384!
         slot_mapping = attn_meta.slot_mapping
@@ -800,25 +817,26 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
                 local_total_seq_lens=int(chunk.local_total_seq_lens),
             )
             if not used_fast:
-                logits = fp8_fp4_mqa_logits(
+                logits, row_starts, row_ends = compute_prefill_mqa_logits_compat(
+                    fp8_fp4_mqa_logits,
                     (q_slice, None),
                     (k_quant, k_scale_cast),
                     weights[chunk.token_start : chunk.token_end],
                     cu_seqlen_ks,
                     cu_seqlen_ke,
-                    clean_logits=False,
+                    getattr(chunk, "max_seqlen_k", None),
                 )
                 _apply_candidate_mask(
                     logits,
-                    cu_seqlen_ks,
-                    cu_seqlen_ke,
+                    row_starts,
+                    row_ends,
                     chunk_candidates,
                     candidate_block_size,
                 )
                 ops.top_k_per_row_prefill(
                     logits,
-                    cu_seqlen_ks,
-                    cu_seqlen_ke,
+                    torch.zeros_like(row_ends) if row_starts is None else row_starts,
+                    row_ends,
                     topk_indices,
                     logits.shape[0],
                     logits.stride(0),
@@ -831,6 +849,37 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
             attn_meta.prefill = None
             attn_meta.num_prefills = 0
             try:
+                if has_pcp_shard:
+                    return orig_sparse_attn_indexer(
+                        hidden_states,
+                        k_cache_prefix,
+                        kv_cache,
+                        q_quant,
+                        q_scale,
+                        k,
+                        weights,
+                        quant_block_size,
+                        scale_fmt,
+                        topk_tokens,
+                        head_dim,
+                        max_model_len,
+                        total_seq_lens,
+                        topk_indices_buffer,
+                        True,  # skip_k_cache_insert (already inserted above)
+                        use_pcp,
+                        pcp_shard_decode_requests,
+                        dense_mha_metadata_layer_name,
+                        use_fp4_cache,
+                        dcp_rank,
+                        dcp_world_size,
+                        cp_kv_cache_interleave_size,
+                        True,  # skip_topk_buffer_clear (prefill rows already filled above)
+                        candidate_blocks=candidate_blocks,
+                        candidate_block_size=candidate_block_size,
+                        candidate_write=candidate_write,
+                        topk_backend=topk_backend,
+                        **extra_kwargs,
+                    )
                 return orig_sparse_attn_indexer(
                     hidden_states,
                     k_cache_prefix,
@@ -864,6 +913,191 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
                 attn_meta.num_prefills = saved_num_prefills
         return topk_indices_buffer
 
+    def _patched_sparse_attn_indexer_v34(
+        hidden_states: torch.Tensor,
+        k_cache_prefix: Any,
+        kv_cache: torch.Tensor,
+        q_quant: torch.Tensor,
+        q_scale: torch.Tensor | None,
+        k: torch.Tensor | None,
+        weights: torch.Tensor,
+        quant_block_size: int,
+        scale_fmt: str | None,
+        topk_tokens: int,
+        head_dim: int,
+        max_model_len: int,
+        total_seq_lens: int,
+        topk_indices_buffer: torch.Tensor,
+        skip_k_cache_insert: bool,
+        use_pcp: bool,
+        pcp_shard_decode_requests: bool,
+        dense_mha_metadata_layer_name: Any,
+        use_fp4_cache: bool = False,
+        dcp_rank: int = 0,
+        dcp_world_size: int = 1,
+        cp_kv_cache_interleave_size: int = 1,
+        skip_topk_buffer_clear: bool = False,
+        candidate_blocks: torch.Tensor | None = None,
+        candidate_block_size: int = 0,
+        candidate_write: bool = False,
+        topk_backend: str = "auto",
+        **extra_kwargs: Any,
+    ) -> torch.Tensor:
+        return _run_candidate_mqa_core(
+            (
+                hidden_states,
+                k_cache_prefix,
+                kv_cache,
+                q_quant,
+                q_scale,
+                k,
+                weights,
+                quant_block_size,
+                scale_fmt,
+                topk_tokens,
+                head_dim,
+                max_model_len,
+                total_seq_lens,
+                topk_indices_buffer,
+                skip_k_cache_insert,
+                use_pcp,
+                pcp_shard_decode_requests,
+                dense_mha_metadata_layer_name,
+                use_fp4_cache,
+                dcp_rank,
+                dcp_world_size,
+                cp_kv_cache_interleave_size,
+                skip_topk_buffer_clear,
+            ),
+            {
+                "candidate_blocks": candidate_blocks,
+                "candidate_block_size": candidate_block_size,
+                "candidate_write": candidate_write,
+                "topk_backend": topk_backend,
+                **extra_kwargs,
+            },
+            hidden_states=hidden_states,
+            k_cache_prefix=k_cache_prefix,
+            kv_cache=kv_cache,
+            q_quant=q_quant,
+            q_scale=q_scale,
+            k=k,
+            weights=weights,
+            quant_block_size=quant_block_size,
+            scale_fmt=scale_fmt,
+            topk_tokens=topk_tokens,
+            head_dim=head_dim,
+            max_model_len=max_model_len,
+            total_seq_lens=total_seq_lens,
+            topk_indices_buffer=topk_indices_buffer,
+            skip_k_cache_insert=skip_k_cache_insert,
+            use_pcp=use_pcp,
+            pcp_shard_decode_requests=pcp_shard_decode_requests,
+            dense_mha_metadata_layer_name=dense_mha_metadata_layer_name,
+            use_fp4_cache=use_fp4_cache,
+            dcp_rank=dcp_rank,
+            dcp_world_size=dcp_world_size,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+            skip_topk_buffer_clear=skip_topk_buffer_clear,
+            candidate_blocks=candidate_blocks,
+            candidate_block_size=candidate_block_size,
+            candidate_write=candidate_write,
+            topk_backend=topk_backend,
+            extra_kwargs=extra_kwargs,
+        )
+
+    def _patched_sparse_attn_indexer_v31(
+        hidden_states: torch.Tensor,
+        k_cache_prefix: Any,
+        kv_cache: torch.Tensor,
+        q_quant: torch.Tensor,
+        q_scale: torch.Tensor | None,
+        k: torch.Tensor | None,
+        weights: torch.Tensor,
+        quant_block_size: int,
+        scale_fmt: str | None,
+        topk_tokens: int,
+        head_dim: int,
+        max_model_len: int,
+        total_seq_lens: int,
+        topk_indices_buffer: torch.Tensor,
+        skip_k_cache_insert: bool,
+        use_pcp: bool,
+        dense_mha_metadata_layer_name: Any,
+        use_fp4_cache: bool = False,
+        dcp_rank: int = 0,
+        dcp_world_size: int = 1,
+        cp_kv_cache_interleave_size: int = 1,
+        skip_topk_buffer_clear: bool = False,
+        candidate_blocks: torch.Tensor | None = None,
+        candidate_block_size: int = 0,
+        candidate_write: bool = False,
+        topk_backend: str = "auto",
+    ) -> torch.Tensor:
+        return _run_candidate_mqa_core(
+            (
+                hidden_states,
+                k_cache_prefix,
+                kv_cache,
+                q_quant,
+                q_scale,
+                k,
+                weights,
+                quant_block_size,
+                scale_fmt,
+                topk_tokens,
+                head_dim,
+                max_model_len,
+                total_seq_lens,
+                topk_indices_buffer,
+                skip_k_cache_insert,
+                use_pcp,
+                dense_mha_metadata_layer_name,
+                use_fp4_cache,
+                dcp_rank,
+                dcp_world_size,
+                cp_kv_cache_interleave_size,
+                skip_topk_buffer_clear,
+                candidate_blocks,
+                candidate_block_size,
+                candidate_write,
+                topk_backend,
+            ),
+            {},
+            hidden_states=hidden_states,
+            k_cache_prefix=k_cache_prefix,
+            kv_cache=kv_cache,
+            q_quant=q_quant,
+            q_scale=q_scale,
+            k=k,
+            weights=weights,
+            quant_block_size=quant_block_size,
+            scale_fmt=scale_fmt,
+            topk_tokens=topk_tokens,
+            head_dim=head_dim,
+            max_model_len=max_model_len,
+            total_seq_lens=total_seq_lens,
+            topk_indices_buffer=topk_indices_buffer,
+            skip_k_cache_insert=skip_k_cache_insert,
+            use_pcp=use_pcp,
+            pcp_shard_decode_requests=False,
+            dense_mha_metadata_layer_name=dense_mha_metadata_layer_name,
+            use_fp4_cache=use_fp4_cache,
+            dcp_rank=dcp_rank,
+            dcp_world_size=dcp_world_size,
+            cp_kv_cache_interleave_size=cp_kv_cache_interleave_size,
+            skip_topk_buffer_clear=skip_topk_buffer_clear,
+            candidate_blocks=candidate_blocks,
+            candidate_block_size=candidate_block_size,
+            candidate_write=candidate_write,
+            topk_backend=topk_backend,
+            extra_kwargs={},
+        )
+
+    _patched_sparse_attn_indexer: Callable[..., torch.Tensor] = (
+        _patched_sparse_attn_indexer_v34 if has_pcp_shard else _patched_sparse_attn_indexer_v31
+    )
+
     sai.sparse_attn_indexer = _patched_sparse_attn_indexer
     # Also update the registered custom op implementation so torch.ops.vllm.sparse_attn_indexer uses it
     try:
@@ -887,33 +1121,14 @@ def install_sm120_candidate_mqa_prefill_patch(model: Any | None = None) -> bool:
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 q_vals, q_sc = (q_quant[0], q_quant[1]) if isinstance(q_quant, tuple) else (q_quant, None)
-                return _patched_sparse_attn_indexer(
+                return call_sparse_attn_indexer_compat(
+                    _patched_sparse_attn_indexer,
+                    self,
                     hidden_states,
-                    self.k_cache.prefix,
-                    self.k_cache.kv_cache,
                     q_vals,
                     q_sc,
                     k,
                     weights,
-                    self.quant_block_size,
-                    self.scale_fmt,
-                    self.topk_tokens,
-                    self.head_dim,
-                    self.max_model_len,
-                    self.max_total_seq_len,
-                    self.topk_indices_buffer,
-                    self.skip_k_cache_insert,
-                    self.use_pcp,
-                    self.dense_mha_metadata_layer_name,
-                    False,
-                    self.dcp_rank,
-                    self.dcp_world_size,
-                    self.cp_kv_cache_interleave_size,
-                    getattr(self, "skip_topk_buffer_clear", False),
-                    self.candidate_blocks,
-                    self.candidate_block_size,
-                    False,
-                    getattr(self, "topk_backend", "auto"),
                 )
             return orig_fwd(self, hidden_states, q_quant, k, weights)
 
