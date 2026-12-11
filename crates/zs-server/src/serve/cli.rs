@@ -182,8 +182,11 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--prefill-policy",
         "--prefill-starvation-cap-ms",
         "--max-consecutive-prefills",
+        "--prefill-chunk-share",
+        "--prefill-chunk-share-allowance",
         "--dram-kv-blocks",
         "--kv-loading-area-ratio",
+        "--kv-soft-pin-max-depth-tokens",
         "--allreduce-blocks",
         "--allreduce-threads",
         "--speculative-method",
@@ -545,6 +548,28 @@ impl ServeArgs {
             if let Some(raw) = values.get("--dynamic-prefill-budget") {
                 policy.dynamic_budget_enabled = raw == "true";
             }
+            if let Some(raw) = values.get("--prefill-chunk-share") {
+                let v = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value `{raw}` for --prefill-chunk-share"))?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(format!(
+                        "--prefill-chunk-share must be in [0.0, 1.0] (got {v})"
+                    ));
+                }
+                policy.chunk_share_ratio = v;
+            }
+            if let Some(raw) = values.get("--prefill-chunk-share-allowance") {
+                let v = raw.parse::<f64>().map_err(|_| {
+                    format!("invalid value `{raw}` for --prefill-chunk-share-allowance")
+                })?;
+                if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                    return Err(format!(
+                        "--prefill-chunk-share-allowance must be in [0.0, 1.0] (got {v})"
+                    ));
+                }
+                policy.chunk_share_allowance = v;
+            }
             policy
         };
         let dram_kv_blocks: usize = parse_map_number(&values, "--dram-kv-blocks", 0usize)?;
@@ -553,12 +578,32 @@ impl ServeArgs {
             "--kv-loading-area-ratio",
             zs_scheduler::DEFAULT_LOADING_AREA_RATIO,
         )?;
+        let kv_soft_pin_max_depth_tokens: usize = parse_map_number(
+            &values,
+            "--kv-soft-pin-max-depth-tokens",
+            zs_scheduler::DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS,
+        )?;
         if dram_kv_blocks > 0 && !enable_prefix_caching {
             return Err("--dram-kv-blocks requires --enable-prefix-caching".to_owned());
         }
+        let dram_skip_swa = !matches!(
+            std::env::var("ZSTEP_DRAM_SKIP_SWA")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "no" | "off"
+        );
+        let swa_skip_replay_blocks = if dram_kv_blocks > 0 && dram_skip_swa && is_dsv41 {
+            1
+        } else {
+            0
+        };
         let dram_tier =
             zs_scheduler::DramTierConfig::enabled(dram_kv_blocks, kv_loading_area_ratio)
-                .map_err(|err| err.to_string())?;
+                .map_err(|err| err.to_string())?
+                .with_soft_pin_max_depth_tokens(kv_soft_pin_max_depth_tokens)
+                .with_swa_skip_replay_blocks(swa_skip_replay_blocks);
         let drain_timeout_secs: u64 = parse_map_number(&values, "--drain-timeout-secs", 30)?;
         let ready_timeout_secs: u64 = parse_map_number(&values, "--ready-timeout-secs", 1800u64)?;
         let step_timeout_secs: u64 = parse_map_number(&values, "--step-timeout-secs", 300u64)?;
@@ -768,9 +813,9 @@ impl ServeArgs {
             && let Some(explicit) = args.swa_kv_pages_env
             && explicit > 0
         {
-            if args.dram_tier.is_enabled() {
+            if args.dram_tier.is_enabled() && args.dram_tier.swa_skip_replay_blocks == 0 {
                 return Err(
-                    "ZSTEP_SWA_KV_PAGES > 0 cannot be combined with --dram-kv-blocks > 0"
+                    "ZSTEP_SWA_KV_PAGES > 0 cannot be combined with --dram-kv-blocks > 0 when ZSTEP_DRAM_SKIP_SWA=0"
                         .to_owned(),
                 );
             }
@@ -832,7 +877,7 @@ impl ServeArgs {
 
     fn decoupled_swa_default_enabled(&self) -> bool {
         is_deepseek_v41_dir(&self.model_dir)
-            && !self.dram_tier.is_enabled()
+            && (!self.dram_tier.is_enabled() || self.dram_tier.swa_skip_replay_blocks > 0)
             && self.swa_kv_pages_env != Some(0)
     }
 
@@ -896,7 +941,7 @@ impl ServeArgs {
                 0
             };
         }
-        if self.dram_tier.is_enabled() {
+        if self.dram_tier.is_enabled() && self.dram_tier.swa_skip_replay_blocks == 0 {
             return 0;
         }
         let base_swa = if self.speculative.method == SpeculativeMethod::Dspark {

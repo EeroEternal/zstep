@@ -69,6 +69,53 @@ def test_swa_page_pool_pinning_lru_eviction_and_fail_stop() -> None:
             allow_alloc_from=np.array([128], dtype=np.int64),
         )
 
+    # Explicitly invalidated SWA-skipped DRAM reload page maps cleanly to null_block=0 during replay.
+    pool.invalidate_mla_pages([1])
+    pt_replay, _ = pool.map_active_windows(
+        np.array([[1, 2, 10, 10]], dtype=np.int64),
+        seq_pos_min=np.array([128], dtype=np.int64),
+        seq_pos_max=np.array([128], dtype=np.int64),
+        allow_alloc_from=np.array([128], dtype=np.int64),
+    )
+    assert int(pt_replay[0, 0]) == 0
+    assert int(pt_replay[0, 1]) > 0
+    pool.assert_identity_invariants()
+
+    # Under allow_swa_branch_replay=True, missing read-only prefix page is permitted ONLY on
+    # prefill (allow_replay_miss=True) and still fails loudly on decode/verify (allow_replay_miss=False).
+    replay_pool = _SwaPagePool(num_swa_pages=2, mla_dummy_vb=10, allow_swa_branch_replay=True)
+    replay_pool.map_active_windows(
+        np.array([[1, 2, 10]], dtype=np.int64),
+        seq_pos_min=np.array([0], dtype=np.int64),
+        seq_pos_max=np.array([255], dtype=np.int64),
+        allow_alloc_from=np.array([0], dtype=np.int64),
+    )
+    # Evict page 1 by allocating page 3.
+    replay_pool.map_active_windows(
+        np.array([[2, 3, 10]], dtype=np.int64),
+        seq_pos_min=np.array([128], dtype=np.int64),
+        seq_pos_max=np.array([255], dtype=np.int64),
+        allow_alloc_from=np.array([128], dtype=np.int64),
+    )
+    with pytest.raises(RuntimeError, match="SWA pool miss on read-only prefix page"):
+        replay_pool.map_active_windows(
+            np.array([[1, 2, 10]], dtype=np.int64),
+            seq_pos_min=np.array([128], dtype=np.int64),
+            seq_pos_max=np.array([128], dtype=np.int64),
+            allow_alloc_from=np.array([128], dtype=np.int64),
+            allow_replay_miss=False,
+        )
+    pt_branch_replay, _ = replay_pool.map_active_windows(
+        np.array([[1, 2, 10]], dtype=np.int64),
+        seq_pos_min=np.array([128], dtype=np.int64),
+        seq_pos_max=np.array([128], dtype=np.int64),
+        allow_alloc_from=np.array([128], dtype=np.int64),
+        allow_replay_miss=True,
+    )
+    assert int(pt_branch_replay[0, 0]) == 0
+    assert int(pt_branch_replay[0, 1]) > 0
+    replay_pool.assert_identity_invariants()
+
     # Pool exhaustion when all 3 physical pages (2, 4, 3) are pinned in active windows [0, 1] and we need page 5.
     with pytest.raises(RuntimeError, match="SWA pool exhausted"):
         pool.map_active_windows(

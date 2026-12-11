@@ -662,6 +662,7 @@ fn run_loop(
     }
 
     if let Some(message) = fault {
+        eprintln!("zstep_serve engine faulted: {message}");
         engine.poisoned = true;
         state.store(EngineState::Faulted as u8, Ordering::Release);
         fail_all(&mut online, &metrics, &message);
@@ -804,6 +805,11 @@ fn retire_active_at(
         let req_id = finished.request_id as u64;
         for lease in &finished.kv_leases {
             for &pid in lease.ids() {
+                let _ = l.cancel_private_page(pid, req_id);
+            }
+        }
+        if let Some(pl) = finished.prefix_lease.as_ref() {
+            for pid in pl.retained_block_ids() {
                 let _ = l.cancel_private_page(pid, req_id);
             }
         }
@@ -2041,6 +2047,8 @@ mod tests {
                     multimodal: None,
                     computed_prompt_tokens: req.prompt_tokens.len() / 2,
                     cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
                     restore_checkpoint_id: -1,
                     pending_checkpoints: Vec::new(),
                     checkpoint_alloc_stopped: false,
@@ -2216,6 +2224,8 @@ mod tests {
             cache_key_tokens: None,
             multimodal: None,
             cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2314,6 +2324,8 @@ mod tests {
             prefilled_tokens: 144,
             computed_prompt_tokens: 144,
             cached_prefix_tokens: 128,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2351,6 +2363,8 @@ mod tests {
             prefilled_tokens: 112,
             computed_prompt_tokens: 112,
             cached_prefix_tokens: 96,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2766,6 +2780,8 @@ mod tests {
             prefilled_tokens: 15,
             computed_prompt_tokens: 15,
             cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2806,6 +2822,8 @@ mod tests {
             prefilled_tokens: 8,
             computed_prompt_tokens: 8,
             cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2921,6 +2939,8 @@ mod tests {
                 cache_key_tokens: None,
                 multimodal: None,
                 cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 0,
+            chunk_share_ceded_tokens: 0,
                 restore_checkpoint_id: -1,
                 pending_checkpoints: Vec::new(),
                 checkpoint_alloc_stopped: false,

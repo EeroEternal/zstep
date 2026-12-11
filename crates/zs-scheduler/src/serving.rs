@@ -265,8 +265,56 @@ pub const DEFAULT_BACKLOG_LOW_TOKENS: usize = 2_048;
 /// Default remaining prefill backlog (tokens) at or above which mixed steps scale to `max_step_tokens`.
 pub const DEFAULT_BACKLOG_HIGH_TOKENS: usize = 16_384;
 
+/// Default minimum fraction of a prefill step retained by an active chunked long prompt
+/// when sharing passes with waiting whole-fit short prompts (`EvolvingInfra` FCFS chunk sharing).
+pub const DEFAULT_PREFILL_CHUNK_SHARE: f64 = 0.5;
+/// Default maximum cumulative fraction of a chunked prompt's own uncached tokens that it may
+/// cede to waiting short prompts before reclaiming whole passes (`10%` -> `<= 4%` long P99 cost).
+pub const DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE: f64 = 0.1;
+
+/// Compute the aligned chunk cap for an in-flight chunked prefill sequence when sharing its
+/// pass with waiting whole-fit prompts, respecting both the per-pass floor (`chunk_share_ratio`)
+/// and cumulative allowance (`chunk_share_allowance * initial_uncached_prompt_tokens`).
+pub(crate) fn compute_chunk_share_cap(
+    normal_chunk_len: usize,
+    initial_uncached_prompt_tokens: usize,
+    already_ceded_tokens: usize,
+    waiting_whole_fit_tokens: usize,
+    chunk_share_ratio: f64,
+    chunk_share_allowance: f64,
+    chunk_align: usize,
+) -> usize {
+    if normal_chunk_len == 0
+        || waiting_whole_fit_tokens == 0
+        || !(0.0..1.0).contains(&chunk_share_ratio)
+        || chunk_share_ratio <= 0.0
+        || chunk_share_allowance <= 0.0
+    {
+        return normal_chunk_len;
+    }
+    let align = chunk_align.max(1);
+    let max_total_cede =
+        ((initial_uncached_prompt_tokens as f64) * chunk_share_allowance).round() as usize;
+    let allowance_left = max_total_cede.saturating_sub(already_ceded_tokens);
+    if allowance_left < align {
+        return normal_chunk_len;
+    }
+    let min_keep = (((normal_chunk_len as f64) * chunk_share_ratio).ceil() as usize)
+        .div_ceil(align)
+        .saturating_mul(align)
+        .min(normal_chunk_len);
+    let max_step_cede = normal_chunk_len.saturating_sub(min_keep);
+    let desired_cede = (waiting_whole_fit_tokens
+        .min(allowance_left)
+        .min(max_step_cede)
+        / align)
+        * align;
+    let aligned_keep = normal_chunk_len.saturating_sub(desired_cede);
+    aligned_keep.max(min_keep).min(normal_chunk_len)
+}
+
 /// Prefill scheduling policy for mixed-length and APC-heavy workloads (Issue #40 Proposal 4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrefillSchedulingPolicy {
     /// Order waiting/partial-prefill requests by Shortest Remaining Processing Time (SRPT)
     /// over effective uncached prompt tokens (`prompt_len - cached_prefix_tokens`).
@@ -286,6 +334,12 @@ pub struct PrefillSchedulingPolicy {
     /// Maximum consecutive standalone prefill steps before forcing a decode step when
     /// decode-ready sequences exist (non-mixed / speculative mode). `0` = unlimited (prefill-first).
     pub max_consecutive_prefills: usize,
+    /// Minimum fraction of the prefill step budget preserved for an active chunked prompt when
+    /// sharing a pass with waiting whole-fit prompts (`0.0` disables chunk sharing).
+    pub chunk_share_ratio: f64,
+    /// Maximum cumulative fraction of a chunked prompt's initial uncached tokens it may cede
+    /// to waiting prompts across its chunks before taking full passes again.
+    pub chunk_share_allowance: f64,
 }
 
 impl Default for PrefillSchedulingPolicy {
@@ -297,6 +351,8 @@ impl Default for PrefillSchedulingPolicy {
             backlog_low_tokens: DEFAULT_BACKLOG_LOW_TOKENS,
             backlog_high_tokens: DEFAULT_BACKLOG_HIGH_TOKENS,
             max_consecutive_prefills: 1,
+            chunk_share_ratio: DEFAULT_PREFILL_CHUNK_SHARE,
+            chunk_share_allowance: DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE,
         }
     }
 }
@@ -311,6 +367,8 @@ impl PrefillSchedulingPolicy {
             backlog_low_tokens: DEFAULT_BACKLOG_LOW_TOKENS,
             backlog_high_tokens: DEFAULT_BACKLOG_HIGH_TOKENS,
             max_consecutive_prefills: 1,
+            chunk_share_ratio: 0.0,
+            chunk_share_allowance: 0.0,
         }
     }
 }
@@ -370,6 +428,10 @@ struct ActiveSequence {
     computed_prompt_tokens: usize,
     /// Prefix tokens satisfied from `PrefixTree` at admission (`< prompt_tokens.len()`).
     cached_prefix_tokens: usize,
+    /// Initial uncached prompt tokens at admission (`prompt_tokens.len() - cached_prefix_tokens`).
+    initial_uncached_prompt_tokens: usize,
+    /// Cumulative prefill tokens ceded to waiting whole-fit prompts under chunk sharing.
+    chunk_share_ceded_tokens: usize,
     /// Hybrid recurrent checkpoint slot ID to restore on the first prefill chunk (`-1` = none).
     restore_checkpoint_id: i32,
     /// Pending `(end_tokens, recurrent_slot_lease)` checkpoints staged for the in-flight prefill.
@@ -746,6 +808,7 @@ pub struct ServingEngine {
     inflight_shared_readers: [Vec<i32>; 2],
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
+    prefix_event_sink: Option<zs_kv::KvCacheEventSink>,
     recurrent_pool: Option<BlockPool>,
     pages_per_prefix_node: usize,
     prefix_cache_queries_tokens: u64,
@@ -945,6 +1008,7 @@ fn admit_request_into_sequence(
     ZsLedger::check_restore_slot(restore_checkpoint_id, apc_enabled)
         .map_err(|err| EngineError::Protocol(format!("VS-1 restore slot guard failed: {err}")))?;
 
+    let initial_uncached_prompt_tokens = req.prompt_tokens.len().saturating_sub(cached_tokens);
     Ok(ActiveSequence {
         request_id: req.request_id,
         slot_lease,
@@ -957,6 +1021,8 @@ fn admit_request_into_sequence(
         prefilled_tokens: cached_tokens,
         computed_prompt_tokens: cached_tokens,
         cached_prefix_tokens: cached_tokens,
+        initial_uncached_prompt_tokens,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,
@@ -1088,8 +1154,14 @@ fn promote_completed_prefixes_in_batch(
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         let canonical_pages = new_prefix_lease.block_ids();
         if let Some(l) = ledger.as_deref_mut() {
+            for &old_pid in new_prefix_lease.replaced_block_ids() {
+                l.release_shared_ref(old_pid).map_err(ledger_err)?;
+            }
             for pid in promoted_private_ids {
-                if canonical_pages.contains(&pid) {
+                if new_prefix_lease.has_retained_block(pid) {
+                    // Sequence-exclusive retained page (concurrently pinned node): stays private
+                    // in ZsLedger until this sequence retires and drops `prefix_lease`.
+                } else if canonical_pages.contains(&pid) {
                     l.promote_to_shared(pid, seq.request_id as u64)
                         .map_err(ledger_err)?;
                 } else {
@@ -1241,6 +1313,11 @@ fn preempt_active_sequence_for_recompute(
     if let Some(l) = ledger {
         for lease in &victim.kv_leases {
             for &pid in lease.ids() {
+                l.cancel_private_page(pid, req_id_u64).map_err(ledger_err)?;
+            }
+        }
+        if let Some(pl) = victim.prefix_lease.as_ref() {
+            for pid in pl.retained_block_ids() {
                 l.cancel_private_page(pid, req_id_u64).map_err(ledger_err)?;
             }
         }
@@ -1639,6 +1716,7 @@ impl ServingEngine {
             inflight_shared_readers: [Vec::new(), Vec::new()],
             prefix_tree: None,
             dram_cache: None,
+            prefix_event_sink: None,
             recurrent_pool: None,
             pages_per_prefix_node: 1,
             prefix_cache_queries_tokens: 0,
@@ -1741,8 +1819,14 @@ impl ServingEngine {
             }
             if let Some(ref prefix) = seq.prefix_lease {
                 for &pid in prefix.block_ids() {
-                    self.ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
-                    shared_readers.push(pid);
+                    if prefix.has_retained_block(pid) {
+                        self.ledger
+                            .bind_private_to_fence(pid, req_id, token)
+                            .map_err(ledger_err)?;
+                    } else {
+                        self.ledger.acquire_shared_reader(pid).map_err(ledger_err)?;
+                        shared_readers.push(pid);
+                    }
                 }
             }
         }
@@ -1855,8 +1939,11 @@ impl ServingEngine {
                 self.pages_per_prefix_node
             )));
         }
-        let cache = DramPrefixCache::new(tree.block_tokens(), self.kv_pool.capacity(), config)
+        let mut cache = DramPrefixCache::new(tree.block_tokens(), self.kv_pool.capacity(), config)
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
+        cache.set_event_sink(self.prefix_event_sink.clone());
+        tree.set_soft_pin_max_depth_tokens(config.soft_pin_max_depth_tokens);
+        tree.set_swa_branch_replay_blocks(config.swa_skip_replay_blocks);
         self.dram_cache = Some(cache);
         Ok(())
     }
@@ -2090,14 +2177,19 @@ impl ServingEngine {
             return Ok(());
         }
         let mut ops = Vec::with_capacity(victims.len());
-        let mut admitted_paths = Vec::with_capacity(victims.len());
+        let mut admitted_hashes = Vec::with_capacity(victims.len());
         if let Some(dram) = self.dram_cache.as_mut() {
             for victim in &victims {
                 if let Some(&hbm_page_id) = victim.lease.ids().first()
-                    && let Some(op) = dram.admit_victim(victim.token_path.clone(), hbm_page_id)
+                    && let Some(op) = dram.admit_victim_meta(
+                        victim.block_hash,
+                        victim.depth_tokens,
+                        victim.soft_pinned,
+                        hbm_page_id,
+                    )
                 {
                     ops.push(op);
-                    admitted_paths.push(victim.token_path.clone());
+                    admitted_hashes.push(victim.block_hash);
                 }
             }
         }
@@ -2105,8 +2197,8 @@ impl ServingEngine {
             && let Err(err) = self.execute_kv_transfer(&ops)
         {
             if let Some(dram) = self.dram_cache.as_mut() {
-                for path in &admitted_paths {
-                    dram.rollback_failed_offload(path);
+                for hash in &admitted_hashes {
+                    dram.rollback_failed_offload_hash(*hash);
                 }
             }
             for victim in &victims {
@@ -2136,19 +2228,45 @@ impl ServingEngine {
         if self.dram_cache.is_none() || self.prefix_tree.is_none() || prompt_tokens.len() <= 1 {
             return Ok(0);
         }
-        let hbm_matched_tokens = {
+        let (block_tokens, hbm_matched_nodes, hbm_matched_tokens) = {
             let tree = self.prefix_tree.as_ref().expect("checked");
-            let max_nodes = (prompt_tokens.len() - 1) / (tree.block_tokens() as usize);
-            let (matched_nodes, _) = tree.peek_prefix_bounded(prompt_tokens, max_nodes);
-            matched_nodes * (tree.block_tokens() as usize)
+            let bt = tree.block_tokens() as usize;
+            let max_nodes = (prompt_tokens.len() - 1) / bt;
+            let matched_nodes = tree.peek_full_prefix_bounded(prompt_tokens, max_nodes);
+            (bt, matched_nodes, matched_nodes * bt)
         };
-        let avail_dram_blocks = self.dram_cache.as_ref().map_or(0, |d| {
-            d.peek_continuation_blocks(prompt_tokens, hbm_matched_tokens)
+        let (avail_dram_blocks, swa_skip_replay_blocks) = self.dram_cache.as_ref().map_or((0, 0), |d| {
+            (
+                d.peek_continuation_blocks(prompt_tokens, hbm_matched_tokens),
+                d.swa_skip_replay_blocks(),
+            )
         });
         if avail_dram_blocks == 0 {
             return Ok(0);
         }
-        let max_reload = avail_dram_blocks.min(self.kv_pool.available());
+        // When DRAM skips SWA, reloading only pays off when the resulting FULL-KV prefix exceeds
+        // the trailing SWA replay backoff (otherwise backing off would discard all reloaded pages).
+        if swa_skip_replay_blocks > 0
+            && hbm_matched_nodes.saturating_add(avail_dram_blocks) <= swa_skip_replay_blocks
+        {
+            return Ok(0);
+        }
+        // Pin the existing HBM prefix first so evicting stale HBM leaves to make room for the
+        // DRAM continuation can never evict any ancestor of this prompt.
+        let base_lease = self
+            .prefix_tree
+            .as_ref()
+            .expect("checked")
+            .match_full_prefix_bounded(prompt_tokens, hbm_matched_nodes);
+        let max_reclaimable = self.reclaimable_kv_pages().saturating_sub(1);
+        let target_reload = avail_dram_blocks.min(max_reclaimable);
+        if target_reload == 0 {
+            return Ok(0);
+        }
+        if self.kv_pool.available() < target_reload {
+            self.prepare_hbm_for_pages(target_reload)?;
+        }
+        let max_reload = target_reload.min(self.kv_pool.available());
         if max_reload == 0 {
             return Ok(0);
         }
@@ -2197,21 +2315,21 @@ impl ServingEngine {
             .sync_allocate_private(0, &reloaded_ids)
             .map_err(ledger_err)?;
         if let Some(tree) = self.prefix_tree.as_ref() {
-            let full_len = hbm_matched_tokens + reloaded_blocks * (tree.block_tokens() as usize);
-            let base_lease = tree.match_prefix_bounded(
-                prompt_tokens,
-                hbm_matched_tokens / (tree.block_tokens() as usize),
-            );
+            let full_len = hbm_matched_tokens + reloaded_blocks * block_tokens;
             let promoted = tree
-                .extend_prefix(
+                .extend_prefix_from_dram(
                     base_lease,
                     &prompt_tokens[hbm_matched_tokens..full_len],
                     hbm_leases,
+                    swa_skip_replay_blocks == 0,
                 )
                 .map_err(|err| EngineError::Protocol(err.to_string()))?;
             let canonical_pages = promoted.block_ids();
+            for &old_pid in promoted.replaced_block_ids() {
+                self.ledger.release_shared_ref(old_pid).map_err(ledger_err)?;
+            }
             for pid in reloaded_ids {
-                if canonical_pages.contains(&pid) {
+                if canonical_pages.contains(&pid) && !promoted.has_retained_block(pid) {
                     self.ledger.promote_to_shared(pid, 0).map_err(ledger_err)?;
                 } else {
                     self.ledger
@@ -2374,10 +2492,22 @@ impl ServingEngine {
         self.prefill_chunk_align = align.max(1);
     }
 
-    /// Attach a non-blocking [`zs_kv::KvCacheEventSink`] to the active `PrefixTree` (if APC is enabled).
+    /// Attach a non-blocking [`zs_kv::KvCacheEventSink`] to the active `PrefixTree` and
+    /// `DramPrefixCache` (if enabled).
     pub fn set_prefix_event_sink(&mut self, sink: Option<zs_kv::KvCacheEventSink>) {
+        self.prefix_event_sink = sink.clone();
         if let Some(tree) = self.prefix_tree.as_ref() {
-            tree.set_event_sink(sink);
+            tree.set_event_sink(sink.clone());
+        }
+        if let Some(dram) = self.dram_cache.as_mut() {
+            dram.set_event_sink(sink);
+        }
+    }
+
+    /// Configure shared trie root soft-pinning depth on the active `PrefixTree`.
+    pub fn set_prefix_soft_pin_max_depth_tokens(&mut self, max_depth_tokens: usize) {
+        if let Some(tree) = self.prefix_tree.as_ref() {
+            tree.set_soft_pin_max_depth_tokens(max_depth_tokens);
         }
     }
 
@@ -3289,6 +3419,13 @@ impl ServingEngine {
                                 .map_err(ledger_err)?;
                         }
                     }
+                    if let Some(pl) = finished.prefix_lease.as_ref() {
+                        for pid in pl.retained_block_ids() {
+                            self.ledger
+                                .cancel_private_page(pid, finished.request_id as u64)
+                                .map_err(ledger_err)?;
+                        }
+                    }
                     drop(finished);
 
                     // Release concurrency permit immediately to next waiting request
@@ -3352,17 +3489,81 @@ impl ServingEngine {
         let mut staged_active_indices: Vec<usize> = Vec::new();
 
         let partial_indices = ordered_partial_prefill_indices(active, self.prefill_policy, now);
+        let share_enabled = self.prefill_policy.chunk_share_ratio > 0.0
+            && self.prefill_policy.chunk_share_ratio < 1.0
+            && self.prefill_policy.chunk_share_allowance > 0.0
+            && !waiting_permitted.is_empty()
+            && active.len() < max_seqs;
+        let waiting_whole_fit_tokens = if share_enabled {
+            let max_share_pool = ((max_prefill_chunk.min(max_step_tokens) as f64)
+                * (1.0 - self.prefill_policy.chunk_share_ratio))
+                .floor() as usize;
+            let mut sum = 0usize;
+            for req in waiting_permitted.iter() {
+                if req.multimodal.is_some() {
+                    continue;
+                }
+                let uncached = if let Some(tree) = self.prefix_tree.as_ref() {
+                    let bt = tree.block_tokens() as usize;
+                    let max_nodes = req.apc_key_tokens().len().saturating_sub(1) / bt;
+                    let (matched, _) = tree.peek_prefix_bounded(req.apc_key_tokens(), max_nodes);
+                    req.prompt_tokens.len().saturating_sub(matched * bt)
+                } else {
+                    req.prompt_tokens.len()
+                };
+                if uncached > 0 && sum.saturating_add(uncached) <= max_share_pool {
+                    sum += uncached;
+                }
+            }
+            sum
+        } else {
+            0
+        };
+        let mut share_reserved_remaining = waiting_whole_fit_tokens;
+
         for active_idx in partial_indices {
             let seq = &mut active[active_idx];
-            let Some((chunk_start, chunk_end)) = prefill_chunk_range_aligned(
+            let step_budget = max_step_tokens - token_cursor;
+            let normal_range = prefill_chunk_range_aligned(
                 seq.prompt_tokens.len(),
                 seq.prefilled_tokens,
-                max_step_tokens - token_cursor,
+                step_budget,
                 max_prefill_chunk,
                 self.prefill_chunk_align,
-            ) else {
+            );
+            let Some((chunk_start, normal_end)) = normal_range else {
                 continue;
             };
+            let normal_len = normal_end - chunk_start;
+            let mut chunk_end = normal_end;
+            if share_reserved_remaining > 0 && normal_end < seq.prompt_tokens.len() {
+                let effective_cap = compute_chunk_share_cap(
+                    normal_len,
+                    seq.initial_uncached_prompt_tokens,
+                    seq.chunk_share_ceded_tokens,
+                    share_reserved_remaining,
+                    self.prefill_policy.chunk_share_ratio,
+                    self.prefill_policy.chunk_share_allowance,
+                    self.prefill_chunk_align,
+                );
+                if effective_cap < normal_len
+                    && let Some((_, shared_end)) = prefill_chunk_range_aligned(
+                        seq.prompt_tokens.len(),
+                        seq.prefilled_tokens,
+                        effective_cap,
+                        effective_cap,
+                        self.prefill_chunk_align,
+                    )
+                {
+                    let ceded = normal_end.saturating_sub(shared_end);
+                    if ceded > 0 {
+                        chunk_end = shared_end;
+                        seq.chunk_share_ceded_tokens =
+                            seq.chunk_share_ceded_tokens.saturating_add(ceded);
+                        share_reserved_remaining = share_reserved_remaining.saturating_sub(ceded);
+                    }
+                }
+            }
             if seq.multimodal.is_some() {
                 any_multimodal = true;
             }

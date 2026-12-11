@@ -176,16 +176,24 @@ class _SwaPagePool:
     """Deterministic LRU pool mapping global 128-token MLA page IDs (1..N)
     to a smaller physical SWA 128-token page pool (1..M, 0=null, M+1=dummy)."""
 
-    def __init__(self, num_swa_pages: int, mla_dummy_vb: int) -> None:
+    def __init__(
+        self,
+        num_swa_pages: int,
+        mla_dummy_vb: int,
+        *,
+        allow_swa_branch_replay: bool = False,
+    ) -> None:
         self.num_swa_pages: int = int(num_swa_pages)
         self.swa_dummy_vb: int = self.num_swa_pages + 1
         self.mla_dummy_vb: int = int(mla_dummy_vb)
+        self.allow_swa_branch_replay: bool = bool(allow_swa_branch_replay)
         self._mla_to_swa: OrderedDict[int, int] = OrderedDict()
         self._swa_to_mla: dict[int, int] = {}
         self._free: list[int] = list(range(self.num_swa_pages, 0, -1))
         self._lut: np.ndarray = np.zeros(self.mla_dummy_vb + 2, dtype=np.int32)
         self._lut[self.mla_dummy_vb] = self.swa_dummy_vb
         self._slot_tails: dict[int, tuple[int, ...]] = {}
+        self._dram_full_only_pages: set[int] = set()
         self.observed_max_pinned_per_seq: int = 0
         self.epoch: int = 0
 
@@ -220,6 +228,21 @@ class _SwaPagePool:
     def lookup(self, mla_pages: np.ndarray) -> np.ndarray:
         return self._lut[mla_pages]
 
+    def invalidate_mla_pages(self, mla_pages: list[int]) -> None:
+        """Drop stale SWA mappings for MLA pages newly populated by SWA-skipped DRAM H2D."""
+        changed = False
+        for mp in mla_pages:
+            mp_i = int(mp)
+            self._dram_full_only_pages.add(mp_i)
+            sp = self._mla_to_swa.pop(mp_i, None)
+            if sp is not None:
+                self._swa_to_mla.pop(sp, None)
+                self._lut[mp_i] = 0
+                self._free.append(sp)
+                changed = True
+        if changed:
+            self.epoch += 1
+
     def prune_inactive_slots(self, pt_np: np.ndarray) -> None:
         if not self._slot_tails:
             return
@@ -240,6 +263,8 @@ class _SwaPagePool:
         seq_pos_max: np.ndarray,
         allow_alloc_from: np.ndarray,
         active_slots: np.ndarray | None = None,
+        *,
+        allow_replay_miss: bool = False,
     ) -> tuple[np.ndarray, bool]:
         pinned: set[int] = set()
         to_alloc: list[int] = []
@@ -257,11 +282,21 @@ class _SwaPagePool:
                     self._mla_to_swa.move_to_end(mp)
                 else:
                     if col < w_lo:
+                        if (
+                            (allow_replay_miss and self.allow_swa_branch_replay)
+                            or mp in self._dram_full_only_pages
+                        ):
+                            # SWA branch replay (ZSTEP_DRAM_SKIP_SWA=1): the scheduler backed off
+                            # one SWA window so the replayed block rebuilds fresh SWA KV from an
+                            # empty prior window; leave the preceding read-only page at null_block=0.
+                            self._lut[mp] = 0
+                            continue
                         raise RuntimeError(
                             f"SWA pool miss on read-only prefix page mla_page={mp} "
                             f"(col={col} < w_lo={w_lo}); increase ZSTEP_SWA_KV_PAGES "
                             f"(currently {self.num_swa_pages})"
                         )
+                    self._dram_full_only_pages.discard(mp)
                     to_alloc.append(mp)
             if active_slots is not None:
                 slot = int(active_slots[i])
@@ -480,7 +515,12 @@ class DeepSeekV41StepRunner:
         if 0 < swa_env_pages < num_kv_pages:
             self.swa_total_128_blocks: int = swa_env_pages + 2
             self._swa_pool: _SwaPagePool | None = _SwaPagePool(
-                swa_env_pages, num_kv_pages + 1
+                swa_env_pages,
+                num_kv_pages + 1,
+                allow_swa_branch_replay=bool(
+                    self.runtime_config.dram_kv_blocks > 0
+                    and self.runtime_config.dram_skip_swa
+                ),
             )
         else:
             self.swa_total_128_blocks = self.total_128_blocks
@@ -855,6 +895,8 @@ class DeepSeekV41StepRunner:
         # Allocate & bind 512B-aligned KV / SWA / Indexer / Compressor caches
         self._kv_raw_buffers: list[torch.Tensor] = []
         self._paged_kv_raw_buffers: list[torch.Tensor] = []
+        self._paged_full_kv_raw_buffers: list[torch.Tensor] = []
+        self._paged_swa_kv_raw_buffers: list[torch.Tensor] = []
         self._builder_groups: list[_AttnBuilderGroup] = []
         self._tbo_builder_groups_u1: list[_AttnBuilderGroup] = []
         self._allocate_and_bind_caches_and_builders()
@@ -1257,16 +1299,23 @@ class DeepSeekV41StepRunner:
 
         self.dram_kv_tier: HostDramKvTier | None = None
         if self.runtime_config.dram_kv_blocks > 0:
-            if self.runtime_config.swa_kv_pages > 0:
+            dram_skip_swa = bool(self.runtime_config.dram_skip_swa)
+            if self.runtime_config.swa_kv_pages > 0 and not dram_skip_swa:
                 raise ValueError(
-                    "ZSTEP_SWA_KV_PAGES cannot be combined with dram_kv_blocks > 0"
+                    "ZSTEP_SWA_KV_PAGES cannot be combined with dram_kv_blocks > 0 "
+                    "when ZSTEP_DRAM_SKIP_SWA=0"
                 )
             try:
                 numa_node = pin_process_to_device_numa(int(self.device.index)).numa_node
             except Exception:
                 numa_node = -1
+            dram_buffers = (
+                self._paged_full_kv_raw_buffers
+                if dram_skip_swa
+                else self._paged_kv_raw_buffers
+            )
             self.dram_kv_tier = HostDramKvTier(
-                self._paged_kv_raw_buffers,
+                dram_buffers,
                 total_hbm_blocks=self.total_128_blocks,
                 num_dram_blocks=self.runtime_config.dram_kv_blocks,
                 device=self.device,
@@ -1274,6 +1323,32 @@ class DeepSeekV41StepRunner:
                 enable_driver_batch_memcpy=self.runtime_config.enable_driver_batch_memcpy,
                 codec=self.runtime_config.kv_dram_codec,
             )
+            if self.rank == 0:
+                full_bpb = sum(
+                    int(t.numel() * t.element_size()) // max(1, int(t.shape[0]))
+                    for t in self._paged_full_kv_raw_buffers
+                )
+                swa_bpb = sum(
+                    int(t.numel() * t.element_size()) // max(1, int(t.shape[0]))
+                    for t in self._paged_swa_kv_raw_buffers
+                )
+                # SWA pages are 64-token blocks (2 per 128-token logical block).
+                swa_per_128 = swa_bpb * 2
+                total_with_swa = full_bpb + swa_per_128
+                saved_pct = (
+                    (100.0 * (total_with_swa - self.dram_kv_tier.bytes_per_block) / total_with_swa)
+                    if total_with_swa > 0
+                    else 0.0
+                )
+                print(
+                    f"[zstep_dram_tier] rank=0 dram_skip_swa={dram_skip_swa} "
+                    f"dram_blocks={self.runtime_config.dram_kv_blocks} "
+                    f"bytes_per_block={self.dram_kv_tier.bytes_per_block} "
+                    f"full_with_swa_bytes_per_block={total_with_swa} "
+                    f"swa_saved_pct={saved_pct:.1f}% "
+                    f"swa_kv_pages={self.runtime_config.swa_kv_pages}",
+                    flush=True,
+                )
         if self.runtime_config.enable_vmm_peer_arena:
             cu_drv = load_cuda_driver()
             if cu_drv is not None and cu_drv.has_vmm_ops:
@@ -1424,6 +1499,7 @@ class DeepSeekV41StepRunner:
                 )
                 self._kv_raw_buffers.append(raw)
                 self._paged_kv_raw_buffers.append(raw)
+                self._paged_swa_kv_raw_buffers.append(raw)
                 layer.bind_kv_cache(raw)
                 group_key = (kind, builder_cls, spec)
             elif isinstance(layer, fi_sparse.DeepseekV4FlashInferSM120Attention):
@@ -1437,6 +1513,7 @@ class DeepSeekV41StepRunner:
                 )
                 self._kv_raw_buffers.append(raw)
                 self._paged_kv_raw_buffers.append(raw)
+                self._paged_full_kv_raw_buffers.append(raw)
                 layer.bind_kv_cache(raw)
                 group_key = (f"mla_cr{cr}", builder_cls, spec)
             elif isinstance(layer, dsv41_attn.DeepseekV4IndexerCache):
@@ -1454,6 +1531,7 @@ class DeepSeekV41StepRunner:
                 )
                 self._kv_raw_buffers.append(raw_2d)
                 self._paged_kv_raw_buffers.append(raw_2d)
+                self._paged_full_kv_raw_buffers.append(raw_2d)
                 view_4d = torch.as_strided(
                     raw_2d,
                     size=(eff_blocks, 1, 64, row_bytes),
@@ -4502,7 +4580,12 @@ class DeepSeekV41StepRunner:
                 p_min = pos_i64[q_start_np[:num_seqs]]
                 p_max = pos_i64[q_start_np[1 : num_seqs + 1] - 1]
                 swa_pt, _ = self._swa_pool.map_active_windows(
-                    active_pt, p_min, p_max, p_min, active_slots=seq_slots_np
+                    active_pt,
+                    p_min,
+                    p_max,
+                    p_min,
+                    active_slots=seq_slots_np,
+                    allow_replay_miss=True,
                 )
             else:
                 swa_pt = active_pt
@@ -4989,6 +5072,24 @@ class DeepSeekV41StepRunner:
         directions = plan.req_slot_ids(count)
         self.start_events[0].record()
         self.dram_kv_tier.execute_transfers(hbm_ids, dram_ids, directions, count)
+        if self.runtime_config.dram_skip_swa:
+            h2d_pages = [
+                int(hbm_ids[i]) + 1
+                for i in range(count)
+                if int(directions[i]) == 1 and int(hbm_ids[i]) >= 0
+            ]
+            if h2d_pages:
+                if self._swa_pool is not None:
+                    self._swa_pool.invalidate_mla_pages(h2d_pages)
+                elif self._paged_swa_kv_raw_buffers:
+                    # Clear only the trailing reloaded block's SWA slice so SWA branch
+                    # replay never reads stale KV from a previously evicted request.
+                    tail_pg = h2d_pages[-1]
+                    lo = tail_pg * 2
+                    hi = lo + 2
+                    for swa_buf in self._paged_swa_kv_raw_buffers:
+                        if hi <= swa_buf.shape[0]:
+                            swa_buf[lo:hi].zero_()
         self.end_events[0].record()
         self.end_events[0].synchronize()
         return max(

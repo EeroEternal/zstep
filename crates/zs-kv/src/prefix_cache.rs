@@ -30,12 +30,41 @@ use crate::{
     BlockLease, BlockPool, CacheGroupKind, HybridBlockAliasTable, kv_hash, plan_bounded_replay,
 };
 
-/// External KV cache event emitted by [`PrefixTree`] for cross-replica prefix affinity
-/// (`NEBULA_KV_HASH_SEED` / `nebula-indexd`).
+/// Storage tier reported in [`KvCacheEvent`] for cross-replica routing (`nebula-router`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvMedium {
+    /// Device HBM L1 KV cache (`"GPU"`).
+    Gpu,
+    /// Host DRAM L2 KV cache (`"L2"`).
+    L2,
+}
+
+impl KvMedium {
+    #[inline]
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Gpu => "GPU",
+            Self::L2 => "L2",
+        }
+    }
+}
+
+/// Default prefix depth threshold (tokens) below which cached trie roots are soft-pinned
+/// during eviction (`EvolvingInfra` mem-v2.6 shared-root protection).
+pub const DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS: usize = 65_536;
+
+/// External KV cache event emitted by [`PrefixTree`] / [`crate::DramPrefixCache`] for
+/// cross-replica prefix affinity (`NEBULA_KV_HASH_SEED` / `nebula-indexd`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KvCacheEvent {
-    Stored { block_hashes: Vec<[u8; 8]> },
-    Removed { block_hashes: Vec<[u8; 8]> },
+    Stored {
+        block_hashes: Vec<[u8; 8]>,
+        medium: KvMedium,
+    },
+    Removed {
+        block_hashes: Vec<[u8; 8]>,
+        medium: KvMedium,
+    },
     Cleared,
 }
 
@@ -82,6 +111,10 @@ struct PrefixNode {
     parent: usize,
     token_key: Box<[i32]>,
     block_hash: [u8; 32],
+    depth_blocks: usize,
+    hit_count: u32,
+    was_branch: bool,
+    swa_valid: bool,
     children: HashMap<Box<[i32]>, usize>,
     lease: Option<BlockLease>,
     aux_lease: Option<BlockLease>,
@@ -146,9 +179,33 @@ struct PrefixTreeInner {
     alias_table: HybridBlockAliasTable,
     event_sink: Option<KvCacheEventSink>,
     swa_safe_lru: Option<SwaSafeLru>,
+    soft_pin_max_depth_tokens: usize,
+    swa_branch_replay_blocks: usize,
 }
 
 impl PrefixTreeInner {
+    #[inline]
+    fn is_soft_pinned(&self, node: &PrefixNode) -> bool {
+        self.soft_pin_max_depth_tokens > 0
+            && (node.was_branch
+                || node.hit_count > 0
+                || node.depth_blocks.saturating_mul(self.block_tokens)
+                    <= self.soft_pin_max_depth_tokens)
+    }
+
+    #[inline]
+    fn node_has_valid_swa(&self, node: &PrefixNode) -> bool {
+        if !node.swa_valid {
+            return false;
+        }
+        let Some(lru) = self.swa_safe_lru.as_ref() else {
+            return true;
+        };
+        node.lease
+            .as_ref()
+            .and_then(|l| l.ids().last().copied())
+            .is_some_and(|pid| lru.contains(pid))
+    }
     fn next_tick(&mut self) -> u64 {
         self.access_clock = self.access_clock.wrapping_add(1);
         self.access_clock
@@ -196,7 +253,7 @@ impl PrefixTreeInner {
                 .filter(|(_, node)| {
                     !node.evicted && node.pin_count == 0 && node.children.is_empty()
                 })
-                .min_by_key(|(_, node)| node.last_access_tick)
+                .min_by_key(|(_, node)| (self.is_soft_pinned(node), node.last_access_tick))
                 .map(|(idx, _)| idx);
 
             let Some(victim_idx) = candidate else {
@@ -207,6 +264,10 @@ impl PrefixTreeInner {
             let parent_idx = self.nodes[victim_idx].parent;
             let key = self.nodes[victim_idx].token_key.clone();
             let victim_hash = self.nodes[victim_idx].block_hash;
+            let depth_tokens = self.nodes[victim_idx]
+                .depth_blocks
+                .saturating_mul(self.block_tokens);
+            let soft_pinned = self.is_soft_pinned(&self.nodes[victim_idx]);
             self.nodes[parent_idx].children.remove(&key);
             let lease = self.nodes[victim_idx].lease.take();
             let aux_lease = self.nodes[victim_idx].aux_lease.take();
@@ -224,6 +285,9 @@ impl PrefixTreeInner {
                 }
                 victims.push(PrefixVictim {
                     token_path,
+                    block_hash: victim_hash,
+                    depth_tokens,
+                    soft_pinned,
                     lease,
                     aux_lease,
                 });
@@ -239,6 +303,9 @@ impl PrefixTreeInner {
 /// until the caller finishes any D2H offload to Host DRAM (RAII overwrite-WAR protection).
 pub struct PrefixVictim {
     pub token_path: Vec<i32>,
+    pub block_hash: [u8; 32],
+    pub depth_tokens: usize,
+    pub soft_pinned: bool,
     pub lease: BlockLease,
     pub aux_lease: Option<BlockLease>,
 }
@@ -294,6 +361,10 @@ impl PrefixTree {
             parent: 0,
             token_key: Box::new([]),
             block_hash: kv_hash::none_hash_for_seed(hash_seed),
+            depth_blocks: 0,
+            hit_count: 0,
+            was_branch: false,
+            swa_valid: true,
             children: HashMap::new(),
             lease: None,
             aux_lease: None,
@@ -312,8 +383,30 @@ impl PrefixTree {
                 alias_table: HybridBlockAliasTable::new(),
                 event_sink: None,
                 swa_safe_lru: None,
+                soft_pin_max_depth_tokens: 0,
+                swa_branch_replay_blocks: 0,
             })),
         })
+    }
+
+    /// Enable shared trie root soft-pinning during eviction (`0` disables soft-pinning and
+    /// restores strict LRU order).
+    pub fn set_soft_pin_max_depth_tokens(&self, max_depth_tokens: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.soft_pin_max_depth_tokens = max_depth_tokens;
+    }
+
+    /// Configure SWA branch replay backoff (in `block_tokens` nodes) when a prefix match ends on
+    /// a FULL-only node whose SWA window was skipped in L2 or evicted from `swa_safe_lru`.
+    pub fn set_swa_branch_replay_blocks(&self, replay_blocks: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.swa_branch_replay_blocks = replay_blocks;
     }
 
     /// Configure a conservative SWA-resident LRU capacity. When set, prefix matches are
@@ -415,6 +508,26 @@ impl PrefixTree {
         unpinned_nodes * guard.pages_per_node
     }
 
+    /// Inspect raw FULL-KV matched node count (ignoring SWA-window trim) so Host DRAM
+    /// continuation lookups start strictly past already-resident HBM FULL blocks.
+    pub fn peek_full_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> usize {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let block_tokens = guard.block_tokens;
+        let mut current = 0usize;
+        let mut matched_nodes = 0usize;
+        for chunk in tokens.chunks_exact(block_tokens).take(max_nodes) {
+            let Some(&child_idx) = guard.nodes[current].children.get(chunk) else {
+                break;
+            };
+            matched_nodes += 1;
+            current = child_idx;
+        }
+        matched_nodes
+    }
+
     /// Inspect how many nodes and currently-unpinned nodes match up to `max_nodes` full
     /// `block_tokens` chunks without mutating `pin_count` or `last_access_tick`.
     pub fn peek_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> (usize, usize) {
@@ -426,36 +539,49 @@ impl PrefixTree {
         let mut current = 0usize;
         let mut matched_nodes = 0usize;
         let mut unpinned_matched_nodes = 0usize;
-        let mut chain: Vec<(i32, bool)> = Vec::new();
+        let mut chain: Vec<(usize, bool)> = Vec::new();
+        let mut saw_swa_invalid = false;
         for chunk in tokens.chunks_exact(block_tokens).take(max_nodes) {
             let Some(&child_idx) = guard.nodes[current].children.get(chunk) else {
                 break;
             };
             let child = &guard.nodes[child_idx];
             let was_unpinned = child.pin_count == 0;
+            if !child.swa_valid {
+                saw_swa_invalid = true;
+            }
             matched_nodes += 1;
             if was_unpinned {
                 unpinned_matched_nodes += 1;
             }
-            if guard.swa_safe_lru.is_some() {
-                let last_pid = child
-                    .lease
-                    .as_ref()
-                    .and_then(|l| l.ids().last().copied())
-                    .unwrap_or(-1);
-                chain.push((last_pid, was_unpinned));
+            if guard.swa_safe_lru.is_some() || saw_swa_invalid {
+                chain.push((child_idx, was_unpinned));
             }
             current = child_idx;
         }
-        if let Some(lru) = guard.swa_safe_lru.as_ref() {
-            while let Some(&(last_pid, was_unpinned)) = chain.last() {
-                if lru.contains(last_pid) {
-                    break;
-                }
-                chain.pop();
-                matched_nodes -= 1;
-                if was_unpinned {
-                    unpinned_matched_nodes -= 1;
+        if let Some(&(leaf_idx, _)) = chain.last() {
+            if !guard.node_has_valid_swa(&guard.nodes[leaf_idx]) {
+                if guard.swa_branch_replay_blocks > 0 {
+                    let drop_n = guard.swa_branch_replay_blocks.min(chain.len());
+                    for _ in 0..drop_n {
+                        if let Some((_, was_unpinned)) = chain.pop() {
+                            matched_nodes -= 1;
+                            if was_unpinned {
+                                unpinned_matched_nodes -= 1;
+                            }
+                        }
+                    }
+                } else {
+                    while let Some(&(idx, was_unpinned)) = chain.last() {
+                        if guard.node_has_valid_swa(&guard.nodes[idx]) {
+                            break;
+                        }
+                        chain.pop();
+                        matched_nodes -= 1;
+                        if was_unpinned {
+                            unpinned_matched_nodes -= 1;
+                        }
+                    }
                 }
             }
         }
@@ -471,6 +597,21 @@ impl PrefixTree {
     /// Match up to `max_nodes` full `block_tokens` chunks from the start of `tokens`,
     /// pinning every matched ancestor via the returned RAII [`PrefixLease`].
     pub fn match_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> PrefixLease {
+        self.match_prefix_bounded_inner(tokens, max_nodes, true)
+    }
+
+    /// Match up to `max_nodes` full `block_tokens` chunks ignoring SWA window trimming
+    /// (used strictly as the base lease when attaching reloaded Host DRAM blocks).
+    pub fn match_full_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> PrefixLease {
+        self.match_prefix_bounded_inner(tokens, max_nodes, false)
+    }
+
+    fn match_prefix_bounded_inner(
+        &self,
+        tokens: &[i32],
+        max_nodes: usize,
+        enforce_swa_gate: bool,
+    ) -> PrefixLease {
         let mut guard = self
             .inner
             .lock()
@@ -482,6 +623,7 @@ impl PrefixTree {
         let mut leaf_aux_id = None;
         let mut leaf_anchor_block_id = None;
         let mut matched_chain: Vec<(usize, usize)> = Vec::new();
+        let mut saw_swa_invalid = false;
 
         for chunk in tokens.chunks_exact(block_tokens).take(max_nodes) {
             let next_idx = guard.nodes[current].children.get(chunk).copied();
@@ -491,7 +633,11 @@ impl PrefixTree {
             let tick = guard.next_tick();
             let child = &mut guard.nodes[child_idx];
             child.pin_count += 1;
+            child.hit_count = child.hit_count.saturating_add(1);
             child.last_access_tick = tick;
+            if !child.swa_valid {
+                saw_swa_invalid = true;
+            }
             let ids = child
                 .lease
                 .as_ref()
@@ -502,39 +648,49 @@ impl PrefixTree {
             leaf_anchor_block_id = ids.first().copied();
             leaf_aux_id = child.aux_lease.as_ref().map(|aux| aux.ids()[0]);
             matched_nodes += 1;
-            if guard.swa_safe_lru.is_some() {
+            if enforce_swa_gate && (guard.swa_safe_lru.is_some() || saw_swa_invalid) {
                 matched_chain.push((child_idx, n_ids));
             }
             current = child_idx;
         }
 
-        if guard.swa_safe_lru.is_some() {
-            while let Some(&(leaf_idx, n_ids)) = matched_chain.last() {
-                let last_pid = block_ids.last().copied().unwrap_or(-1);
-                let resident = guard
-                    .swa_safe_lru
-                    .as_ref()
-                    .is_some_and(|lru| lru.contains(last_pid));
-                if resident {
-                    break;
+        if enforce_swa_gate {
+            if let Some(&(leaf_idx, _)) = matched_chain.last() {
+                if !guard.node_has_valid_swa(&guard.nodes[leaf_idx]) {
+                    if guard.swa_branch_replay_blocks > 0 {
+                        let drop_n = guard.swa_branch_replay_blocks.min(matched_chain.len());
+                        for _ in 0..drop_n {
+                            if let Some((idx, n_ids)) = matched_chain.pop() {
+                                guard.nodes[idx].pin_count -= 1;
+                                block_ids.truncate(block_ids.len() - n_ids);
+                                matched_nodes -= 1;
+                            }
+                        }
+                    } else {
+                        while let Some(&(idx, n_ids)) = matched_chain.last() {
+                            if guard.node_has_valid_swa(&guard.nodes[idx]) {
+                                break;
+                            }
+                            guard.nodes[idx].pin_count -= 1;
+                            matched_chain.pop();
+                            block_ids.truncate(block_ids.len() - n_ids);
+                            matched_nodes -= 1;
+                        }
+                    }
+                    if let Some(&(new_leaf, _)) = matched_chain.last() {
+                        current = new_leaf;
+                        let node = &guard.nodes[new_leaf];
+                        leaf_anchor_block_id = node
+                            .lease
+                            .as_ref()
+                            .and_then(|lease| lease.ids().first().copied());
+                        leaf_aux_id = node.aux_lease.as_ref().map(|aux| aux.ids()[0]);
+                    } else {
+                        current = 0;
+                        leaf_anchor_block_id = None;
+                        leaf_aux_id = None;
+                    }
                 }
-                guard.nodes[leaf_idx].pin_count -= 1;
-                matched_chain.pop();
-                block_ids.truncate(block_ids.len() - n_ids);
-                matched_nodes -= 1;
-            }
-            if let Some(&(new_leaf, _)) = matched_chain.last() {
-                current = new_leaf;
-                let node = &guard.nodes[new_leaf];
-                leaf_anchor_block_id = node
-                    .lease
-                    .as_ref()
-                    .and_then(|lease| lease.ids().first().copied());
-                leaf_aux_id = node.aux_lease.as_ref().map(|aux| aux.ids()[0]);
-            } else {
-                current = 0;
-                leaf_anchor_block_id = None;
-                leaf_aux_id = None;
             }
         }
 
@@ -548,6 +704,7 @@ impl PrefixTree {
             leaf_aux_id,
             leaf_anchor_block_id,
             retained_blocks: Vec::new(),
+            replaced_block_ids: Vec::new(),
         }
     }
 
@@ -564,7 +721,26 @@ impl PrefixTree {
         extension_tokens: &[i32],
         new_node_blocks: Vec<BlockLease>,
     ) -> Result<PrefixLease, KvError> {
-        self.extend_prefix_with_aux(existing_lease, extension_tokens, new_node_blocks, None)
+        self.extend_prefix_with_options(existing_lease, extension_tokens, new_node_blocks, None, true)
+    }
+
+    /// Insert DRAM-reloaded prefix blocks, tagging `swa_valid = false` when Host DRAM skipped
+    /// SWA KV pages (`ZSTEP_DRAM_SKIP_SWA=1`) so subsequent prefix matches automatically replay
+    /// the trailing SWA window.
+    pub fn extend_prefix_from_dram(
+        &self,
+        existing_lease: PrefixLease,
+        extension_tokens: &[i32],
+        new_node_blocks: Vec<BlockLease>,
+        swa_valid: bool,
+    ) -> Result<PrefixLease, KvError> {
+        self.extend_prefix_with_options(
+            existing_lease,
+            extension_tokens,
+            new_node_blocks,
+            None,
+            swa_valid,
+        )
     }
 
     /// Insert or deduplicate full `block_tokens` chunks with optional 1:1 auxiliary recurrent
@@ -575,6 +751,23 @@ impl PrefixTree {
         extension_tokens: &[i32],
         new_node_blocks: Vec<BlockLease>,
         new_aux_leases: Option<Vec<BlockLease>>,
+    ) -> Result<PrefixLease, KvError> {
+        self.extend_prefix_with_options(
+            existing_lease,
+            extension_tokens,
+            new_node_blocks,
+            new_aux_leases,
+            true,
+        )
+    }
+
+    fn extend_prefix_with_options(
+        &self,
+        existing_lease: PrefixLease,
+        extension_tokens: &[i32],
+        new_node_blocks: Vec<BlockLease>,
+        new_aux_leases: Option<Vec<BlockLease>>,
+        new_swa_valid: bool,
     ) -> Result<PrefixLease, KvError> {
         let mut guard = self
             .inner
@@ -646,6 +839,7 @@ impl PrefixTree {
         };
 
         let mut stored_hashes = Vec::new();
+        let mut replaced_block_ids = Vec::new();
         let emit_hashes = guard.event_sink.is_some();
 
         for ((chunk, block_lease), aux_lease) in extension_tokens
@@ -655,37 +849,33 @@ impl PrefixTree {
         {
             let existing_child = guard.nodes[current].children.get(chunk).copied();
             if let Some(child_idx) = existing_child {
-                let swa_evicted = guard.swa_safe_lru.as_ref().is_some_and(|lru| {
-                    guard.nodes[child_idx]
-                        .lease
-                        .as_ref()
-                        .and_then(|l| l.ids().last().copied())
-                        .is_some_and(|pid| !lru.contains(pid))
-                });
-                let can_swap_swa =
-                    aux_lease.is_none() && guard.nodes[child_idx].aux_lease.is_none();
+                let swa_evicted = !guard.node_has_valid_swa(&guard.nodes[child_idx]);
+                let can_swap_swa = new_swa_valid
+                    && aux_lease.is_none()
+                    && guard.nodes[child_idx].aux_lease.is_none();
                 let mut kept_exclusive_ids: Option<Vec<i32>> = None;
                 if swa_evicted && can_swap_swa {
                     if guard.nodes[child_idx].pin_count == 0 {
-                        // Refresh the unpinned SWA-evicted node with the newly written SWA-resident
-                        // block lease so chunked prefill continuations keep valid SWA KV.
-                        guard.nodes[child_idx].lease = Some(block_lease);
+                        // Refresh the unpinned SWA-evicted / full-only node with the newly written
+                        // SWA-resident block lease so continuations recover full L1 SWA fidelity,
+                        // and report the displaced shared page IDs so ZsLedger releases them.
+                        if let Some(old_lease) = guard.nodes[child_idx].lease.replace(block_lease) {
+                            replaced_block_ids.extend_from_slice(old_lease.ids());
+                            drop(old_lease);
+                        }
+                        guard.nodes[child_idx].swa_valid = true;
                     } else {
-                        // Existing node is pinned by an older sequence whose SWA window already
-                        // moved past it; retain the caller's fresh SWA-resident lease exclusively
-                        // instead of aliasing onto the SWA-evicted page.
                         kept_exclusive_ids = Some(block_lease.ids().to_vec());
                         retained_blocks.push(block_lease);
                     }
                 } else {
-                    // Another request already cached this exact node: drop redundant KV and aux
-                    // leases so their physical IDs return immediately to their `BlockPool`s.
                     drop(block_lease);
                 }
                 drop(aux_lease);
                 let tick = guard.next_tick();
                 let child = &mut guard.nodes[child_idx];
                 child.pin_count += 1;
+                child.hit_count = child.hit_count.saturating_add(1);
                 child.last_access_tick = tick;
                 let tree_ids = child
                     .lease
@@ -712,19 +902,21 @@ impl PrefixTree {
                         .insert(block_lease.ids(), aux_slot_id)
                         .expect("pre-flight validated unique hybrid alias");
                 }
-                let node_hash = if emit_hashes {
-                    let h = kv_hash::block_hash(&guard.nodes[current].block_hash, chunk);
-                    stored_hashes.push(kv_hash::external_hash(&h));
-                    h
-                } else {
-                    [0u8; 32]
-                };
+                let node_hash = kv_hash::block_hash(&guard.nodes[current].block_hash, chunk);
+                if emit_hashes {
+                    stored_hashes.push(kv_hash::external_hash(&node_hash));
+                }
+                let depth_blocks = guard.nodes[current].depth_blocks.saturating_add(1);
                 let tick = guard.next_tick();
                 let key: Box<[i32]> = chunk.into();
                 let node = PrefixNode {
                     parent: current,
                     token_key: key.clone(),
                     block_hash: node_hash,
+                    depth_blocks,
+                    hit_count: 0,
+                    was_branch: false,
+                    swa_valid: new_swa_valid,
                     children: HashMap::new(),
                     lease: Some(block_lease),
                     aux_lease,
@@ -733,7 +925,11 @@ impl PrefixTree {
                     evicted: false,
                 };
                 let child_idx = guard.alloc_node(node);
-                guard.nodes[current].children.insert(key, child_idx);
+                let parent_node = &mut guard.nodes[current];
+                parent_node.children.insert(key, child_idx);
+                if current != 0 && parent_node.children.len() > 1 {
+                    parent_node.was_branch = true;
+                }
                 guard.cached_blocks += 1;
                 matched_nodes += 1;
                 current = child_idx;
@@ -746,6 +942,7 @@ impl PrefixTree {
             if let Some(sink) = sink {
                 sink(KvCacheEvent::Stored {
                     block_hashes: stored_hashes,
+                    medium: KvMedium::Gpu,
                 });
             }
         }
@@ -760,6 +957,7 @@ impl PrefixTree {
             leaf_aux_id,
             leaf_anchor_block_id,
             retained_blocks,
+            replaced_block_ids,
         })
     }
 
@@ -815,6 +1013,7 @@ impl PrefixTree {
             if let Some(sink) = sink {
                 sink(KvCacheEvent::Removed {
                     block_hashes: removed_hashes,
+                    medium: KvMedium::Gpu,
                 });
             }
         }
@@ -835,6 +1034,7 @@ pub struct PrefixLease {
     leaf_aux_id: Option<i32>,
     leaf_anchor_block_id: Option<i32>,
     retained_blocks: Vec<BlockLease>,
+    replaced_block_ids: Vec<i32>,
 }
 
 impl PrefixLease {
@@ -858,6 +1058,28 @@ impl PrefixLease {
     /// directly resolving to `leaf_aux_id()` in [`PrefixTree::resolve_aux_for_kv_block`].
     pub fn leaf_anchor_block_id(&self) -> Option<i32> {
         self.leaf_anchor_block_id
+    }
+
+    /// Shared KV page IDs displaced and dropped back to `BlockPool` during this `extend_prefix*`
+    /// call when an unpinned SWA-evicted / full-only node was refreshed with new SWA-resident pages.
+    pub fn replaced_block_ids(&self) -> &[i32] {
+        &self.replaced_block_ids
+    }
+
+    /// Sequence-exclusive KV page IDs held privately on this lease (not promoted into shared tree
+    /// state because the matching node was concurrently pinned by another reader).
+    pub fn retained_block_ids(&self) -> Vec<i32> {
+        self.retained_blocks
+            .iter()
+            .flat_map(|lease| lease.ids().iter().copied())
+            .collect()
+    }
+
+    /// Returns `true` if `page_id` is held exclusively inside `retained_blocks` on this lease.
+    pub fn has_retained_block(&self, page_id: i32) -> bool {
+        self.retained_blocks
+            .iter()
+            .any(|lease| lease.ids().contains(&page_id))
     }
 }
 
@@ -1258,6 +1480,8 @@ mod swa_safe_lru_tests {
         assert_eq!(refreshed.matched_nodes(), 2);
         // Must keep the newly written SWA-resident pages, not swap back to old SWA-evicted pages.
         assert_eq!(refreshed.block_ids(), &new_pids);
+        assert_eq!(refreshed.replaced_block_ids(), &old_pids[..2]);
+        assert!(refreshed.retained_block_ids().is_empty());
         // Old 2 pages were dropped back to the pool; tree still holds 3 nodes total (new0, new1, old2).
         assert_eq!(pool.available(), 16 - 3);
         drop(refreshed);
@@ -1300,6 +1524,8 @@ mod swa_safe_lru_tests {
         assert_eq!(lease_b.matched_nodes(), 1);
         // Must retain Request B's SWA-resident page, NOT swap onto Request A's SWA-evicted page.
         assert_eq!(lease_b.block_ids(), &pids_b);
+        assert!(lease_b.replaced_block_ids().is_empty());
+        assert_eq!(lease_b.retained_block_ids(), pids_b);
         assert_eq!(pool.available(), 16 - 3);
 
         // Dropping lease_b returns its exclusive retained block immediately while lease_a stays valid.
@@ -1308,5 +1534,75 @@ mod swa_safe_lru_tests {
         assert_eq!(lease_a.block_ids(), &pids_a);
         drop(lease_a);
         assert_eq!(tree.evictable_blocks(), 2);
+    }
+
+    #[test]
+    fn soft_pin_evicts_ephemeral_leaves_before_shared_roots() {
+        let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+        let tree = PrefixTree::new(4).expect("tree");
+        tree.set_soft_pin_max_depth_tokens(4);
+
+        // Insert a shallow shared root A (depth 4 <= 4) FIRST (older tick).
+        let root_a = [1, 2, 3, 4];
+        let lease_a = tree
+            .extend_prefix(
+                tree.match_prefix(&root_a),
+                &root_a,
+                vec![pool.allocate(1).expect("a")],
+            )
+            .expect("extend a");
+        drop(lease_a);
+
+        // Insert a deeper ephemeral chain B1 -> B2 (depth 8 > 4) SECOND (newer tick).
+        let deep_b = [10, 11, 12, 13, 14, 15, 16, 17];
+        let lease_b = tree
+            .extend_prefix(
+                tree.match_prefix(&deep_b),
+                &deep_b,
+                vec![pool.allocate(1).expect("b1"), pool.allocate(1).expect("b2")],
+            )
+            .expect("extend b");
+        drop(lease_b);
+
+        // Evict 1 leaf -> MUST evict newer deep ephemeral leaf B2, preserving older root A!
+        let victims = tree.evict_lru_victims(1);
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].token_path, deep_b);
+        assert!(!victims[0].soft_pinned);
+        assert_eq!(victims[0].depth_tokens, 8);
+        assert_eq!(tree.match_prefix(&root_a).matched_nodes(), 1);
+    }
+
+    #[test]
+    fn dram_full_only_nodes_back_off_one_swa_replay_block() {
+        let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+        let tree = PrefixTree::new(4).expect("tree");
+        tree.set_swa_branch_replay_blocks(1);
+
+        // Attach 3 DRAM-reloaded FULL-only blocks (swa_valid = false).
+        let prompt: Vec<i32> = (1..=12).collect();
+        let blocks: Vec<BlockLease> = (0..3).map(|_| pool.allocate(1).expect("b")).collect();
+        let base = tree.match_full_prefix_bounded(&prompt, 0);
+        let lease = tree
+            .extend_prefix_from_dram(base, &prompt, blocks, false)
+            .expect("dram extend");
+        assert_eq!(lease.matched_nodes(), 3);
+        drop(lease);
+
+        // Full peek sees all 3 MLA blocks, while SWA-gated peek/match backs off 1 replay block -> 2.
+        assert_eq!(tree.peek_full_prefix_bounded(&prompt, 3), 3);
+        assert_eq!(tree.peek_prefix_bounded(&prompt, 3), (2, 2));
+        let matched = tree.match_prefix_bounded(&prompt, 3);
+        assert_eq!(matched.matched_nodes(), 2);
+        drop(matched);
+
+        // Once the trailing block is computed freshly with swa_valid = true, exact L1 SWA hit returns 3!
+        let base2 = tree.match_full_prefix_bounded(&prompt, 2);
+        let refreshed = tree
+            .extend_prefix(base2, &prompt[8..12], vec![pool.allocate(1).expect("fresh")])
+            .expect("refresh trailing");
+        assert_eq!(refreshed.matched_nodes(), 3);
+        drop(refreshed);
+        assert_eq!(tree.peek_prefix_bounded(&prompt, 3), (3, 3));
     }
 }

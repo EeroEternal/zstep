@@ -39,6 +39,7 @@ pub use multimodal::{
 pub use serving::{
     AggregateMetric, BENCHMARK_RANDOM_SEED, BenchmarkProvenance, BenchmarkTierResult,
     BenchmarkTierSpec, DEFAULT_BACKLOG_HIGH_TOKENS, DEFAULT_BACKLOG_LOW_TOKENS,
+    DEFAULT_PREFILL_CHUNK_SHARE, DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE,
     DEFAULT_PREFILL_COALESCE_WAIT_MS, DEFAULT_PREFILL_STARVATION_CAP_MS, EngineState, EventSink,
     GenerationScheduleStats, GreedyTop2Batch, LoopEvent, LoopFinishReason, MockScript,
     OnlineConfig, OnlineMetrics, PrefillSchedulingPolicy, SamplingParams, ServeLoopHandle,
@@ -48,7 +49,10 @@ pub use serving::{
     build_deterministic_random_prompts_seeded, compute_step_logprob, request_kv_page_demand,
     spawn_mock, spawn_serve_loop, spawn_serve_loop_with_state, splitmix64,
 };
-pub use zs_kv::{DEFAULT_LOADING_AREA_RATIO, DramTierConfig, DramTierStats};
+pub use zs_kv::{
+    DEFAULT_LOADING_AREA_RATIO, DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, DramTierConfig, DramTierStats,
+    KvMedium,
+};
 
 /// Select the smallest captured CUDA Graph bucket `>= active_rows`, or `0` (eager)
 /// if `active_rows` exceeds the largest captured graph bucket.

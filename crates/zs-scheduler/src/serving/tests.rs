@@ -82,6 +82,8 @@ fn active_sequence_kv_page_growth_and_raii_release() {
             prefilled_tokens: 1,
             computed_prompt_tokens: 1,
             cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -185,6 +187,8 @@ fn overlapped_decode_lookback_includes_token_from_inflight_step() {
         cache_key_tokens: None,
         multimodal: None,
         cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,
@@ -444,6 +448,8 @@ fn engram_lookback_window_spans_prompt_boundary_and_generated_tokens() {
         cache_key_tokens: None,
         multimodal: None,
         cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,
@@ -510,6 +516,8 @@ fn decode_continues_for_all_respects_inflight_prefill_and_waiting() {
             cache_key_tokens: None,
             multimodal: None,
             cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -590,6 +598,8 @@ fn admission_reserves_whole_request_against_earlier_promises() {
         prefilled_tokens: 16,
         computed_prompt_tokens: 16,
         cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,
@@ -690,6 +700,8 @@ fn inadmissible_waiting_request_keeps_overlap_open_until_retirement() {
             prefilled_tokens: 16,
             computed_prompt_tokens: 16,
             cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -1500,6 +1512,8 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
         cache_key_tokens: None,
         multimodal: None,
         cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,
@@ -1837,6 +1851,7 @@ fn dynamic_mixed_step_budget_ramps_linearly_between_backlog_thresholds() {
         backlog_low_tokens: 2000,
         backlog_high_tokens: 10000,
         max_consecutive_prefills: 1,
+        ..PrefillSchedulingPolicy::default()
     };
     assert_eq!(
         compute_dynamic_mixed_step_budget(2048, 4096, 0, policy),
@@ -1883,6 +1898,8 @@ fn ordered_partial_prefill_indices_uses_srpt_with_starvation_promotion() {
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
             cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -1950,6 +1967,8 @@ fn pp_1f1b_cohorts_ready_requires_four_prompt_complete_sequences_with_headroom()
             prefilled_tokens: prefilled,
             computed_prompt_tokens: prefilled,
             cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
             restore_checkpoint_id: -1,
             pending_checkpoints: Vec::new(),
             checkpoint_alloc_stopped: false,
@@ -2031,6 +2050,8 @@ fn token_constraint_disables_decode_overlap_and_pp_1f1b_pipelining() {
         prefilled_tokens: 16,
         computed_prompt_tokens: 16,
         cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,
@@ -2658,6 +2679,30 @@ fn zs_scheduler_emit_ledger_verification_traces() {
 }
 
 #[test]
+fn chunk_share_cap_respects_floor_alignment_and_cumulative_allowance() {
+    // Normal chunk 8192, initial uncached 65536 (10% allowance = 6554), waiting short = 2048.
+    let cap1 = compute_chunk_share_cap(8192, 65_536, 0, 2048, 0.5, 0.1, 4);
+    assert_eq!(cap1, 6144);
+    assert_eq!(cap1 % 4, 0);
+
+    // Waiting short = 8000 exceeds 50% share floor -> chunk retains at least 4096.
+    let cap2 = compute_chunk_share_cap(8192, 65_536, 0, 8000, 0.5, 0.1, 4);
+    assert_eq!(cap2, 4096);
+
+    // Near allowance exhaustion (already ceded 6000 of 6554 -> 554 left) -> cedes at most 554 (aligned).
+    let cap3 = compute_chunk_share_cap(8192, 65_536, 6000, 4096, 0.5, 0.1, 4);
+    assert!((8192 - 554..=8192).contains(&cap3));
+    assert_eq!(cap3 % 4, 0);
+
+    // Allowance exhausted -> reclaims full pass!
+    let cap4 = compute_chunk_share_cap(8192, 65_536, 6554, 4096, 0.5, 0.1, 4);
+    assert_eq!(cap4, 8192);
+
+    // Disabled chunk sharing (ratio=0.0) -> always full pass.
+    assert_eq!(compute_chunk_share_cap(8192, 65_536, 0, 2048, 0.0, 0.1, 4), 8192);
+}
+
+#[test]
 fn pbt_prefill_chunk_range_aligned_conservation_and_shrink() {
     fn check(
         prompt_len: usize,
@@ -2924,6 +2969,8 @@ fn speculative_config_batch_bypass_and_dspark_ctx_guard() {
         prefilled_tokens: 4,
         computed_prompt_tokens: 4,
         cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 0,
+        chunk_share_ceded_tokens: 0,
         restore_checkpoint_id: -1,
         pending_checkpoints: Vec::new(),
         checkpoint_alloc_stopped: false,

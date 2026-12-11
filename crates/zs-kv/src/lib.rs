@@ -44,8 +44,8 @@ pub use ledger::{
     SlotToken, ZsLedger,
 };
 pub use prefix_cache::{
-    KvCacheEvent, KvCacheEventSink, KvCacheManager, KvError, PrefillSchedule, PrefixLease,
-    PrefixTree, PrefixVictim, RequestKvHandle,
+    DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvCacheManager, KvError,
+    KvMedium, PrefillSchedule, PrefixLease, PrefixTree, PrefixVictim, RequestKvHandle,
 };
 
 /// Physical cache groups managed by `zs-kv`.
