@@ -347,6 +347,40 @@ def _slice_arena_for_specs(
 _get_raw_cuda_stream = getattr(torch._C, "_cuda_getCurrentRawStream", lambda d: torch.cuda.current_stream(d).cuda_stream)
 
 
+def _collect_model_linear_stream_ids(
+    model: torch.nn.Module, device: torch.device
+) -> list[int]:
+    """Return deduplicated raw CUDA stream handles that may execute linear GEMMs."""
+    dev_idx = 0 if device.index is None else int(device.index)
+    seen: list[int] = []
+
+    def _add(stream_obj: Any) -> None:
+        if stream_obj is None:
+            return
+        raw = getattr(stream_obj, "cuda_stream", None)
+        if raw is None:
+            return
+        sid = int(raw)
+        if sid not in seen:
+            seen.append(sid)
+
+    if device.type == "cuda" and torch.cuda.is_available():
+        _add(torch.cuda.default_stream(device))
+        _add(torch.cuda.current_stream(device))
+        raw_cur = int(_get_raw_cuda_stream(dev_idx))
+        if raw_cur not in seen:
+            seen.append(raw_cur)
+    for mod in model.modules():
+        aux_list = getattr(mod, "aux_stream_list", None)
+        if isinstance(aux_list, list | tuple):
+            for aux_s in aux_list:
+                _add(aux_s)
+        _add(getattr(mod, "aux_stream", None))
+    if not seen:
+        seen.append(0)
+    return seen
+
+
 def _build_moe_capi_launcher(prog: Any, ca: Any, oidx: int) -> tuple[Any, ...] | None:
     try:
         import cuda.bindings.driver as cuda
@@ -964,6 +998,9 @@ def install_b12x_dsv41_quant_patches() -> bool:
             self._b12x_plans: tuple[Any, ...] = ()
             self._b12x_scratches: tuple[list[torch.Tensor], ...] = ()
             self._b12x_fast_plans: tuple[tuple[Any, ...], ...] = ()
+            self._b12x_fast_plans_by_stream: dict[int, tuple[tuple[Any, ...], ...]] | None = None
+            self._b12x_ensure_stream_arena: Any = None
+            self._b12x_dev_idx: int = 0
             self._out_features: int = 0
             self._in_features: int = 0
 
@@ -1120,7 +1157,15 @@ def install_b12x_dsv41_quant_patches() -> bool:
                 dtype=torch.bfloat16,
                 device=x_2d.device,
             )
-            fast = self._b12x_fast_plans
+            fast_by_stream = self._b12x_fast_plans_by_stream
+            if fast_by_stream is not None:
+                stream_id = int(_get_raw_cuda_stream(self._b12x_dev_idx))
+                fast = fast_by_stream.get(stream_id)
+                if fast is None:
+                    self._b12x_ensure_stream_arena(stream_id)
+                    fast = fast_by_stream[stream_id]
+            else:
+                fast = self._b12x_fast_plans
             if fast:
                 plan, state, scr_u8, ws, cap, mma_tiler_mn, exact_x_q = fast[pidx]
                 x_q = (
@@ -3225,13 +3270,10 @@ def prepare_b12x_dsv41_model(
 
     # 2. Build shared Block32 FP8 linear plans keyed by `(out_features, in_features)`.
     shape_rep_weight: dict[tuple[int, int], Any] = {}
-    shape_streams: dict[tuple[int, int], set[int]] = {}
     for _lname, layer, qm in linear_layers:
         skey = (int(qm._out_features), int(qm._in_features))
         if skey not in shape_rep_weight:
             shape_rep_weight[skey] = layer._b12x_packed_weight
-        stream_slot = 1 if qm._is_shared_expert else 0
-        shape_streams.setdefault(skey, set()).add(stream_slot)
 
     wo_attn_mods = [
         m
@@ -3253,7 +3295,6 @@ def prepare_b12x_dsv41_model(
         from b12x.preparation import FrozenMapping
 
         shape_rep_weight[(1024, 4096)] = wo_attn_mods[0].wo_a._b12x_wo_a_packed
-        shape_streams.setdefault((1024, 4096), set()).add(0)
         pwo_dyn = wo_projection.plan(
             wo_projection.Caps(
                 device=device,
@@ -3523,36 +3564,45 @@ def prepare_b12x_dsv41_model(
                         qm._b12x_moe_by_m[m_i] = qm._b12x_moe_by_m[src_vc]
             del d_x, d_out, d_ids, d_wts
 
-        # Separate linear scratch arenas for main stream (slot 0) vs `SharedExperts` aux stream (slot 1).
-        slot_max_bytes: dict[int, int] = {0: 0, 1: 0}
-        for skey, plans in shape_plans.items():
-            max_for_shape = max(_specs_nbytes(p.scratch_specs()) for p in plans)
-            for slot in shape_streams[skey]:
-                slot_max_bytes[slot] = max(slot_max_bytes[slot], max_for_shape)
+        # Allocate disjoint per-stream linear scratch arenas keyed by raw CUDA
+        # stream handle so concurrent vLLM aux streams (`aux_stream_list` in
+        # attention input projections / compressor / indexer and `SharedExperts`)
+        # never alias `x_q` or split-K workspace buffers.
+        max_linear_bytes = max(
+            (
+                max(_specs_nbytes(p.scratch_specs()) for p in plans)
+                for plans in shape_plans.values()
+            ),
+            default=0,
+        )
+        stream_arenas: dict[int, torch.Tensor] = {}
+        shape_stream_fast_plans: dict[
+            tuple[int, int], dict[int, tuple[tuple[Any, ...], ...]]
+        ] = {skey: {} for skey in shape_plans}
+        shape_stream_scratches: dict[
+            tuple[int, int], dict[int, tuple[list[torch.Tensor], ...]]
+        ] = {skey: {} for skey in shape_plans}
 
-        slot_arenas: dict[int, torch.Tensor] = {}
-        linear_scratch_bytes = 0
-        for slot, nbytes in slot_max_bytes.items():
-            if nbytes > 0 or any(slot in s for s in shape_streams.values()):
-                alloc_bytes = max(1024, nbytes)
-                slot_arenas[slot] = torch.empty(
-                    alloc_bytes, dtype=torch.uint8, device=device
+        def _ensure_stream_arena(stream_id: int) -> None:
+            if stream_id in stream_arenas:
+                return
+            if (
+                device.type == "cuda"
+                and torch.cuda.is_available()
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                raise RuntimeError(
+                    f"Unregistered CUDA stream {stream_id:#x} entered b12x block_fp8_linear "
+                    "during CUDAGraph capture; pre-register all aux streams before capture."
                 )
-                linear_scratch_bytes += alloc_bytes
-
-        slot_shape_scratches: dict[
-            tuple[int, tuple[int, int]], tuple[list[torch.Tensor], ...]
-        ] = {}
-        slot_shape_fast_plans: dict[
-            tuple[int, tuple[int, int]], tuple[tuple[Any, ...], ...]
-        ] = {}
-        for skey, plans in shape_plans.items():
-            for slot in shape_streams[skey]:
-                arena = slot_arenas[slot]
+            alloc_bytes = max(1024, max_linear_bytes)
+            arena = torch.empty(alloc_bytes, dtype=torch.uint8, device=device)
+            stream_arenas[stream_id] = arena
+            for skey, plans in shape_plans.items():
                 scratches_for_shape = tuple(
                     _slice_arena_for_specs(arena, p.scratch_specs()) for p in plans
                 )
-                slot_shape_scratches[(slot, skey)] = scratches_for_shape
+                shape_stream_scratches[skey][stream_id] = scratches_for_shape
                 fast_for_shape: list[tuple[Any, ...]] = []
                 for cap, p, scr_list in zip(
                     caps_tuple, plans, scratches_for_shape, strict=True
@@ -3591,19 +3641,29 @@ def prepare_b12x_dsv41_model(
                             exact_x_q,
                         )
                     )
-                slot_shape_fast_plans[(slot, skey)] = tuple(fast_for_shape)
+                shape_stream_fast_plans[skey][stream_id] = tuple(fast_for_shape)
+
+        initial_stream_ids = (
+            _collect_model_linear_stream_ids(model, device) if shape_plans else []
+        )
+        for sid in initial_stream_ids:
+            _ensure_stream_arena(sid)
+        default_stream_id = initial_stream_ids[0] if initial_stream_ids else 0
+        linear_scratch_bytes = sum(int(a.numel()) for a in stream_arenas.values())
 
         for _lname, _layer, qm in linear_layers:
             skey = (int(qm._out_features), int(qm._in_features))
-            slot = 1 if qm._is_shared_expert else 0
             qm._b12x_caps = caps_tuple
             qm._b12x_plans = shape_plans[skey]
-            qm._b12x_scratches = slot_shape_scratches[(slot, skey)]
-            qm._b12x_fast_plans = slot_shape_fast_plans[(slot, skey)]
+            qm._b12x_dev_idx = dev_idx
+            qm._b12x_scratches = shape_stream_scratches[skey][default_stream_id]
+            qm._b12x_fast_plans = shape_stream_fast_plans[skey][default_stream_id]
+            qm._b12x_fast_plans_by_stream = shape_stream_fast_plans[skey]
+            qm._b12x_ensure_stream_arena = _ensure_stream_arena
 
-        if pwo_dyn is not None and wo_attn_mods and (0, (1024, 4096)) in slot_shape_fast_plans:
+        if pwo_dyn is not None and wo_attn_mods and (1024, 4096) in shape_stream_fast_plans:
             st_wodyn = require_prepared(pwo_dyn, "gemm.wo_projection")
-            wo_fast_a = slot_shape_fast_plans[(0, (1024, 4096))]
+            wo_fast_by_stream = shape_stream_fast_plans[(1024, 4096)]
             wo_max_tok = int(max_tokens)
             wo_z_buf = torch.empty((wo_max_tok, 1024), dtype=torch.bfloat16, device=device)
             for attn_m in wo_attn_mods:
@@ -3631,6 +3691,11 @@ def prepare_b12x_dsv41_model(
                             (i_c for i_c, c_v in enumerate(caps_tuple) if c_v >= m_r),
                             len(caps_tuple) - 1,
                         )
+                        sid = int(_get_raw_cuda_stream(dev_idx))
+                        wo_fast_a = wo_fast_by_stream.get(sid)
+                        if wo_fast_a is None:
+                            _ensure_stream_arena(sid)
+                            wo_fast_a = wo_fast_by_stream[sid]
                         _pl, st_a, scr_a, ws_a, cap_a, _tm, ex_xq = wo_fast_a[cap_idx]
                         xq_a = (
                             ex_xq
@@ -3753,7 +3818,7 @@ def prepare_b12x_dsv41_model(
         model_any._b12x_session = active_sess
         model_any._b12x_scratch_arenas = (
             moe_arena if moe_layers else None,
-            slot_arenas,
+            stream_arenas,
             csmla_arena,
         )
     except BaseException:

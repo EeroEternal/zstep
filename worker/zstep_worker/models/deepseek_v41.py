@@ -2242,6 +2242,7 @@ class DeepSeekV41StepRunner:
 
         def _launch_ar(t: torch.Tensor, u_idx: int) -> torch.Tensor:
             t_c = t if t.is_contiguous() else t.contiguous()
+            t_c.record_stream(comm_s)
             comp_ev = self._tbo_comp_done_ev[u_idx]
             ar_ev = self._tbo_ar_done_ev[u_idx]
             comp_ev.record(main_s)
@@ -2809,6 +2810,11 @@ class DeepSeekV41StepRunner:
                             n_toks, max_seq_len=max(s_lens), is_decode=False
                         )
                     ):
+                        # Drain default stream and align all ranks after eager model() warmup
+                        # (which may trigger per-rank TileLang/Triton JIT skew on vLLM 0.34+)
+                        # before launching two-stream SHM AllReduce inside _run_prefill_tbo().
+                        torch.cuda.synchronize(self.device)
+                        dist.barrier(group=self.exchange_group)
                         tbo_hidden = self._run_prefill_tbo(
                             total_tokens=n_toks,
                             num_seqs=n_reqs,

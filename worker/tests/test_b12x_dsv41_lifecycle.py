@@ -473,3 +473,45 @@ def test_dsa_indexer_pure_prefill_routes_candidate_mqa() -> None:
     assert "sai.sparse_attn_indexer" in src
     assert "attn_metadata_narrowed.num_decodes <= 0" in src
     assert "not self.candidate_write" in src
+
+
+def test_collect_model_linear_stream_ids_discovers_aux_stream_lists() -> None:
+    """Discover all vLLM aux_stream_list and aux_stream handles for disjoint b12x scratch arenas."""
+    collect_fn = _b12x._collect_model_linear_stream_ids
+
+    class _FakeStream:
+        def __init__(self, handle: int) -> None:
+            self.cuda_stream = handle
+
+    class _FakeAttn(torch.nn.Module):
+        def __init__(self, streams: list[Any]) -> None:
+            super().__init__()
+            self.aux_stream_list = streams
+
+    class _FakeMoE(torch.nn.Module):
+        def __init__(self, stream: Any) -> None:
+            super().__init__()
+            self.aux_stream = stream
+
+    root = torch.nn.Module()
+    shared_aux = [_FakeStream(0x101), _FakeStream(0x102), _FakeStream(0x103)]
+    root.add_module("layer0_attn", _FakeAttn(shared_aux))
+    root.add_module("layer1_attn", _FakeAttn(shared_aux))
+    root.add_module("layer0_moe", _FakeMoE(_FakeStream(0x201)))
+    root.add_module("layer1_moe", _FakeMoE(_FakeStream(0x102)))
+
+    ids = collect_fn(root, torch.device("cpu"))
+    assert ids == [0x101, 0x102, 0x103, 0x201]
+
+
+def test_b12x_linear_scratch_is_isolated_per_cuda_stream() -> None:
+    """Guard against cross-stream scratch arena aliasing across vLLM 0.34+ aux_stream_list."""
+    import inspect
+
+    prep_src = inspect.getsource(_b12x.prepare_b12x_dsv41_model)
+    patch_src = inspect.getsource(_b12x.install_b12x_dsv41_quant_patches)
+    assert "_collect_model_linear_stream_ids(model, device)" in prep_src
+    assert "shape_stream_fast_plans" in prep_src
+    assert "is_current_stream_capturing()" in prep_src
+    assert "_b12x_fast_plans_by_stream" in patch_src
+    assert "_b12x_ensure_stream_arena" in patch_src

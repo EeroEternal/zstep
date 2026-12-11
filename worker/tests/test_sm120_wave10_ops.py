@@ -9,17 +9,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import torch
-
-from zstep_worker.kernels_sm120 import candidate_mqa
-from zstep_worker.kernels_sm120.shm_allreduce import (
-    SHM_V5_ABORT_OFFSET,
-    SHM_V5_HEADER_BYTES,
-    HostMappedShmArgmax,
-)
+import pytest
 
 
 def test_compute_prefill_mqa_logits_compat_vllm_031_and_034() -> None:
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_sm120 import candidate_mqa
+
     ks = torch.tensor([0, 4], dtype=torch.int32)
     ke = torch.tensor([4, 10], dtype=torch.int32)
     q = (torch.zeros((2, 32, 128), dtype=torch.float32), None)
@@ -61,6 +57,9 @@ def test_compute_prefill_mqa_logits_compat_vllm_031_and_034() -> None:
 
 
 def test_call_sparse_attn_indexer_compat_vllm_031_and_034() -> None:
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_sm120 import candidate_mqa
+
     captured_031: list[tuple] = []
 
     def sai_031(
@@ -177,22 +176,33 @@ def test_call_sparse_attn_indexer_compat_vllm_031_and_034() -> None:
 
 def test_shm_v5_ar_mhc_decode_header_layout_disjoint_from_abort_flag() -> None:
     """Ratchet: PAIR4=0 and PAIR4=1 flag ranges must stay disjoint and preserve abort slot."""
+    shm_py = (
+        Path(__file__).resolve().parents[1]
+        / "zstep_worker"
+        / "kernels_sm120"
+        / "shm_allreduce.py"
+    ).read_text(encoding="utf-8")
+    assert "SHM_V5_HEADER_BYTES = 131072" in shm_py
+    assert "SHM_V5_ABORT_OFFSET = 98304" in shm_py
+    shm_v5_header_bytes = 131072
+    shm_v5_abort_offset = 98304
+
     # PAIR4=1 (128 CTAs x 4 same-parity peers x 64B = 32768B per phase)
     p1_p2_end = 128 * 4 * 64
     p1_p3_end = 32768 + 128 * 4 * 64
     p1_done_end = 65536 + 128 * 4 * 64
     assert p1_p2_end == 32768
     assert p1_p3_end == 65536
-    assert p1_done_end == SHM_V5_ABORT_OFFSET == 98304
+    assert p1_done_end == shm_v5_abort_offset == 98304
 
     # PAIR4=0 (16 CTAs max x 8 ranks x 64B = 8192B per phase), placed after [98304, 98368)
     p0_ready_start = 98368
     p0_ready_end = p0_ready_start + 16 * 8 * 64
     p0_done_start = 106560
     p0_done_end = p0_done_start + 16 * 8 * 64
-    assert p0_ready_start >= SHM_V5_ABORT_OFFSET + 64
+    assert p0_ready_start >= shm_v5_abort_offset + 64
     assert p0_ready_end == p0_done_start
-    assert p0_done_end <= SHM_V5_HEADER_BYTES
+    assert p0_done_end <= shm_v5_header_bytes
 
     cu_src = (
         Path(__file__).resolve().parents[1]
@@ -209,6 +219,9 @@ def test_shm_v5_ar_mhc_decode_header_layout_disjoint_from_abort_flag() -> None:
 
 
 def test_argmax_gather_top2_from_local_delegates_to_extension() -> None:
+    torch = pytest.importorskip("torch")
+    from zstep_worker.kernels_sm120.shm_allreduce import HostMappedShmArgmax
+
     ext = MagicMock()
     ch = HostMappedShmArgmax.__new__(HostMappedShmArgmax)
     ch.device = torch.device("cpu")
@@ -230,3 +243,40 @@ def test_argmax_gather_top2_from_local_delegates_to_extension() -> None:
         all_ranks=True,
     )
     ext.launch_tp8_argmax_gather_shm.assert_not_called()
+
+
+def test_tbo_allreduce_records_comm_stream_and_warmup_barriers_before_tbo() -> None:
+    dsv41_src = (
+        Path(__file__).resolve().parents[1]
+        / "zstep_worker"
+        / "models"
+        / "deepseek_v41.py"
+    ).read_text(encoding="utf-8")
+
+    # Multi-stream caching-allocator safety: TBO AllReduce on comm_s must record comm_s on t_c.
+    ar_idx = dsv41_src.index("def _launch_ar(t: torch.Tensor, u_idx: int)")
+    ar_block = dsv41_src[ar_idx : ar_idx + 500]
+    assert "t_c.record_stream(comm_s)" in ar_block
+
+    # Warmup race guard: drain default stream & barrier across all ranks before _run_prefill_tbo.
+    tbo_call_idx = dsv41_src.index("tbo_hidden = self._run_prefill_tbo(")
+    pre_tbo_block = dsv41_src[tbo_call_idx - 450 : tbo_call_idx]
+    assert "torch.cuda.synchronize(self.device)" in pre_tbo_block
+    assert "dist.barrier(group=self.exchange_group)" in pre_tbo_block
+
+
+def test_b12x_linear_scratch_per_stream_isolation_source_ratchet() -> None:
+    """Ratchet: b12x linear scratch arenas must be isolated per raw CUDA stream handle."""
+    b12x_src = (
+        Path(__file__).resolve().parents[1]
+        / "zstep_worker"
+        / "kernels_sm120"
+        / "b12x_dsv41.py"
+    ).read_text(encoding="utf-8")
+
+    assert "def _collect_model_linear_stream_ids(" in b12x_src
+    assert 'getattr(mod, "aux_stream_list", None)' in b12x_src
+    assert "_b12x_fast_plans_by_stream" in b12x_src
+    assert "_b12x_ensure_stream_arena" in b12x_src
+    assert "Unregistered CUDA stream" in b12x_src
+
