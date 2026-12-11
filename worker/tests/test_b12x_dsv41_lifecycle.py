@@ -469,6 +469,7 @@ def test_dsa_indexer_pure_prefill_routes_candidate_mqa() -> None:
 
     src = inspect.getsource(install_sm120_dsa_indexer_patches)
     assert "_zstep_sm120_candidate_mqa_patched" in src
-    assert "sai.sparse_attn_indexer(" in src
+    assert "call_sparse_attn_indexer_compat(" in src
+    assert "sai.sparse_attn_indexer" in src
     assert "attn_metadata_narrowed.num_decodes <= 0" in src
     assert "not self.candidate_write" in src

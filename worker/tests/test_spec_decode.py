@@ -239,20 +239,23 @@ def test_deepseek_v41_dspark_guards_max_context_page_table_bounds(monkeypatch):
     torch = pytest.importorskip("torch")
     from zstep_worker.models.deepseek_v41_dspark import DeepSeekV41DSparkDrafter
 
+    @contextlib.contextmanager
+    def _noop_ctx(*args, **kwargs):
+        yield
+
     if "vllm.config" not in sys.modules:
         vllm_mod = types.ModuleType("vllm")
         cfg_mod = types.ModuleType("vllm.config")
         cfg_mod.CUDAGraphMode = SimpleNamespace(NONE="NONE")
         fwd_mod = types.ModuleType("vllm.forward_context")
-
-        @contextlib.contextmanager
-        def _noop_ctx(*args, **kwargs):
-            yield
-
         fwd_mod.set_forward_context = _noop_ctx
         monkeypatch.setitem(sys.modules, "vllm", vllm_mod)
         monkeypatch.setitem(sys.modules, "vllm.config", cfg_mod)
         monkeypatch.setitem(sys.modules, "vllm.forward_context", fwd_mod)
+    else:
+        import vllm.forward_context as _real_fwd_mod
+
+        monkeypatch.setattr(_real_fwd_mod, "set_forward_context", _noop_ctx)
 
     k = 5
     bt_width = 2  # `max_ctx = 256` (valid positions `0..255`, `page_table` cols `0..1`)
@@ -292,6 +295,7 @@ def test_deepseek_v41_dspark_guards_max_context_page_table_bounds(monkeypatch):
     drafter.layer_names = {"draft.0"}
     drafter.num_draft_layers = 1
     drafter.draft_buckets = []
+    drafter.max_draft_batch = ms
     drafter.draft_graphs = {}
     drafter.ctx_positions_cpu = torch.zeros(16, dtype=torch.int64)
     drafter.ctx_slot_mapping_cpu = torch.zeros(16, dtype=torch.int64)
