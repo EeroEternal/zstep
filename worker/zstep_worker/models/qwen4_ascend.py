@@ -57,6 +57,7 @@ from zstep_worker.kernels_ascend.qwen4_ascend_ops import (
     qwen4_moe_w8a8_grouped_matmul,
     qwen4_qsa_prefill_dense_fia,
     qwen4_qsa_prefill_sparse_fia,
+    qwen4_qsa_prologue_multimodal,
 )
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from zstep_worker.models._qwen4_common import (
@@ -70,12 +71,20 @@ from zstep_worker.models._qwen4_common import (
     select_qwen4_verify_bucket,
 )
 from zstep_worker.models.qwen4_mtp_ascend import Qwen4MtpAscendDrafter
+from zstep_worker.multimodal import (
+    Qwen4VisionConfig,
+    Qwen4VisionTower,
+    SlotMultimodalState,
+    load_staged_manifest,
+    merge_qwen4_multimodal_prefill,
+)
 from zstep_worker.numa_pin import pin_process_to_device_numa
 from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
     STEP_FLAG_DECODE_ONLY,
     STEP_FLAG_DEVICE_TOKENS,
     STEP_FLAG_LOGIT_MASK,
+    STEP_FLAG_MULTIMODAL,
     STEP_FLAG_PENALTY,
     STEP_FLAG_SAMPLING,
     SeqResult,
@@ -578,6 +587,24 @@ class Qwen4AscendStepRunner:
             else "model."
         )
         self._load_backbone_weights()
+        self.vision_cfg: Qwen4VisionConfig | None = (
+            None
+            if self.runtime_config.disable_vision
+            else Qwen4VisionConfig.from_model_dir(self.model_dir)
+        )
+        self.vision_tower: Qwen4VisionTower | None = (
+            Qwen4VisionTower.load_from_model_dir(
+                self.model_dir,
+                self.vision_cfg,
+                device=self.device,
+                dtype=torch.bfloat16,
+            )
+            if self.vision_cfg is not None
+            else None
+        )
+        self._slot_mm_states: dict[int, SlotMultimodalState] = {}
+        self._slot_mm_fresh: set[int] = set()
+        self._slot_mrope_deltas_np: np.ndarray = np.zeros(self.max_seqs + 1, dtype=np.int32)
         self._alloc_caches_and_buffers()
 
         # Optional native 1-layer MTP-3 drafter
@@ -597,6 +624,8 @@ class Qwen4AscendStepRunner:
         # Pre-allocate double-buffered events + MTP telemetry counters
         self.start_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.npu.Event(enable_timing=True) for _ in range(2)]
+        self._mm_start_event = torch.npu.Event(enable_timing=True)
+        self._mm_end_event = torch.npu.Event(enable_timing=True)
         self.mtp_done_event = torch.npu.Event(enable_timing=False)
         self._penalty_state: SlotPenaltyState | None = None
         self._mtp_verify_steps = 0
@@ -706,6 +735,7 @@ class Qwen4AscendStepRunner:
                 f"npugraph={int(self.enable_npugraph)} decode_buckets={sorted(self.decode_graphs)} "
                 f"verify_buckets={sorted(self.verify_graphs)} lc_tiers={list(self.longctx_tiers)} "
                 f"mtp_k={self.num_spec_tokens if self.mtp_drafter is not None else 0} "
+                f"vision={int(self.vision_tower is not None)} "
                 f"({self.ascend_cfg.format_log_fragment()})",
                 flush=True,
             )
@@ -1077,6 +1107,8 @@ class Qwen4AscendStepRunner:
             rope_theta=self.cfg.rope_theta,
             device=dev,
         )
+        self.rope_positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        self.rope_positions_npu = torch.zeros(mt, dtype=torch.int32, device=dev)
         self.fia_causal_mask = torch.triu(
             torch.ones((2048, 2048), dtype=torch.bool, device=dev), diagonal=1
         )
@@ -1719,6 +1751,11 @@ class Qwen4AscendStepRunner:
         fia_sparse_ws: torch.Tensor | None = None,
         fia_sparse_tasks: list[Any] | None = None,
         apc_save_ids_np: np.ndarray | None = None,
+        q_start_np: np.ndarray | None = None,
+        slot_np: np.ndarray | None = None,
+        pos_np: np.ndarray | None = None,
+        is_multimodal: bool = False,
+        rope_positions_npu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ops = self.ops
         comm = self.comm
@@ -1778,8 +1815,40 @@ class Qwen4AscendStepRunner:
         r_beg = self.rank * local_rows
         r_end = r_beg + local_rows
 
-        # 1. Embed + widen 4x into hyper_buf[:rows_pad]
+        # 1. Embed + optional multimodal vision scatter / 3D mRoPE / DeepStack
         emb = F.embedding(tokens_npu, self.embed_w)
+        mm_cos_row: torch.Tensor | None = None
+        mm_sin_row: torch.Tensor | None = None
+        deepstack_buf: torch.Tensor | None = None
+        if (
+            is_multimodal
+            and not is_decode
+            and not is_verify
+            and self.vision_cfg is not None
+            and self._slot_mm_states
+            and q_start_np is not None
+            and slot_np is not None
+            and pos_np is not None
+        ):
+            mm_cos_row, mm_sin_row, deepstack_buf = merge_qwen4_multimodal_prefill(
+                slot_states=self._slot_mm_states,
+                emb=emb,
+                q_start_np=q_start_np,
+                slot_np=slot_np,
+                pos_np=pos_np,
+                positions_gpu=positions_npu,
+                cos_table=self.cos_sin_table[:, :32],
+                sin_table=self.cos_sin_table[:, 32:64],
+                mrope_section=self.vision_cfg.mrope_section,
+                mrope_interleaved=self.vision_cfg.mrope_interleaved,
+                half_dim_table=True,
+            )
+            if deepstack_buf is not None:
+                use_sp_hc = False
+                rows_pad = rows
+                local_rows = rows
+                r_beg = 0
+                r_end = rows
         hyper_full = self.hyper_buf[:rows_pad]
         hyper_full[:rows].copy_(
             emb.unsqueeze(1).expand(-1, self.cfg.hc_count, -1).reshape(rows, self.cfg.hc_hidden)
@@ -1945,31 +2014,72 @@ class Qwen4AscendStepRunner:
                 q_b = self.q_buf[:rows]
                 g_b = self.gate_buf[:rows]
                 iq_b = self.idx_q_buf[:rows]
-                ops.qsa_prologue(
-                    qkv_idx,
-                    qsa.q_norm_w,
-                    qsa.k_norm_w,
-                    qsa.idx_q_norm_w,
-                    qsa.idx_k_norm_w,
-                    self.cos_sin_table,
-                    positions_npu,
-                    slot_mapping_npu,
-                    qsl_npu,
-                    req_slots_npu,
-                    q_b,
-                    g_b,
-                    iq_b,
-                    self.k_caches[ql],
-                    self.v_caches[ql],
-                    self.idx_k_tails[ql],
-                    self.idx_k_comp_caches[ql],
-                    num_seqs=num_seqs,
-                    n_q=self.n_q_local,
-                    n_kv=self.n_kv_local,
-                    eps=self.eps,
-                    is_decode=is_decode,
-                    save_idx_k_tails=self.save_idx_k_tails[ql] if is_verify else None,
-                )
+                if (mm_cos_row is not None and mm_sin_row is not None) or (
+                    rope_positions_npu is not None
+                ):
+                    qwen4_qsa_prologue_multimodal(
+                        qkv_idx,
+                        qsa.q_norm_w,
+                        qsa.k_norm_w,
+                        qsa.idx_q_norm_w,
+                        qsa.idx_k_norm_w,
+                        self.cos_sin_table,
+                        positions_npu,
+                        slot_mapping_npu,
+                        qsl_npu,
+                        req_slots_npu,
+                        q_b,
+                        g_b,
+                        iq_b,
+                        self.k_caches[ql],
+                        self.v_caches[ql],
+                        self.idx_k_tails[ql],
+                        self.idx_k_comp_caches[ql],
+                        num_seqs=num_seqs,
+                        n_q=self.n_q_local,
+                        n_kv=self.n_kv_local,
+                        eps=self.eps,
+                        is_decode=is_decode,
+                        save_idx_k_tails=self.save_idx_k_tails[ql] if is_verify else None,
+                        mm_cos_row=mm_cos_row,
+                        mm_sin_row=mm_sin_row,
+                        rope_positions=rope_positions_npu,
+                        pos_np=pos_np,
+                        rope_pos_np=(
+                            self.rope_positions_cpu[:rows].numpy()
+                            if rope_positions_npu is not None
+                            else pos_np
+                        ),
+                        slot_mapping_np=self.slot_mapping_cpu[:rows].numpy(),
+                        qsl_np=q_start_np,
+                        req_slots_np=req_slots_list,
+                    )
+                else:
+                    ops.qsa_prologue(
+                        qkv_idx,
+                        qsa.q_norm_w,
+                        qsa.k_norm_w,
+                        qsa.idx_q_norm_w,
+                        qsa.idx_k_norm_w,
+                        self.cos_sin_table,
+                        positions_npu,
+                        slot_mapping_npu,
+                        qsl_npu,
+                        req_slots_npu,
+                        q_b,
+                        g_b,
+                        iq_b,
+                        self.k_caches[ql],
+                        self.v_caches[ql],
+                        self.idx_k_tails[ql],
+                        self.idx_k_comp_caches[ql],
+                        num_seqs=num_seqs,
+                        n_q=self.n_q_local,
+                        n_kv=self.n_kv_local,
+                        eps=self.eps,
+                        is_decode=is_decode,
+                        save_idx_k_tails=self.save_idx_k_tails[ql] if is_verify else None,
+                    )
                 attn_heads = self.attn_out_buf[:rows]
                 if use_fia_prefill:
                     assert cu_q_lens_list is not None and kv_lens_list is not None
@@ -2427,8 +2537,22 @@ class Qwen4AscendStepRunner:
 
             # Fused MLP HC combine + next layer's Attn HC norm (or final_hc norm on last layer).
             # Leave un-normed after Layer (ple_layer_idx - 1) because PLE mutates hyper first!
+            has_deepstack_add = deepstack_buf is not None and i < deepstack_buf.shape[0]
             if i + 1 == self.cfg.ple_layer_idx and self.ple is not None:
                 ops.hc_combine_and_rmsnorm(hyper_cur, moe_sub, mlp_inj, next_w=None, eps=self.eps)
+                if has_deepstack_add and deepstack_buf is not None:
+                    hyper_cur.add_(deepstack_buf[i].repeat(1, self.cfg.hc_count))
+            elif has_deepstack_add and deepstack_buf is not None:
+                ops.hc_combine_and_rmsnorm(hyper_cur, moe_sub, mlp_inj, next_w=None, eps=self.eps)
+                hyper_cur.add_(deepstack_buf[i].repeat(1, self.cfg.hc_count))
+                next_w = (
+                    self.layers[i + 1].attn_hc.norm_w
+                    if i + 1 < self.cfg.num_hidden_layers
+                    else self.final_hc.norm_w
+                )
+                hc_n = ops.grouped_gemma_rmsnorm(
+                    hyper_cur, next_w, self.hc_norm_buf[:local_rows], eps=self.eps
+                )
             elif i + 1 < self.cfg.num_hidden_layers:
                 ops.hc_combine_and_rmsnorm(
                     hyper_cur,
@@ -2914,6 +3038,36 @@ class Qwen4AscendStepRunner:
         )
 
     @torch.inference_mode()
+    def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
+        """Execute `StepOpcode::EncodeMultimodal`: run Qwen4 vision tower for one request slot."""
+        req_slot = int(header.num_seqs)
+        path_len = int(header.num_encoder_tokens)
+        cached_prefix = int(header.num_decoder_rows)
+        if path_len == 0:
+            self._slot_mm_states.pop(req_slot, None)
+            self._slot_mm_fresh.discard(req_slot)
+            if 0 <= req_slot < len(self._slot_mrope_deltas_np):
+                self._slot_mrope_deltas_np[req_slot] = 0
+            return 1
+        if self.vision_tower is None:
+            raise RuntimeError(
+                "received StepOpcode::EncodeMultimodal on a text-only Qwen4AscendStepRunner"
+            )
+        manifest_path = plan.mm_manifest_path(path_len)
+        manifest = load_staged_manifest(manifest_path)
+        self._mm_start_event.record()
+        state = self.vision_tower.encode_manifest(
+            manifest, cached_prefix_tokens=cached_prefix
+        )
+        self._mm_end_event.record()
+        self._mm_end_event.synchronize()
+        self._slot_mm_states[req_slot] = state
+        self._slot_mm_fresh.add(req_slot)
+        if 0 <= req_slot < len(self._slot_mrope_deltas_np):
+            self._slot_mrope_deltas_np[req_slot] = int(state.mrope_position_delta)
+        return max(1, int(self._mm_start_event.elapsed_time(self._mm_end_event) * 1000.0))
+
+    @torch.inference_mode()
     def launch(
         self, plan: StepPlanView, header: StepHeader
     ) -> _Qwen4AscendLaunchedStep | None:
@@ -2932,6 +3086,7 @@ class Qwen4AscendStepRunner:
         is_sampling = bool(flags & STEP_FLAG_SAMPLING)
         is_penalty = bool(flags & STEP_FLAG_PENALTY)
         is_logit_mask = bool(flags & STEP_FLAG_LOGIT_MASK)
+        is_multimodal = bool(flags & STEP_FLAG_MULTIMODAL)
         need_stochastic_path = is_sampling or is_penalty or is_logit_mask
 
         tok_np = plan.token_ids(total_tokens)
@@ -3001,10 +3156,22 @@ class Qwen4AscendStepRunner:
         lc_tier = (
             next((t for t in self.longctx_tiers if max_kv_len <= t), 0) if is_longctx else 0
         )
+        if not is_decode:
+            for s_i in range(num_seqs):
+                beg = int(q_start_np[s_i])
+                if int(pos_np[beg]) == 0:
+                    s_slot = int(slot_np[beg])
+                    if s_slot in self._slot_mm_fresh:
+                        self._slot_mm_fresh.discard(s_slot)
+                    elif not is_multimodal:
+                        self._slot_mm_states.pop(s_slot, None)
+                        self._slot_mrope_deltas_np[s_slot] = 0
+        has_mrope_delta = bool(np.any(self._slot_mrope_deltas_np[slot_np] != 0))
         bucket = select_qwen4_decode_bucket(num_seqs, self.max_seqs) if is_decode else 0
         decode_graph: torch.npu.NPUGraph | None = None
         if (
             is_decode
+            and not has_mrope_delta
             and self.enable_npugraph
             and num_sample == num_seqs
             and apc_save_ids_np is None
@@ -3170,6 +3337,7 @@ class Qwen4AscendStepRunner:
             v_bucket = 0
             if (
                 is_spec_verify
+                and not has_mrope_delta
                 and not need_stochastic_path
                 and apc_save_ids_np is None
                 and is_qwen4_verify_graph_eligible(q_lens, width)
@@ -3196,17 +3364,41 @@ class Qwen4AscendStepRunner:
             copy_rows = v_bucket * width if use_verify_graph else total_tokens
 
             # Stage tokens, positions, req_slots, qsl, tok_to_seq, block_table, slot_mapping
-            t_c = self.token_ids_cpu[:copy_rows].numpy()
-            t_c[:total_tokens] = tok_np
-            if copy_rows > total_tokens:
-                t_c[total_tokens:copy_rows] = 0
-            self.token_ids_npu[:copy_rows].copy_(self.token_ids_cpu[:copy_rows], non_blocking=True)
+            if use_dev_tok:
+                self.slots_i64_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
+                self.slots_i64_npu[:num_seqs].copy_(
+                    self.slots_i64_cpu[:num_seqs], non_blocking=True
+                )
+                torch.index_select(
+                    self.slot_last_tok_npu,
+                    0,
+                    self.slots_i64_npu[:num_seqs],
+                    out=self.token_ids_npu[:num_seqs],
+                )
+                if copy_rows > total_tokens:
+                    self.token_ids_npu[total_tokens:copy_rows].zero_()
+            else:
+                t_c = self.token_ids_cpu[:copy_rows].numpy()
+                t_c[:total_tokens] = tok_np
+                if copy_rows > total_tokens:
+                    t_c[total_tokens:copy_rows] = 0
+                self.token_ids_npu[:copy_rows].copy_(
+                    self.token_ids_cpu[:copy_rows], non_blocking=True
+                )
 
             p_c = self.positions_cpu[:copy_rows].numpy()
             p_c[:total_tokens] = pos_np
             if copy_rows > total_tokens:
                 p_c[total_tokens:copy_rows] = 1
             self.positions_npu[:copy_rows].copy_(self.positions_cpu[:copy_rows], non_blocking=True)
+            rope_pos_arg: torch.Tensor | None = None
+            if has_mrope_delta and not use_verify_graph:
+                rp_c = self.rope_positions_cpu[:total_tokens].numpy()
+                rp_c[:] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+                self.rope_positions_npu[:total_tokens].copy_(
+                    self.rope_positions_cpu[:total_tokens], non_blocking=True
+                )
+                rope_pos_arg = self.rope_positions_npu[:total_tokens]
 
             rs_c = self.req_slots_cpu[:copy_seqs].numpy()
             rs_c[:num_seqs] = seq_slots_np
@@ -3358,6 +3550,11 @@ class Qwen4AscendStepRunner:
                     cu_q_lens_list=cu_q_lens_list,
                     kv_lens_list=kv_lens_list,
                     apc_save_ids_np=apc_save_ids_np,
+                    q_start_np=q_start_np,
+                    slot_np=slot_np,
+                    pos_np=pos_np,
+                    is_multimodal=is_multimodal,
+                    rope_positions_npu=rope_pos_arg,
                 )
 
                 num_out = num_sample

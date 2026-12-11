@@ -663,17 +663,24 @@ def build_qwen4_mrope_cos_sin_for_rows(
     mrope_pos_3xn: torch.Tensor,
     mrope_section: tuple[int, int, int],
     mrope_interleaved: bool,
+    *,
+    half_dim_table: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build per-row `[rows, rotary_dim]` 3D mRoPE `cos`/`sin` tensors on GPU."""
+    """Build per-row `[rows, rotary_dim]` (or `[rows, rotary_dim // 2]` when
+    `half_dim_table=True`) 3D mRoPE `cos`/`sin` tensors on device."""
     import torch
 
-    rotary_dim = cos_table.shape[1]
-    half = rotary_dim // 2
+    if half_dim_table:
+        half = cos_table.shape[1]
+        cos_half = cos_table
+        sin_half = sin_table
+    else:
+        rotary_dim = cos_table.shape[1]
+        half = rotary_dim // 2
+        cos_half = cos_table[:, :half]
+        sin_half = sin_table[:, :half]
     max_pos = cos_table.shape[0] - 1
     pos_i64 = mrope_pos_3xn.to(torch.int64).clamp(min=0, max=max_pos)
-
-    cos_half = cos_table[:, :half]
-    sin_half = sin_table[:, :half]
 
     ct = cos_half.index_select(0, pos_i64[0])
     ch = cos_half.index_select(0, pos_i64[1])
@@ -696,6 +703,8 @@ def build_qwen4_mrope_cos_sin_for_rows(
         c_comb = torch.cat([ct[:, :s_t], ch[:, s_t : s_t + s_h], cw[:, s_t + s_h :]], dim=-1)
         s_comb = torch.cat([st[:, :s_t], sh[:, s_t : s_t + s_h], sw[:, s_t + s_h :]], dim=-1)
 
+    if half_dim_table:
+        return c_comb.contiguous(), s_comb.contiguous()
     cos_row = torch.cat([c_comb, c_comb], dim=-1).contiguous()
     sin_row = torch.cat([s_comb, s_comb], dim=-1).contiguous()
     return cos_row, sin_row
@@ -713,6 +722,7 @@ def merge_qwen4_multimodal_prefill(
     sin_table: torch.Tensor,
     mrope_section: tuple[int, int, int],
     mrope_interleaved: bool,
+    half_dim_table: bool = False,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     """Scatter staged Qwen4 vision embeddings into `emb` (in-place) and build per-row mRoPE
     `cos`/`sin` + optional DeepStack `[L_ds, rows, H]` tensor for a varlen prefill/mixed step."""
@@ -783,6 +793,11 @@ def merge_qwen4_multimodal_prefill(
     if not any_mrope:
         return None, None, None
     cos_row, sin_row = build_qwen4_mrope_cos_sin_for_rows(
-        cos_table, sin_table, mrope_pos_3xn, mrope_section, mrope_interleaved
+        cos_table,
+        sin_table,
+        mrope_pos_3xn,
+        mrope_section,
+        mrope_interleaved,
+        half_dim_table=half_dim_table,
     )
     return cos_row, sin_row, deepstack_buf

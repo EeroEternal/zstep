@@ -240,6 +240,11 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     q4_ascend = lookup_capability("ascend", "qwen4_moe")
     assert q4_ascend.supports_apc is True
     assert q4_ascend.supported_world_sizes == (1, 2, 4, 8, 16)
+    assert q4_ascend.supports_multimodal == ("image", "video")
+    dsv_ascend = lookup_capability("ascend", "deepseek_v41")
+    assert dsv_ascend.supports_multimodal == ("image",)
+    q4_sm120 = lookup_capability("sm120", "qwen4_moe")
+    assert q4_sm120.supports_multimodal == ("image", "video")
 
     # Guard against TP4 false-pass regression on Qwen35MoeStepRunner.
     q35 = lookup_capability("sm120", "qwen35_moe")
@@ -250,5 +255,6 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     dsv = lookup_capability("sm120", "deepseek_v41")
     assert dsv.supported_world_sizes == (4, 8)
     assert dsv.required_page_block_tokens == 128
+    assert dsv.supports_multimodal == ("image",)
 
     assert capabilities_main(["--render-markdown"]) == 0
