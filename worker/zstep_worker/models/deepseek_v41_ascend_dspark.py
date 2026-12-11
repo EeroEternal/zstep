@@ -619,9 +619,23 @@ class DeepSeekV41AscendDSparkDrafter:
                 else:
                     ascend_ops.dense_bf16_gemm(qr, stage.wq_b_bf16.t(), out=q_flat)
                 q = q_flat.view(rows, runner.local_heads, runner.head_dim)
-            ascend_ops.apply_rope_inplace(
-                q, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=False
+            use_mix_d_pre = (
+                use_ascendc
+                and runner.rope_dim == 64
+                and use_seq_shared
+                and seq_all_valid_3d is not None
+                and runner._mix_mla_enabled
+                and runner._mla_mix_ws_buf is not None
+                and ctx_rel_i32 is not None
+                and runner.local_heads <= 16
+                and int(seq_all_valid_3d.shape[2]) <= 640
+                and ext_attn is not None
+                and ext_attn.has_mix_seq_shared_mla_v2()
             )
+            if not use_mix_d_pre:
+                ascend_ops.apply_rope_inplace(
+                    q, runner.swa_cos_sin_npu, pos_i32, rope_dim=runner.rope_dim, inverse=False
+                )
             if not fused_qkv_done:
                 ascend_ops.apply_rope_inplace(
                     dkv.unsqueeze(1),
@@ -698,6 +712,7 @@ class DeepSeekV41AscendDSparkDrafter:
                     mla_slots_i32=draft_s2d if use_mix_d else None,
                     layer_swa_base=stage_swa_base,
                     use_mix_mla=use_mix_d,
+                    fuse_q_rope=use_mix_d_pre,
                 )
             else:
                 topk_view = self.draft_topk_buf[:rows]

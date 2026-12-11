@@ -1708,7 +1708,7 @@ def test_ascend_hccl_collectives_p2p_mc_and_qx_sx_cpu_fallback() -> None:
 
     assert hc._P2P_SMALL_AG_CHUNK_BYTES == 64 * 1024
     assert hc._P2P_SMALL_RS_SLICE_ELEMS == 32768
-    assert hc._P2P_MC_SYM_SLOT_BYTES == 16 * 1024 * 1024
+    assert hc._P2P_MC_SYM_SLOT_BYTES == 32 * 1024 * 1024
 
     comm = hc.AscendHcclCollectives(
         rank=0,
@@ -2955,4 +2955,319 @@ def test_ascend_multi_iter_event_drain_stress_on_npu() -> None:
         assert (mla_splitk.float() - mla_ref.float()).abs().max().item() < 2e-2, (
             f"splitk_reduce iter={it}"
         )
+
+
+@pytest.mark.skipif(not _has_npu(), reason="Ascend NPU not available")
+def test_ascend_wave9_fused_kernels_parity_on_npu() -> None:
+    """Parity for Wave-9 vectorized QKV RoPE scatter, multi-row mHC, and MIX MLA v2."""
+    import torch
+
+    from zstep_worker.kernels_ascend import dsv41_ascend_ops as ops
+
+    dev = torch.device("npu:0")
+    torch.npu.set_device(dev)
+    ext = ops.get_ascend_ops_extension()
+    assert ext is not None
+    torch.manual_seed(20261211)
+
+    # 1. Vectorized qkv_norm_rope_scatter_v2 + kv_norm_rope_scatter parity
+    for rows in (5, 80, 1024):
+        q_dim, kv_dim = 1536, 512
+        qkv = (torch.randn((rows, q_dim + kv_dim), dtype=torch.float32, device=dev) * 0.5).to(
+            torch.bfloat16
+        )
+        q_w = (torch.randn((q_dim,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(
+            torch.bfloat16
+        )
+        kv_w = (torch.randn((kv_dim,), dtype=torch.float32, device=dev) * 0.2 + 1.0).to(
+            torch.bfloat16
+        )
+        max_pos = 2048
+        angles = torch.randn((max_pos, 32), dtype=torch.float32, device=dev)
+        cos_sin = (
+            torch.stack((torch.cos(angles), torch.sin(angles)), dim=-1)
+            .reshape(max_pos, 64)
+            .contiguous()
+        )
+        pos_i32 = torch.randint(0, max_pos, (rows,), dtype=torch.int32, device=dev)
+        slots_i64 = torch.arange(rows, dtype=torch.int64, device=dev)
+        arena_base = 64
+        arena = torch.zeros((arena_base + rows + 16, 1, kv_dim), dtype=torch.bfloat16, device=dev)
+        qr_out = torch.empty((rows, q_dim), dtype=torch.bfloat16, device=dev)
+        qr_i8 = torch.empty((rows, q_dim), dtype=torch.int8, device=dev)
+        qr_sc = torch.empty((rows,), dtype=torch.float32, device=dev)
+
+        ext.qkv_norm_rope_scatter(
+            qkv,
+            q_w,
+            kv_w,
+            cos_sin,
+            pos_i32,
+            slots_i64,
+            qr_out,
+            arena,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            layer_swa_base=arena_base,
+            eps=1e-6,
+            qr_i8=qr_i8,
+            qr_sc=qr_sc,
+        )
+        torch.npu.synchronize(dev)
+
+        # Reference FP32 RMSNorm + interleaved RoPE on last 64 dims
+        q_f = qkv[:, :q_dim].float()
+        qr_ref = (q_f * torch.rsqrt((q_f * q_f).mean(dim=-1, keepdim=True) + 1e-6) * q_w.float()).to(
+            torch.bfloat16
+        )
+        kv_f = qkv[:, q_dim:].float()
+        kv_n = kv_f * torch.rsqrt((kv_f * kv_f).mean(dim=-1, keepdim=True) + 1e-6) * kv_w.float()
+        c = cos_sin[pos_i32.long(), 0::2]
+        s = cos_sin[pos_i32.long(), 1::2]
+        ev = kv_n[:, kv_dim - 64 :: 2]
+        od = kv_n[:, kv_dim - 63 :: 2]
+        kv_rot = kv_n.clone()
+        kv_rot[:, kv_dim - 64 :: 2] = ev * c - od * s
+        kv_rot[:, kv_dim - 63 :: 2] = od * c + ev * s
+        kv_ref = kv_rot.to(torch.bfloat16)
+
+        assert (qr_out.float() - qr_ref.float()).abs().max().item() < 3e-2, f"qr rows={rows}"
+        got_kv = arena[arena_base : arena_base + rows, 0, :]
+        assert (got_kv.float() - kv_ref.float()).abs().max().item() < 3e-2, f"kv rows={rows}"
+        deq_qr = qr_i8.float() * qr_sc[:, None]
+        assert (deq_qr - qr_ref.float()).abs().max().item() < 8e-2, f"qr_i8 rows={rows}"
+
+        arena2 = torch.zeros_like(arena)
+        ext.kv_norm_rope_scatter(
+            qkv[:, q_dim:].contiguous(),
+            kv_w,
+            cos_sin,
+            pos_i32,
+            slots_i64,
+            arena2,
+            arena_base=arena_base,
+            eps=1e-6,
+        )
+        torch.npu.synchronize(dev)
+        got_kv2 = arena2[arena_base : arena_base + rows, 0, :]
+        assert (got_kv2.float() - kv_ref.float()).abs().max().item() < 3e-2, f"kv_only rows={rows}"
+
+    # 2. Multi-row pure-AIV mhc_gemv_sinkhorn parity across M=1..24
+    k_flat = 4 * 5120
+    w_mhc = (torch.randn((24, k_flat), dtype=torch.float32, device=dev) * 0.02).to(torch.bfloat16)
+    hc_scale = torch.tensor([0.05, 0.04, 0.03], dtype=torch.float32, device=dev)
+    hc_base = torch.randn((24,), dtype=torch.float32, device=dev) * 0.2
+    ws_mhc = torch.empty((48 * 32 * 32,), dtype=torch.float32, device=dev)
+    for m_rows in (1, 2, 5, 8, 12, 16, 20, 24):
+        x_flat = (torch.randn((m_rows, k_flat), dtype=torch.float32, device=dev) * 0.5).to(
+            torch.bfloat16
+        )
+        rstd_in = torch.zeros((m_rows, 8), dtype=torch.float32, device=dev)
+        rstd_in[:, 0] = torch.rsqrt((x_flat.float() ** 2).mean(dim=-1) + 1e-20)
+        pre_o = torch.empty((m_rows, 4), dtype=torch.float32, device=dev)
+        post_o = torch.empty((m_rows, 4), dtype=torch.float32, device=dev)
+        comb_o = torch.empty((m_rows, 4, 4), dtype=torch.float32, device=dev)
+        ext.mhc_gemv_sinkhorn(
+            x_flat,
+            w_mhc,
+            rstd_in,
+            hc_scale,
+            hc_base,
+            pre_o,
+            post_o,
+            comb_o,
+            ws=ws_mhc,
+            sinkhorn_iters=20,
+            hc_eps=1e-6,
+        )
+        torch.npu.synchronize(dev)
+        proj_ref = (x_flat.float() @ w_mhc.float().t()) * rstd_in[:, 0:1]
+        pre_ref = torch.sigmoid(proj_ref[:, :4] * hc_scale[0] + hc_base[:4])
+        post_ref = 2.0 * torch.sigmoid(proj_ref[:, 4:8] * hc_scale[1] + hc_base[4:8])
+        comb_raw = (proj_ref[:, 8:24] * hc_scale[2] + hc_base[8:24]).reshape(m_rows, 4, 4)
+        comb_ref = torch.exp(comb_raw - comb_raw.amax(dim=(-2, -1), keepdim=True))
+        for _ in range(20):
+            comb_ref = comb_ref / (comb_ref.sum(dim=-1, keepdim=True) + 1e-6)
+            comb_ref = comb_ref / (comb_ref.sum(dim=-2, keepdim=True) + 1e-6)
+        assert (pre_o - pre_ref).abs().max().item() < 5e-3, f"mhc pre M={m_rows}"
+        assert (post_o - post_ref).abs().max().item() < 5e-3, f"mhc post M={m_rows}"
+        assert (comb_o - comb_ref).abs().max().item() < 5e-3, f"mhc comb M={m_rows}"
+
+    # 3. mix_seq_shared_mla v2 (apply_q_rope=1 & 2) parity vs separate rope_inplace + v1
+    assert ext.has_mix_seq_shared_mla_v2()
+    num_seqs, width, hq, w_ext, c_mla = 4, 5, 8, 128, 64
+    rows_ss = num_seqs * width
+    k_tot = w_ext + c_mla
+    kv_arena = (torch.randn((2048, 1, 512), dtype=torch.float32, device=dev) * 0.2).to(
+        torch.bfloat16
+    )
+    q_raw = (torch.randn((rows_ss, hq, 512), dtype=torch.float32, device=dev) * 0.2).to(
+        torch.bfloat16
+    )
+    sink = torch.randn((hq,), dtype=torch.float32, device=dev) * 0.5
+    swa_rel = torch.randint(0, 512, (num_seqs, w_ext), dtype=torch.int32, device=dev)
+    swa_rel[:, :16] = -1
+    mla_slots = torch.randint(1024, 2048, (num_seqs, c_mla), dtype=torch.int32, device=dev)
+    valid_3d = torch.ones((num_seqs, width, k_tot), dtype=torch.bool, device=dev)
+    valid_3d[:, :, :16] = False
+    pos_ss = torch.randint(0, 2048, (rows_ss,), dtype=torch.int32, device=dev)
+    ws_ss = torch.empty(
+        (ops.mix_seq_shared_mla_ws_bytes(num_seqs, k_tot),),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    sm_scale = 512.0**-0.5
+
+    q_sep = q_raw.clone()
+    ext.rope_inplace(q_sep, cos_sin, pos_ss, inverse=False)
+    out_sep = torch.empty_like(q_raw)
+    ext.mix_seq_shared_mla(
+        q_sep,
+        kv_arena,
+        valid_3d,
+        sink,
+        out_sep,
+        ws_ss,
+        num_seqs=num_seqs,
+        width=width,
+        num_heads=hq,
+        w_ext=w_ext,
+        c_mla=c_mla,
+        swa_rel_i32=swa_rel,
+        mla_slots_i32=mla_slots,
+        layer_swa_base=256,
+        sm_scale=sm_scale,
+        cos_sin_f32=cos_sin,
+        positions_i32=pos_ss,
+        apply_q_rope=0,
+    )
+    q_fused = q_raw.clone()
+    out_fused = torch.empty_like(q_raw)
+    ext.mix_seq_shared_mla(
+        q_fused,
+        kv_arena,
+        valid_3d,
+        sink,
+        out_fused,
+        ws_ss,
+        num_seqs=num_seqs,
+        width=width,
+        num_heads=hq,
+        w_ext=w_ext,
+        c_mla=c_mla,
+        swa_rel_i32=swa_rel,
+        mla_slots_i32=mla_slots,
+        layer_swa_base=256,
+        sm_scale=sm_scale,
+        cos_sin_f32=cos_sin,
+        positions_i32=pos_ss,
+        apply_q_rope=1,
+    )
+    torch.npu.synchronize(dev)
+    assert (out_fused.float() - out_sep.float()).abs().max().item() < 2e-2, "mix_seq_shared v2 mode=1"
+
+    # mode=2: forward Q-RoPE only, no InvRoPE on output
+    out_sep_noinv = torch.empty_like(q_raw)
+    ext.mix_seq_shared_mla(
+        q_sep,
+        kv_arena,
+        valid_3d,
+        sink,
+        out_sep_noinv,
+        ws_ss,
+        num_seqs=num_seqs,
+        width=width,
+        num_heads=hq,
+        w_ext=w_ext,
+        c_mla=c_mla,
+        swa_rel_i32=swa_rel,
+        mla_slots_i32=mla_slots,
+        layer_swa_base=256,
+        sm_scale=sm_scale,
+        apply_q_rope=0,
+    )
+    q_fused2 = q_raw.clone()
+    out_fused2 = torch.empty_like(q_raw)
+    ext.mix_seq_shared_mla(
+        q_fused2,
+        kv_arena,
+        valid_3d,
+        sink,
+        out_fused2,
+        ws_ss,
+        num_seqs=num_seqs,
+        width=width,
+        num_heads=hq,
+        w_ext=w_ext,
+        c_mla=c_mla,
+        swa_rel_i32=swa_rel,
+        mla_slots_i32=mla_slots,
+        layer_swa_base=256,
+        sm_scale=sm_scale,
+        cos_sin_f32=cos_sin,
+        positions_i32=pos_ss,
+        apply_q_rope=2,
+    )
+    torch.npu.synchronize(dev)
+    assert (out_fused2.float() - out_sep_noinv.float()).abs().max().item() < 2e-2, (
+        "mix_seq_shared v2 mode=2"
+    )
+
+    # 4. mix_sparse_prefill_mla v2 (swa_base_i32 + strided MLA topk + apply_q_rope=1) parity
+    assert ext.has_mix_sparse_prefill_mla_v2()
+    s_pf, k_mla = 32, 192
+    k_full = 128 + k_mla
+    q_pf = (torch.randn((s_pf, hq, 512), dtype=torch.float32, device=dev) * 0.2).to(torch.bfloat16)
+    pos_pf = torch.randint(0, 2048, (s_pf,), dtype=torch.int32, device=dev)
+    swa_base_pf = torch.randint(0, 512, (s_pf, 128), dtype=torch.int32, device=dev)
+    swa_base_pf[:, :64] = -1  # exercise all-invalid 32-row tile skip
+    full_buf = torch.full((s_pf, 640), -1, dtype=torch.int32, device=dev)
+    mla_part = torch.randint(1024, 2048, (s_pf, k_mla), dtype=torch.int32, device=dev)
+    mla_part[:, -32:] = -1
+    full_buf[:, 128 : 128 + k_mla] = mla_part
+    layer_swa_base = 300
+    full_topk_ref = torch.cat(
+        (torch.where(swa_base_pf >= 0, swa_base_pf + layer_swa_base, -1), mla_part), dim=1
+    ).contiguous()
+    ws_pf = torch.empty(
+        (ops.mix_sparse_prefill_mla_ws_bytes(hq, k_full),), dtype=torch.uint8, device=dev
+    )
+
+    q_pf_sep = q_pf.clone()
+    ext.rope_inplace(q_pf_sep, cos_sin, pos_pf, inverse=False)
+    out_pf_sep = torch.empty_like(q_pf)
+    ext.mix_sparse_prefill_mla(
+        q_pf_sep,
+        kv_arena,
+        full_topk_ref,
+        sink,
+        out_pf_sep,
+        ws_pf,
+        sm_scale=sm_scale,
+        cos_sin_f32=cos_sin,
+        positions_i32=pos_pf,
+        apply_q_rope=0,
+    )
+    q_pf_fused = q_pf.clone()
+    out_pf_fused = torch.empty_like(q_pf)
+    ext.mix_sparse_prefill_mla(
+        q_pf_fused,
+        kv_arena,
+        full_buf[:, 128 : 128 + k_mla],  # non-contiguous strided view (stride=640)
+        sink,
+        out_pf_fused,
+        ws_pf,
+        sm_scale=sm_scale,
+        cos_sin_f32=cos_sin,
+        positions_i32=pos_pf,
+        swa_base_i32=swa_base_pf,
+        layer_swa_base=layer_swa_base,
+        k_topk=k_full,
+        apply_q_rope=1,
+    )
+    torch.npu.synchronize(dev)
+    assert (out_pf_fused.float() - out_pf_sep.float()).abs().max().item() < 2e-2, (
+        "mix_sparse_prefill v2 parity"
+    )
+
 

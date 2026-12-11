@@ -135,7 +135,7 @@ fn chat_body(content: &str, stream: bool, extra: &str) -> String {
 fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     let parse = |items: &[&str]| {
         let raw: Vec<String> = items.iter().copied().map(str::to_owned).collect();
-        ServeArgs::parse(&raw)
+        ServeArgs::parse_with_runtime_env(&raw, None, None, None, None, None)
     };
     assert!(parse(&["--model-dir"]).is_err(), "missing value must fail");
     assert!(
@@ -311,6 +311,65 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     assert_eq!(dsv41_dspark.resolved_num_kv_pages(), 10_240);
     assert_eq!(dsv41_dspark.resolved_swa_kv_pages(), 1_536);
     assert_eq!(dsv41_dspark.prefill_policy.max_consecutive_prefills, 0);
+    let parse_backend = |argv: &[&str], backend: Option<&str>| {
+        let raw: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        ServeArgs::parse_with_runtime_env(&raw, None, None, None, None, backend)
+    };
+    let dsv41_cuda_dspark = parse_backend(
+        &[
+            "--model-dir",
+            dsv41_path,
+            "--speculative-method",
+            "dspark",
+            "--num-speculative-tokens",
+            "5",
+        ],
+        None,
+    )
+    .expect("dsv41 non-ascend dspark ok");
+    assert_eq!(dsv41_cuda_dspark.speculative.max_spec_batch_size, 12);
+    let dsv41_ascend_dspark = parse_backend(
+        &[
+            "--model-dir",
+            dsv41_path,
+            "--speculative-method",
+            "dspark",
+            "--num-speculative-tokens",
+            "4",
+        ],
+        Some("ascend"),
+    )
+    .expect("dsv41 ascend dspark ok");
+    assert_eq!(
+        dsv41_ascend_dspark.speculative.max_spec_batch_size, 0,
+        "Ascend 910C DSpark must default max_spec_batch_size to 0 (uncapped)"
+    );
+    let dsv41_ascend_explicit = parse_backend(
+        &[
+            "--model-dir",
+            dsv41_path,
+            "--speculative-method",
+            "dspark",
+            "--max-spec-batch-size",
+            "16",
+        ],
+        Some("ascend"),
+    )
+    .expect("dsv41 ascend explicit max_spec_batch_size ok");
+    assert_eq!(dsv41_ascend_explicit.speculative.max_spec_batch_size, 16);
+    assert_eq!(
+        cli::resolve_runtime_backend(None, true).as_deref(),
+        Some("ascend")
+    );
+    assert_eq!(
+        cli::resolve_runtime_backend(Some("auto"), true).as_deref(),
+        Some("ascend")
+    );
+    assert_eq!(
+        cli::resolve_runtime_backend(Some("cuda"), true).as_deref(),
+        Some("cuda")
+    );
+    assert_eq!(cli::resolve_runtime_backend(None, false), None);
     assert!(
         parse(&[
             "--model-dir",
