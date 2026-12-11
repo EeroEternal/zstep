@@ -43,15 +43,17 @@ pub use serving::{
     DEFAULT_PREFILL_COALESCE_WAIT_MS, DEFAULT_PREFILL_STARVATION_CAP_MS, EngineState, EventSink,
     GenerationScheduleStats, GreedyTop2Batch, LoopEvent, LoopFinishReason, MockScript,
     OnlineConfig, OnlineMetrics, PrefillSchedulingPolicy, SamplingParams, ServeLoopHandle,
-    ServingBenchmarkReport, ServingEngine, SlotLease, SlotPool, StepLogprob, StepTop2Logits,
-    StepTopLogprob, SubmitError, SubmitRequest, TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS,
-    TierAggregateStats, TokenConstraint, build_deterministic_random_prompts,
-    build_deterministic_random_prompts_seeded, compute_step_logprob, request_kv_page_demand,
-    spawn_mock, spawn_serve_loop, spawn_serve_loop_with_state, splitmix64,
+    ServingBenchmarkReport, ServingEngine, SlotLease, SlotPool, StepLogprob, StepRooflineSample,
+    StepTop2Logits, StepTopLogprob, SubmitError, SubmitRequest, TPOT_BUCKET_BOUNDS_SECS,
+    TTFT_BUCKET_BOUNDS_SECS, TierAggregateStats, TokenConstraint,
+    build_deterministic_random_prompts, build_deterministic_random_prompts_seeded,
+    compute_step_logprob, request_kv_page_demand, spawn_mock, spawn_serve_loop,
+    spawn_serve_loop_with_state, splitmix64,
 };
 pub use zs_kv::{
-    DEFAULT_LOADING_AREA_RATIO, DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, DramTierConfig, DramTierStats,
-    KvMedium,
+    DEFAULT_BRANCH_TTL_MS, DEFAULT_LOADING_AREA_RATIO, DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS,
+    DramTierConfig, DramTierStats, KvMedium, KvRetentionOp, KvRetentionSummary, KvRetentionTable,
+    SharedKvRetentionTable, now_unix_ms, parse_external_hash_hex,
 };
 
 /// Select the smallest captured CUDA Graph bucket `>= active_rows`, or `0` (eager)

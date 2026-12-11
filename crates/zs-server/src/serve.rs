@@ -26,11 +26,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use zs_scheduler::{
-    DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineState, LoopEvent, LoopFinishReason,
-    OnlineConfig, OnlineMetrics, SamplingParams, ServeLoopHandle, ServingEngine, SpeculativeConfig,
-    SpeculativeMethod, StagedMmItemSpec, StagedMmManifestSpec, SubmitError, SubmitRequest,
-    TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, TokenConstraint, WorkerLaunchConfig,
-    request_kv_page_demand, spawn_serve_loop_with_state, splitmix64, stage_multimodal_payload,
+    DEFAULT_BRANCH_TTL_MS, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineState, KvRetentionOp,
+    KvRetentionTable, LoopEvent, LoopFinishReason, OnlineConfig, OnlineMetrics, SamplingParams,
+    ServeLoopHandle, ServingEngine, SharedKvRetentionTable, SpeculativeConfig, SpeculativeMethod,
+    StagedMmItemSpec, StagedMmManifestSpec, SubmitError, SubmitRequest, TPOT_BUCKET_BOUNDS_SECS,
+    TTFT_BUCKET_BOUNDS_SECS, TokenConstraint, WorkerLaunchConfig, now_unix_ms,
+    parse_external_hash_hex, request_kv_page_demand, spawn_serve_loop_with_state, splitmix64,
+    stage_multimodal_payload,
 };
 use zs_tokenizer::{
     ChatMessage, ChatTemplateFormat, ChatTemplateOptions, FinishReason as TokenizerFinishReason,
@@ -82,6 +84,7 @@ struct AppState {
     started: Instant,
     request_counter: AtomicU64,
     kv_events_dropped: Arc<AtomicU64>,
+    retention: SharedKvRetentionTable,
 }
 
 impl AppState {
@@ -168,6 +171,8 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
     if include_ops {
         base.route("/metrics", get(metrics))
             .route("/admin/drain", post(admin_drain))
+            .route("/admin/kv/retention", post(admin_kv_retention))
+            .route("/admin/step-stats", get(admin_step_stats))
             .with_state(state)
     } else {
         base.with_state(state)
@@ -181,6 +186,8 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
         .route("/ready", get(ready))
         .route("/metrics", get(metrics))
         .route("/admin/drain", post(admin_drain))
+        .route("/admin/kv/retention", post(admin_kv_retention))
+        .route("/admin/step-stats", get(admin_step_stats))
         .with_state(state)
 }
 
@@ -290,6 +297,174 @@ async fn admin_drain(State(state): State<Arc<AppState>>, req: Request<Body>) -> 
     }
     request_drain(&state);
     (StatusCode::OK, Json(json!({"status": "draining"}))).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct KvRetentionRequest {
+    op: String,
+    #[serde(default)]
+    branch_id: Option<String>,
+    #[serde(default)]
+    block_hashes: Vec<String>,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+}
+
+async fn admin_kv_retention(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, false) {
+        return response;
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_body",
+                &format!("failed to read retention body: {err}"),
+            );
+        }
+    };
+    let parsed: KvRetentionRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                &format!("invalid retention JSON: {err}"),
+            );
+        }
+    };
+    let mut hashes = Vec::with_capacity(parsed.block_hashes.len());
+    for raw in &parsed.block_hashes {
+        let Some(h) = parse_external_hash_hex(raw) else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_block_hash",
+                &format!("invalid external block hash: {raw:?} (expected 16- or 64-char hex)"),
+            );
+        };
+        hashes.push(h);
+    }
+    let op = match parsed.op.trim().to_ascii_lowercase().as_str() {
+        "pin_root" | "pinroot" => KvRetentionOp::PinRoot {
+            block_hashes: hashes,
+        },
+        "unpin_root" | "unpinroot" => KvRetentionOp::UnpinRoot {
+            block_hashes: hashes,
+        },
+        "branch_acquire" | "branchacquire" => {
+            let Some(branch_id) = parsed
+                .branch_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "missing_branch_id",
+                    "branch_acquire requires non-empty branch_id",
+                );
+            };
+            KvRetentionOp::BranchAcquire {
+                branch_id,
+                block_hashes: hashes,
+                ttl_ms: parsed.ttl_ms.unwrap_or(DEFAULT_BRANCH_TTL_MS),
+            }
+        }
+        "branch_release" | "branchrelease" => {
+            let Some(branch_id) = parsed
+                .branch_id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "missing_branch_id",
+                    "branch_release requires non-empty branch_id",
+                );
+            };
+            KvRetentionOp::BranchRelease {
+                branch_id,
+                block_hashes: hashes,
+            }
+        }
+        other => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_op",
+                &format!(
+                    "unsupported retention op {other:?} (expected pin_root, unpin_root, branch_acquire, or branch_release)"
+                ),
+            );
+        }
+    };
+    let summary = {
+        let mut rt = state
+            .retention
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        rt.apply(op, now_unix_ms())
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "affected_hashes": summary.affected_hashes,
+            "active_branches": summary.active_branches,
+            "tracked_hashes": summary.tracked_hashes,
+            "pinned_roots": summary.pinned_roots,
+        })),
+    )
+        .into_response()
+}
+
+async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, state.allow_remote_metrics) {
+        return response;
+    }
+    let Some(metrics) = state.metrics() else {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "prefill_steps": 0,
+                "decode_steps": 0,
+                "samples": [],
+            })),
+        )
+            .into_response();
+    };
+    let samples: Vec<Value> = metrics
+        .recent_step_samples()
+        .into_iter()
+        .map(|s| {
+            json!({
+                "ts_ms": s.ts_ms,
+                "is_decode": s.is_decode,
+                "batch_size": s.batch_size,
+                "uncached_tokens": s.uncached_tokens,
+                "cached_tokens": s.cached_tokens,
+                "restored_tokens": s.restored_tokens,
+                "step_ms": s.step_ms,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "prefill_steps": metrics.step_prefill_count.load(Ordering::Relaxed),
+            "decode_steps": metrics.step_decode_count.load(Ordering::Relaxed),
+            "prefill_uncached_tokens_total": metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed),
+            "prefill_cached_tokens_total": metrics.step_prefill_cached_tokens.load(Ordering::Relaxed),
+            "decode_tokens_total": metrics.step_decode_tokens.load(Ordering::Relaxed),
+            "step_duration_ms_total": metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1000.0,
+            "samples": samples,
+        })),
+    )
+        .into_response()
 }
 
 async fn metrics(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
@@ -2089,6 +2264,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
 
     // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens
@@ -2277,6 +2453,7 @@ fn launch_engine(
                 let _ = launch_done_tx.send(());
                 return;
             }
+            engine.set_retention_table(Some(Arc::clone(&state.retention)));
             if apc_pages_per_node > 0 {
                 if let Err(error) = engine
                     .enable_prefix_caching(apc_pages_per_node, apc_recurrent_checkpoints as usize)

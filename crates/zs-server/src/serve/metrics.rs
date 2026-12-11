@@ -195,6 +195,41 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         "zstep:kv_events_dropped_total {}\n",
         state.kv_events_dropped.load(Ordering::Relaxed)
     ));
+    let ret_summary = state
+        .retention
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .summary();
+    out.push_str("# HELP zstep:kv_retention_active_branches Active agent branches tracked for Belady R-weighted KV retention\n# TYPE zstep:kv_retention_active_branches gauge\n");
+    out.push_str(&format!(
+        "zstep:kv_retention_active_branches {}\n",
+        ret_summary.active_branches
+    ));
+    out.push_str("# HELP zstep:kv_retention_tracked_blocks KV prefix blocks with active branch reference counts (R > 0)\n# TYPE zstep:kv_retention_tracked_blocks gauge\n");
+    out.push_str(&format!(
+        "zstep:kv_retention_tracked_blocks {}\n",
+        ret_summary.tracked_hashes
+    ));
+    out.push_str("# HELP zstep:step_prefill_uncached_tokens_total Cumulative uncached prefill tokens executed across GPU steps\n# TYPE zstep:step_prefill_uncached_tokens_total counter\n");
+    out.push_str(&format!(
+        "zstep:step_prefill_uncached_tokens_total {}\n",
+        metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP zstep:step_prefill_cached_tokens_total Cumulative cached prefix tokens observed across prefill steps\n# TYPE zstep:step_prefill_cached_tokens_total counter\n");
+    out.push_str(&format!(
+        "zstep:step_prefill_cached_tokens_total {}\n",
+        metrics.step_prefill_cached_tokens.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP zstep:step_decode_tokens_total Cumulative decode tokens executed across GPU steps\n# TYPE zstep:step_decode_tokens_total counter\n");
+    out.push_str(&format!(
+        "zstep:step_decode_tokens_total {}\n",
+        metrics.step_decode_tokens.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP zstep:step_duration_seconds_total Cumulative GPU step duration in seconds\n# TYPE zstep:step_duration_seconds_total counter\n");
+    out.push_str(&format!(
+        "zstep:step_duration_seconds_total {:.6}\n",
+        metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1e6
+    ));
     out.push_str(&format!(
         "# zstep uptime_seconds {:.3}\n",
         state.started.elapsed().as_secs_f64()

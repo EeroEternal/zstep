@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::retention::{SharedKvRetentionTable, hash_key_u64, now_unix_ms};
 use crate::{
     DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvError, KvMedium, kv_hash,
 };
@@ -117,8 +118,12 @@ pub struct DramTierStats {
 struct DramEntry {
     dram_slot_id: i32,
     last_access_tick: u64,
+    last_hit_ms: u64,
     soft_pinned: bool,
 }
+
+/// Bounded candidate window scanned in Belady $R$-weighted DRAM eviction to preserve $O(1)$ latency.
+const DRAM_BELADY_SCAN_WINDOW: usize = 32;
 
 /// Exclusive Host DRAM prefix block index keyed by 256-bit chained `sha256_cbor` hashes
 /// with `O(log N)` two-tier Soft-Pin Shared Root LRU eviction and L2 event emission.
@@ -140,6 +145,7 @@ pub struct DramPrefixCache {
     soft_pin_evictions_blocks: u64,
     hits_tokens: u64,
     event_sink: Option<KvCacheEventSink>,
+    retention: Option<SharedKvRetentionTable>,
 }
 
 impl DramPrefixCache {
@@ -193,7 +199,13 @@ impl DramPrefixCache {
             soft_pin_evictions_blocks: 0,
             hits_tokens: 0,
             event_sink: None,
+            retention: None,
         })
+    }
+
+    /// Attach a shared [`KvRetentionTable`] for Belady $R$-weighted L2 eviction priority.
+    pub fn set_retention_table(&mut self, retention: Option<SharedKvRetentionTable>) {
+        self.retention = retention;
     }
 
     /// Attach a non-blocking [`KvCacheEventSink`] for L2 `BlockStored` / `BlockRemoved` events.
@@ -266,6 +278,37 @@ impl DramPrefixCache {
         }
     }
 
+    fn select_eviction_victim(&self, now_ms: u64) -> Option<([u8; 32], bool)> {
+        if let Some(ret) = self.retention.as_ref() {
+            let mut rt = ret.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            rt.reap_expired(now_ms);
+            let mut best_rank: Option<(u8, i64, u64)> = None;
+            let mut best_victim: Option<([u8; 32], bool)> = None;
+            for (set, was_pinned) in [(&self.unpinned_lru, false), (&self.pinned_lru, true)] {
+                for &(tick, hash) in set.iter().take(DRAM_BELADY_SCAN_WINDOW) {
+                    let Some(entry) = self.entries.get(&hash) else {
+                        continue;
+                    };
+                    let age_ms = now_ms.saturating_sub(entry.last_hit_ms);
+                    let (tier, neg_belady) =
+                        rt.belady_eviction_key(hash_key_u64(&hash), entry.soft_pinned, age_ms);
+                    let rank = (tier, neg_belady, tick);
+                    if best_rank.is_none_or(|b_rank| rank < b_rank) {
+                        best_rank = Some(rank);
+                        best_victim = Some((hash, was_pinned));
+                    }
+                }
+            }
+            if best_victim.is_some() {
+                return best_victim;
+            }
+        }
+        if let Some(&(_, hash)) = self.unpinned_lru.first() {
+            return Some((hash, false));
+        }
+        self.pinned_lru.first().map(|&(_, hash)| (hash, true))
+    }
+
     /// Read-only probe: count contiguous DRAM-resident blocks immediately following
     /// `hbm_matched_tokens`, always leaving at least 1 trailing prompt token uncached
     /// so the model computes final logits.
@@ -317,18 +360,22 @@ impl DramPrefixCache {
             return None;
         }
 
+        let now_ms = if self.retention.is_some() {
+            now_unix_ms()
+        } else {
+            0
+        };
         let mut evicted_ext_hash: Option<[u8; 8]> = None;
         let dram_slot_id = if let Some(slot) = self.free_slots.pop() {
             slot
-        } else if let Some((_, victim_hash)) = self.unpinned_lru.pop_first() {
+        } else if let Some((victim_hash, was_pinned)) = self.select_eviction_victim(now_ms) {
             let evicted = self.entries.remove(&victim_hash)?;
+            self.lru_set_mut(was_pinned)
+                .remove(&(evicted.last_access_tick, victim_hash));
             self.evictions_blocks += 1;
-            evicted_ext_hash = Some(kv_hash::external_hash(&victim_hash));
-            evicted.dram_slot_id
-        } else if let Some((_, victim_hash)) = self.pinned_lru.pop_first() {
-            let evicted = self.entries.remove(&victim_hash)?;
-            self.evictions_blocks += 1;
-            self.soft_pin_evictions_blocks += 1;
+            if was_pinned {
+                self.soft_pin_evictions_blocks += 1;
+            }
             evicted_ext_hash = Some(kv_hash::external_hash(&victim_hash));
             evicted.dram_slot_id
         } else {
@@ -340,6 +387,7 @@ impl DramPrefixCache {
             DramEntry {
                 dram_slot_id,
                 last_access_tick: tick,
+                last_hit_ms: now_ms,
                 soft_pinned: want_soft_pin,
             },
         );

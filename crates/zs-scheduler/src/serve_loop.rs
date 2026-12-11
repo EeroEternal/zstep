@@ -186,6 +186,21 @@ impl EngineState {
     }
 }
 
+/// Compact per-step Roofline telemetry sample exposed via `GET /admin/step-stats`
+/// for Nebula's online `RooflineNnls` predictor and Phase 3 P/D planner.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepRooflineSample {
+    pub ts_ms: u64,
+    pub is_decode: bool,
+    pub batch_size: u32,
+    pub uncached_tokens: u32,
+    pub cached_tokens: u32,
+    pub restored_tokens: u32,
+    pub step_ms: f64,
+}
+
+const MAX_ROOFLINE_STEP_SAMPLES: usize = 256;
+
 /// Lock-free runtime metrics scraped by `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct OnlineMetrics {
@@ -217,9 +232,48 @@ pub struct OnlineMetrics {
     pub spec_decode_num_draft_tokens: AtomicU64,
     pub spec_decode_num_accepted_tokens: AtomicU64,
     pub max_active: AtomicU64,
+    pub step_prefill_count: AtomicU64,
+    pub step_decode_count: AtomicU64,
+    pub step_prefill_uncached_tokens: AtomicU64,
+    pub step_prefill_cached_tokens: AtomicU64,
+    pub step_decode_tokens: AtomicU64,
+    pub step_duration_micros: AtomicU64,
+    step_samples: Mutex<VecDeque<StepRooflineSample>>,
 }
 
 impl OnlineMetrics {
+    pub fn record_step_roofline(&self, sample: StepRooflineSample) {
+        let dur_us = (sample.step_ms.max(0.0) * 1_000.0) as u64;
+        self.step_duration_micros.fetch_add(dur_us, Ordering::Relaxed);
+        if sample.is_decode {
+            self.step_decode_count.fetch_add(1, Ordering::Relaxed);
+            self.step_decode_tokens
+                .fetch_add(sample.batch_size as u64, Ordering::Relaxed);
+        } else {
+            self.step_prefill_count.fetch_add(1, Ordering::Relaxed);
+            self.step_prefill_uncached_tokens
+                .fetch_add(sample.uncached_tokens as u64, Ordering::Relaxed);
+            self.step_prefill_cached_tokens
+                .fetch_add(sample.cached_tokens as u64, Ordering::Relaxed);
+        }
+        let mut ring = self
+            .step_samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if ring.len() >= MAX_ROOFLINE_STEP_SAMPLES {
+            ring.pop_front();
+        }
+        ring.push_back(sample);
+    }
+
+    pub fn recent_step_samples(&self) -> Vec<StepRooflineSample> {
+        self.step_samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .copied()
+            .collect()
+    }
     pub fn kv_cache_usage(&self) -> f64 {
         let capacity = self.kv_pages_capacity.load(Ordering::Relaxed);
         if capacity == 0 {
@@ -1385,6 +1439,38 @@ fn online_step(
 
     engine.wait_step_completed_fenced(step_id)?;
     let now = Instant::now();
+    {
+        let step_ms = now.duration_since(step_now).as_secs_f64() * 1_000.0;
+        let mut uncached_tokens = 0u32;
+        let mut cached_tokens = 0u32;
+        let mut decode_seqs = 0u32;
+        for seq in &online.active {
+            if seq.computed_prompt_tokens < seq.prefilled_tokens {
+                let delta = seq.prefilled_tokens.saturating_sub(seq.computed_prompt_tokens);
+                uncached_tokens = uncached_tokens.saturating_add(delta as u32);
+                cached_tokens = cached_tokens.saturating_add(seq.computed_prompt_tokens as u32);
+            } else if seq.prefilled_tokens == seq.prompt_tokens.len() {
+                decode_seqs = decode_seqs.saturating_add(1);
+            }
+        }
+        let is_decode = uncached_tokens == 0 && decode_seqs > 0;
+        let batch_size = if is_decode {
+            decode_seqs
+        } else {
+            online.active.len() as u32
+        };
+        if batch_size > 0 {
+            metrics.record_step_roofline(StepRooflineSample {
+                ts_ms: zs_kv::now_unix_ms(),
+                is_decode,
+                batch_size,
+                uncached_tokens,
+                cached_tokens,
+                restored_tokens: 0,
+                step_ms,
+            });
+        }
+    }
 
     engine.harvested_outputs_into(step_id, &mut online.harvest_scratch)?;
 
