@@ -916,11 +916,21 @@ impl ServeArgs {
                     _ => 262_144.0,
                 }
             } else {
-                match self.world_size {
+                let generic = match self.world_size {
                     1 => 4_096.0,
                     2 => 16_384.0,
                     4 => 32_768.0,
                     _ => 49_152.0,
+                };
+                // A replicated BF16 vision tower (Qwen4/Qwen3.8 ViT, ~0.8 GiB per rank) is
+                // resident for the life of the process, so reserve 1/12 of the default KV pool
+                // for it. Calibrated on 8-die Ascend 910C Qwen3.8-Flash-Next TP=8: 49,152 pages
+                // OOM at 32 concurrent text requests with vision loaded, 45,056 restores the
+                // text-only HBM headroom.
+                if !self.disable_vision && model_has_vision_tower(&self.model_dir) {
+                    generic - generic / VISION_KV_RESERVE_DIVISOR
+                } else {
+                    generic
                 }
             };
             let scaled = (self.gpu_memory_utilization / 0.95) * base;
@@ -1053,6 +1063,30 @@ pub(super) fn is_hy4_flash_dir(model_dir: &Path) -> bool {
                 .map(str::to_owned)
         })
         .is_some_and(|kind| zs_tokenizer::is_hy4_flash_model_type(&kind))
+}
+
+/// Fraction (1/N) of the generic default KV page pool reserved for a resident vision tower.
+pub(super) const VISION_KV_RESERVE_DIVISOR: f64 = 12.0;
+
+/// Whether `config.json` declares a non-empty top-level `vision_config` (and is not marked
+/// `language_model_only`), mirroring the worker's `Qwen4VisionConfig.from_model_dir` gate, i.e.
+/// the worker will load a resident vision tower unless vision is disabled.
+pub(super) fn model_has_vision_tower(model_dir: &Path) -> bool {
+    let config = model_dir.join("config.json");
+    std::fs::read_to_string(config)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|value| {
+            let lm_only = value
+                .get("language_model_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let has_vc = value
+                .get("vision_config")
+                .and_then(Value::as_object)
+                .is_some_and(|obj| !obj.is_empty());
+            has_vc && !lm_only
+        })
 }
 
 pub(super) fn host_has_ascend_npu() -> bool {
