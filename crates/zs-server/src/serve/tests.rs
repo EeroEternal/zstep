@@ -566,6 +566,73 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         0
     );
 
+    // Resident vision tower (non-SAIL generic default, e.g. Ascend/SM120 Qwen4): reserve 1/12
+    // of the default KV pool so high-concurrency text traffic keeps text-only HBM headroom.
+    // Calibrated on 8-die Ascend 910C Qwen3.8-Flash-Next TP=8 (49,152 OOM at c32, 45,056 fits).
+    let qwen4_vis_dir =
+        TempModelDir(std::env::temp_dir().join(format!("zstep_qwen4_vis_{}", std::process::id())));
+    std::fs::create_dir_all(&qwen4_vis_dir.0).expect("qwen4 vision temp dir");
+    std::fs::write(
+        qwen4_vis_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_exp","vision_config":{"model_type":"qwen4_moe_vision","depth":27}}"#,
+    )
+    .expect("write qwen4 vision config");
+    let qwen4_vis_path = qwen4_vis_dir.0.to_str().expect("utf8 path");
+    assert!(cli::model_has_vision_tower(&qwen4_vis_dir.0));
+    assert!(!cli::model_has_vision_tower(&qwen4_dir.0));
+
+    let qwen4_vis_tp8 = parse(&["--model-dir", qwen4_vis_path]).expect("qwen4 vision tp8 ok");
+    assert!(!qwen4_vis_tp8.disable_vision);
+    assert_eq!(qwen4_vis_tp8.resolved_num_kv_pages(), 45_056);
+    let qwen4_vis_tp2 =
+        parse(&["--model-dir", qwen4_vis_path, "--world-size", "2"]).expect("qwen4 vision tp2 ok");
+    assert_eq!(qwen4_vis_tp2.resolved_num_kv_pages(), 15_019);
+    let qwen4_vis_scaled = parse(&[
+        "--model-dir",
+        qwen4_vis_path,
+        "--gpu-memory-utilization",
+        "0.5",
+    ])
+    .expect("qwen4 vision scaled ok");
+    // 0.5 / 0.95 * 45056 = 23713.7
+    assert_eq!(qwen4_vis_scaled.resolved_num_kv_pages(), 23_714);
+    let qwen4_vis_explicit = parse(&["--model-dir", qwen4_vis_path, "--num-kv-pages", "49152"])
+        .expect("qwen4 vision explicit pages ok");
+    assert_eq!(qwen4_vis_explicit.resolved_num_kv_pages(), 49_152);
+
+    let qwen4_vis_cli_off = parse(&["--model-dir", qwen4_vis_path, "--disable-vision"])
+        .expect("qwen4 --disable-vision ok");
+    assert!(qwen4_vis_cli_off.disable_vision);
+    assert_eq!(qwen4_vis_cli_off.resolved_num_kv_pages(), 49_152);
+    let qwen4_vis_env_off = ServeArgs::parse_with_runtime_env(
+        &["--model-dir".to_owned(), qwen4_vis_path.to_owned()],
+        None,
+        None,
+        None,
+        Some(true),
+        None,
+    )
+    .expect("qwen4 ZSTEP_DISABLE_VISION ok");
+    assert!(qwen4_vis_env_off.disable_vision);
+    assert_eq!(qwen4_vis_env_off.resolved_num_kv_pages(), 49_152);
+
+    let qwen4_lm_only_dir = TempModelDir(
+        std::env::temp_dir().join(format!("zstep_qwen4_lm_only_{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&qwen4_lm_only_dir.0).expect("qwen4 lm-only temp dir");
+    std::fs::write(
+        qwen4_lm_only_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_moe","language_model_only":true,"vision_config":{"depth":27}}"#,
+    )
+    .expect("write qwen4 lm-only config");
+    assert!(!cli::model_has_vision_tower(&qwen4_lm_only_dir.0));
+    let qwen4_lm_only = parse(&[
+        "--model-dir",
+        qwen4_lm_only_dir.0.to_str().expect("utf8 path"),
+    ])
+    .expect("qwen4 lm-only ok");
+    assert_eq!(qwen4_lm_only.resolved_num_kv_pages(), 49_152);
+
     // Unsupported APC model (`hy_v4_flash`): omitted flag resolves honestly to false,
     // while explicit `--enable-prefix-caching` fails fast instead of silently disabling.
     let hy4_dir =
