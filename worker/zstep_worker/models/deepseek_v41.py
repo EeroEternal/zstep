@@ -2744,7 +2744,6 @@ class DeepSeekV41StepRunner:
 
         self.exec_auditor.set_stage("warmup")
         import vllm.utils.flashinfer as fi_utils
-        from vllm.v1.worker.workspace import lock_workspace
 
         # Warm up CuTeDSL & low-latency BF16 router GEMM kernels (`M=1..16`, `(5120, 384)`).
         try:
@@ -3060,6 +3059,13 @@ class DeepSeekV41StepRunner:
                     exc,
                 )
         dist.barrier(group=self.exchange_group)
+        self._capture_graphs_body(lock_ws=True)
+
+    @torch.inference_mode()
+    def _capture_graphs_body(self, *, lock_ws: bool = True) -> None:
+        from vllm.config import CUDAGraphMode
+        from vllm.forward_context import set_forward_context
+        from vllm.v1.worker.workspace import lock_workspace
 
         # Zero all caches before capturing decode CUDAGraphs so Block 0 is clean.
         self._zero_all_caches()
@@ -3269,15 +3275,16 @@ class DeepSeekV41StepRunner:
                 )
             torch.cuda.synchronize(self.device)
             dist.barrier(group=self.exchange_group)
-        from vllm.v1.worker.workspace import current_workspace_manager
+        if lock_ws:
+            from vllm.v1.worker.workspace import current_workspace_manager
 
-        prealloc_workspace_bytes = compute_locked_workspace_bytes(
-            self.max_seqs, self.max_model_len
-        )
-        current_workspace_manager().get_simultaneous(
-            ((prealloc_workspace_bytes,), torch.uint8)
-        )
-        lock_workspace()
+            prealloc_workspace_bytes = compute_locked_workspace_bytes(
+                self.max_seqs, self.max_model_len
+            )
+            current_workspace_manager().get_simultaneous(
+                ((prealloc_workspace_bytes,), torch.uint8)
+            )
+            lock_workspace()
         gc.collect()
         torch.cuda.empty_cache()
         self._zero_all_caches()
@@ -5412,6 +5419,44 @@ class DeepSeekV41StepRunner:
             | set(self.piecewise_graphs.keys())
         )
         self.exec_auditor.set_captured_buckets(all_buckets)
+
+    @torch.inference_mode()
+    def recapture_graphs(self) -> list[str]:
+        """Drop and recapture SM120 CUDA Graphs in place without reloading model weights."""
+        torch.cuda.synchronize(self.device)
+        dist.barrier(group=self.exchange_group)
+        self.decode_graphs.clear()
+        self.long_decode_graphs.clear()
+        self.piecewise_graphs.clear()
+        self.piecewise_outputs.clear()
+        self.piecewise_aux_outputs.clear()
+        self.verify_graphs.clear()
+        self.long_verify_graphs.clear()
+        self.verify_graph_aux.clear()
+        self.long_verify_graph_aux.clear()
+        self.verify_graph_hidden.clear()
+        self.long_verify_graph_hidden.clear()
+        if self.dspark_drafter is not None:
+            self.dspark_drafter.draft_graphs.clear()
+            for attr in ("ctx_store_graphs", "ctx_store_long_graphs"):
+                gdict = getattr(self.dspark_drafter, attr, None)
+                if isinstance(gdict, dict):
+                    gdict.clear()
+        gc.collect()
+        torch.cuda.empty_cache()
+        self._capture_graphs_body(lock_ws=False)
+        stages: list[str] = []
+        if self.decode_graphs:
+            stages.append("decode")
+        if self.long_decode_graphs:
+            stages.append("long_decode")
+        if self.piecewise_graphs:
+            stages.append("piecewise_prefill")
+        if self.verify_graphs:
+            stages.append("verify")
+        if self.dspark_drafter is not None and self.dspark_drafter.draft_graphs:
+            stages.append("dspark")
+        return stages
 
     def close(self, *, abort: bool = False) -> None:
         if abort:
