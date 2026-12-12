@@ -3466,7 +3466,7 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     assert_eq!(v2["draining_decode"], true);
     assert_eq!(state.phase(), EngineState::Ready);
 
-    // 4. Stale epoch must be rejected with HTTP 409 Conflict.
+    // 4. Stale epoch OR same-epoch role change (even with finish_drain=true) must be rejected with HTTP 409.
     let stale = json!({"role": "decode", "epoch": 1}).to_string();
     let (st3, _, _) = tokio::task::spawn_blocking(move || {
         http(addr, "POST", "/admin/pd-role", Some(&stale), &[])
@@ -3474,6 +3474,23 @@ async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
     .await
     .expect("join");
     assert_eq!(st3, 409);
+
+    let same_epoch_role_change =
+        json!({"role": "decode", "epoch": 2, "finish_drain": true}).to_string();
+    let (st3b, _, _) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/admin/pd-role",
+            Some(&same_epoch_role_change),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st3b, 409);
+    assert_eq!(state.pd_role_snapshot().role, ReplicaPdRole::Prefill);
+    assert!(state.pd_role_snapshot().draining_decode);
 
     // 5. Complete drain at epoch 2 clears draining_decode and updates /metrics.
     let fin = json!({"role": "prefill", "epoch": 2, "finish_drain": true}).to_string();

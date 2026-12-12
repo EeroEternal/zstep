@@ -551,9 +551,7 @@ async fn admin_pd_role_set(State(state): State<Arc<AppState>>, req: Request<Body
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let is_stale = parsed.epoch < guard.epoch
-            || (parsed.epoch == guard.epoch
-                && !parsed.finish_drain
-                && target_role != guard.role);
+            || (parsed.epoch == guard.epoch && target_role != guard.role);
         if is_stale {
             return error_response(
                 StatusCode::CONFLICT,
