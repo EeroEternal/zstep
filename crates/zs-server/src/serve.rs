@@ -311,7 +311,7 @@ struct KvRetentionRequest {
 }
 
 async fn admin_kv_retention(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
-    if let Some(response) = authorize_ops_request(&req, &state, false) {
+    if let Some(response) = authorize_ops_request(&req, &state, state.allow_remote_metrics) {
         return response;
     }
     let body = match axum::body::to_bytes(req.into_body(), 1024 * 1024).await {
