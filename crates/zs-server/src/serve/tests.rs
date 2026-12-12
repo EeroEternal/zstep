@@ -78,6 +78,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     })
 }
 
@@ -764,6 +765,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
     publish_launched_handle(&ready_state, fail0_handle.clone());
     assert_eq!(ready_state.phase(), EngineState::Ready);
@@ -1114,6 +1116,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
     let address = spawn_server(apc_state).await;
     let (status, _, prom) =
@@ -1304,6 +1307,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     };
     let prom_idle = render_metrics(&idle_spec_state);
     assert!(
@@ -1462,6 +1466,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
     let address = spawn_server(state).await;
 
@@ -1611,6 +1616,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
     let mut remote_metrics_locked = Request::builder()
         .method("GET")
@@ -1690,6 +1696,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
     let keyed_adm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2081,6 +2088,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
     let address = spawn_server(state).await;
 
@@ -2239,6 +2247,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     })
 }
 
@@ -3170,6 +3179,7 @@ fn vision_test_state(
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     })
 }
 
@@ -3409,4 +3419,108 @@ async fn admin_kv_retention_and_step_stats_endpoints_work_end_to_end() {
 
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_pd_role_monotonic_epoch_drain_and_metrics_work() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript::default());
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let addr = spawn_server(state.clone()).await;
+
+    // 1. Default role is mixed at epoch 0.
+    let (st0, _, b0) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/admin/pd-role", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st0, 200);
+    let v0: Value = serde_json::from_str(&b0).expect("json");
+    assert_eq!(v0["role"], "mixed");
+    assert_eq!(v0["epoch"], 0);
+    assert_eq!(v0["draining_decode"], false);
+
+    // 2. Switch mixed -> decode at epoch 1.
+    let to_d = json!({"role": "decode", "epoch": 1}).to_string();
+    let (st1, _, b1) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/pd-role", Some(&to_d), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st1, 200, "decode switch failed: {b1}");
+    let v1: Value = serde_json::from_str(&b1).expect("json");
+    assert_eq!(v1["role"], "decode");
+    assert_eq!(v1["epoch"], 1);
+    assert_eq!(v1["draining_decode"], false);
+    assert_eq!(v1["weight_migration_bytes"], 0);
+
+    // 3. Switch decode -> prefill at epoch 2 enters non-destructive drain while staying Ready.
+    let to_p = json!({"role": "prefill", "epoch": 2, "drain_timeout_secs": 30}).to_string();
+    let (st2, _, b2) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/pd-role", Some(&to_p), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st2, 200, "d->p switch failed: {b2}");
+    let v2: Value = serde_json::from_str(&b2).expect("json");
+    assert_eq!(v2["role"], "prefill");
+    assert_eq!(v2["epoch"], 2);
+    assert_eq!(v2["draining_decode"], true);
+    assert_eq!(state.phase(), EngineState::Ready);
+
+    // 4. Stale epoch must be rejected with HTTP 409 Conflict.
+    let stale = json!({"role": "decode", "epoch": 1}).to_string();
+    let (st3, _, _) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/pd-role", Some(&stale), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st3, 409);
+
+    // 5. Complete drain at epoch 2 clears draining_decode and updates /metrics.
+    let fin = json!({"role": "prefill", "epoch": 2, "finish_drain": true}).to_string();
+    let (st4, _, b4) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/pd-role", Some(&fin), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st4, 200, "finish_drain failed: {b4}");
+    let v4: Value = serde_json::from_str(&b4).expect("json");
+    assert_eq!(v4["draining_decode"], false);
+
+    let (stm, _, prom) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/metrics", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(stm, 200);
+    assert!(prom.contains("zstep:pd_role_epoch 2\n"));
+    assert!(prom.contains("zstep:pd_role_draining_decode 0\n"));
+    assert!(prom.contains("zstep:pd_role_info{role=\"prefill\"} 1\n"));
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[test]
+fn cli_parses_node_scoped_ep_flags_and_rejects_invalid_scope() {
+    let dir = std::env::temp_dir().join(format!("zstep_ep_cli_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let argv: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--ep-placement-scope".into(),
+        "node".into(),
+        "--ep-active-extra-replicas".into(),
+        "2".into(),
+    ];
+    let parsed = ServeArgs::parse_with_env(&argv, None, None).expect("valid ep args");
+    assert_eq!(parsed.ep_placement_scope, "node");
+    assert_eq!(parsed.ep_active_extra_replicas, 2);
+
+    let bad: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--ep-placement-scope".into(),
+        "rack".into(),
+    ];
+    assert!(ServeArgs::parse_with_env(&bad, None, None).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
 }

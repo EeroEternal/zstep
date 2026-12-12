@@ -818,6 +818,8 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             swa_kv_pages: 0,
             max_model_len: None,
             disable_vision: false,
+            ep_placement_scope: "group".to_owned(),
+            ep_active_extra_replicas: 0,
             cancel_flag: None,
         },
         ready_timeout: Duration::from_secs(args.ready_timeout_secs),

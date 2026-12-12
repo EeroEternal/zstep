@@ -56,6 +56,7 @@ VALID_P2P_MODES: frozenset[str] = frozenset(
     {"auto", "0", "off", "false", "disable", "disabled", "force"}
 )
 VALID_KV_DRAM_CODECS: frozenset[str] = frozenset({"none", "rans_gpu", "lossless", "int8"})
+VALID_EP_PLACEMENT_SCOPES: frozenset[str] = frozenset({"group", "node"})
 DEFAULT_MIN_PXB_BI_GBPS: float = 25.0
 
 
@@ -266,6 +267,8 @@ class WorkerRuntimeConfig:
     qwen4_ple_offload: str = "auto"
     qwen4_expert_offload_layers: int = -1
     disable_vision: bool = False
+    ep_placement_scope: str = "group"
+    ep_active_extra_replicas: int = 0
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -460,6 +463,22 @@ class WorkerRuntimeConfig:
             raise ValueError(
                 f"ZSTEP_QWEN4_MTP_MAX_BATCH_SIZE must be >= 0 (got {qwen4_mtp_max_batch_size})"
             )
+        ep_placement_scope = (
+            env.get("ZSTEP_EP_PLACEMENT_SCOPE", "group").strip().lower() or "group"
+        )
+        if ep_placement_scope not in VALID_EP_PLACEMENT_SCOPES:
+            raise ValueError(
+                f"Unsupported ZSTEP_EP_PLACEMENT_SCOPE={ep_placement_scope!r}; "
+                f"expected one of {sorted(VALID_EP_PLACEMENT_SCOPES)}"
+            )
+        ep_active_extra_replicas = env_int(
+            "ZSTEP_EP_ACTIVE_EXTRA_REPLICAS", 0, environ=env
+        )
+        if ep_active_extra_replicas < 0:
+            raise ValueError(
+                "ZSTEP_EP_ACTIVE_EXTRA_REPLICAS must be >= 0 "
+                f"(got {ep_active_extra_replicas})"
+            )
 
         return cls(
             spec_method=spec_method,
@@ -555,6 +574,8 @@ class WorkerRuntimeConfig:
             qwen4_ple_offload=_parse_qwen4_ple_offload(env),
             qwen4_expert_offload_layers=_parse_qwen4_expert_offload_layers(env),
             disable_vision=env_flag("ZSTEP_DISABLE_VISION", default=False, environ=env),
+            ep_placement_scope=ep_placement_scope,
+            ep_active_extra_replicas=ep_active_extra_replicas,
             hy4_engram_host_offload=env_flag(
                 "ZSTEP_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
@@ -769,6 +790,7 @@ class WorkerRuntimeConfig:
             f"driver_batch_memcpy={int(self.enable_driver_batch_memcpy)} "
             f"kv_codec={self.kv_dram_codec} "
             f"vmm_arena={int(self.enable_vmm_peer_arena)} "
+            f"ep_scope={self.ep_placement_scope}(extra={self.ep_active_extra_replicas}) "
             f"nvfp4_act={self.nvfp4_act_mode} "
             f"{self.sail.format_log_fragment(self.backend)}"
         )

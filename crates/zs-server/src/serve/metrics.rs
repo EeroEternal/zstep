@@ -230,6 +230,19 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         "zstep:step_duration_seconds_total {:.6}\n",
         metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1e6
     ));
+    let pd_role = state.pd_role_snapshot();
+    out.push_str("# HELP zstep:pd_role_epoch Monotonic CAS epoch of the active dynamic P/D role\n# TYPE zstep:pd_role_epoch gauge\n");
+    out.push_str(&format!("zstep:pd_role_epoch {}\n", pd_role.epoch));
+    out.push_str("# HELP zstep:pd_role_draining_decode 1 while replica is draining in-flight decode legs for a D->P switch\n# TYPE zstep:pd_role_draining_decode gauge\n");
+    out.push_str(&format!(
+        "zstep:pd_role_draining_decode {}\n",
+        u8::from(pd_role.draining_decode)
+    ));
+    out.push_str("# HELP zstep:pd_role_info Active symmetric P/D role label\n# TYPE zstep:pd_role_info gauge\n");
+    out.push_str(&format!(
+        "zstep:pd_role_info{{role=\"{}\"}} 1\n",
+        pd_role.role.as_str()
+    ));
     out.push_str(&format!(
         "# zstep uptime_seconds {:.3}\n",
         state.started.elapsed().as_secs_f64()
