@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use crate::retention::{SharedKvRetentionTable, hash_key_u64, now_unix_ms};
 use crate::{
     BlockLease, BlockPool, CacheGroupKind, HybridBlockAliasTable, kv_hash, plan_bounded_replay,
 };
@@ -120,6 +121,7 @@ struct PrefixNode {
     aux_lease: Option<BlockLease>,
     pin_count: usize,
     last_access_tick: u64,
+    last_hit_ms: u64,
     evicted: bool,
 }
 
@@ -181,6 +183,7 @@ struct PrefixTreeInner {
     swa_safe_lru: Option<SwaSafeLru>,
     soft_pin_max_depth_tokens: usize,
     swa_branch_replay_blocks: usize,
+    retention: Option<SharedKvRetentionTable>,
 }
 
 impl PrefixTreeInner {
@@ -244,6 +247,18 @@ impl PrefixTreeInner {
         let mut victims = Vec::with_capacity(target_blocks.min(self.cached_blocks));
         let mut removed_hashes = Vec::new();
         let emit_hashes = self.event_sink.is_some();
+        let now_ms = if self.retention.is_some() {
+            now_unix_ms()
+        } else {
+            0
+        };
+        let mut retention_guard = self
+            .retention
+            .as_ref()
+            .map(|r| r.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        if let Some(ref mut rt) = retention_guard {
+            rt.reap_expired(now_ms);
+        }
         while victims.len() < target_blocks {
             let candidate = self
                 .nodes
@@ -253,7 +268,20 @@ impl PrefixTreeInner {
                 .filter(|(_, node)| {
                     !node.evicted && node.pin_count == 0 && node.children.is_empty()
                 })
-                .min_by_key(|(_, node)| (self.is_soft_pinned(node), node.last_access_tick))
+                .min_by_key(|(idx, node)| {
+                    let soft_pinned = self.is_soft_pinned(node);
+                    if let Some(ref rt) = retention_guard {
+                        let age_ms = now_ms.saturating_sub(node.last_hit_ms);
+                        let (tier, neg_belady) = rt.belady_eviction_key(
+                            hash_key_u64(&node.block_hash),
+                            soft_pinned,
+                            age_ms,
+                        );
+                        (tier, neg_belady, node.last_access_tick, *idx)
+                    } else {
+                        (u8::from(soft_pinned), 0i64, node.last_access_tick, *idx)
+                    }
+                })
                 .map(|(idx, _)| idx);
 
             let Some(victim_idx) = candidate else {
@@ -370,6 +398,7 @@ impl PrefixTree {
             aux_lease: None,
             pin_count: 1,
             last_access_tick: 0,
+            last_hit_ms: 0,
             evicted: false,
         };
         Ok(Self {
@@ -385,8 +414,19 @@ impl PrefixTree {
                 swa_safe_lru: None,
                 soft_pin_max_depth_tokens: 0,
                 swa_branch_replay_blocks: 0,
+                retention: None,
             })),
         })
+    }
+
+    /// Attach a shared [`KvRetentionTable`] for Agent branch refcounting ($R$) and Belady
+    /// $R$-weighted eviction ordering.
+    pub fn set_retention_table(&self, retention: Option<SharedKvRetentionTable>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retention = retention;
     }
 
     /// Enable shared trie root soft-pinning during eviction (`0` disables soft-pinning and
@@ -625,6 +665,12 @@ impl PrefixTree {
         let mut matched_chain: Vec<(usize, usize)> = Vec::new();
         let mut saw_swa_invalid = false;
 
+        let now_ms = if guard.retention.is_some() {
+            now_unix_ms()
+        } else {
+            0
+        };
+        let mut observed_gaps: Vec<u64> = Vec::new();
         for chunk in tokens.chunks_exact(block_tokens).take(max_nodes) {
             let next_idx = guard.nodes[current].children.get(chunk).copied();
             let Some(child_idx) = next_idx else {
@@ -635,6 +681,12 @@ impl PrefixTree {
             child.pin_count += 1;
             child.hit_count = child.hit_count.saturating_add(1);
             child.last_access_tick = tick;
+            if now_ms > 0 {
+                if child.last_hit_ms > 0 {
+                    observed_gaps.push(now_ms.saturating_sub(child.last_hit_ms));
+                }
+                child.last_hit_ms = now_ms;
+            }
             if !child.swa_valid {
                 saw_swa_invalid = true;
             }
@@ -652,6 +704,15 @@ impl PrefixTree {
                 matched_chain.push((child_idx, n_ids));
             }
             current = child_idx;
+        }
+
+        if !observed_gaps.is_empty()
+            && let Some(ret) = guard.retention.as_ref()
+        {
+            let mut rt = ret.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for g in observed_gaps {
+                rt.observe_return_gap_ms(g);
+            }
         }
 
         if enforce_swa_gate {
@@ -914,6 +975,11 @@ impl PrefixTree {
                 }
                 let depth_blocks = guard.nodes[current].depth_blocks.saturating_add(1);
                 let tick = guard.next_tick();
+                let hit_ms = if guard.retention.is_some() {
+                    now_unix_ms()
+                } else {
+                    0
+                };
                 let key: Box<[i32]> = chunk.into();
                 let node = PrefixNode {
                     parent: current,
@@ -928,6 +994,7 @@ impl PrefixTree {
                     aux_lease,
                     pin_count: 1,
                     last_access_tick: tick,
+                    last_hit_ms: hit_ms,
                     evicted: false,
                 };
                 let child_idx = guard.alloc_node(node);
@@ -1614,5 +1681,73 @@ mod swa_safe_lru_tests {
         assert_eq!(refreshed.matched_nodes(), 3);
         drop(refreshed);
         assert_eq!(tree.peek_prefix_bounded(&prompt, 3), (3, 3));
+    }
+
+    #[test]
+    fn belady_retention_evicts_compacted_branch_before_live_branch() {
+        use crate::retention::{KvRetentionOp, KvRetentionTable};
+
+        let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+        let tree = PrefixTree::with_pages_per_node_and_seed(4, 1, "42").expect("tree");
+        let ret = KvRetentionTable::new_shared();
+        tree.set_retention_table(Some(Arc::clone(&ret)));
+
+        // Insert older live branch A (tokens 1..=4), then newer branch B (tokens 10..=13).
+        let live_a = vec![1, 2, 3, 4];
+        let compacted_b = vec![10, 11, 12, 13];
+        let l_a = tree
+            .extend_prefix(
+                tree.match_prefix(&live_a),
+                &live_a,
+                vec![pool.allocate(1).expect("a")],
+            )
+            .expect("ext a");
+        drop(l_a);
+        let l_b = tree
+            .extend_prefix(
+                tree.match_prefix(&compacted_b),
+                &compacted_b,
+                vec![pool.allocate(1).expect("b")],
+            )
+            .expect("ext b");
+        drop(l_b);
+
+        // Compute external hash for live_a and acquire branch refcount R=1; compacted_b has R=0.
+        let seed = kv_hash::none_hash_for_seed("42");
+        let h_a = hash_key_u64(&kv_hash::block_hash(&seed, &live_a));
+        let h_b = hash_key_u64(&kv_hash::block_hash(&seed, &compacted_b));
+        {
+            let mut rt = ret.lock().expect("lock");
+            rt.apply(
+                KvRetentionOp::BranchAcquire {
+                    branch_id: "sess:live".to_owned(),
+                    block_hashes: vec![h_a],
+                    ttl_ms: 60_000,
+                },
+                now_unix_ms(),
+            );
+            rt.apply(
+                KvRetentionOp::BranchAcquire {
+                    branch_id: "sess:compacted".to_owned(),
+                    block_hashes: vec![h_b],
+                    ttl_ms: 60_000,
+                },
+                now_unix_ms(),
+            );
+            // Simulate compaction releasing branch B back to R=0.
+            rt.apply(
+                KvRetentionOp::BranchRelease {
+                    branch_id: "sess:compacted".to_owned(),
+                    block_hashes: vec![h_b],
+                },
+                now_unix_ms(),
+            );
+        }
+
+        // Evict 1 leaf -> MUST evict newer compacted_b (R=0) before older live_a (R=1)!
+        let victims = tree.evict_lru_victims(1);
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].token_path, compacted_b);
+        assert_eq!(tree.match_prefix(&live_a).matched_nodes(), 1);
     }
 }

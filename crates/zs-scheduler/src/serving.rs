@@ -809,6 +809,7 @@ pub struct ServingEngine {
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
     prefix_event_sink: Option<zs_kv::KvCacheEventSink>,
+    retention_table: Option<zs_kv::SharedKvRetentionTable>,
     recurrent_pool: Option<BlockPool>,
     pages_per_prefix_node: usize,
     prefix_cache_queries_tokens: u64,
@@ -1717,6 +1718,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             prefix_event_sink: None,
+            retention_table: None,
             recurrent_pool: None,
             pages_per_prefix_node: 1,
             prefix_cache_queries_tokens: 0,
@@ -1780,6 +1782,8 @@ impl ServingEngine {
             .ok_or_else(|| EngineError::Protocol("prefix node_tokens overflow".to_owned()))?;
         let tree = PrefixTree::with_pages_per_node(node_tokens, pages_per_node)
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
+        tree.set_event_sink(self.prefix_event_sink.clone());
+        tree.set_retention_table(self.retention_table.clone());
         self.prefix_tree = Some(tree);
         self.ledger.set_apc_enabled(true);
         self.pages_per_prefix_node = pages_per_node;
@@ -1909,6 +1913,18 @@ impl ServingEngine {
         Ok(preempted)
     }
 
+    /// Attach a shared [`zs_kv::KvRetentionTable`] to both HBM L1 `PrefixTree` and Host DRAM L2
+    /// `DramPrefixCache` for Agent branch refcounting and Belady $R$-weighted eviction.
+    pub fn set_retention_table(&mut self, retention: Option<zs_kv::SharedKvRetentionTable>) {
+        self.retention_table = retention.clone();
+        if let Some(tree) = self.prefix_tree.as_ref() {
+            tree.set_retention_table(retention.clone());
+        }
+        if let Some(dram) = self.dram_cache.as_mut() {
+            dram.set_retention_table(retention);
+        }
+    }
+
     /// Configure conservative SWA-resident LRU capacity on the prefix tree so matches
     /// never stop on a page evicted from the worker's decoupled SWA page pool.
     pub fn set_swa_safe_capacity(&mut self, capacity: Option<usize>) {
@@ -1942,6 +1958,7 @@ impl ServingEngine {
         let mut cache = DramPrefixCache::new(tree.block_tokens(), self.kv_pool.capacity(), config)
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
         cache.set_event_sink(self.prefix_event_sink.clone());
+        cache.set_retention_table(self.retention_table.clone());
         tree.set_soft_pin_max_depth_tokens(config.soft_pin_max_depth_tokens);
         tree.set_swa_branch_replay_blocks(config.swa_skip_replay_blocks);
         self.dram_cache = Some(cache);
@@ -5053,7 +5070,7 @@ mod tests;
 pub mod serve_loop;
 pub use serve_loop::{
     EngineState, EventSink, LoopEvent, LoopFinishReason, MockScript, OnlineConfig, OnlineMetrics,
-    ServeLoopHandle, StepLogprob, StepTopLogprob, SubmitError, SubmitRequest,
+    ServeLoopHandle, StepLogprob, StepRooflineSample, StepTopLogprob, SubmitError, SubmitRequest,
     TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
     spawn as spawn_serve_loop, spawn_mock, spawn_with_state as spawn_serve_loop_with_state,
 };

@@ -77,6 +77,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     })
 }
 
@@ -762,6 +763,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
     publish_launched_handle(&ready_state, fail0_handle.clone());
     assert_eq!(ready_state.phase(), EngineState::Ready);
@@ -1111,6 +1113,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
     let address = spawn_server(apc_state).await;
     let (status, _, prom) =
@@ -1300,6 +1303,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     };
     let prom_idle = render_metrics(&idle_spec_state);
     assert!(
@@ -1457,6 +1461,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
     let address = spawn_server(state).await;
 
@@ -1605,6 +1610,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
     let mut remote_metrics_locked = Request::builder()
         .method("GET")
@@ -1683,6 +1689,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
     let keyed_adm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2073,6 +2080,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     });
     let address = spawn_server(state).await;
 
@@ -2230,6 +2238,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     })
 }
 
@@ -3160,6 +3169,7 @@ fn vision_test_state(
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
     })
 }
 
@@ -3323,4 +3333,80 @@ async fn multimodal_chat_completions_accepts_vision_models_and_rejects_text_only
     );
     ds_handle.shutdown();
     let _ = ds_handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_kv_retention_and_step_stats_endpoints_work_end_to_end() {
+    let handle = zs_scheduler::spawn_mock(zs_scheduler::MockScript::default());
+    handle
+        .metrics()
+        .record_step_roofline(zs_scheduler::StepRooflineSample {
+            ts_ms: 1_700_000_000_000,
+            is_decode: false,
+            batch_size: 2,
+            uncached_tokens: 512,
+            cached_tokens: 1024,
+            restored_tokens: 0,
+            step_ms: 18.5,
+        });
+    let state = test_state(EngineState::Ready, Some(handle.clone()));
+    let addr = spawn_server(state).await;
+
+    // 1. Acquire branch refcounts (accepts 16-hex external hashes).
+    let acq = json!({
+        "op": "branch_acquire",
+        "branch_id": "sess-1:b0",
+        "block_hashes": ["0123456789abcdef", "fedcba9876543210"],
+        "ttl_ms": 60000
+    })
+    .to_string();
+    let (st1, _, b1) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/kv/retention", Some(&acq), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st1, 200, "branch_acquire failed: {b1}");
+    let v1: Value = serde_json::from_str(&b1).expect("json");
+    assert_eq!(v1["active_branches"], 1);
+    assert_eq!(v1["tracked_hashes"], 2);
+
+    // 2. Compaction releases stale block while keeping shared root.
+    let rel = json!({
+        "op": "branch_release",
+        "branch_id": "sess-1:b0",
+        "block_hashes": ["fedcba9876543210"]
+    })
+    .to_string();
+    let (st2, _, b2) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/kv/retention", Some(&rel), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st2, 200, "branch_release failed: {b2}");
+    let v2: Value = serde_json::from_str(&b2).expect("json");
+    assert_eq!(v2["active_branches"], 1);
+    assert_eq!(v2["tracked_hashes"], 1);
+
+    // 3. Invalid hash fails loudly with HTTP 400.
+    let bad = json!({"op": "pin_root", "block_hashes": ["bad"]}).to_string();
+    let (st3, _, _) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/kv/retention", Some(&bad), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st3, 400);
+
+    // 4. GET /admin/step-stats returns recorded Roofline step summary.
+    let (st4, _, b4) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/admin/step-stats", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st4, 200, "step-stats failed: {b4}");
+    let v4: Value = serde_json::from_str(&b4).expect("json");
+    assert_eq!(v4["prefill_steps"], 1);
+    assert_eq!(v4["prefill_uncached_tokens_total"], 512);
+    assert_eq!(v4["samples"].as_array().map(Vec::len), Some(1));
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
 }

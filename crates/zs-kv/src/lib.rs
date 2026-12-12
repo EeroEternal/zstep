@@ -29,6 +29,7 @@ mod hybrid_alias;
 pub mod kv_hash;
 pub mod ledger;
 mod prefix_cache;
+pub mod retention;
 
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +47,11 @@ pub use ledger::{
 pub use prefix_cache::{
     DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvCacheManager, KvError,
     KvMedium, PrefillSchedule, PrefixLease, PrefixTree, PrefixVictim, RequestKvHandle,
+};
+pub use retention::{
+    DEFAULT_BRANCH_TTL_MS, DEFAULT_PRIOR_RETURN_GAP_MS, KvRetentionOp, KvRetentionSummary,
+    KvRetentionTable, ReturnGapEstimator, SharedKvRetentionTable, hash_key_u64, now_unix_ms,
+    parse_external_hash_hex,
 };
 
 /// Physical cache groups managed by `zs-kv`.
