@@ -9,8 +9,6 @@ import ast
 from pathlib import Path
 
 import pytest
-import torch
-import torch.nn.functional as F
 
 
 _ZERO_VLLM_FILES = (
@@ -47,6 +45,8 @@ def test_dsv41_native_ops_has_zero_vllm_imports() -> None:
 
 
 def test_mxfp4_effective_intermediate_padding() -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("triton")
     from zstep_worker.kernels_sm120.dsv41_native_ops import mxfp4_effective_intermediate
 
     assert mxfp4_effective_intermediate(288) == 320
@@ -55,8 +55,13 @@ def test_mxfp4_effective_intermediate_padding() -> None:
     assert mxfp4_effective_intermediate(320) == 320
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
 def test_sm120_native_ops_gpu_numerical_equivalence() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA GPU")
+    import torch.nn.functional as F
+
     from zstep_worker.kernels_sm120.dsv41_native_ops import (
         B12xMxfp4MoeExecutor,
         Sm120WorkspaceArena,
