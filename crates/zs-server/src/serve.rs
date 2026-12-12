@@ -65,6 +65,53 @@ use self::metrics::render_metrics;
 // Shared state
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplicaPdRole {
+    Mixed,
+    Prefill,
+    Decode,
+}
+
+impl ReplicaPdRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mixed" | "both" => Some(Self::Mixed),
+            "prefill" | "p" => Some(Self::Prefill),
+            "decode" | "d" => Some(Self::Decode),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PdRoleState {
+    role: ReplicaPdRole,
+    epoch: u64,
+    draining_decode: bool,
+    drain_timeout_secs: u64,
+    updated_at_ms: u64,
+}
+
+impl Default for PdRoleState {
+    fn default() -> Self {
+        Self {
+            role: ReplicaPdRole::Mixed,
+            epoch: 0,
+            draining_decode: false,
+            drain_timeout_secs: 30,
+            updated_at_ms: 0,
+        }
+    }
+}
+
 struct AppState {
     phase: Arc<AtomicU8>,
     handle: Mutex<Option<ServeLoopHandle>>,
@@ -85,6 +132,7 @@ struct AppState {
     request_counter: AtomicU64,
     kv_events_dropped: Arc<AtomicU64>,
     retention: SharedKvRetentionTable,
+    pd_role: Mutex<PdRoleState>,
 }
 
 impl AppState {
@@ -105,6 +153,13 @@ impl AppState {
 
     fn metrics(&self) -> Option<Arc<OnlineMetrics>> {
         self.handle().map(|handle| handle.metrics())
+    }
+
+    fn pd_role_snapshot(&self) -> PdRoleState {
+        *self
+            .pd_role
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn template_format(&self) -> ChatTemplateFormat {
@@ -172,6 +227,7 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
         base.route("/metrics", get(metrics))
             .route("/admin/drain", post(admin_drain))
             .route("/admin/kv/retention", post(admin_kv_retention))
+            .route("/admin/pd-role", get(admin_pd_role_get).post(admin_pd_role_set))
             .route("/admin/step-stats", get(admin_step_stats))
             .with_state(state)
     } else {
@@ -187,6 +243,7 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics))
         .route("/admin/drain", post(admin_drain))
         .route("/admin/kv/retention", post(admin_kv_retention))
+        .route("/admin/pd-role", get(admin_pd_role_get).post(admin_pd_role_set))
         .route("/admin/step-stats", get(admin_step_stats))
         .with_state(state)
 }
@@ -420,6 +477,116 @@ async fn admin_kv_retention(State(state): State<Arc<AppState>>, req: Request<Bod
         })),
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct PdRoleUpdateRequest {
+    role: String,
+    epoch: u64,
+    #[serde(default)]
+    drain_timeout_secs: Option<u64>,
+    #[serde(default)]
+    finish_drain: bool,
+}
+
+fn pd_role_json(s: PdRoleState) -> Value {
+    json!({
+        "role": s.role.as_str(),
+        "epoch": s.epoch,
+        "draining_decode": s.draining_decode,
+        "drain_timeout_secs": s.drain_timeout_secs,
+        "updated_at_ms": s.updated_at_ms,
+        "weight_migration_bytes": 0,
+    })
+}
+
+async fn admin_pd_role_get(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, state.allow_remote_metrics) {
+        return response;
+    }
+    (StatusCode::OK, Json(pd_role_json(state.pd_role_snapshot()))).into_response()
+}
+
+async fn admin_pd_role_set(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, state.allow_remote_metrics) {
+        return response;
+    }
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_body",
+                &format!("failed to read pd-role body: {err}"),
+            );
+        }
+    };
+    let parsed: PdRoleUpdateRequest = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                &format!("invalid pd-role JSON: {err}"),
+            );
+        }
+    };
+    let Some(target_role) = ReplicaPdRole::parse(&parsed.role) else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_role",
+            &format!(
+                "unsupported pd role {:?} (expected prefill, decode, or mixed)",
+                parsed.role
+            ),
+        );
+    };
+
+    let updated = {
+        let mut guard = state
+            .pd_role
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_stale = parsed.epoch < guard.epoch
+            || (parsed.epoch == guard.epoch && target_role != guard.role);
+        if is_stale {
+            return error_response(
+                StatusCode::CONFLICT,
+                "invalid_request_error",
+                "stale_pd_epoch",
+                &format!(
+                    "stale pd role epoch {} (current epoch is {}, role={})",
+                    parsed.epoch,
+                    guard.epoch,
+                    guard.role.as_str()
+                ),
+            );
+        }
+        let d_to_p = matches!(guard.role, ReplicaPdRole::Decode | ReplicaPdRole::Mixed)
+            && target_role == ReplicaPdRole::Prefill
+            && !parsed.finish_drain;
+        guard.role = target_role;
+        guard.epoch = parsed.epoch;
+        if let Some(timeout) = parsed.drain_timeout_secs {
+            guard.drain_timeout_secs = timeout;
+        }
+        guard.draining_decode = if parsed.finish_drain {
+            false
+        } else if d_to_p {
+            true
+        } else if target_role != ReplicaPdRole::Prefill {
+            false
+        } else {
+            guard.draining_decode
+        };
+        guard.updated_at_ms = now_unix_ms();
+        *guard
+    };
+
+    (StatusCode::OK, Json(pd_role_json(updated))).into_response()
 }
 
 async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
@@ -2265,6 +2432,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
         retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
     });
 
     // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens

@@ -46,6 +46,8 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
   --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
+  --ep-placement-scope MODE      EP expert placement scope: group | node (default: group)\n\
+  --ep-active-extra-replicas N   Active redundant expert slots per rank in node scope (default: 0)\n\
   --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
   --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
@@ -118,6 +120,8 @@ pub struct ServeArgs {
     pub swa_kv_pages_env: Option<usize>,
     pub disable_vision: bool,
     pub backend_env: Option<String>,
+    pub ep_placement_scope: String,
+    pub ep_active_extra_replicas: u32,
 }
 
 fn default_python_executable() -> String {
@@ -189,6 +193,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--kv-soft-pin-max-depth-tokens",
         "--allreduce-blocks",
         "--allreduce-threads",
+        "--ep-placement-scope",
+        "--ep-active-extra-replicas",
         "--speculative-method",
         "--num-speculative-tokens",
         "--max-spec-batch-size",
@@ -748,6 +754,31 @@ impl ServeArgs {
             Some("false") => false,
             _ => env_disable_vision.unwrap_or(false),
         };
+        let ep_placement_scope = values
+            .get("--ep-placement-scope")
+            .cloned()
+            .or_else(|| std::env::var("ZSTEP_EP_PLACEMENT_SCOPE").ok())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "group".to_owned());
+        if !matches!(ep_placement_scope.as_str(), "group" | "node") {
+            return Err(format!(
+                "invalid --ep-placement-scope `{ep_placement_scope}` (expected `group` or `node`)"
+            ));
+        }
+        let ep_active_extra_replicas: u32 = match values.get("--ep-active-extra-replicas") {
+            Some(raw) => raw.parse::<u32>().map_err(|_| {
+                format!("invalid --ep-active-extra-replicas `{raw}`: expected non-negative integer")
+            })?,
+            None => match std::env::var("ZSTEP_EP_ACTIVE_EXTRA_REPLICAS") {
+                Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u32>().map_err(|_| {
+                    format!(
+                        "invalid ZSTEP_EP_ACTIVE_EXTRA_REPLICAS={raw:?}: expected non-negative integer"
+                    )
+                })?,
+                _ => 0,
+            },
+        };
         let args = Self {
             model_dir,
             served_model_name,
@@ -808,6 +839,8 @@ impl ServeArgs {
             swa_kv_pages_env,
             disable_vision,
             backend_env: normalized_backend,
+            ep_placement_scope,
+            ep_active_extra_replicas,
         };
         if is_dsv41
             && let Some(explicit) = args.swa_kv_pages_env
@@ -1012,6 +1045,8 @@ impl ServeArgs {
                 swa_kv_pages: self.resolved_swa_kv_pages(),
                 max_model_len: Some(self.max_model_len),
                 disable_vision: self.disable_vision,
+                ep_placement_scope: self.ep_placement_scope.clone(),
+                ep_active_extra_replicas: self.ep_active_extra_replicas,
                 cancel_flag,
             },
             ready_timeout: self.ready_timeout,

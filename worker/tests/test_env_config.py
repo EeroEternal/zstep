@@ -224,6 +224,8 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
         ({"ZSTEP_PP_ENGRAM_GPU_LAYERS": "-1"}, "ZSTEP_PP_ENGRAM_GPU_LAYERS"),
         ({"ZSTEP_KV_DRAM_CODEC": "snappy"}, "ZSTEP_KV_DRAM_CODEC"),
         ({"ZSTEP_NVFP4_ACT_MODE": "a16"}, "ZSTEP_NVFP4_ACT_MODE"),
+        ({"ZSTEP_EP_PLACEMENT_SCOPE": "rack"}, "ZSTEP_EP_PLACEMENT_SCOPE"),
+        ({"ZSTEP_EP_ACTIVE_EXTRA_REPLICAS": "-1"}, "ZSTEP_EP_ACTIVE_EXTRA_REPLICAS"),
     ],
 )
 def test_worker_runtime_config_rejects_invalid_values(

@@ -142,6 +142,10 @@ pub struct WorkerLaunchConfig {
     pub swa_kv_pages: usize,
     pub max_model_len: Option<usize>,
     pub disable_vision: bool,
+    /// Expert-parallel placement scope (`group` or `node` for zero-migration P/D switching).
+    pub ep_placement_scope: String,
+    /// Active redundant expert replicas per node-scoped EP rank (`0` = base shard only).
+    pub ep_active_extra_replicas: u32,
     pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
@@ -854,6 +858,16 @@ fn spawn_workers(
         } else {
             command.env_remove("ZSTEP_DISABLE_VISION");
         }
+        if !config.launch.ep_placement_scope.is_empty() {
+            command.env(
+                "ZSTEP_EP_PLACEMENT_SCOPE",
+                &config.launch.ep_placement_scope,
+            );
+        }
+        command.env(
+            "ZSTEP_EP_ACTIVE_EXTRA_REPLICAS",
+            config.launch.ep_active_extra_replicas.to_string(),
+        );
         if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
             command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
         }
