@@ -356,6 +356,21 @@ class _SwaPagePool:
         return self._lut[active_pt], allocated_any
 
 
+def compute_locked_workspace_bytes(max_seqs: int, max_model_len: int) -> int:
+    """Compute vLLM shared scratch workspace pre-allocation bytes before `lock_workspace()`.
+
+    Under vLLM >= 0.34, `sparse_attn_indexer` and `candidate_mqa` gather FP8 K/scale
+    buffers sized to the logical `total_seq_lens` across concurrent sequences in a prefill
+    step (which shared prefixes can multiply up to `max_seqs * max_model_len`, ~165 MiB at
+    `max_seqs=32, max_model_len=32768`). Pre-sizing to `[256 MiB, 512 MiB]` before locking
+    prevents post-lock growth assertions while bounding VRAM overhead to <0.6% on 85 GiB GPUs.
+    """
+    return min(
+        512 * 1024 * 1024,
+        max(256 * 1024 * 1024, int(max_seqs) * int(max_model_len) * 200),
+    )
+
+
 class DeepSeekV41StepRunner:
     """Explicit GPU step runner for DeepSeek-V4.1-Flash (`TP=8`, `sm_120`)."""
 
@@ -3254,6 +3269,14 @@ class DeepSeekV41StepRunner:
                 )
             torch.cuda.synchronize(self.device)
             dist.barrier(group=self.exchange_group)
+        from vllm.v1.worker.workspace import current_workspace_manager
+
+        prealloc_workspace_bytes = compute_locked_workspace_bytes(
+            self.max_seqs, self.max_model_len
+        )
+        current_workspace_manager().get_simultaneous(
+            ((prealloc_workspace_bytes,), torch.uint8)
+        )
         lock_workspace()
         gc.collect()
         torch.cuda.empty_cache()
