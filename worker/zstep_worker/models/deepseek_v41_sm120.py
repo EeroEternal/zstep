@@ -36,6 +36,14 @@ import torch.nn.functional as F
 
 from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.exec_audit import ExecutionPathAuditor
+from zstep_worker.ep_placement import (
+    EpDispatchLut,
+    EpDispatchRemap,
+    NodeScopedEpPlan,
+    build_ep_dispatch_lut,
+    compute_node_scoped_ep_plan,
+    remap_dispatch_slots_zero_migration,
+)
 from zstep_worker.kernels_sm120.dsv41_native_ops import (
     B12xMxfp4MoeExecutor,
     B12xMxfp4MoeWeights,
@@ -45,6 +53,7 @@ from zstep_worker.kernels_sm120.dsv41_native_ops import (
     dsv41_router_topk_sm120,
     engram_gated_residual_sm120,
     engram_lookup_dequant_sm120,
+    ep_remap_topk_sm120,
     indexer_paged_score_sm120,
     indexer_select_topk_and_candidates_sm120,
     mhc_mixes_sinkhorn_sm120,
@@ -273,6 +282,45 @@ class DeepSeekV41Sm120StepRunner:
         self.routed_scaling_factor = float(tcfg.get("routed_scaling_factor", 1.5))
         self.swiglu_limit = float(tcfg.get("swiglu_limit", 10.0))
 
+        # Node-Scoped EP MoE placement (`--ep-placement-scope node`): each GPU stores
+        # disjoint full-width (`moe_inter_size = 2304`, zero MXFP4 padding) base experts
+        # plus optional redundant hot-expert slots with zero-migration LUT switching.
+        self.ep_placement_scope: str = self.runtime_config.ep_placement_scope
+        self.ep_extra_slots_per_gpu: int = max(0, int(self.runtime_config.ep_active_extra_replicas))
+        self.ep_plan: NodeScopedEpPlan | None = None
+        self.ep_remap: EpDispatchRemap | None = None
+        self.ep_lut: EpDispatchLut | None = None
+        self.ep_replica_counts_gpu: torch.Tensor | None = None
+        self.ep_owner_ranks_gpu: torch.Tensor | None = None
+        self.ep_local_slots_gpu: torch.Tensor | None = None
+        self._ep_max_replicas_cap: int = 1
+        if self.ep_placement_scope == "node":
+            self.ep_plan = compute_node_scoped_ep_plan(
+                num_experts=self.n_routed_experts,
+                gpus_per_node=self.world_size,
+                extra_slots_per_gpu=self.ep_extra_slots_per_gpu,
+            )
+            self._ep_max_replicas_cap = max(1, 1 + self.ep_extra_slots_per_gpu)
+            self.ep_remap = remap_dispatch_slots_zero_migration(
+                self.ep_plan,
+                participating_nodes=1,
+                active_extra_replicas=self.ep_extra_slots_per_gpu,
+            )
+            self.ep_lut = build_ep_dispatch_lut(
+                self.ep_remap,
+                num_experts=self.n_routed_experts,
+                max_replicas_cap=self._ep_max_replicas_cap,
+            )
+            self.ep_replica_counts_gpu = torch.tensor(
+                self.ep_lut.replica_counts, dtype=torch.int32, device=self.device
+            )
+            self.ep_owner_ranks_gpu = torch.tensor(
+                self.ep_lut.owner_ranks, dtype=torch.int32, device=self.device
+            )
+            self.ep_local_slots_gpu = torch.tensor(
+                self.ep_lut.local_slots, dtype=torch.int32, device=self.device
+            )
+
         self.kv_source_layers = tuple(int(x) for x in tcfg["kv_source_layer_ids"])
         self.index_source_layers = tuple(int(x) for x in tcfg["index_source_layer_ids"])
         self.index_n_heads = int(tcfg["index_n_heads"])
@@ -478,15 +526,53 @@ class DeepSeekV41Sm120StepRunner:
         dist.barrier(group=self.exchange_group)
         if self.rank == 0:
             alloc_gib = torch.cuda.memory_allocated(self.device) / (1024.0**3)
+            ep_desc = (
+                f"node(slots={self.ep_plan.slots_per_gpu},extra={self.ep_extra_slots_per_gpu},inter={self.moe_inter_size})"
+                if self.ep_plan is not None
+                else f"group(tp={self.world_size},inter={self.inter_per_rank})"
+            )
             print(
                 f"[DeepSeekV41Sm120StepRunner] ready (zero-vLLM, requires_vllm=False): "
                 f"world_size={self.world_size} max_model_len={self.max_model_len} "
                 f"kv_pages={self.num_kv_pages} swa_pages={self.num_swa_pages} "
                 f"dram_blocks={self.runtime_config.dram_kv_blocks} "
+                f"ep_scope={ep_desc} "
                 f"buckets={list(self.decode_graphs.keys())} "
                 f"hbm_alloc={alloc_gib:.2f}GiB init_s={time.monotonic() - t0:.1f}s",
                 flush=True,
             )
+
+    def update_ep_active_extra_replicas(
+        self, active_extra_replicas: int, *, participating_nodes: int = 1
+    ) -> EpDispatchRemap:
+        """Update active Node-Scoped EP dispatch LUTs in-place with zero weight migration."""
+        if self.ep_plan is None:
+            raise RuntimeError("update_ep_active_extra_replicas requires --ep-placement-scope node")
+        remap = remap_dispatch_slots_zero_migration(
+            self.ep_plan,
+            participating_nodes=participating_nodes,
+            active_extra_replicas=active_extra_replicas,
+        )
+        lut = build_ep_dispatch_lut(
+            remap,
+            num_experts=self.n_routed_experts,
+            max_replicas_cap=self._ep_max_replicas_cap,
+        )
+        assert self.ep_replica_counts_gpu is not None
+        assert self.ep_owner_ranks_gpu is not None
+        assert self.ep_local_slots_gpu is not None
+        self.ep_replica_counts_gpu.copy_(
+            torch.tensor(lut.replica_counts, dtype=torch.int32, device=self.device)
+        )
+        self.ep_owner_ranks_gpu.copy_(
+            torch.tensor(lut.owner_ranks, dtype=torch.int32, device=self.device)
+        )
+        self.ep_local_slots_gpu.copy_(
+            torch.tensor(lut.local_slots, dtype=torch.int32, device=self.device)
+        )
+        self.ep_remap = remap
+        self.ep_lut = lut
+        return remap
 
     # -----------------------------------------------------------------------
     # Parallel Safetensors Weight Loading (Zero vLLM)
@@ -508,13 +594,17 @@ class DeepSeekV41Sm120StepRunner:
         local_o_lora = self.o_local_groups * self.o_lora_rank
 
         # Preallocate GPU expert staging buffers per layer, then immediately pack into b12x & free
+        use_node_ep = self.ep_plan is not None
+        ep_resident = self.ep_plan.resident_experts(r) if self.ep_plan is not None else ()
+        local_num_experts = len(ep_resident) if use_node_ep else self.n_routed_experts
+        moe_inter_local = self.moe_inter_size if use_node_ep else ipr
         exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
         for lid in range(self.num_layers):
             exp_buffers[lid] = (
-                torch.empty((self.n_routed_experts, 2 * ipr, self.hidden_size // 2), dtype=torch.uint8, device=self.device),
-                torch.empty((self.n_routed_experts, 2 * ipr, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
-                torch.empty((self.n_routed_experts, self.hidden_size, ipr // 2), dtype=torch.uint8, device=self.device),
-                torch.empty((self.n_routed_experts, self.hidden_size, ipr // 32), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, 2 * moe_inter_local, self.hidden_size // 32), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 2), dtype=torch.uint8, device=self.device),
+                torch.empty((local_num_experts, self.hidden_size, moe_inter_local // 32), dtype=torch.uint8, device=self.device),
             )
 
         # Preallocate pinned-host Engram shards (UVA zero-copy!)
@@ -643,13 +733,28 @@ class DeepSeekV41Sm120StepRunner:
                 f"{prefix}.ffn.shared_experts.w2.scale",
                 ("scale_col_slice", r * ipr, (r + 1) * ipr, self.hidden_size, self.moe_inter_size),
             )
-            for e_id in range(self.n_routed_experts):
-                _add_task(f"{prefix}.ffn.experts.{e_id}.w1.weight", ("exp_w13_p", lid, e_id, 0))
-                _add_task(f"{prefix}.ffn.experts.{e_id}.w1.scale", ("exp_w13_s", lid, e_id, 0))
-                _add_task(f"{prefix}.ffn.experts.{e_id}.w3.weight", ("exp_w13_p", lid, e_id, ipr))
-                _add_task(f"{prefix}.ffn.experts.{e_id}.w3.scale", ("exp_w13_s", lid, e_id, ipr))
-                _add_task(f"{prefix}.ffn.experts.{e_id}.w2.weight", ("exp_w2_p", lid, e_id))
-                _add_task(f"{prefix}.ffn.experts.{e_id}.w2.scale", ("exp_w2_s", lid, e_id))
+            if use_node_ep:
+                for local_slot, e_id in enumerate(ep_resident):
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w1.weight", ("ep_w13_p", lid, local_slot, 0))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w1.scale", ("ep_w13_s", lid, local_slot, 0))
+                    _add_task(
+                        f"{prefix}.ffn.experts.{e_id}.w3.weight",
+                        ("ep_w13_p", lid, local_slot, moe_inter_local),
+                    )
+                    _add_task(
+                        f"{prefix}.ffn.experts.{e_id}.w3.scale",
+                        ("ep_w13_s", lid, local_slot, moe_inter_local),
+                    )
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w2.weight", ("ep_w2_p", lid, local_slot))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w2.scale", ("ep_w2_s", lid, local_slot))
+            else:
+                for e_id in range(self.n_routed_experts):
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w1.weight", ("exp_w13_p", lid, e_id, 0))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w1.scale", ("exp_w13_s", lid, e_id, 0))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w3.weight", ("exp_w13_p", lid, e_id, ipr))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w3.scale", ("exp_w13_s", lid, e_id, ipr))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w2.weight", ("exp_w2_p", lid, e_id))
+                    _add_task(f"{prefix}.ffn.experts.{e_id}.w2.scale", ("exp_w2_s", lid, e_id))
 
         loaded_cpu: dict[str, torch.Tensor] = {}
 
@@ -719,6 +824,8 @@ class DeepSeekV41Sm120StepRunner:
                                 sl[:, r * (ipr // 32) : (r + 1) * (ipr // 32)].contiguous().view(torch.uint8),
                             )
                         )
+                    elif kind in ("ep_w13_p", "ep_w13_s", "ep_w2_p", "ep_w2_s"):
+                        out_items.append((key, spec, sl[:].contiguous().view(torch.uint8)))
             return out_items
 
         shard_items = sorted(tasks_by_shard.items())
@@ -746,6 +853,26 @@ class DeepSeekV41Sm120StepRunner:
                             assert cpu_t is not None
                             _, lid, e_id = spec
                             exp_buffers[lid][3][e_id].copy_(cpu_t, non_blocking=True)
+                        elif kind == "ep_w13_p":
+                            assert cpu_t is not None
+                            _, lid, slot_id, row_off = spec
+                            exp_buffers[lid][0][slot_id, row_off : row_off + moe_inter_local].copy_(
+                                cpu_t, non_blocking=True
+                            )
+                        elif kind == "ep_w13_s":
+                            assert cpu_t is not None
+                            _, lid, slot_id, row_off = spec
+                            exp_buffers[lid][1][slot_id, row_off : row_off + moe_inter_local].copy_(
+                                cpu_t, non_blocking=True
+                            )
+                        elif kind == "ep_w2_p":
+                            assert cpu_t is not None
+                            _, lid, slot_id = spec
+                            exp_buffers[lid][2][slot_id].copy_(cpu_t, non_blocking=True)
+                        elif kind == "ep_w2_s":
+                            assert cpu_t is not None
+                            _, lid, slot_id = spec
+                            exp_buffers[lid][3][slot_id].copy_(cpu_t, non_blocking=True)
                 torch.cuda.synchronize(self.device)
 
         self.embed_weight = loaded_cpu.pop("embed.weight").to(device=self.device, dtype=torch.bfloat16).contiguous()
@@ -857,9 +984,9 @@ class DeepSeekV41Sm120StepRunner:
                 w13_s,
                 w2_p,
                 w2_s,
-                num_experts=self.n_routed_experts,
+                num_experts=local_num_experts,
                 hidden_size=self.hidden_size,
-                inter_per_rank=ipr,
+                inter_per_rank=moe_inter_local,
                 top_k=self.num_experts_per_tok,
                 swiglu_limit=self.swiglu_limit,
             )
@@ -1065,6 +1192,8 @@ class DeepSeekV41Sm120StepRunner:
         self.moe_routed_buf = torch.empty((max_rows, self.hidden_size), dtype=torch.bfloat16, device=self.device)
         self.topk_weights_buf = torch.empty((max_rows, self.num_experts_per_tok), dtype=torch.float32, device=self.device)
         self.topk_ids_buf = torch.empty((max_rows, self.num_experts_per_tok), dtype=torch.int32, device=self.device)
+        self.ep_local_topk_ids_buf = torch.empty((max_rows, self.num_experts_per_tok), dtype=torch.int32, device=self.device)
+        self.ep_local_topk_weights_buf = torch.empty((max_rows, self.num_experts_per_tok), dtype=torch.float32, device=self.device)
         self.engram_local_buf = torch.empty((max_rows, 24 * self.engram_head_dim), dtype=torch.bfloat16, device=self.device)
         self.engram_red_buf = torch.empty((max_rows, 24 * self.engram_head_dim), dtype=torch.bfloat16, device=self.device)
         self.engram_kv_buf = torch.empty((max_rows, 5 * self.hidden_size), dtype=torch.bfloat16, device=self.device)
@@ -1641,7 +1770,23 @@ class DeepSeekV41Sm120StepRunner:
                 is_image_mask=is_image_mask,
             )
             routed_out = self.moe_routed_buf[:rows]
-            self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
+            if self.ep_plan is not None:
+                assert self.ep_replica_counts_gpu is not None
+                assert self.ep_owner_ranks_gpu is not None
+                assert self.ep_local_slots_gpu is not None
+                ep_ti, ep_tw = ep_remap_topk_sm120(
+                    ti,
+                    tw,
+                    self.ep_replica_counts_gpu,
+                    self.ep_owner_ranks_gpu,
+                    self.ep_local_slots_gpu,
+                    local_rank=self.rank,
+                    out_ids=self.ep_local_topk_ids_buf[:rows],
+                    out_weights=self.ep_local_topk_weights_buf[:rows],
+                )
+                self.moe_executor.run(x_norm, lw.moe_weights, ep_tw, ep_ti, routed_out)
+            else:
+                self.moe_executor.run(x_norm, lw.moe_weights, tw, ti, routed_out)
 
             moe_local = self.sub_local_buf[:rows]
             torch.add(shared_out, routed_out, out=moe_local)
