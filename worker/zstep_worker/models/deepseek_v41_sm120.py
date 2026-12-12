@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 import gc
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -41,7 +42,6 @@ from zstep_worker.kernels_sm120.dsv41_native_ops import (
     Mxfp8LinearWeight,
     Sm120WorkspaceArena,
     apply_rope_inplace_sm120,
-    dequant_fp8_block32_to_bf16,
     dsv41_router_topk_sm120,
     engram_gated_residual_sm120,
     engram_lookup_dequant_sm120,
@@ -506,8 +506,6 @@ class DeepSeekV41Sm120StepRunner:
         full_q_dim = self.num_heads * self.head_dim
         full_o_lora_dim = self.o_groups * self.o_lora_rank
         local_o_lora = self.o_local_groups * self.o_lora_rank
-        full_idx_q_dim = self.index_n_heads * self.index_head_dim
-        local_idx_q = self.index_local_heads * self.index_head_dim
 
         # Preallocate GPU expert staging buffers per layer, then immediately pack into b12x & free
         exp_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
@@ -1869,7 +1867,6 @@ class DeepSeekV41Sm120StepRunner:
         is_multimodal = (header.flags & STEP_FLAG_MULTIMODAL) != 0
         use_dev_tok = is_decode and (header.flags & STEP_FLAG_DEVICE_TOKENS) != 0
 
-        q_lens = q_start_np[1:] - q_start_np[:-1]
         max_s_len = int(seq_lens_np.max())
 
         decode_bucket = 0
@@ -2221,4 +2218,6 @@ class DeepSeekV41Sm120StepRunner:
             try:
                 dist.destroy_process_group()
             except Exception:
-                pass
+                logging.getLogger(__name__).debug(
+                    "dist.destroy_process_group() failed during close()", exc_info=True
+                )
