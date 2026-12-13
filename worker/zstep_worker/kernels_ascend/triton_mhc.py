@@ -452,6 +452,71 @@ if _HAS_TRITON:
         tl.store(out_w_ptr + r * top_k + k_offs, w_norm)
         tl.store(out_i32_ptr + r * top_k + k_offs, idx.to(tl.int32))
 
+    @triton.jit
+    def _qkv_norm_rope_scatter_1536_512_kernel(
+        qkv_ptr,
+        qw_ptr,
+        kvw_ptr,
+        cs_ptr,
+        pos_ptr,
+        swa_rel_ptr,
+        qr_ptr,
+        kv_arena_ptr,
+        n_rows,
+        layer_swa_base,
+        eps: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        qkv_base = qkv_ptr + r * 2048
+        qr_base = qr_ptr + r * 1536
+        offs512 = tl.arange(0, 512)
+
+        q0 = tl.load(qkv_base + offs512).to(tl.float32)
+        q1 = tl.load(qkv_base + 512 + offs512).to(tl.float32)
+        q2 = tl.load(qkv_base + 1024 + offs512).to(tl.float32)
+        q_ss = tl.sum(q0 * q0) + tl.sum(q1 * q1) + tl.sum(q2 * q2)
+        q_rrms = tl.rsqrt(q_ss / 1536.0 + eps)
+        qw0 = tl.load(qw_ptr + offs512).to(tl.float32)
+        qw1 = tl.load(qw_ptr + 512 + offs512).to(tl.float32)
+        qw2 = tl.load(qw_ptr + 1024 + offs512).to(tl.float32)
+        tl.store(qr_base + offs512, (q0 * q_rrms * qw0).to(tl.bfloat16))
+        tl.store(qr_base + 512 + offs512, (q1 * q_rrms * qw1).to(tl.bfloat16))
+        tl.store(qr_base + 1024 + offs512, (q2 * q_rrms * qw2).to(tl.bfloat16))
+
+        kv_src = qkv_base + 1536
+        kv = tl.load(kv_src + offs512).to(tl.float32)
+        kv_rrms = tl.rsqrt(tl.sum(kv * kv) / 512.0 + eps)
+        kvw = tl.load(kvw_ptr + offs512).to(tl.float32)
+        kv_n = kv * kv_rrms * kvw
+
+        slot = (tl.load(swa_rel_ptr + r).to(tl.int64) + layer_swa_base) * 512
+        dst = kv_arena_ptr + slot
+        tl.store(dst + offs512, kv_n.to(tl.bfloat16))
+
+        p = tl.load(pos_ptr + r).to(tl.int64)
+        p = tl.maximum(p, 0)
+        pair = tl.arange(0, 32)
+        cs_base = cs_ptr + p * 64
+        cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
+        sin_v = tl.load(cs_base + pair * 2 + 1).to(tl.float32)
+        tail_src = kv_src + 448
+        x0 = (
+            tl.load(tail_src + pair * 2).to(tl.float32)
+            * kv_rrms
+            * tl.load(kvw_ptr + 448 + pair * 2).to(tl.float32)
+        )
+        x1 = (
+            tl.load(tail_src + pair * 2 + 1).to(tl.float32)
+            * kv_rrms
+            * tl.load(kvw_ptr + 448 + pair * 2 + 1).to(tl.float32)
+        )
+        y0 = x0 * cos_v - x1 * sin_v
+        y1 = x0 * sin_v + x1 * cos_v
+        tl.store(dst + 448 + pair * 2, y0.to(tl.bfloat16))
+        tl.store(dst + 448 + pair * 2 + 1, y1.to(tl.bfloat16))
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -702,3 +767,33 @@ def triton_dsv41_router_topk(
         float(route_scale),
     )
     return topk_w, topk_i32
+
+
+def triton_qkv_norm_rope_scatter(
+    qkv_in: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    kv_norm_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+    swa_write_base: torch.Tensor,
+    qr_out: torch.Tensor,
+    kv_arena: torch.Tensor,
+    *,
+    layer_swa_base: int,
+    norm_eps: float = 1.0e-20,
+) -> None:
+    """Fused Q-RMSNorm (1536) + KV-RMSNorm (512) + RoPE-64 + KV-arena scatter on NPU."""
+    rows = int(qkv_in.shape[0])
+    _qkv_norm_rope_scatter_1536_512_kernel[(rows,)](
+        qkv_in,
+        q_norm_weight,
+        kv_norm_weight,
+        cos_sin,
+        positions_i32,
+        swa_write_base,
+        qr_out,
+        kv_arena,
+        rows,
+        int(layer_swa_base),
+        float(norm_eps),
+    )

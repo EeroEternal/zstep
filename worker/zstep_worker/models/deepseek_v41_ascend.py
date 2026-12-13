@@ -4890,6 +4890,47 @@ class DeepSeekV41AscendStepRunner:
                     )
                     fused_qkv_done = True
                     fused_qr_quant_done = want_qr_q
+                elif (
+                    self.q_lora_rank == 1536
+                    and self.head_dim == 512
+                    and self.rope_dim == 64
+                    and qkv_in.is_contiguous()
+                    and qr.is_contiguous()
+                    and qkv_in.dtype == torch.bfloat16
+                    and qr.dtype == torch.bfloat16
+                ):
+                    from zstep_worker.kernels_ascend.triton_mhc import (
+                        is_triton_mhc_available,
+                        triton_qkv_norm_rope_scatter,
+                    )
+
+                    if is_triton_mhc_available():
+                        triton_qkv_norm_rope_scatter(
+                            qkv_in,
+                            lw.q_norm_weight,
+                            lw.kv_norm_weight,
+                            cos_sin,
+                            pos_i32,
+                            swa_write_base,
+                            qr,
+                            self.kv_arena,
+                            layer_swa_base=layer_swa_base,
+                            norm_eps=self.norm_eps,
+                        )
+                        fused_qkv_done = True
+                    else:
+                        ascend_ops.rmsnorm_bf16(
+                            qkv_in[:, : self.q_lora_rank],
+                            lw.q_norm_weight,
+                            eps=self.norm_eps,
+                            out=qr,
+                        )
+                        ascend_ops.rmsnorm_bf16(
+                            qkv_in[:, self.q_lora_rank :],
+                            lw.kv_norm_weight,
+                            eps=self.norm_eps,
+                            out=wkv_out,
+                        )
                 else:
                     ascend_ops.rmsnorm_bf16(
                         qkv_in[:, : self.q_lora_rank],
