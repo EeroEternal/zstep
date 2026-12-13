@@ -15,6 +15,7 @@ and `KV_TRANSFER_DIR_L2_PULL = 3`) over SWA-skipped MLA + Indexer KV pages:
 from __future__ import annotations
 
 from collections.abc import Sequence
+import contextlib
 import ctypes
 from dataclasses import dataclass
 import http.client
@@ -258,10 +259,8 @@ class NebulaKvL2Backend:
             self._tls.conn = None
             with self._state_lock:
                 self._conns.discard(conn)
-            try:
+            with contextlib.suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
 
     def _post(
         self, suffix: str, body: bytes | bytearray, content_type: str
@@ -384,10 +383,8 @@ class NebulaKvL2Backend:
             self._conns.clear()
         self._tls.conn = None
         for conn in conns:
-            try:
+            with contextlib.suppress(Exception):
                 conn.close()
-            except Exception:
-                pass
 
 
 class FileMockL2Backend:
