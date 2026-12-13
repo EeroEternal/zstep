@@ -407,6 +407,51 @@ if _HAS_TRITON:
             v = tl.load(ao_ptr + base + offs512).to(tl.float32)
             tl.store(out_ptr + base + offs512, (v * scale).to(tl.bfloat16))
 
+    @triton.jit
+    def _dsv41_router_scores_bias_kernel(
+        logits_ptr,
+        bias_ptr,
+        scores_ptr,
+        biased_ptr,
+        n_rows,
+        num_e: tl.constexpr,
+        block_e: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        offs = tl.arange(0, block_e)
+        mask = offs < num_e
+        base = r * num_e
+        x = tl.load(logits_ptr + base + offs, mask=mask, other=0.0).to(tl.float32)
+        sp = tl.where(x > 20.0, x, tl.log(1.0 + tl.exp(tl.minimum(x, 20.0))))
+        sc = tl.sqrt(sp)
+        b = tl.load(bias_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(scores_ptr + base + offs, sc, mask=mask)
+        tl.store(biased_ptr + base + offs, sc + b, mask=mask)
+
+    @triton.jit
+    def _dsv41_router_gather_renorm_kernel(
+        scores_ptr,
+        idx_i64_ptr,
+        out_w_ptr,
+        out_i32_ptr,
+        n_rows,
+        num_e: tl.constexpr,
+        top_k: tl.constexpr,
+        route_scale: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        k_offs = tl.arange(0, top_k)
+        idx = tl.load(idx_i64_ptr + r * top_k + k_offs)
+        w = tl.load(scores_ptr + r * num_e + idx).to(tl.float32)
+        denom = tl.maximum(tl.sum(w), 1.0e-20)
+        w_norm = (w / denom) * route_scale
+        tl.store(out_w_ptr + r * top_k + k_offs, w_norm)
+        tl.store(out_i32_ptr + r * top_k + k_offs, idx.to(tl.int32))
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -617,3 +662,43 @@ def triton_mla_sink_inv_rope_64(
         has_rope,
     )
     return out
+
+
+def triton_dsv41_router_topk(
+    logits_bf16: torch.Tensor,
+    gate_bias_f32: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Triton-Ascend DeepSeek-V4.1 router (`sqrt(softplus) + bias`, `topk`, gather+renorm)."""
+    rows = int(logits_bf16.shape[0])
+    num_e = int(logits_bf16.shape[1])
+    block_e = 1
+    while block_e < num_e:
+        block_e <<= 1
+    scores = torch.empty((rows, num_e), dtype=torch.float32, device=logits_bf16.device)
+    biased = torch.empty((rows, num_e), dtype=torch.float32, device=logits_bf16.device)
+    _dsv41_router_scores_bias_kernel[(rows,)](
+        logits_bf16,
+        gate_bias_f32,
+        scores,
+        biased,
+        rows,
+        num_e,
+        block_e,
+    )
+    _, topk_i64 = torch.topk(biased, k=top_k, dim=-1, largest=True, sorted=False)
+    topk_w = torch.empty((rows, top_k), dtype=torch.float32, device=logits_bf16.device)
+    topk_i32 = torch.empty((rows, top_k), dtype=torch.int32, device=logits_bf16.device)
+    _dsv41_router_gather_renorm_kernel[(rows,)](
+        scores,
+        topk_i64,
+        topk_w,
+        topk_i32,
+        rows,
+        num_e,
+        top_k,
+        float(route_scale),
+    )
+    return topk_w, topk_i32
