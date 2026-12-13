@@ -241,6 +241,11 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         "zstep:step_prefill_cached_tokens_total {}\n",
         metrics.step_prefill_cached_tokens.load(Ordering::Relaxed)
     ));
+    out.push_str("# HELP zstep:step_prefill_restored_tokens_total Cumulative L2/Shared-L2 restored prefix tokens observed across prefill steps\n# TYPE zstep:step_prefill_restored_tokens_total counter\n");
+    out.push_str(&format!(
+        "zstep:step_prefill_restored_tokens_total {}\n",
+        metrics.step_prefill_restored_tokens.load(Ordering::Relaxed)
+    ));
     out.push_str("# HELP zstep:step_decode_tokens_total Cumulative decode tokens executed across GPU steps\n# TYPE zstep:step_decode_tokens_total counter\n");
     out.push_str(&format!(
         "zstep:step_decode_tokens_total {}\n",
@@ -263,6 +268,11 @@ pub(super) fn render_metrics(state: &AppState) -> String {
     out.push_str(&format!(
         "zstep:pd_role_info{{role=\"{}\"}} 1\n",
         pd_role.role.as_str()
+    ));
+    out.push_str("# HELP zstep:pd_role_ep_active_extra_replicas Active node-scoped EP redundant expert slots linked to the current P/D role\n# TYPE zstep:pd_role_ep_active_extra_replicas gauge\n");
+    out.push_str(&format!(
+        "zstep:pd_role_ep_active_extra_replicas {}\n",
+        pd_role.ep_active_extra_replicas
     ));
     out.push_str(&format!(
         "# zstep uptime_seconds {:.3}\n",
