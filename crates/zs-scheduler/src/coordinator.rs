@@ -881,7 +881,10 @@ fn spawn_workers(
                     "ZSTEP_SHARED_L2_METADATA_SERVER",
                     &config.launch.shared_l2.metadata_server,
                 )
-                .env("ZSTEP_SHARED_L2_PROTOCOL", &config.launch.shared_l2.protocol)
+                .env(
+                    "ZSTEP_SHARED_L2_PROTOCOL",
+                    &config.launch.shared_l2.protocol,
+                )
                 .env(
                     "ZSTEP_SHARED_L2_RDMA_DEVICES",
                     &config.launch.shared_l2.rdma_devices,
