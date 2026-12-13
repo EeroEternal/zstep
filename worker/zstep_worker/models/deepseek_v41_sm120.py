@@ -66,6 +66,12 @@ from zstep_worker.kernels_sm120.shm_allreduce import (
 )
 from zstep_worker.p2p_probe import P2pTopologyReport, configure_adaptive_p2p_env
 from zstep_worker.kv_dram_tier import HostDramKvTier
+from zstep_worker.shared_l2 import (
+    KV_TRANSFER_DIR_L2_PULL,
+    KV_TRANSFER_DIR_L2_PUT,
+    SharedL2Config,
+    SharedL2KvClient,
+)
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from zstep_worker.models._deepseek_v41_sail_helpers import (
     _SwaPagePool,
@@ -990,7 +996,9 @@ class DeepSeekV41Sm120StepRunner:
         # Wire HostDramKvTier directly over live 1..num_kv_pages MLA + Indexer slices
         # so 0-based Rust `hbm_ids` (`0..num_kv_pages-1`) map 1:1 to 1-based `active_mla_pt = pt_np + 1`.
         self.dram_kv_tier: HostDramKvTier | None = None
-        if self.runtime_config.dram_kv_blocks > 0:
+        self.shared_l2_client: SharedL2KvClient | None = None
+        shared_l2_cfg = SharedL2Config.from_runtime_config(self.runtime_config)
+        if self.runtime_config.dram_kv_blocks > 0 or shared_l2_cfg.is_enabled:
             kv_raw_bufs: list[torch.Tensor] = []
             live_pgs = self.num_kv_pages
             for base_slot, _n_pg, lat_pp in mla_page_spans:
@@ -1001,7 +1009,11 @@ class DeepSeekV41Sm120StepRunner:
                 )
             for kc in self.indexer_k_cache:
                 kv_raw_bufs.append(kc[1 : 1 + live_pgs])
-            if not self.runtime_config.dram_skip_swa and self._swa_pool is None:
+            if (
+                self.runtime_config.dram_kv_blocks > 0
+                and not self.runtime_config.dram_skip_swa
+                and self._swa_pool is None
+            ):
                 for lid in range(self.num_layers):
                     s0 = self.swa_arena_base[lid]
                     kv_raw_bufs.append(
@@ -1009,14 +1021,28 @@ class DeepSeekV41Sm120StepRunner:
                             live_pgs, 128, self.head_dim
                         )
                     )
-            self.dram_kv_tier = HostDramKvTier(
-                kv_raw_bufs,
-                total_hbm_blocks=live_pgs,
-                num_dram_blocks=self.runtime_config.dram_kv_blocks,
-                device=self.device,
-                enable_driver_batch_memcpy=self.runtime_config.enable_driver_batch_memcpy,
-                codec=self.runtime_config.kv_dram_codec,
-            )
+            if self.runtime_config.dram_kv_blocks > 0:
+                self.dram_kv_tier = HostDramKvTier(
+                    kv_raw_bufs,
+                    total_hbm_blocks=live_pgs,
+                    num_dram_blocks=self.runtime_config.dram_kv_blocks,
+                    device=self.device,
+                    enable_driver_batch_memcpy=self.runtime_config.enable_driver_batch_memcpy,
+                    codec=self.runtime_config.kv_dram_codec,
+                )
+            if shared_l2_cfg.is_enabled:
+                # Shared L2 always skips SWA (MLA + Indexer only, -57% bytes, 1-page SWA replay).
+                l2_bufs = kv_raw_bufs[: len(mla_page_spans) + len(self.indexer_k_cache)]
+                self.shared_l2_client = SharedL2KvClient(
+                    l2_bufs,
+                    total_hbm_blocks=live_pgs,
+                    device=self.device,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    config=shared_l2_cfg,
+                    nccl_group=self.nccl_group,
+                    kv_replicated_across_tp=True,
+                )
 
         # Rollback-free `cr=2` Compressor 8-slot ring buffer: `[3, max_seqs+1, 8, 2, 512]` FP32
         num_cr2 = sum(1 for lid in self.kv_source_layers if self.compress_ratios[lid] == 2)
@@ -2162,18 +2188,55 @@ class DeepSeekV41Sm120StepRunner:
         return outputs, gpu_exec_us
 
     @torch.inference_mode()
-    def execute_kv_transfer(self, plan: StepPlanView, header: StepHeader) -> int:
-        if self.dram_kv_tier is None:
-            raise RuntimeError(
-                "Received StepOpcode::KvTransfer but HostDramKvTier is disabled "
-                "(set --dram-kv-blocks > 0)"
-            )
+    def execute_kv_transfer(
+        self, plan: StepPlanView, header: StepHeader
+    ) -> int | tuple[int, list[SeqResult]]:
         count = int(header.num_seqs)
         if count <= 0:
             return 1
         hbm_ids = plan.token_ids(count)
         dram_ids = plan.positions(count)
         directions = plan.req_slot_ids(count)
+        first_dir = int(directions[0])
+        if first_dir in (KV_TRANSFER_DIR_L2_PUT, KV_TRANSFER_DIR_L2_PULL):
+            if self.shared_l2_client is None:
+                raise RuntimeError(
+                    "Received Shared L2 KvTransfer but SharedL2KvClient is disabled "
+                    "(set --shared-l2-backend)"
+                )
+            manifest_path = plan.mm_manifest_path(int(header.encoder_graph_bucket))
+            self.start_events[0].record()
+            done_blocks = self.shared_l2_client.execute_manifest_op(
+                hbm_ids, first_dir, count, manifest_path
+            )
+            if first_dir == KV_TRANSFER_DIR_L2_PULL and done_blocks > 0:
+                pulled_pages = [int(hbm_ids[i]) + 1 for i in range(done_blocks) if int(hbm_ids[i]) >= 0]
+                if pulled_pages:
+                    if self._swa_pool is not None:
+                        self._swa_pool.invalidate_mla_pages(pulled_pages)
+                    else:
+                        tail_pg = pulled_pages[-1]
+                        if 0 < tail_pg <= self.num_swa_pages:
+                            for lid in range(self.num_layers):
+                                s0 = self.swa_arena_base[lid] + tail_pg * 128
+                                self.kv_arena[s0 : s0 + 128].zero_()
+            self.end_events[0].record()
+            self.end_events[0].synchronize()
+            exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
+            if first_dir == KV_TRANSFER_DIR_L2_PULL:
+                out = (
+                    [SeqResult(req_slot=0, accepted_token=int(done_blocks), accepted_logprob_bits=0)]
+                    if self.is_result_rank
+                    else []
+                )
+                return exec_us, out
+            return exec_us
+
+        if self.dram_kv_tier is None:
+            raise RuntimeError(
+                "Received StepOpcode::KvTransfer but HostDramKvTier is disabled "
+                "(set --dram-kv-blocks > 0)"
+            )
         self.start_events[0].record()
         self.dram_kv_tier.execute_transfers(hbm_ids, dram_ids, directions, count)
         if self.runtime_config.dram_skip_swa:
@@ -2226,6 +2289,8 @@ class DeepSeekV41Sm120StepRunner:
             self.signal_abort()
         self.decode_graphs.clear()
         self.long_decode_graphs.clear()
+        if self.shared_l2_client is not None:
+            self.shared_l2_client.close()
         if self.dram_kv_tier is not None:
             self.dram_kv_tier.close()
         self.argmax_channel.close(abort=abort)
