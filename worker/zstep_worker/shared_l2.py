@@ -229,33 +229,45 @@ class NebulaKvL2Backend:
         self._model_seg = quote(config.model_key or "default", safe="")
         self._instance_id = config.local_hostname or socket.gethostname()
         self._timeout_s = float(timeout_s)
-        self._lock = threading.Lock()
-        self._conn: http.client.HTTPConnection | None = None
+        self._state_lock = threading.Lock()
+        self._tls = threading.local()
+        self._conns: set[http.client.HTTPConnection] = set()
         self._closed = False
 
-    def _connect_locked(self) -> http.client.HTTPConnection:
-        if self._conn is not None:
-            return self._conn
+    def _get_thread_conn(self) -> http.client.HTTPConnection:
+        conn: http.client.HTTPConnection | None = getattr(self._tls, "conn", None)
+        if conn is not None:
+            return conn
         if self._scheme == "https":
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            conn = http.client.HTTPSConnection(
                 self._host, self._port, timeout=self._timeout_s
             )
         else:
             conn = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout_s)
-        self._conn = conn
+        self._tls.conn = conn
+        with self._state_lock:
+            if self._closed:
+                conn.close()
+                raise OSError("NebulaKvL2Backend closed")
+            self._conns.add(conn)
         return conn
 
-    def _reset_conn_locked(self) -> None:
-        if self._conn is not None:
+    def _reset_thread_conn(self) -> None:
+        conn: http.client.HTTPConnection | None = getattr(self._tls, "conn", None)
+        if conn is not None:
+            self._tls.conn = None
+            with self._state_lock:
+                self._conns.discard(conn)
             try:
-                self._conn.close()
+                conn.close()
             except Exception:
                 pass
-            self._conn = None
 
     def _post(
         self, suffix: str, body: bytes | bytearray, content_type: str
     ) -> tuple[int, bytes]:
+        if self._closed:
+            return 503, b""
         path = f"{self._base_path}/v1/kv/shared/{self._model_seg}/{suffix}"
         headers = {
             "Content-Type": content_type,
@@ -263,25 +275,24 @@ class NebulaKvL2Backend:
             "Connection": "keep-alive",
             "x-nebula-instance-id": self._instance_id,
         }
-        with self._lock:
+        for attempt in range(2):
             if self._closed:
                 return 503, b""
-            for attempt in range(2):
-                conn = self._connect_locked()
-                try:
-                    conn.request("POST", path, body=body, headers=headers)
-                    resp = conn.getresponse()
-                    data = resp.read()
-                    return int(resp.status), data
-                except (http.client.HTTPException, OSError):
-                    self._reset_conn_locked()
-                    if attempt == 1:
-                        _LOG.warning(
-                            "NebulaKvL2Backend POST %s failed after reconnect",
-                            path,
-                            exc_info=True,
-                        )
-                        return 503, b""
+            try:
+                conn = self._get_thread_conn()
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                return int(resp.status), data
+            except (http.client.HTTPException, OSError):
+                self._reset_thread_conn()
+                if attempt == 1:
+                    _LOG.warning(
+                        "NebulaKvL2Backend POST %s failed after reconnect",
+                        path,
+                        exc_info=True,
+                    )
+                    return 503, b""
         return 503, b""
 
     def register_buffer(self, ptr: int, size: int) -> None:
@@ -346,7 +357,8 @@ class NebulaKvL2Backend:
             return [False] * len(keys)
         cursor = 4
         out: list[bool] = []
-        mv = memoryview(data)
+        base_ptr = ctypes.cast(data, ctypes.c_void_p).value
+        assert base_ptr is not None
         for ptr, sz in zip(ptrs, sizes, strict=True):
             if cursor + 5 > len(data):
                 out.extend([False] * (len(keys) - len(out)))
@@ -358,7 +370,7 @@ class NebulaKvL2Backend:
                 break
             if found and dlen == int(sz):
                 if dlen > 0:
-                    ctypes.memmove(int(ptr), mv[cursor : cursor + dlen].tobytes(), dlen)
+                    ctypes.memmove(int(ptr), base_ptr + cursor, dlen)
                 out.append(True)
             else:
                 out.append(False)
@@ -366,9 +378,16 @@ class NebulaKvL2Backend:
         return out
 
     def close(self) -> None:
-        with self._lock:
+        with self._state_lock:
             self._closed = True
-            self._reset_conn_locked()
+            conns = list(self._conns)
+            self._conns.clear()
+        self._tls.conn = None
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 class FileMockL2Backend:

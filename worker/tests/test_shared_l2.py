@@ -251,6 +251,30 @@ def test_nebula_kv_l2_backend_http_batch_roundtrip(tmp_path: Path) -> None:
         assert dst1.raw == src1.raw
         assert dst2.raw == src2.raw
         assert dst_miss.raw == b"\x00" * 32
+
+        # Concurrent writer + reader on the same NebulaKvL2Backend must use
+        # independent thread-local connections without deadlocking or failing.
+        errors: list[BaseException] = []
+
+        def _bg_put() -> None:
+            try:
+                for i in range(4):
+                    res = backend_a.put_batch_from_ptrs(
+                        [f"bg_{i}"],
+                        [ctypes.addressof(src1)],
+                        [32],
+                    )
+                    assert res == [True]
+            except BaseException as exc:
+                errors.append(exc)
+
+        wt = threading.Thread(target=_bg_put)
+        wt.start()
+        for _ in range(4):
+            assert backend_a.is_exist_batch(["k1", "k2"]) == [True, True]
+        wt.join(timeout=5.0)
+        assert not wt.is_alive()
+        assert not errors
     finally:
         backend_a.close()
         backend_b.close()
