@@ -4554,6 +4554,34 @@ def sparse_mla_seq_shared_npu(
                 width=width,
             )
             return out, True
+    if (
+        ao_seq.device.type == "npu"
+        and ao_seq.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and dim == 512
+        and ao_seq.is_contiguous()
+        and lse_seq.is_contiguous()
+        and out.is_contiguous()
+        and attn_sink.is_contiguous()
+    ):
+        from zstep_worker.kernels_ascend.triton_mhc import (
+            is_triton_mhc_available,
+            triton_mla_sink_inv_rope_64,
+        )
+
+        if is_triton_mhc_available():
+            has_any_u8 = has_any.reshape(rows).contiguous().to(torch.int8)
+            triton_mla_sink_inv_rope_64(
+                ao_seq,
+                lse_seq,
+                attn_sink,
+                has_any_u8,
+                out,
+                width=width,
+                cos_sin=cos_sin,
+                positions_i32=positions_i32,
+            )
+            return out, (cos_sin is not None and positions_i32 is not None)
     lse_2d = lse_seq.squeeze(-1).transpose(1, 2).reshape(rows, hq).float()
     sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
     sink_scale = torch.where(
@@ -5185,14 +5213,10 @@ def dsv41_moe_forward(
         acc = None
 
     use_ep_slice = expert_end_id > expert_start_id
-    if use_ep_slice:
+    if use_ep_slice and not use_gmm_mxfp4_fast:
         local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
-        local_topk_ids = (
-            None
-            if use_gmm_mxfp4_fast
-            else torch.where(
-                local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
-            )
+        local_topk_ids = torch.where(
+            local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
         )
         local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
     else:
@@ -5303,7 +5327,31 @@ def dsv41_moe_forward(
             output_dtype=x_norm.dtype,
         )[0]
         if use_ep_slice:
-            assert local_mask is not None
+            if (
+                not run_shared
+                and y_sorted.dtype == torch.bfloat16
+                and out.dtype == torch.bfloat16
+                and (hidden % 1024) == 0
+                and y_sorted.is_contiguous()
+                and expanded_row_idx.is_contiguous()
+                and topk_w.is_contiguous()
+                and out.is_contiguous()
+            ):
+                from zstep_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_moe_unpermute_ep,
+                )
+
+                if is_triton_mhc_available():
+                    triton_moe_unpermute_ep(
+                        y_sorted,
+                        expanded_row_idx,
+                        topk_w,
+                        out,
+                    )
+                    return out
+            local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
+            local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
             n_act = rows * top_k
             if y_pad_buf is not None and int(y_pad_buf.shape[0]) >= n_act + 1:
                 y_pad = y_pad_buf[: n_act + 1]
@@ -5450,7 +5498,31 @@ def dsv41_moe_forward(
                 group_list_type=0,
             )[0]
         if use_ep_slice:
-            assert local_mask is not None
+            if (
+                not run_shared
+                and y_sorted.dtype == torch.bfloat16
+                and out.dtype == torch.bfloat16
+                and (hidden % 1024) == 0
+                and y_sorted.is_contiguous()
+                and expanded_row_idx.is_contiguous()
+                and topk_w.is_contiguous()
+                and out.is_contiguous()
+            ):
+                from zstep_worker.kernels_ascend.triton_mhc import (
+                    is_triton_mhc_available,
+                    triton_moe_unpermute_ep,
+                )
+
+                if is_triton_mhc_available():
+                    triton_moe_unpermute_ep(
+                        y_sorted,
+                        expanded_row_idx,
+                        topk_w,
+                        out,
+                    )
+                    return out
+            local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
+            local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
             # Append a single zero row at index `rows * top_k` and map `-1` sentinel
             # indices to it so native `npu_moe_token_unpermute` is 100% immune to
             # out-of-bounds reads and `0.0 * NaN` (even when 0 local experts match),

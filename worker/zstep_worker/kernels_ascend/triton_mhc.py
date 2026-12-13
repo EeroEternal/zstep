@@ -322,6 +322,91 @@ if _HAS_TRITON:
         tl.store(x_base + pair * 2, y0.to(tl.bfloat16))
         tl.store(x_base + pair * 2 + 1, y1.to(tl.bfloat16))
 
+    @triton.jit
+    def _moe_unpermute_ep_kernel(
+        y_sorted_ptr,
+        eri_ptr,
+        w_ptr,
+        out_ptr,
+        n_rows,
+        top_k: tl.constexpr,
+        hidden: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        if r >= n_rows:
+            return
+        eri_base = eri_ptr + r * top_k
+        w_base = w_ptr + r * top_k
+        o_base = out_ptr + r * hidden
+        block_h: tl.constexpr = 1024
+        for d0 in tl.static_range(0, hidden, block_h):
+            offs = d0 + tl.arange(0, block_h)
+            acc = tl.zeros((block_h,), dtype=tl.float32)
+            for k in tl.static_range(0, top_k):
+                idx = tl.load(eri_base + k)
+                if idx >= 0:
+                    wk = tl.load(w_base + k).to(tl.float32)
+                    yk = tl.load(y_sorted_ptr + idx * hidden + offs).to(tl.float32)
+                    acc += wk * yk
+            tl.store(o_base + offs, acc.to(tl.bfloat16))
+
+    @triton.jit
+    def _mla_sink_inv_rope_64_kernel(
+        ao_ptr,
+        lse_ptr,
+        sink_ptr,
+        has_any_ptr,
+        cos_sin_ptr,
+        pos_ptr,
+        out_ptr,
+        n_rows,
+        width,
+        hq: tl.constexpr,
+        dim: tl.constexpr,
+        has_rope: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        r = pid // hq
+        h = pid % hq
+        if r >= n_rows:
+            return
+        b = r // width
+        w = r % width
+        has_any_val = tl.load(has_any_ptr + r)
+        lse_val = tl.load(lse_ptr + (b * hq + h) * width + w).to(tl.float32)
+        sink_val = tl.load(sink_ptr + h).to(tl.float32)
+        scale = tl.where(has_any_val != 0, tl.sigmoid(lse_val - sink_val), 0.0)
+
+        base = (r * hq + h) * dim
+        if has_rope:
+            offs256 = tl.arange(0, 256)
+            v0 = tl.load(ao_ptr + base + offs256).to(tl.float32)
+            tl.store(out_ptr + base + offs256, (v0 * scale).to(tl.bfloat16))
+            offs128 = 256 + tl.arange(0, 128)
+            v1 = tl.load(ao_ptr + base + offs128).to(tl.float32)
+            tl.store(out_ptr + base + offs128, (v1 * scale).to(tl.bfloat16))
+            offs64 = 384 + tl.arange(0, 64)
+            v2 = tl.load(ao_ptr + base + offs64).to(tl.float32)
+            tl.store(out_ptr + base + offs64, (v2 * scale).to(tl.bfloat16))
+
+            p = tl.load(pos_ptr + r).to(tl.int64)
+            p = tl.maximum(p, 0)
+            pair = tl.arange(0, 32)
+            cs_base = cos_sin_ptr + p * 64
+            cos_v = tl.load(cs_base + pair * 2).to(tl.float32)
+            sin_v = -tl.load(cs_base + pair * 2 + 1).to(tl.float32)
+            tail = base + (dim - 64)
+            x0 = tl.load(ao_ptr + tail + pair * 2).to(tl.float32) * scale
+            x1 = tl.load(ao_ptr + tail + pair * 2 + 1).to(tl.float32) * scale
+            y0 = x0 * cos_v - x1 * sin_v
+            y1 = x0 * sin_v + x1 * cos_v
+            tl.store(out_ptr + tail + pair * 2, y0.to(tl.bfloat16))
+            tl.store(out_ptr + tail + pair * 2 + 1, y1.to(tl.bfloat16))
+        else:
+            offs512 = tl.arange(0, 512)
+            v = tl.load(ao_ptr + base + offs512).to(tl.float32)
+            tl.store(out_ptr + base + offs512, (v * scale).to(tl.bfloat16))
+
 
 def is_triton_mhc_available() -> bool:
     return _HAS_TRITON
@@ -475,3 +560,60 @@ def triton_rope_inplace_64(
         bool(inverse),
     )
     return x
+
+
+def triton_moe_unpermute_ep(
+    y_sorted: torch.Tensor,
+    expanded_row_idx: torch.Tensor,
+    topk_w: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """Fused 1-pass EP MoE unpermute + FP32 weighted sum directly into `out`."""
+    rows = int(out.shape[0])
+    hidden = int(out.shape[1])
+    top_k = int(topk_w.shape[1])
+    _moe_unpermute_ep_kernel[(rows,)](
+        y_sorted,
+        expanded_row_idx,
+        topk_w,
+        out,
+        rows,
+        top_k,
+        hidden,
+    )
+    return out
+
+
+def triton_mla_sink_inv_rope_64(
+    ao_seq: torch.Tensor,
+    lse_seq: torch.Tensor,
+    attn_sink: torch.Tensor,
+    has_any: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    width: int,
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Fused post-FIA attention sink scaling + optional inverse interleaved RoPE-64."""
+    rows = int(out.shape[0])
+    hq = int(out.shape[1])
+    dim = int(out.shape[2])
+    has_rope = cos_sin is not None and positions_i32 is not None
+    cs_arg = cos_sin if cos_sin is not None else attn_sink
+    pos_arg = positions_i32 if positions_i32 is not None else has_any
+    _mla_sink_inv_rope_64_kernel[(rows * hq,)](
+        ao_seq,
+        lse_seq,
+        attn_sink,
+        has_any,
+        cs_arg,
+        pos_arg,
+        out,
+        rows,
+        int(width),
+        hq,
+        dim,
+        has_rope,
+    )
+    return out
