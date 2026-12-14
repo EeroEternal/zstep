@@ -492,6 +492,8 @@ def test_ascend_runtime_config_roundtrip_all_fields() -> None:
         "ZSTEP_ASCEND_MEGA_SHARED_FUSION": "0",
         "ZSTEP_ASCEND_MXFP8_DENSE": "0",
         "ZSTEP_ASCEND_MXFP4_GMM": "0",
+        "ZSTEP_ASCEND_EP8_SP_MOE": "0",
+        "ZSTEP_ASCEND_EP8_SP_MOE_MIN_ROWS": "64",
         "ZSTEP_ASCEND_ENGRAM_CPU_OFFLOAD": "1",
         "ZSTEP_ASCEND_AUX_AIV_CAP": "32",
         "ZSTEP_ASCEND_CUBE_MOE": "1",
