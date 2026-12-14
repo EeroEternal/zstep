@@ -320,10 +320,11 @@ class WorkerRuntimeConfig:
     ascend_flash_offload_hot_pages: int = 0
     ascend_allow_synthetic_weights: bool = False
     ascend_observe_path: str = ""
-    ascend_graph_tiers: tuple[int, ...] = (256, 384, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    ascend_graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
     ascend_no_aclnn: bool = False
     ascend_aot_ops_lib: str = ""
     ascend_p2p_bootstrap_mode: str = "auto"
+    ascend_scheduler_attention_dp_width: int = 0
 
     @classmethod
     def from_env(
@@ -625,6 +626,7 @@ class WorkerRuntimeConfig:
             ascend_no_aclnn=ascend.no_aclnn,
             ascend_aot_ops_lib=ascend.aot_ops_lib,
             ascend_p2p_bootstrap_mode=ascend.p2p_bootstrap_mode,
+            ascend_scheduler_attention_dp_width=ascend.scheduler_attention_dp_width,
         )
 
     @property
@@ -728,6 +730,7 @@ class WorkerRuntimeConfig:
             no_aclnn=self.ascend_no_aclnn,
             aot_ops_lib=self.ascend_aot_ops_lib,
             p2p_bootstrap_mode=self.ascend_p2p_bootstrap_mode,
+            scheduler_attention_dp_width=self.ascend_scheduler_attention_dp_width,
         )
 
     def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:
