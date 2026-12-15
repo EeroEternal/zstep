@@ -509,11 +509,11 @@ def sample_tp8_logits(
             return final_tokens, sampled_logits, ru_ids.to(torch.int32), runner_up_logits
         return final_tokens
     safe_temp = torch.clamp(temperatures.float(), min=1e-6).unsqueeze(-1)
-    scaled = logits_f32 / safe_temp
 
     if no_truncation_hint:
         # Exact categorical sampling without sorting the full vocabulary: when
         # every row has top_k <= 0 and top_p >= 1.0, no truncation is applied.
+        scaled = logits_f32 / safe_temp
         probs = torch.softmax(scaled, dim=-1)
         raw_cdf = torch.cumsum(probs, dim=-1)
         total_prob = raw_cdf[:, -1:]
@@ -529,14 +529,26 @@ def sample_tp8_logits(
         greedy_tokens, _, second_greedy_tokens, _ = _deterministic_greedy_top2(
             logits_f32, return_top2=return_top2
         )
-        if 0 < max_top_k_hint < vocab_dim:
+        # Match distributed Top-K tie-breaking strictly: sort raw logits by (-logit, +global_id)
+        # before scaling by temperature so every row's prefix `[:top_k[i]]` is bit-identical
+        # across distributed (`<=128`), fallback finite Top-K (`>128`), and full-vocab (`top_k=0`).
+        if 0 < max_top_k_hint < vocab_dim and vocab_dim < (1 << 30):
             sort_dim = min(vocab_dim, max(2, max_top_k_hint))
-            sorted_logits, sorted_indices = torch.topk(
-                scaled, k=sort_dim, dim=-1, largest=True, sorted=True
+            top_raw, sorted_indices = _deterministic_topk_with_ids(
+                logits_f32, None, k=sort_dim
             )
         else:
             sort_dim = vocab_dim
-            sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
+            clean_logits = torch.where(
+                torch.isnan(logits_f32),
+                torch.full_like(logits_f32, float("-inf")),
+                logits_f32,
+            )
+            clean_logits = clean_logits + 0.0
+            top_raw, sorted_indices = torch.sort(
+                clean_logits, dim=-1, descending=True, stable=True
+            )
+        sorted_logits = top_raw / safe_temp
         rank_idx = torch.arange(sort_dim, device=logits_f32.device, dtype=torch.int32).unsqueeze(0)
 
         eff_top_k = torch.where(
