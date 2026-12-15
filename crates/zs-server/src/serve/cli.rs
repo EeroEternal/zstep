@@ -477,6 +477,7 @@ impl ServeArgs {
             .map(|b| b.trim().to_ascii_lowercase())
             .filter(|b| !b.is_empty());
         let is_ascend_backend = zs_scheduler::is_ascend_backend_name(normalized_backend.as_deref());
+        let is_dcu_backend = zs_scheduler::is_dcu_backend_name(normalized_backend.as_deref());
         let auto_dp_width = if is_dsv41 && is_ascend_backend {
             resolve_ascend_attention_dp_width(
                 env_ascend_dp_size,
@@ -566,6 +567,10 @@ impl ServeArgs {
         } else if is_qwen4 && is_ascend_backend {
             Some(
                 "--enable-prefix-caching is not yet supported for Qwen4 on Ascend backend; omit it or pass --no-enable-prefix-caching",
+            )
+        } else if is_dcu_backend {
+            Some(
+                "--enable-prefix-caching is not yet supported on Hygon DCU backend (GDN/Conv/PLE recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",
             )
         } else {
             None
@@ -805,6 +810,12 @@ impl ServeArgs {
         }
         if speculative_method == SpeculativeMethod::Mtp && (is_dsv41 || is_hy4) {
             return Err("--speculative-method mtp requires a Qwen3.5 or Qwen4 runner".to_owned());
+        }
+        if is_dcu_backend && speculative.enabled() {
+            return Err(format!(
+                "--speculative-method {} is not yet supported on Hygon DCU backend; omit it or pass --speculative-method none",
+                speculative_method.as_str()
+            ));
         }
         if speculative.enabled()
             && max_step_tokens < max_seqs * (speculative.num_speculative_tokens as u32 + 1)

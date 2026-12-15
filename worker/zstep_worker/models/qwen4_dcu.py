@@ -311,6 +311,16 @@ class Qwen4DcuStepRunner:
         self.world_size = int(self.geometry.world_size)
         self.is_result_rank = self.rank == 0
         self.runtime_config = runtime_config
+        if int(getattr(runtime_config, "num_recurrent_checkpoints", 0)) > 0:
+            raise RuntimeError(
+                "Automatic Prefix Caching (APC) recurrent state checkpointing is not yet supported "
+                "on Qwen4DcuStepRunner; pass --no-enable-prefix-caching"
+            )
+        if str(getattr(runtime_config, "spec_method", "none")).strip().lower() != "none":
+            raise RuntimeError(
+                f"Speculative decoding (spec_method={runtime_config.spec_method!r}) is not yet "
+                "supported on Qwen4DcuStepRunner"
+            )
         self.dcu_config: DcuRuntimeConfig = runtime_config.dcu
         self.cfg = Qwen4DcuModelConfig.from_model_dir(self.model_dir)
         self._closed = False
@@ -2243,7 +2253,19 @@ class Qwen4DcuStepRunner:
         self.start_events[parity].record()
 
         flags = int(header.flags)
+        if int(getattr(header, "is_dspark_verify", 0)) != 0:
+            raise RuntimeError(
+                "Speculative verification steps are not yet supported on Qwen4DcuStepRunner"
+            )
         is_decode = bool(flags & STEP_FLAG_DECODE_ONLY) and total_tokens == num_seqs
+        if not is_decode:
+            if bool(np.any(plan.compressor_slot_ids(num_seqs) >= 0)) or bool(
+                np.any(plan.replay_mask(total_tokens) != 0xFF)
+            ):
+                raise RuntimeError(
+                    "Automatic Prefix Caching (APC) state save/restore is not yet supported on "
+                    "Qwen4DcuStepRunner; pass --no-enable-prefix-caching"
+                )
         use_dev_tok = bool(flags & STEP_FLAG_DEVICE_TOKENS) and is_decode
         is_sampling = bool(flags & STEP_FLAG_SAMPLING)
         is_penalty = bool(flags & STEP_FLAG_PENALTY)

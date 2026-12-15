@@ -38,7 +38,6 @@ SUPPORTED_MODEL_BACKENDS: dict[tuple[str, str], str] = supported_model_backends_
 
 __all__ = [
     "DeepSeekV41AscendStepRunner",
-    "DeepSeekV41DcuStepRunner",
     "DeepSeekV41SailStepRunner",
     "DeepSeekV41Sm120StepRunner",
     "Hy4FlashStepRunner",
@@ -116,10 +115,6 @@ def __getattr__(name: str):
         from zstep_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
 
         return DeepSeekV41AscendStepRunner
-    if name == "DeepSeekV41DcuStepRunner":
-        from zstep_worker.models.deepseek_v41_dcu import DeepSeekV41DcuStepRunner
-
-        return DeepSeekV41DcuStepRunner
     if name == "Qwen4DcuStepRunner":
         from zstep_worker.models.qwen4_dcu import Qwen4DcuStepRunner
 

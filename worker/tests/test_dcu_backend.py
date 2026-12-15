@@ -12,6 +12,7 @@ import re
 import pytest
 
 from zstep_worker.capabilities import (
+    UnsupportedCombinationError,
     lookup_capability,
     run_startup_diagnostics,
 )
@@ -117,21 +118,21 @@ def test_dcu_backend_resolution_and_capability_matrix(tmp_path: Path) -> None:
         "dcu",
         "Qwen4DcuStepRunner",
     )
-    assert resolve_step_runner_spec("deepseek_v41", rc_auto, hip_available=True) == (
-        "dcu",
-        "DeepSeekV41DcuStepRunner",
-    )
+    with pytest.raises(UnsupportedCombinationError):
+        resolve_step_runner_spec("deepseek_v41", rc_auto, hip_available=True)
+
+    cap_q35 = lookup_capability("dcu", "qwen3_5")
+    assert cap_q35.runner_class == "Qwen35DenseDcuStepRunner"
+    assert cap_q35.supported_precisions == ("bf16",)
+    assert cap_q35.supports_apc is False
+    assert cap_q35.supports_spec_methods == ("none",)
 
     cap_q4 = lookup_capability("dcu", "qwen4_moe")
     assert cap_q4.runner_class == "Qwen4DcuStepRunner"
     assert cap_q4.required_page_block_tokens == 16
-    assert "mtp" in cap_q4.supports_spec_methods
-
-    cap_ds = lookup_capability("dcu", "deepseek_v41")
-    assert cap_ds.runner_class == "DeepSeekV41DcuStepRunner"
-    assert cap_ds.required_page_block_tokens == 128
-    assert "dspark" in cap_ds.supports_spec_methods
-    assert "mxfp4" in cap_ds.supported_precisions
+    assert cap_q4.supported_precisions == ("bf16",)
+    assert cap_q4.supports_apc is False
+    assert cap_q4.supports_spec_methods == ("none",)
 
     model_dir = tmp_path / "qwen4"
     model_dir.mkdir()
@@ -145,12 +146,23 @@ def test_dcu_backend_resolution_and_capability_matrix(tmp_path: Path) -> None:
         backend="bw1000",
         world_size=8,
         pp_size=1,
-        spec_method="mtp",
+        spec_method="none",
         page_block_tokens=16,
     )
     assert diag.ok, diag.format_report()
     assert diag.backend == "dcu"
     assert diag.runner_class == "Qwen4DcuStepRunner"
+
+    diag_mtp = run_startup_diagnostics(
+        model_dir=model_dir,
+        backend="bw1000",
+        world_size=8,
+        pp_size=1,
+        spec_method="mtp",
+        page_block_tokens=16,
+    )
+    assert not diag_mtp.ok
+    assert any("spec_method" in e for e in diag_mtp.errors)
 
 
 def test_dcu_hip_csrc_exports_and_fingerprint() -> None:

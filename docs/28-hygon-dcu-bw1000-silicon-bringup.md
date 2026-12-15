@@ -1,6 +1,6 @@
 # 28 — Hygon DCU `BW1000_H` (`gfx936`, DTK 26.10) Silicon Bring-Up & Kernel Optimization Report
 
-This document records the measured silicon characterization, custom HIP C++ kernel optimizations, real end-to-end `Qwen3.5-0.8B` serving benchmarks (Gen-0 -> Gen-1 -> Gen-2, TP=1 & TP=2 HSW P2P vs RCCL and official `vLLM 0.21.0`), and explicit capability boundaries for the isolated `zstep` `dcu` backend (`worker/zstep_worker/kernels_dcu/`, `worker/zstep_worker/dcu_config.py`, `Qwen35DenseDcuStepRunner`, `Qwen4DcuStepRunner`, `DeepSeekV41DcuStepRunner`).
+This document records the measured silicon characterization, custom HIP C++ kernel optimizations, real end-to-end `Qwen3.5-0.8B` and `Qwen4-35B-A3B` serving benchmarks, and explicit capability boundaries for the isolated `zstep` `dcu` backend (`worker/zstep_worker/kernels_dcu/`, `worker/zstep_worker/dcu_config.py`, `Qwen35DenseDcuStepRunner`, `Qwen4DcuStepRunner`).
 
 ---
 
@@ -164,4 +164,7 @@ With device-side monotonic barrier counters in fine-grained IPC memory (`zstep_d
 5. **DTK 26.10 RCCL 2.27.7 8-GPU `/tmp/topo.xml` bug**: On 8-GPU hosts, RCCL 2.27.7 auto-generates `/tmp/topo.xml` omitting `arch="x86_64"` on `<cpu numaid="...">` and then fails its own parser (`Attribute arch of node cpu not found`). Supply `NCCL_TOPO_FILE` with `arch="x86_64"` attributes on `<cpu>` nodes.
 6. **`vllm:0.28.1-ubuntu22.04-dtk2610-py3.12` capability note**: The vendor image ships `vllm_hcu` `Qwen4ExpForConditionalGeneration` (requiring `--hf-overrides` for `qwen4_moe`) and enforces `Model Runner V2` (which requires Triton), but dual `triton-3.6.0+dtk2610` / `triton-3.9.0` dist-info causes `0 active Triton drivers`, preventing out-of-the-box `vLLM 0.28.1` execution on `Qwen4-35B-A3B`. `zstep` has zero Triton/vLLM dependency and executes natively out of the box.
 7. **Header invariant (`DTK 26.10`)**: Standalone HIP translation units targeting `hip_bfloat16` must include `<hip/hip_bfloat16.h>` (`<hip/hip_bf16.h>` declares only `__hip_bfloat16`).
-8. **Pending `DeepSeek-V4.1-Flash` real-weight E2E**: `Qwen3.5-0.8B` (`TP=1/2`) and `Qwen4-35B-A3B` (`TP=4/8`) are now full real-weight E2E verified on `BW1000_H`; `DeepSeek-V4.1-Flash` awaits checkpoint staging.
+8. **Explicit Unverified Feature Boundaries (Fail-Stop)**:
+   - **`DeepSeek-V4.1-Flash` on DCU**: Not yet implemented or registered in `CAPABILITY_MATRIX` (`lookup_capability("dcu", "deepseek_v41")` fails fast with `UnsupportedCombinationError`).
+   - **Automatic Prefix Caching (APC) & Speculative Decoding (MTP / DSpark)**: Both `Qwen35DenseDcuStepRunner` and `Qwen4DcuStepRunner` declare `supports_apc=False` and `supports_spec_methods=("none",)` and fail-stop at both `zs-server` CLI and worker startup/launch until GDN/Conv/PLE recurrent state restore and speculative draft/verify are implemented and verified.
+   - **Device visibility (`HIP_VISIBLE_DEVICES` vs `ROCR_VISIBLE_DEVICES` on `DTK 26.10`)**: Verified on `8 × BW1000_H` (`DTK 26.10`): setting both `HIP_VISIBLE_DEVICES=4,5,6,7` and `ROCR_VISIBLE_DEVICES=4,5,6,7` causes double-filtering (`RuntimeError: No CUDA GPUs are available`), whereas `HIP_VISIBLE_DEVICES=4,5,6,7` (without `ROCR_VISIBLE_DEVICES`) cleanly exposes all 4 physical DCUs.
