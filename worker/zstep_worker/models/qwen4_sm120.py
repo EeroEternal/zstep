@@ -3628,16 +3628,16 @@ class Qwen4StepRunner:
                     bucket=bucket,
                     used_graph=used_decode_graph,
                 )
-                ar_algo = (
-                    "local_tp1"
-                    if self.communicator is None
-                    else ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
-                )
+                dec_numel = bucket * self.config.hidden_size
+                if self.communicator is None:
+                    ar_cfg, ar_algo = "local_tp1", "local_tp1"
+                else:
+                    ar_cfg, ar_algo = self.communicator.describe_allreduce_audit(dec_numel)
                 self.exec_auditor.record_collective(
                     op_name="all_reduce_decode",
-                    algo_configured="local_tp1" if self.world_size == 1 else "shm_v5_pxb",
+                    algo_configured=ar_cfg,
                     algo_executed=ar_algo,
-                    payload_bytes=bucket * self.config.hidden_size * 2,
+                    payload_bytes=dec_numel * 2,
                     is_fallback=False,
                 )
             if is_sampling:
@@ -3818,16 +3818,16 @@ class Qwen4StepRunner:
                         bucket=v_bucket,
                         used_graph=True,
                     )
-                    ar_algo = (
-                        "local_tp1"
-                        if self.communicator is None
-                        else ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
-                    )
+                    ver_numel = rows * self.config.hidden_size
+                    if self.communicator is None:
+                        ar_cfg, ar_algo = "local_tp1", "local_tp1"
+                    else:
+                        ar_cfg, ar_algo = self.communicator.describe_allreduce_audit(ver_numel)
                     self.exec_auditor.record_collective(
                         op_name="all_reduce_verify",
-                        algo_configured="local_tp1" if self.world_size == 1 else "shm_v5_pxb",
+                        algo_configured=ar_cfg,
                         algo_executed=ar_algo,
-                        payload_bytes=rows * self.config.hidden_size * 2,
+                        payload_bytes=ver_numel * 2,
                         is_fallback=False,
                     )
                 self._copy_out_io_to_host(num_sample, parity)
@@ -3958,19 +3958,16 @@ class Qwen4StepRunner:
                     step_numel = total_tokens * self.config.hidden_size
                     used_shm = step_numel <= self.shm_max_ar_numel
                     if self.communicator is None:
-                        ar_algo = "local_tp1"
+                        ar_cfg, ar_algo = "local_tp1", "local_tp1"
                     else:
-                        ar_algo = (
-                            ("shm_v5_pxb" if self.communicator.pxb_enabled else "shm_v5")
-                            if used_shm
-                            else "nccl"
-                        )
+                        ar_cfg, shm_algo = self.communicator.describe_allreduce_audit(step_numel)
+                        ar_algo = shm_algo if used_shm else "nccl"
                     self.exec_auditor.record_collective(
                         op_name="all_reduce_prefill",
-                        algo_configured="local_tp1" if self.world_size == 1 else "shm_v5_pxb",
+                        algo_configured=ar_cfg,
                         algo_executed=ar_algo,
                         payload_bytes=step_numel * 2,
-                        is_fallback=False,
+                        is_fallback=not used_shm and self.communicator is not None,
                         fallback_reason="payload_exceeds_shm_cap" if ar_algo == "nccl" else "",
                     )
                 self._run_prefill_varlen_forward(

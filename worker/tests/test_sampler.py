@@ -914,3 +914,218 @@ def test_sampler_negative_and_neginf_logprob_bits_shm_roundtrip(
         assert logprob_u32s[1] == expected_neginf_u32
         assert struct.unpack("<f", struct.pack("<I", logprob_u32s[0]))[0] == pytest.approx(-2.5)
         assert struct.unpack("<f", struct.pack("<I", logprob_u32s[1]))[0] == float("-inf")
+
+
+@pytest.mark.parametrize(
+    "device_str",
+    ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"],
+)
+def test_dist_topk_deterministic_top2_ties_and_padding_parity(
+    device_str: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Simulated 8-rank TP distributed Top-K must preserve deterministic lowest-ID Top-2
+    across all-zero ties, all-`-inf`, single-valid-token, cross-rank ties, intra-rank ties,
+    mixed greedy/stochastic rows, and padded vocabularies."""
+    import zstep_worker.sampler as sampler_mod
+
+    device = torch.device(device_str)
+    world_size = 8
+    local_v = 64
+
+    def run_simulated_tp8(
+        full_logits: torch.Tensor,
+        *,
+        temperatures: torch.Tensor,
+        top_p: torch.Tensor,
+        top_k: torch.Tensor,
+        rng_seeds: torch.Tensor,
+        vocab_size: int | None,
+        max_top_k_hint: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        shards = [
+            full_logits[:, r * local_v : (r + 1) * local_v].contiguous() for r in range(world_size)
+        ]
+
+        # Run distributed Top-K across all 8 simulated ranks by intercepting all_gather_into_tensor.
+        # First collect each rank's packed local tensor, then replay with all gathered packets.
+        captured_packets: list[torch.Tensor | None] = [None] * world_size
+        phase = {"collect": True, "rank": 0}
+
+        class _CollectStop(Exception):
+            pass
+
+        def fake_get_rank(group: object = None) -> int:
+            del group
+            return phase["rank"]
+
+        def fake_all_gather(
+            output_tensor: torch.Tensor,
+            input_tensor: torch.Tensor,
+            group: object = None,
+        ) -> None:
+            del group
+            if phase["collect"]:
+                captured_packets[phase["rank"]] = input_tensor.clone()
+                raise _CollectStop()
+            for r in range(world_size):
+                pkt = captured_packets[r]
+                assert pkt is not None
+                output_tensor[r].copy_(pkt)
+
+        monkeypatch.setattr(sampler_mod.dist, "get_rank", fake_get_rank)
+        monkeypatch.setattr(sampler_mod.dist, "all_gather_into_tensor", fake_all_gather)
+
+        sentinel_group = object()
+        for r in range(world_size):
+            phase["collect"] = True
+            phase["rank"] = r
+            try:
+                sample_tp8_logits(
+                    shards[r],
+                    temperatures=temperatures,
+                    top_p=top_p,
+                    top_k=top_k,
+                    rng_seeds=rng_seeds,
+                    tp_group=sentinel_group,
+                    world_size=world_size,
+                    vocab_size=vocab_size,
+                    return_top2=True,
+                    max_top_k_hint=max_top_k_hint,
+                    no_truncation_hint=False,
+                )
+            except _CollectStop:
+                pass
+
+        outputs_by_rank = []
+        for r in range(world_size):
+            phase["collect"] = False
+            phase["rank"] = r
+            res = sample_tp8_logits(
+                shards[r],
+                temperatures=temperatures,
+                top_p=top_p,
+                top_k=top_k,
+                rng_seeds=rng_seeds,
+                tp_group=sentinel_group,
+                world_size=world_size,
+                vocab_size=vocab_size,
+                return_top2=True,
+                max_top_k_hint=max_top_k_hint,
+                no_truncation_hint=False,
+            )
+            outputs_by_rank.append(res)
+        # All 8 ranks must produce bit-identical results.
+        for r in range(1, world_size):
+            for idx in range(4):
+                assert torch.equal(outputs_by_rank[r][idx], outputs_by_rank[0][idx])
+        return outputs_by_rank[0]
+
+    # Case 1: Reviewer's exact repro + adversarial tie/edge rows in one mixed batch (top_k=2).
+    # Row 0: all zeros, greedy (T=0.0) -> must return top1=0, top2=1, logits=(0, 0).
+    # Row 1: all zeros, stochastic (T=1.0, top_k=2) -> must pick from {0, 1} deterministically.
+    # Row 2: cross-rank tie at +4.0 (rank 2 tok 17 = 145, rank 5 tok 3 = 323), greedy -> (145, 323).
+    # Row 3: intra-rank tie at +4.0 (rank 3 tok 5 = 197, rank 3 tok 12 = 204), greedy -> (197, 204).
+    # Row 4: all -inf, greedy -> (0, 1), logits=(-inf, -inf).
+    # Row 5: single finite logit (-2.5) at rank 7 tok 5 (453), greedy -> (453, 0).
+    # Row 6: single finite logit (-2.5) at rank 0 tok 0 (0), greedy -> (0, 1).
+    full_v = world_size * local_v
+    logits = torch.zeros((7, full_v), dtype=torch.float32, device=device)
+    logits[2].fill_(-10.0)
+    logits[2, 2 * local_v + 17] = 4.0
+    logits[2, 5 * local_v + 3] = 4.0
+    logits[3].fill_(-10.0)
+    logits[3, 3 * local_v + 5] = 4.0
+    logits[3, 3 * local_v + 12] = 4.0
+    logits[4].fill_(float("-inf"))
+    logits[5].fill_(float("-inf"))
+    logits[5, 7 * local_v + 5] = -2.5
+    logits[6].fill_(float("-inf"))
+    logits[6, 0] = -2.5
+
+    temps = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=device)
+    top_p = torch.full((7,), 0.95, dtype=torch.float32, device=device)
+    top_k = torch.full((7,), 2, dtype=torch.int32, device=device)
+    seeds = torch.arange(7, dtype=torch.int64, device=device) * 131 + 7
+
+    dist_out = run_simulated_tp8(
+        logits,
+        temperatures=temps,
+        top_p=top_p,
+        top_k=top_k,
+        rng_seeds=seeds,
+        vocab_size=full_v,
+        max_top_k_hint=2,
+    )
+    ref_out = sample_tp8_logits(
+        logits,
+        temperatures=temps,
+        top_p=top_p,
+        top_k=top_k,
+        rng_seeds=seeds,
+        world_size=1,
+        vocab_size=full_v,
+        return_top2=True,
+        max_top_k_hint=0,
+        no_truncation_hint=False,
+    )
+    greedy_rows = torch.tensor([0, 2, 3, 4, 5, 6], dtype=torch.int64, device=device)
+    for idx, name in enumerate(("tokens", "logits", "ru_tokens", "ru_logits")):
+        assert torch.equal(dist_out[idx][greedy_rows], ref_out[idx][greedy_rows]), (
+            f"Case 1 greedy {name} mismatch"
+        )
+    # Row 1 is all-zero stochastic (T=1.0, top_k=2): distributed Top-K stably selects from {0, 1}.
+    assert dist_out[0][1].item() in (0, 1)
+    assert dist_out[1][1].item() == 0.0
+    assert dist_out[2][1].item() in (0, 1) and dist_out[2][1].item() != dist_out[0][1].item()
+    assert dist_out[0][0].item() == 0 and dist_out[2][0].item() == 1
+    assert dist_out[0][2].item() == 145 and dist_out[2][2].item() == 323
+    assert dist_out[0][3].item() == 197 and dist_out[2][3].item() == 204
+    assert dist_out[0][4].item() == 0 and dist_out[2][4].item() == 1
+    assert dist_out[0][5].item() == 453 and dist_out[2][5].item() == 0
+    assert dist_out[0][6].item() == 0 and dist_out[2][6].item() == 1
+
+    # Case 2: Padded vocabularies where invalid padding columns hold huge +999.0 logits.
+    for pad_vocab in (7 * local_v + 1, 7 * local_v + 5, 6 * local_v):
+        gen = torch.Generator(device="cpu").manual_seed(2026 + pad_vocab)
+        pad_logits = torch.randn((8, full_v), generator=gen, dtype=torch.float32).to(device)
+        pad_logits[:, pad_vocab:] = 999.0
+        # Include an all-zero greedy row and a cross-rank tie row under padded vocab.
+        pad_logits[0, :pad_vocab] = 0.0
+        pad_logits[1, :pad_vocab] = -5.0
+        pad_logits[1, local_v + 9] = 3.25
+        pad_logits[1, 4 * local_v + 2] = 3.25
+        pad_temps = torch.tensor(
+            [0.0, 0.0, 0.0, 0.7, 1.0, 0.8, 0.0, 1.0], dtype=torch.float32, device=device
+        )
+        pad_top_p = torch.full((8,), 0.95, dtype=torch.float32, device=device)
+        pad_top_k = torch.full((8,), 20, dtype=torch.int32, device=device)
+        pad_seeds = torch.arange(8, dtype=torch.int64, device=device) * 997 + 42
+
+        d_out = run_simulated_tp8(
+            pad_logits,
+            temperatures=pad_temps,
+            top_p=pad_top_p,
+            top_k=pad_top_k,
+            rng_seeds=pad_seeds,
+            vocab_size=pad_vocab,
+            max_top_k_hint=20,
+        )
+        r_out = sample_tp8_logits(
+            pad_logits,
+            temperatures=pad_temps,
+            top_p=pad_top_p,
+            top_k=pad_top_k,
+            rng_seeds=pad_seeds,
+            world_size=1,
+            vocab_size=pad_vocab,
+            return_top2=True,
+            max_top_k_hint=0,
+            no_truncation_hint=False,
+        )
+        for idx, name in enumerate(("tokens", "logits", "ru_tokens", "ru_logits")):
+            assert torch.equal(d_out[idx], r_out[idx]), f"pad_vocab={pad_vocab} {name} mismatch"
+        assert int(d_out[0].max().item()) < pad_vocab
+        assert int(d_out[2].max().item()) < pad_vocab
+        assert d_out[0][0].item() == 0 and d_out[2][0].item() == 1
+        assert d_out[0][1].item() == local_v + 9 and d_out[2][1].item() == 4 * local_v + 2

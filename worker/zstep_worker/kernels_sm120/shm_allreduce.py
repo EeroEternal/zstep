@@ -453,6 +453,24 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
                 mv[red_base + page_off] = 0
         mv.release()
 
+    def describe_allreduce_audit(self, numel: int) -> tuple[str, str]:
+        """Return `(algo_configured, algo_executed)` with topology/blocks/threads for auditing."""
+        if self._use_shm_v5 and self._dual_socket_hier:
+            num_vecs = max(0, int(numel)) // 8
+            launch_blocks = 4 if num_vecs <= 40960 else 32
+            stage = "shm_v5_hier2s_2stage" if num_vecs <= 1280 else "shm_v5_hier2s_3stage"
+            return (
+                "shm_v5_hier2s(dual_socket_non_p2p)",
+                f"{stage}(blocks={launch_blocks},threads=512)",
+            )
+        if self._use_shm_v5:
+            base = "shm_v5_pxb" if self._pxb_enabled else "shm_v5"
+            return (base, f"{base}(blocks={self.blocks},threads={self.threads})")
+        return (
+            "host_mapped_two_shot",
+            f"host_mapped_two_shot(blocks={self.blocks},threads={self.threads})",
+        )
+
     def all_reduce(self, input: torch.Tensor, *, output: torch.Tensor) -> torch.Tensor:
         """Reduce all rank inputs into `output` in a single CUDA-Graph-safe launch."""
         if self._closed:
@@ -531,7 +549,10 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
 
     def can_fuse_add_rmsnorm(self, input: torch.Tensor) -> bool:
         """Return True when `input` (`[rows, hidden]`) can run the 1-op `shm_v5` epilogue."""
-        if not self._use_shm_v5 or input.ndim != 2:
+        # Dual-socket `hier2s` uses dual-bank 5-peer done flags (`ring_depth=2`), whereas
+        # legacy `shm_v5_pxb_allreduce_add_rmsnorm` uses flat 8-peer done flags (`ring_depth=4`).
+        # Never mix protocols on the same communicator; route through unified `all_reduce` + norm.
+        if not self._use_shm_v5 or self._dual_socket_hier or input.ndim != 2:
             return False
         rows, hidden = int(input.shape[0]), int(input.shape[1])
         if rows <= 0 or hidden <= 0 or hidden % 8 != 0:
