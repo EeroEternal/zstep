@@ -70,7 +70,7 @@ def get_host_mapped_allreduce_extension():
     if _EXTENSION is None:
         os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "12.0")
         _EXTENSION = load_inline(
-            name="zstep_shm_allreduce_sm120_v37_ext",
+            name="zstep_shm_allreduce_sm120_v39_ext",
             cpp_sources=[_CPP_SOURCE],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -95,6 +95,7 @@ def get_host_mapped_allreduce_extension():
                 "launch_dspark_markov_top2_bf16",
                 "launch_tp8_argmax_gather_shm",
                 "launch_dspark_verify_prep",
+                "launch_shm_v5_allreduce_hier2s",
             ],
             extra_cflags=["-O3"],
             extra_cuda_cflags=[
@@ -270,6 +271,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
         self._mapping: mmap.mmap | None = None
         self._shm_path: str | None = None
         self._pxb_enabled: bool = False
+        self._dual_socket_hier: bool = False
         self._my_hbm_ptr: int = 0
         self._pt_hbm_ptr: int = 0
         self.pxb_slot_stride_bytes: int = 0
@@ -302,6 +304,15 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
                         want_pxb=enable_pxb_p2p,
                         pxb_max_elements=min(capacity_elements, max(8, pxb_max_elements)),
                     )
+                if world_size == 8 and not self._pxb_enabled:
+                    numa_nodes: list[int | None] = [None] * world_size
+                    dist.all_gather_object(
+                        numa_nodes, self.numa_topology.numa_node, group=exchange_group
+                    )
+                    lo = [n for n in numa_nodes[:4] if isinstance(n, int) and n >= 0]
+                    hi = [n for n in numa_nodes[4:] if isinstance(n, int) and n >= 0]
+                    if len(lo) == 4 and len(hi) == 4 and max(lo) < min(hi):
+                        self._dual_socket_hier = True
             else:
                 self.rank_stride_bytes = _align_up(capacity_elements * 2, 4096)
                 self.data_base_offset = 16384
@@ -350,6 +361,10 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
     @property
     def pxb_enabled(self) -> bool:
         return self._pxb_enabled
+
+    @property
+    def dual_socket_hier(self) -> bool:
+        return self._dual_socket_hier
 
     def _init_pxb_ipc(
         self,
@@ -450,6 +465,26 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
             return output
         stream_handle = torch.cuda.current_stream(self.device).cuda_stream
         if self._use_shm_v5:
+            if self._dual_socket_hier:
+                num_vecs = input.numel() // 8
+                small_regime = num_vecs <= 40960
+                launch_blocks = 4 if small_regime else 32
+                flag_base = 32 if small_regime else 0
+                use_3stage = 0 if num_vecs <= 1280 else 1
+                self._extension.launch_shm_v5_allreduce_hier2s(
+                    input,
+                    output,
+                    self.control,
+                    self._rank_shm_ptrs,
+                    self.slot_stride_bytes,
+                    self.rank,
+                    launch_blocks,
+                    512,
+                    flag_base,
+                    use_3stage,
+                    stream_handle,
+                )
+                return output
             # Keep `gridDim.x == self.blocks` invariant across every payload size so all
             # per-block ring step counters `control[0..blocks)` stay strictly in lockstep.
             self._extension.launch_shm_v5_pxb_allreduce(
