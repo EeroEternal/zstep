@@ -140,6 +140,7 @@ Lightweight CPU CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs
 * **[07 — Phase 3 / 3.5 DeepSeek-V4.1-Flash](docs/07-phase3-dsv41-6000d-benchmark.md)**: `DeepSeek-V4.1-Flash` (`8 × RTX 6000D`) `shm_v5` + piggyback mixed batching vs `vLLM 0.31.0`.
 * **[08 — Phase 3.5 Optimization Plan & Results](docs/08-phase3-dsv41-optimization-plan.md)**: APC metrology alignment, deterministic Top-2 logit audit, and before/after ablations.
 * **[09 — Online OpenAI Serving & Nebula Integration](docs/09-online-serving-nebula-plan.md)**: `zstep serve` HTTP/SSE lifecycle, operational probes, step-boundary RAII cancellation, and Nebula `engine_type = "zstep"` contract.
+* **[Docker Images (`deploy/docker/README.md`)](deploy/docker/README.md)**: self-contained SM120 (RTX 5090 `v0.35.0` / RTX 6000D), SAIL, and Ascend Docker builds plus Alibaba Cloud ACR / GHCR publishing.
 * **[10 — RSI Evolution Lessons](docs/10-rsi-evolution-lessons.md)**: CUDA Graph / SM120 / Triton / collective invariants enforced by `test_hotpath_ast_guards.py`.
 * **[14 — `8 × PPU-ZW810E` SAIL `DeepSeek-V4.1-Flash` Evolution Report](docs/14-ppu-zw810e-sail-dsv41-benchmark.md)**: Gen-1 → Gen-5 topology-aware pure-ICN `ring4_icn`, Tensor-Core paged indexer, `DSpark K=5` benchmarks, and `v1.6.1` policy/AR-grid alignment.
 * **[16 — `vllm bench serve` Online Benchmark Suite](docs/16-vllm-bench-serve-dsv41-6000d-benchmark.md)**: 62-run standardized `ShareGPT` concurrency/Poisson, RAG/Generation scenarios, P50/P90/P99 latencies, and SLO Goodput vs `vLLM 0.31.0`.
