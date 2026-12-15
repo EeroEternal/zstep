@@ -1129,3 +1129,124 @@ def test_dist_topk_deterministic_top2_ties_and_padding_parity(
         assert int(d_out[2].max().item()) < pad_vocab
         assert d_out[0][0].item() == 0 and d_out[2][0].item() == 1
         assert d_out[0][1].item() == local_v + 9 and d_out[2][1].item() == 4 * local_v + 2
+
+    # Case 3 (PR #301 round-2 review repro): Batch-composition invariance for stochastic Top-K.
+    # A target request (T=1.0, top_k=2, fixed seed) on BF16 all-zero logits AND multi-rank tied
+    # logits must sample the exact same token/logit/runner-up regardless of other co-batched
+    # requests' top_k (`[2, 2]` vs `[2, 20]` vs `[2, 48]`).
+    bf16_zeros_a = torch.zeros((2, full_v), dtype=torch.bfloat16, device=device)
+    bf16_zeros_b = torch.zeros((2, full_v), dtype=torch.bfloat16, device=device)
+    bf16_zeros_c = torch.zeros((2, full_v), dtype=torch.bfloat16, device=device)
+    for seed_val in (0, 1, 2, 7, 42, 999):
+        t_pair = torch.tensor([1.0, 1.0], dtype=torch.float32, device=device)
+        p_pair = torch.tensor([1.0, 1.0], dtype=torch.float32, device=device)
+        s_pair = torch.tensor([seed_val, seed_val + 100], dtype=torch.int64, device=device)
+        out_a = run_simulated_tp8(
+            bf16_zeros_a,
+            temperatures=t_pair,
+            top_p=p_pair,
+            top_k=torch.tensor([2, 2], dtype=torch.int32, device=device),
+            rng_seeds=s_pair,
+            vocab_size=full_v,
+            max_top_k_hint=2,
+        )
+        out_b = run_simulated_tp8(
+            bf16_zeros_b,
+            temperatures=t_pair,
+            top_p=p_pair,
+            top_k=torch.tensor([2, 20], dtype=torch.int32, device=device),
+            rng_seeds=s_pair,
+            vocab_size=full_v,
+            max_top_k_hint=20,
+        )
+        out_c = run_simulated_tp8(
+            bf16_zeros_c,
+            temperatures=t_pair,
+            top_p=p_pair,
+            top_k=torch.tensor([2, 48], dtype=torch.int32, device=device),
+            rng_seeds=s_pair,
+            vocab_size=full_v,
+            max_top_k_hint=48,
+        )
+        for idx, name in enumerate(("tokens", "logits", "ru_tokens", "ru_logits")):
+            assert torch.equal(out_a[idx][0:1], out_b[idx][0:1]), (
+                f"seed={seed_val} top_k=[2,2] vs [2,20] {name} drift!"
+            )
+            assert torch.equal(out_a[idx][0:1], out_c[idx][0:1]), (
+                f"seed={seed_val} top_k=[2,2] vs [2,48] {name} drift!"
+            )
+        assert out_a[0][0].item() in (0, 1)
+        assert out_b[0][1].item() in range(20)
+        assert out_c[0][1].item() in range(48)
+
+    # Case 4: Cross-rank tie clusters + special IEEE-754 values (-0.0, +0.0, -inf, +inf, NaN,
+    # negatives) verifying `_deterministic_topk_with_ids` order and batch-composition invariance.
+    edge_vals = torch.tensor(
+        [
+            [
+                float("nan"),
+                float("-inf"),
+                -1e20,
+                -2.0,
+                -2.0,
+                -1e-30,
+                -0.0,
+                0.0,
+                1e-30,
+                3.5,
+                3.5,
+                1e20,
+                float("inf"),
+                float("inf"),
+            ]
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    tv, ti = sampler_mod._deterministic_topk_with_ids(edge_vals, None, k=14)
+    # Expected strict order by (-clean_val, +id):
+    # +inf (12, 13), 1e20 (11), 3.5 (9, 10), 1e-30 (8), +/-0.0 (6, 7),
+    # -1e-30 (5), -2.0 (3, 4), -1e20 (2), -inf / nan (0, 1) -> indices 0 and 1 both map to -inf.
+    assert ti[0].tolist() == [12, 13, 11, 9, 10, 8, 6, 7, 5, 3, 4, 2, 0, 1]
+    assert torch.isinf(tv[0, 0]) and tv[0, 0] > 0
+    assert torch.isneginf(tv[0, 12]) and torch.isneginf(tv[0, 13])
+
+    # Cross-rank multi-tier ties: 32 tokens tied at +3.5 across all 8 ranks, 32 at -1.25.
+    tied = torch.full((4, full_v), -5.0, dtype=torch.bfloat16, device=device)
+    for r in range(world_size):
+        for off in (3, 11, 27, 45):
+            tied[:, r * local_v + off] = 3.5
+        for off in (1, 9, 19, 33):
+            tied[:, r * local_v + off] = -1.25
+    # Row 0: greedy (T=0.0), Row 1: stochastic top_k=2, Row 2: stochastic top_k=7, Row 3: companion
+    t_mix = torch.tensor([0.0, 0.8, 0.9, 1.0], dtype=torch.float32, device=device)
+    p_mix = torch.tensor([1.0, 0.95, 0.95, 0.95], dtype=torch.float32, device=device)
+    s_mix = torch.tensor([11, 22, 33, 44], dtype=torch.int64, device=device)
+    res_k7 = run_simulated_tp8(
+        tied,
+        temperatures=t_mix,
+        top_p=p_mix,
+        top_k=torch.tensor([2, 2, 7, 7], dtype=torch.int32, device=device),
+        rng_seeds=s_mix,
+        vocab_size=full_v,
+        max_top_k_hint=7,
+    )
+    res_k40 = run_simulated_tp8(
+        tied,
+        temperatures=t_mix,
+        top_p=p_mix,
+        top_k=torch.tensor([2, 2, 7, 40], dtype=torch.int32, device=device),
+        rng_seeds=s_mix,
+        vocab_size=full_v,
+        max_top_k_hint=40,
+    )
+    for idx, name in enumerate(("tokens", "logits", "ru_tokens", "ru_logits")):
+        assert torch.equal(res_k7[idx][:3], res_k40[idx][:3]), (
+            f"tied multi-tier {name} drifted when companion top_k changed 7 -> 40"
+        )
+    # Row 0 greedy must pick lowest global IDs with +3.5: rank 0 offsets 3 and 11.
+    assert res_k7[0][0].item() == 3 and res_k7[2][0].item() == 11
+    # Row 1 (top_k=2) must pick from {3, 11}; Row 2 (top_k=7) from the first 7 lowest global IDs.
+    assert res_k7[0][1].item() in (3, 11)
+    first7 = [3, 11, 27, 45, local_v + 3, local_v + 11, local_v + 27]
+    assert res_k7[0][2].item() in first7

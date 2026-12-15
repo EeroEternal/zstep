@@ -76,67 +76,123 @@ def _run_hier2s_alternating_stress_and_precision(
                 flush=True,
             )
 
-        torch.manual_seed(1234 + rank)
-        cases = [
-            ("normal_b1", torch.randn((1, 2560), dtype=torch.bfloat16, device=device)),
-            ("normal_b32", torch.randn((32, 2560), dtype=torch.bfloat16, device=device)),
-            ("normal_t512", torch.randn((512, 2560), dtype=torch.bfloat16, device=device)),
-            (
-                "high_cancel_b8",
-                torch.full(
-                    (8, 2560),
-                    250.0 if rank < 4 else -250.0,
-                    dtype=torch.bfloat16,
-                    device=device,
-                )
-                + torch.randn((8, 2560), dtype=torch.bfloat16, device=device) * 0.5,
-            ),
-            (
-                "mixed_scale_b16",
-                torch.full(
-                    (16, 2560),
-                    128.0 if rank == 0 else (-128.0 if rank == 4 else 0.0625 * (rank + 1)),
-                    dtype=torch.bfloat16,
-                    device=device,
+        # Also create an isolated clean communicator configured exclusively for flat 8-way
+        # FP32-accumulated `shm_v5` (the approved non-hierarchical incumbent) for direct
+        # numerical comparison without ever mixing sync protocols on the same communicator.
+        ar_flat = HostMappedShmAllReduce(
+            name=f"pr301_flat_{os.getppid()}",
+            rank=rank,
+            world_size=world_size,
+            capacity_elements=4096 * 2560,
+            blocks=8,
+            threads=256,
+            exchange_group=dist.group.WORLD,
+            enable_pxb_p2p=False,
+            enable_dual_socket_hier=False,
+        )
+        assert ar_flat.dual_socket_hier is False
+        try:
+            torch.manual_seed(1234 + rank)
+            cases = [
+                ("normal_b1", torch.randn((1, 2560), dtype=torch.bfloat16, device=device)),
+                ("normal_b32", torch.randn((32, 2560), dtype=torch.bfloat16, device=device)),
+                ("normal_t512", torch.randn((512, 2560), dtype=torch.bfloat16, device=device)),
+                (
+                    "high_cancel_b8",
+                    torch.full(
+                        (8, 2560),
+                        250.0 if rank < 4 else -250.0,
+                        dtype=torch.bfloat16,
+                        device=device,
+                    )
+                    + torch.randn((8, 2560), dtype=torch.bfloat16, device=device) * 0.5,
                 ),
-            ),
-        ]
-        for label, x in cases:
-            y_hier = torch.empty_like(x)
-            ar.all_reduce(x, output=y_hier)
+                (
+                    "mixed_scale_b16",
+                    torch.full(
+                        (16, 2560),
+                        128.0 if rank == 0 else (-128.0 if rank == 4 else 0.0625 * (rank + 1)),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                ),
+            ]
+            for label, x in cases:
+                y_hier = torch.empty_like(x)
+                ar.all_reduce(x, output=y_hier)
 
-            y_nccl = x.clone()
-            dist.all_reduce(y_nccl, group=nccl_group)
+                y_flat = torch.empty_like(x)
+                ar_flat.all_reduce(x, output=y_flat)
 
-            y_fp32 = x.float()
-            dist.all_reduce(y_fp32, group=nccl_group)
-            ref_bf16 = y_fp32.to(torch.bfloat16)
+                y_nccl = x.clone()
+                dist.all_reduce(y_nccl, group=nccl_group)
 
-            hier_max_abs = float((y_hier.float() - y_fp32).abs().max().item())
-            nccl_max_abs = float((y_nccl.float() - y_fp32).abs().max().item())
-            hier_cos = float(
-                torch.nn.functional.cosine_similarity(
-                    y_hier.float().reshape(-1), y_fp32.reshape(-1), dim=0
-                ).item()
-            )
-            nccl_cos = float(
-                torch.nn.functional.cosine_similarity(
-                    y_nccl.float().reshape(-1), y_fp32.reshape(-1), dim=0
-                ).item()
-            )
-            gathered_y = [torch.empty_like(y_hier) for _ in range(world_size)]
-            dist.all_gather(gathered_y, y_hier, group=nccl_group)
-            for r_i in range(1, world_size):
-                assert torch.equal(gathered_y[r_i], gathered_y[0]), f"{label}: TP rank divergence!"
-            if "normal" in label:
-                assert hier_cos > 0.9999, f"{label}: low cosine {hier_cos}"
-            if rank == 0:
-                print(
-                    f"[PASS P1-1] {label:16s} | hier_err={hier_max_abs:.4f} (cos={hier_cos:.6f}) "
-                    f"vs nccl_err={nccl_max_abs:.4f} (cos={nccl_cos:.6f}) | "
-                    f"exact_vs_ref={float((y_hier == ref_bf16).float().mean().item()) * 100:.1f}%",
-                    flush=True,
+                y_fp32 = x.float()
+                dist.all_reduce(y_fp32, group=nccl_group)
+                ref_bf16 = y_fp32.to(torch.bfloat16)
+
+                hier_abs = (y_hier.float() - y_fp32).abs()
+                flat_abs = (y_flat.float() - y_fp32).abs()
+                nccl_abs = (y_nccl.float() - y_fp32).abs()
+                hier_max_abs = float(hier_abs.max().item())
+                hier_mean_abs = float(hier_abs.mean().item())
+                flat_max_abs = float(flat_abs.max().item())
+                nccl_max_abs = float(nccl_abs.max().item())
+                hier_cos = float(
+                    torch.nn.functional.cosine_similarity(
+                        y_hier.float().reshape(-1), y_fp32.reshape(-1), dim=0
+                    ).item()
                 )
+                nccl_cos = float(
+                    torch.nn.functional.cosine_similarity(
+                        y_nccl.float().reshape(-1), y_fp32.reshape(-1), dim=0
+                    ).item()
+                )
+                gathered_y = [torch.empty_like(y_hier) for _ in range(world_size)]
+                dist.all_gather(gathered_y, y_hier, group=nccl_group)
+                for r_i in range(1, world_size):
+                    assert torch.equal(gathered_y[r_i], gathered_y[0]), (
+                        f"{label}: TP rank divergence!"
+                    )
+
+                # Explicit numerical admission gates for every case (not only normal inputs):
+                # 1. `hier2s` performs 1 intermediate BF16 rounding (4-way FP32 intra-socket ->
+                #    BF16 -> partner sum), so it must always remain at least as accurate as the
+                #    7-rounding NCCL RING BF16 incumbent AND within tight theoretical ULP bounds.
+                # 2. `flat shm_v5` (8-way FP32) must stay within 1 final BF16 ULP of `y_fp32`.
+                assert hier_max_abs <= nccl_max_abs + 1e-3, (
+                    f"{label}: hier2s err {hier_max_abs} worse than NCCL BF16 {nccl_max_abs}"
+                )
+                if "normal" in label:
+                    assert hier_cos > 0.9999, f"{label}: low cosine {hier_cos}"
+                    assert hier_max_abs <= 0.1, f"{label}: excessive max abs err {hier_max_abs}"
+                    assert flat_max_abs <= 0.0625, f"{label}: flat incumbent err {flat_max_abs}"
+                elif label == "high_cancel_b8":
+                    # Each socket sums near +/-1000.0 (BF16 ULP=8.0, max half-ULP rounding=4.0/half).
+                    assert hier_max_abs <= 8.0, f"{label}: max abs err {hier_max_abs} > 8.0"
+                    assert hier_mean_abs <= 3.0, f"{label}: mean abs err {hier_mean_abs} > 3.0"
+                    assert flat_max_abs <= 0.0625, f"{label}: flat incumbent err {flat_max_abs}"
+                elif label == "mixed_scale_b16":
+                    # Half-0 rounds 128.5625 -> 129.0 (+0.4375), Half-1 rounds -126.6875 -> -126.5 (+0.1875);
+                    # exact theoretical error is 0.625 vs FP32 1.875 (NCCL BF16 reaches 1.0625, cos=0.957).
+                    assert hier_cos > 0.9999, f"{label}: low cosine {hier_cos}"
+                    assert hier_cos >= nccl_cos, f"{label}: hier cos {hier_cos} < nccl {nccl_cos}"
+                    assert hier_max_abs <= 0.75, f"{label}: max abs err {hier_max_abs} > 0.75"
+                    assert flat_max_abs <= 0.03125, f"{label}: flat incumbent err {flat_max_abs}"
+                else:
+                    raise AssertionError(f"Unhandled precision test label: {label}")
+
+                if rank == 0:
+                    print(
+                        f"[PASS P1-1] {label:16s} | hier_err={hier_max_abs:.4f} "
+                        f"(mean={hier_mean_abs:.4f}, cos={hier_cos:.6f}) "
+                        f"vs flat_err={flat_max_abs:.4f} vs nccl_err={nccl_max_abs:.4f} "
+                        f"(cos={nccl_cos:.6f}) | "
+                        f"exact_vs_ref={float((y_hier == ref_bf16).float().mean().item()) * 100:.1f}%",
+                        flush=True,
+                    )
+        finally:
+            ar_flat.close()
     finally:
         ar.close()
 

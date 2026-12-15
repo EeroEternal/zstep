@@ -186,3 +186,18 @@ def test_ragged_verify_packing_and_rollback_invariants(q_lens: list[int]) -> Non
             if not should_skip:
                 scratch_rel = len(seq.accepted_tokens) - 1
                 assert 0 <= scratch_rel < width - 1
+
+
+def test_dockerfile_sm120_supports_native_b12x_and_dynamic_purelib() -> None:
+    """Dockerfile.sm120 must auto-detect native b12x bases (e.g. vllm-openai:v0.35.0
+    on Python 3.14) without hardcoding Python 3.12 site-packages paths."""
+    dockerfile = (
+        Path(__file__).resolve().parents[2] / "deploy" / "docker" / "Dockerfile.sm120"
+    ).read_text(encoding="utf-8")
+    assert "ARG APPLY_SM120_OVERLAY=auto" in dockerfile
+    assert 'sysconfig.get_path("purelib")' in dockerfile
+    assert "/usr/local/lib/python3.12/dist-packages" not in dockerfile
+    assert 'python3 -c "import b12x"' in dockerfile
+    assert "zs-server --help" in dockerfile
+    assert 'ENTRYPOINT ["zs-server"]' in dockerfile
+    assert "ZSTEP_WORKER_ROOT=/opt/zstep/worker" in dockerfile

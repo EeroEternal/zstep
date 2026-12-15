@@ -240,6 +240,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
         enable_pxb_p2p: bool = False,
         pxb_max_elements: int = DEFAULT_PXB_MAX_ELEMENTS,
         enable_pxb_bfp: int | bool = 0,
+        enable_dual_socket_hier: bool = True,
     ) -> None:
         if world_size < 2 or world_size > MAX_RANKS or not 0 <= rank < world_size:
             raise ValueError(f"rank={rank} / world_size={world_size} invalid (max {MAX_RANKS})")
@@ -304,7 +305,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
                         want_pxb=enable_pxb_p2p,
                         pxb_max_elements=min(capacity_elements, max(8, pxb_max_elements)),
                     )
-                if world_size == 8 and not self._pxb_enabled:
+                if enable_dual_socket_hier and world_size == 8 and not self._pxb_enabled:
                     numa_nodes: list[int | None] = [None] * world_size
                     dist.all_gather_object(
                         numa_nodes, self.numa_topology.numa_node, group=exchange_group
