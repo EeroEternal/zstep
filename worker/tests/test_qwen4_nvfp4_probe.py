@@ -32,3 +32,18 @@ def test_mxfp8_tp_partition_crossing_scale_blocks():
     scales[0, 0] = 255
     with pytest.raises(ValueError, match="NaN"):
         decode_mxfp8(w, scales)
+
+
+def test_nvfp4_ple_nibbles_sign_and_group_scales():
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from zstep_worker.models._qwen4_mxfp8 import unpack_nvfp4_embedding
+
+    packed = torch.tensor([[0xF1, 0x76, 0x32, 0x54] * 4], dtype=torch.uint8)
+    scales = torch.tensor([[2.0, 1.0]]).to(torch.float8_e4m3fn)
+    decoded = unpack_nvfp4_embedding(packed, scales, 0.5)
+    assert decoded[0, :8].tolist() == [0.5, -6, 4, 6, 1, 1.5, 2, 3]
+    assert decoded[0, 16:].tolist() == (decoded[0, :16] / 2).tolist()
+    with pytest.raises(ValueError, match="scale"):
+        unpack_nvfp4_embedding(packed, scales[:, :1], 0.5)

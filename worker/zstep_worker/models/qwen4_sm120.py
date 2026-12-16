@@ -72,7 +72,7 @@ from zstep_worker.kernels_sm120.qwen4_ops import (
 )
 from zstep_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
 from zstep_worker.models._qwen4_common import has_nvfp4_experts
-from zstep_worker.models._qwen4_mxfp8 import decode_mxfp8
+from zstep_worker.models._qwen4_mxfp8 import decode_mxfp8, unpack_nvfp4_embedding
 from zstep_worker.models.qwen35_moe import (
     _LaunchedStep,
     _Tp8ArgmaxShmChannel,
@@ -1960,10 +1960,16 @@ class Qwen4StepRunner:
         first_chunk = reader.get_slice(
             f"{ple_prefix}ple_embedding.ngram_embedding.shard_{start_shard}.weight"
         )[0:1]
+        packed_ple = first_chunk.dtype == torch.uint8
+        if packed_ple:
+            ple_head_dim *= 2
+            if ple_head_dim != self.config.ple_head_dim:
+                raise ValueError("Packed NVFP4 PLE width disagrees with model geometry")
+            ple_scale_val = float(reader.get_tensor(f"{ple_scale_key}_2").item())
         keep_fp8_ple = (
             first_chunk.dtype == torch.float8_e4m3fn and ple_scale_key in reader.weight_map
         )
-        if ple_scale_key in reader.weight_map:
+        if not packed_ple and ple_scale_key in reader.weight_map:
             ple_scale_t = reader.get_slice(ple_scale_key)[:].to(dtype=torch.float32).reshape(-1)
             ple_scale_val = float(ple_scale_t[0])
         shard_dtype = torch.float8_e4m3fn if keep_fp8_ple else torch.bfloat16
@@ -1981,7 +1987,17 @@ class Qwen4StepRunner:
             s_key = f"{ple_prefix}ple_embedding.ngram_embedding.shard_{s_idx}.weight"
             n_rows = shard_rows[offset_i]
             chunk = reader.get_slice(s_key)[:]
-            if keep_fp8_ple:
+            if packed_ple:
+                scales = reader.get_slice(f"{s_key}_scale")
+                for start in range(0, n_rows, 65536):
+                    end = min(start + 65536, n_rows)
+                    decoded = unpack_nvfp4_embedding(
+                        chunk[start:end].to(self.device),
+                        scales[start:end].to(self.device),
+                        ple_scale_val,
+                    )
+                    ngram_shard[cursor + start : cursor + end].copy_(decoded)
+            elif keep_fp8_ple:
                 if self.ple_host_offload:
                     ngram_shard[cursor : cursor + n_rows].copy_(chunk)
                 else:
