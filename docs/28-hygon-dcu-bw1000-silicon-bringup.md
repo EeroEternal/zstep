@@ -179,7 +179,7 @@ Building directly on the merged Gen-2 baseline (`97e8a5f`), Phase-2 targeted the
 
 1. **Native `gfx936` 128B-Coalesced LDS-Staged MMAC Ragged Active-Expert MoE (`4 < M <= 128`)**:
    - Eliminates the `85.7%–91.7%` fixed-capacity BMM padding waste at `M = 16..128` (256 experts, top-8 routing) with zero empty-expert launches, zero overflow fallback, and 100% HIPGraph compatibility.
-   - Uses Hygon `gfx936`'s native `/opt/dtk/include/du_mma.hpp` builtin `__builtin_amdgcn_mmac_f32_16x16x16bf16` (CDNA `__builtin_amdgcn_mfma_*` is unsupported on `gfx936`). Collaborative 128-bit `uint4` loads stage `[16, 64]` activation tiles and `[64, 64]` weight tiles into stride-68 LDS (eliminating 16-way LDS bank conflicts and raising HBM efficiency `4×` over per-lane `uint2` loads).
+   - Uses Hygon `gfx936`'s native `/opt/dtk/include/du_mma.hpp` builtin `__builtin_amdgcn_mmac_f32_16x16x16bf16` (CDNA `__builtin_amdgcn_mfma_*` is unsupported on `gfx936`). Collaborative 128-bit `uint4` global loads are stored via two strictly 8B-aligned `uint2` LDS writes (`q4_lds_store_u4_as_u2`) into `alignas(16)` stride-68 LDS tiles (`136 bytes/row`, `136 % 8 == 0`, eliminating both 16-way LDS bank conflicts and odd-row 16B alignment UB while preserving 128B global coalescing).
    - Host-side kernel launches are gated on `-DZSTEP_DCU_HAS_MMAC=1` injected by `hip_runtime.py` for `gfx936`/`gfx928` (`DG-BW1000-NO-HOST-GFX-MACRO-01` — `hipcc` omits `__gfx936__` in its host pass).
    - **Optimal 3-regime MoE dispatch**: `M <= 4` Wave64 decode (`zstep_dcu_qwen4_moe_decode_bf16`) -> `4 < M <= 128` 128B-coalesced MMAC ragged MoE (`zstep_dcu_qwen4_moe_tiled_bf16`) -> `M > 128` native `torch._grouped_mm`.
 2. **V4 `M=1` HC Mix (`zstep_dcu_qwen4_hc_mix_gemv_m1_bf16`)**:
@@ -231,9 +231,9 @@ Both `TP=4` instances are pinned to their local socket (`HIP_VISIBLE_DEVICES=0,1
 | **`c=128` (`2 × in512_c64`)** | `1,411.07` | `1,410.95` / `1,410.26` | **`2,821.21 tok/s`** (`14,106 tot`) | **`99.99% / 99.94%`** | **`1.110×`** (vs `2,541.16`) | **`953.3 ms`** / `31.50 ms` / **`34.47 ms`** |
 | **`c=256` (`2 × in512_c128`)** | `1,762.30` | `1,761.69` / `1,762.10` | **`3,523.79 tok/s`** (**`17,619 tot`**) | **`99.97% / 99.99%`** | **`1.388×`** (vs `2,539.07`) | `1,925.6 ms` / `43.77 ms` / `976.67 ms` |
 
-- **Topology guidance**:
-  - **`c <= 32` or lowest per-token latency (`c=64` ITL `19.28 ms` vs `21.42 ms`)**: prefer `TP=8` (`in128_c1 = 146.86 tok/s / 6.51 ms TPOT`).
-  - **High-concurrency throughput (`c >= 64`) and `c = 128..256`**: NUMA-pinned `TP4 × 2` (`chunk=16384`) retains `99.94%–100.06%` of independent solo `TP=4` throughput (confirming negligible cross-socket contention), outperforms optimal `TP=8` (`chunk=16384`) by `+11.0%` (`c128`) to `+38.8%` (`c256`), and at `c=128` also cuts median TTFT (`953 ms` vs `1,644 ms`) and P99 ITL (`34.5 ms` vs `833.0 ms`).
+- **Topology, SLO & capacity guidance**:
+  - **`c <= 32` or strict tail-latency SLO at `c=64` (`P99 ITL 20.12 ms` vs `22.30 ms`) / `c=256` (`839.90 ms` vs `976.67 ms`)**: prefer `TP=8` (`in128_c1 = 146.86 tok/s / 6.51 ms TPOT`).
+  - **High-concurrency throughput (`c = 64..256`) and `c = 128` balanced SLO**: NUMA-pinned `TP4 × 2` (`chunk=16384`) retains `99.94%–100.06%` of independent solo `TP=4` throughput (confirming negligible cross-socket contention), outperforms optimal `TP=8` (`chunk=16384`) by `+11.4%` (`c64`) and `+11.0%` (`c128`, where it also cuts median TTFT `953 ms` vs `1,644 ms` and P99 ITL `34.47 ms` vs `832.95 ms`). At `c=256`, the `+38.8%` deployment throughput gain (`3,523.79` vs `2,539.07 tok/s`) reflects both `TP=4` scaling and active-slot capacity (`2 × 128 = 256` concurrent slots vs single-instance `TP=8`'s `128`-slot queue cap).
 
 ### 6.5 Phase-2 Hardware Verification Receipts & Reverted Negative Experiments
 
@@ -244,9 +244,9 @@ Both `TP=4` instances are pinned to their local socket (`HIP_VISIBLE_DEVICES=0,1
 - **HSW 2-Shot AllReduce 8-GPU Stress Parity (`450/450 PASS`)**: 50 random non-constant iterations × 9 sizes (`M = 17, 19, 29, 32, 64, 128, 256, 512, 963`) vs FP32 RCCL (`max_abs = 0.000000` on `M = 17, 19, 29, 64, 128`; `<= 1 ULP BF16` everywhere).
 - **QSA Long-Context Parity (`6/6 PASS`)**: `seq_len = 2048, 2051, 2052, 2560, 8192, 16384` vs independent FP32 reference (`score_diff = 0.000000`, `top512_sum_err = 0.0`, `max_abs <= 0.000030`, `rel <= 0.00174`).
 - **8-GPU Distributed Top-K Edge-Case Suite (`6/6 PASS`)**: standard `top_k=20`, 8-rank cross-rank exact ties, all-identical constant vocab logits, presence/frequency penalty fallback, logit-mask fallback, and unbounded `top_p` (`top_k=0`) fallback — all **`exact=True, lp_err=0.000000`**.
-- **Real-Weight Multi-Request E2E Greedy Parity (`8 × BW1000_H`, `TP=8`)**:
-  - Single-prompt `"The capital of France is"` (`[760, 6511, 314, 9338, 369]`): 24/24 coherent exact generation (`" Paris. The capital of Spain is Madrid. The capital of Germany is Berlin. The capital of Italy is Rome. The"`).
-  - 8 diverse prompts (`len = 5, 19, 29, 36, 128, 174, 256, 316`) across `single (M=1)` vs `batched (M=8, exercising MMAC)` vs `chunked (chunk=128, staggered join/exit & slot reuse)`: `p1_len17_math` (`len=19`) matches 24/24 bit-exact across all three modes; remaining low-margin divergences (`0.0–0.25` logit margin on `p0/p2/p3/p5/p6/p7`) reflect expected BF16 reduction tie-flips across batch sizes.
+- **Real-Weight Multi-Request E2E Greedy Parity & Repeat Determinism (`8 × BW1000_H`, `TP=8`)**:
+  - **Back-to-back Repeat Determinism (`576/576 = 100.00%`)**: Running all 8 diverse prompts (`len = 5, 19, 29, 36, 128, 174, 256, 316`, `24` tokens each) across all 3 modes (`single`, `batched (M=8 MMAC)`, `chunked (128)`) twice back-to-back (`Run A` vs `Run B`) produced **100.00% bit-exact identical tokens (`576/576`, `True/True/True` on all 8 prompts)**, confirming zero residual HSW/MMAC/kernel non-determinism.
+  - **First-divergence attribution (`single` vs `batched`)**: `p1_len17_math` (`len=19`) matches `24/24` bit-exact across all 3 modes; `p2_len33_code` (`idx=17`, `m=0.000`), `p3_len64_hist` (`idx=7`, `m=0.000`), `p7_len384_long` (`idx=2`, `m=0.000`), `p0_len5_paris` (`idx=5`, `m=0.125`), `p6_len256_mix` (`idx=14`, `m=0.125`), and `p5_len192_sci` (`idx=0`, `m=0.250`) are deterministic low-margin BF16 reduction tie-flips across batch sizes; `p4_len128_sys` (`len=128`, `idx=5`) reflects Chunkwise WY (`use_wy=True` on uniform `len=128` single prefill) vs sequential GDN recurrence (`use_wy=False` on non-uniform batched prefill).
 - **Reverted negative experiments** (preserved to prevent re-exploration):
   1. Extending `torch._grouped_mm` down to `M <= 128`: `5×–30×` slower than BMM on `DTK 26.10` (`1,867 µs` vs `328 µs` at `M=64`).
   2. Custom MMAC Split-K16 HC Mix for `M = 2..64`: slower than HIPGraph-replayed `hipblasLt` (`35.7–43.6 µs` vs `23.8–34.4 µs`).

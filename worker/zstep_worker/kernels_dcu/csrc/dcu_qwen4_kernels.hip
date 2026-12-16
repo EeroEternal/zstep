@@ -2098,13 +2098,21 @@ typedef float q4_floatx4 __attribute__((ext_vector_type(4)));
 
 __device__ __forceinline__ q4_floatx4 q4_mmac_bf16_16x16x16(
     q4_shortx4 a, q4_shortx4 b, q4_floatx4 c) {
-#if defined(__gfx936__) || defined(__gfx928__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx928__))
   return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
 #else
   (void)a;
   (void)b;
   return c;
 #endif
+}
+
+__device__ __forceinline__ void q4_lds_store_u4_as_u2(hip_bfloat16* dst, uint4 v) {
+  // Stride-68 BF16 LDS rows are 136 bytes apart (8B aligned, not 16B aligned on odd rows);
+  // keep 128-bit coalesced global uint4 loads and emit two strictly 8B-aligned uint2 LDS stores.
+  uint2* p = reinterpret_cast<uint2*>(dst);
+  p[0] = make_uint2(v.x, v.y);
+  p[1] = make_uint2(v.z, v.w);
 }
 
 // 128B-coalesced LDS-staged native gfx936 MMAC Ragged Active-Expert MoE FC1 + SwiGLU.
@@ -2131,9 +2139,9 @@ __global__ void dcu_qwen4_moe_fc1_swiglu_mmac_kernel(
 
   __shared__ int s_pair[16];
   __shared__ int s_tok[16];
-  __shared__ hip_bfloat16 s_x[16][68];
-  __shared__ hip_bfloat16 s_wg[64][68];
-  __shared__ hip_bfloat16 s_wu[64][68];
+  alignas(16) __shared__ hip_bfloat16 s_x[16][68];
+  alignas(16) __shared__ hip_bfloat16 s_wg[64][68];
+  alignas(16) __shared__ hip_bfloat16 s_wu[64][68];
 
   if (tid < 16) {
     const int p = sorted_pair_ids[tile_id * 16 + tid];
@@ -2156,18 +2164,24 @@ __global__ void dcu_qwen4_moe_fc1_swiglu_mmac_kernel(
     if (k0 > 0) __syncthreads();
     if (r_ld < 16) {
       const int tok = s_tok[r_ld];
-      *reinterpret_cast<uint4*>(&s_x[r_ld][c8 * 8]) = (tok >= 0)
-          ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok) * 2048u + k0)[c8]
-          : make_uint4(0u, 0u, 0u, 0u);
+      q4_lds_store_u4_as_u2(
+          &s_x[r_ld][c8 * 8],
+          (tok >= 0)
+              ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok) * 2048u + k0)[c8]
+              : make_uint4(0u, 0u, 0u, 0u));
     }
-    *reinterpret_cast<uint4*>(&s_wg[r_ld][c8 * 8]) =
-        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8];
-    *reinterpret_cast<uint4*>(&s_wg[r_ld + 32][c8 * 8]) =
-        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8];
-    *reinterpret_cast<uint4*>(&s_wu[r_ld][c8 * 8]) =
-        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8];
-    *reinterpret_cast<uint4*>(&s_wu[r_ld + 32][c8 * 8]) =
-        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8];
+    q4_lds_store_u4_as_u2(
+        &s_wg[r_ld][c8 * 8],
+        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8]);
+    q4_lds_store_u4_as_u2(
+        &s_wg[r_ld + 32][c8 * 8],
+        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8]);
+    q4_lds_store_u4_as_u2(
+        &s_wu[r_ld][c8 * 8],
+        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8]);
+    q4_lds_store_u4_as_u2(
+        &s_wu[r_ld + 32][c8 * 8],
+        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8]);
     __syncthreads();
 
     #pragma unroll
@@ -2217,8 +2231,8 @@ __global__ void dcu_qwen4_moe_fc2_mmac_kernel(
   const int eid = expert_ids_per_tile[tile_id];
 
   __shared__ int s_pair[16];
-  __shared__ hip_bfloat16 s_a[16][68];
-  __shared__ hip_bfloat16 s_w[128][68];
+  alignas(16) __shared__ hip_bfloat16 s_a[16][68];
+  alignas(16) __shared__ hip_bfloat16 s_w[128][68];
 
   if (tid < 16) s_pair[tid] = sorted_pair_ids[tile_id * 16 + tid];
   __syncthreads();
@@ -2235,16 +2249,20 @@ __global__ void dcu_qwen4_moe_fc2_mmac_kernel(
     if (k0 > 0) __syncthreads();
     if (r_ld < 16) {
       const int p = s_pair[r_ld];
-      *reinterpret_cast<uint4*>(&s_a[r_ld][c8 * 8]) = (p >= 0)
-          ? reinterpret_cast<const uint4*>(
-                moe_inter + static_cast<size_t>(p) * static_cast<size_t>(inter_local) + k0)[c8]
-          : make_uint4(0u, 0u, 0u, 0u);
+      q4_lds_store_u4_as_u2(
+          &s_a[r_ld][c8 * 8],
+          (p >= 0)
+              ? reinterpret_cast<const uint4*>(
+                    moe_inter + static_cast<size_t>(p) * static_cast<size_t>(inter_local) + k0)[c8]
+              : make_uint4(0u, 0u, 0u, 0u));
     }
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
       const int row = r_ld + t * 32;
-      *reinterpret_cast<uint4*>(&s_w[row][c8 * 8]) = reinterpret_cast<const uint4*>(
-          wd_base + static_cast<size_t>(row) * static_cast<size_t>(inter_local) + k0)[c8];
+      q4_lds_store_u4_as_u2(
+          &s_w[row][c8 * 8],
+          reinterpret_cast<const uint4*>(
+              wd_base + static_cast<size_t>(row) * static_cast<size_t>(inter_local) + k0)[c8]);
     }
     __syncthreads();
 
