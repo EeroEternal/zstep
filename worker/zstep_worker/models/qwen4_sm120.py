@@ -72,6 +72,7 @@ from zstep_worker.kernels_sm120.qwen4_ops import (
 )
 from zstep_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
 from zstep_worker.models._qwen4_common import has_nvfp4_experts
+from zstep_worker.models._qwen4_mxfp8 import decode_mxfp8
 from zstep_worker.models.qwen35_moe import (
     _LaunchedStep,
     _Tp8ArgmaxShmChannel,
@@ -355,7 +356,13 @@ class Qwen4QsaLayerWeights:
 class _Qwen4SafetensorReader:
     """Lazy safetensors slice reader supporting both sharded and single-file checkpoints."""
 
-    def __init__(self, model_dir: Path) -> None:
+    def __init__(self, model_dir: Path, *, quant_config: dict[str, Any] | None = None) -> None:
+        self._mxfp8_weights: set[str] = set()
+        for name, entry in ((quant_config or {}).get("quantized_layers") or {}).items():
+            if isinstance(entry, dict) and entry.get("quant_algo") == "MXFP8":
+                if entry.get("group_size") != 32:
+                    raise ValueError(f"Unsupported MXFP8 group size for {name}")
+                self._mxfp8_weights.add(f"{name}.weight")
         self.model_dir: Path = model_dir
         index_path = model_dir / "model.safetensors.index.json"
         if index_path.is_file():
@@ -380,6 +387,8 @@ class _Qwen4SafetensorReader:
         if handle is None:
             handle = safe_open(str(self.model_dir / shard_name), framework="pt", device="cpu")
             self._handles[shard_name] = handle
+        if key in self._mxfp8_weights:
+            return decode_mxfp8(handle.get_tensor(key), self.get_tensor(f"{key}_scale"))
         return handle.get_slice(key)
 
     def get_tensor(self, key: str) -> torch.Tensor:
@@ -1023,7 +1032,7 @@ class Qwen4StepRunner:
         self.is_fp8_checkpoint: bool = (
             isinstance(qcfg, dict) and str(qcfg.get("quant_method", "")).lower() == "fp8"
         )
-        reader = _Qwen4SafetensorReader(self.model_dir)
+        reader = _Qwen4SafetensorReader(self.model_dir, quant_config=qcfg)
         self.is_nvfp4_checkpoint = any(
             has_nvfp4_experts(reader.weight_map, f"{reader.prefix}layers.{i}.mlp.")
             for i in range(self.config.num_hidden_layers)
