@@ -20,6 +20,14 @@ from zstep_worker.ascend_config import (
     VALID_ASCEND_SPARSE_ATTN_BACKENDS as VALID_ASCEND_SPARSE_ATTN_BACKENDS,
     AscendRuntimeConfig as AscendRuntimeConfig,
 )
+from zstep_worker.dcu_config import (
+    VALID_DCU_AR_ALGOS as VALID_DCU_AR_ALGOS,
+    VALID_DCU_ATTN_BACKENDS as VALID_DCU_ATTN_BACKENDS,
+    VALID_DCU_FP8_MODES as VALID_DCU_FP8_MODES,
+    VALID_DCU_GEMM_BACKENDS as VALID_DCU_GEMM_BACKENDS,
+    VALID_DCU_MOE_BACKENDS as VALID_DCU_MOE_BACKENDS,
+    DcuRuntimeConfig as DcuRuntimeConfig,
+)
 from zstep_worker.policy_artifact import (
     PolicyLoadResult as PolicyLoadResult,
     RuntimeEnvironmentFingerprint as RuntimeEnvironmentFingerprint,
@@ -326,6 +334,27 @@ class WorkerRuntimeConfig:
     ascend_p2p_bootstrap_mode: str = "auto"
     ascend_scheduler_attention_dp_width: int = 0
 
+    # Hygon DCU BW1000 (DTK / HIP / gfx936)
+    dcu_policy_path: str = ""
+    dcu_gfx_arch: str = "gfx936"
+    dcu_ar_algo: str = "hsw_piecewise"
+    dcu_ar_blocks: int = 16
+    dcu_ar_threads: int = 256
+    dcu_ar_oneshot_max_bytes: int = 65536
+    dcu_ar_twoshot_max_bytes: int = 8388608
+    dcu_ar_fuse_rmsnorm_min_rows: int = 8
+    dcu_gemm_backend: str = "auto"
+    dcu_skinny_gemv_max_m: int = 8
+    dcu_fp8_dequant_mode: str = "lds_lut_dequant"
+    dcu_moe_backend: str = "auto"
+    dcu_attn_backend: str = "auto"
+    dcu_enable_hip_graph: bool = True
+    dcu_enable_tilelang: bool = False
+    dcu_enable_dushmem: bool = False
+    dcu_allow_synthetic_weights: bool = False
+    dcu_observe_path: str = ""
+    dcu_policy_load_result: PolicyLoadResult | None = None
+
     @classmethod
     def from_env(
         cls,
@@ -459,6 +488,11 @@ class WorkerRuntimeConfig:
             strict_source=policy_strict_source,
         )
         ascend = AscendRuntimeConfig.from_env(env)
+        dcu = DcuRuntimeConfig.from_env(
+            env,
+            current_env=current_env,
+            strict_source=policy_strict_source,
+        )
 
         qwen4_mtp_max_batch_size = env_int("ZSTEP_QWEN4_MTP_MAX_BATCH_SIZE", 0, environ=env)
         if qwen4_mtp_max_batch_size < 0:
@@ -627,6 +661,25 @@ class WorkerRuntimeConfig:
             ascend_aot_ops_lib=ascend.aot_ops_lib,
             ascend_p2p_bootstrap_mode=ascend.p2p_bootstrap_mode,
             ascend_scheduler_attention_dp_width=ascend.scheduler_attention_dp_width,
+            dcu_policy_path=dcu.policy_path,
+            dcu_gfx_arch=dcu.gfx_arch,
+            dcu_ar_algo=dcu.ar_algo,
+            dcu_ar_blocks=dcu.ar_blocks,
+            dcu_ar_threads=dcu.ar_threads,
+            dcu_ar_oneshot_max_bytes=dcu.ar_oneshot_max_bytes,
+            dcu_ar_twoshot_max_bytes=dcu.ar_twoshot_max_bytes,
+            dcu_ar_fuse_rmsnorm_min_rows=dcu.ar_fuse_rmsnorm_min_rows,
+            dcu_gemm_backend=dcu.gemm_backend,
+            dcu_skinny_gemv_max_m=dcu.skinny_gemv_max_m,
+            dcu_fp8_dequant_mode=dcu.fp8_dequant_mode,
+            dcu_moe_backend=dcu.moe_backend,
+            dcu_attn_backend=dcu.attn_backend,
+            dcu_enable_hip_graph=dcu.enable_hip_graph,
+            dcu_enable_tilelang=dcu.enable_tilelang,
+            dcu_enable_dushmem=dcu.enable_dushmem,
+            dcu_allow_synthetic_weights=dcu.allow_synthetic_weights,
+            dcu_observe_path=dcu.observe_path,
+            dcu_policy_load_result=dcu.policy_load_result,
         )
 
     @property
@@ -733,11 +786,44 @@ class WorkerRuntimeConfig:
             scheduler_attention_dp_width=self.ascend_scheduler_attention_dp_width,
         )
 
+    @property
+    def dcu(self) -> DcuRuntimeConfig:
+        """Structured view of Hygon DCU BW1000 backend runtime settings."""
+        return DcuRuntimeConfig(
+            policy_path=self.dcu_policy_path,
+            gfx_arch=self.dcu_gfx_arch,
+            ar_algo=self.dcu_ar_algo,
+            ar_blocks=self.dcu_ar_blocks,
+            ar_threads=self.dcu_ar_threads,
+            ar_oneshot_max_bytes=self.dcu_ar_oneshot_max_bytes,
+            ar_twoshot_max_bytes=self.dcu_ar_twoshot_max_bytes,
+            ar_fuse_rmsnorm_min_rows=self.dcu_ar_fuse_rmsnorm_min_rows,
+            gemm_backend=self.dcu_gemm_backend,
+            skinny_gemv_max_m=self.dcu_skinny_gemv_max_m,
+            fp8_dequant_mode=self.dcu_fp8_dequant_mode,
+            moe_backend=self.dcu_moe_backend,
+            attn_backend=self.dcu_attn_backend,
+            enable_hip_graph=self.dcu_enable_hip_graph,
+            enable_tilelang=self.dcu_enable_tilelang,
+            enable_dushmem=self.dcu_enable_dushmem,
+            allow_synthetic_weights=self.dcu_allow_synthetic_weights,
+            observe_path=self.dcu_observe_path,
+            policy_load_result=self.dcu_policy_load_result,
+        )
+
+    def is_dcu_backend(self, *, hip_available: bool | None = None) -> bool:
+        """Resolve whether the worker targets Hygon DCU BW1000 (`True`)."""
+        if self.backend in ("dcu", "bw1000", "hip"):
+            return True
+        if self.backend in ("cuda", "sm120", "sail", "ascend", "npu"):
+            return False
+        return bool(hip_available)
+
     def is_ascend_backend(self, *, npu_available: bool | None = None) -> bool:
         """Resolve whether the worker targets Huawei Ascend NPU (`True`)."""
         if self.backend in ("ascend", "npu"):
             return True
-        if self.backend in ("cuda", "sm120", "sail"):
+        if self.backend in ("cuda", "sm120", "sail", "dcu", "bw1000", "hip"):
             return False
         return bool(npu_available)
 
@@ -745,7 +831,7 @@ class WorkerRuntimeConfig:
         """Resolve whether the worker targets T-Head SAIL (`True`) or CUDA/SM120 (`False`)."""
         if self.backend == "sail":
             return True
-        if self.backend in ("cuda", "sm120", "ascend", "npu"):
+        if self.backend in ("cuda", "sm120", "ascend", "npu", "dcu", "bw1000", "hip"):
             return False
         if device_capability is not None:
             return device_capability != (12, 0)
@@ -756,8 +842,11 @@ class WorkerRuntimeConfig:
         device_capability: tuple[int, int] | None = None,
         *,
         npu_available: bool | None = None,
+        hip_available: bool | None = None,
     ) -> str:
-        """Resolve canonical backend name (`'ascend'`, `'sail'`, or `'sm120'`)."""
+        """Resolve canonical backend name (`'dcu'`, `'ascend'`, `'sail'`, or `'sm120'`)."""
+        if self.is_dcu_backend(hip_available=hip_available):
+            return "dcu"
         if self.is_ascend_backend(npu_available=npu_available):
             return "ascend"
         return "sail" if self.is_sail_backend(device_capability) else "sm120"

@@ -658,6 +658,38 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         "explicit --enable-prefix-caching on hy_v4_flash must fail loudly"
     );
 
+    // Hygon DCU backend: APC and speculative decoding are unverified -> omitted APC
+    // resolves honestly to false, while explicit APC or MTP fails fast.
+    let dcu_default = parse_backend(&["--model-dir", "/tmp/m"], Some("dcu")).expect("dcu ok");
+    assert!(!dcu_default.enable_prefix_caching);
+    assert_eq!(
+        dcu_default.resolved_apc_geometry().expect("dcu default"),
+        (0, 0)
+    );
+    assert!(
+        parse_backend(
+            &["--model-dir", "/tmp/m", "--enable-prefix-caching"],
+            Some("dcu"),
+        )
+        .is_err(),
+        "explicit --enable-prefix-caching on dcu must fail loudly"
+    );
+    assert!(
+        parse_backend(
+            &[
+                "--model-dir",
+                "/tmp/m",
+                "--speculative-method",
+                "mtp",
+                "--num-speculative-tokens",
+                "3",
+            ],
+            Some("dcu"),
+        )
+        .is_err(),
+        "explicit --speculative-method mtp on dcu must fail loudly"
+    );
+
     // Explicit vs default `--allreduce-blocks` / `--allreduce-threads` tracking (Issue #200):
     // Omitted flags keep explicit=false so SAIL runners honor ZSTEP_SAIL_AR_* / policy JSON,
     // while explicitly passing even default numeric values (8 / 256) marks explicit=true.

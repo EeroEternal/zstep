@@ -1,0 +1,58 @@
+# Production Docker image for zstep on Hygon DCU BW1000_H (gfx936 / DTK 26.10)
+# Compatible with Nebula (`nebula-node --zstep-docker-image <image>`).
+#
+# Build (always pass your local DTK 26.10 + PyTorch 2.11 BASE_IMAGE):
+#   docker build \
+#     -f deploy/docker/Dockerfile.dcu \
+#     --build-arg BASE_IMAGE=<your-dtk2610-pytorch211-base-image> \
+#     --build-arg ZSTEP_DCU_GFX_ARCH=gfx936 \
+#     --build-arg ZSTEP_GIT_REV=$(git rev-parse HEAD) \
+#     -t zstep-dcu-bw1000:dtk2610-py3.12 .
+
+ARG RUST_IMAGE=rust:1.100-bookworm
+ARG BASE_IMAGE=ubuntu:22.04
+ARG ZSTEP_DCU_GFX_ARCH=gfx936
+ARG ZSTEP_GIT_REV=unknown
+
+FROM ${RUST_IMAGE} AS rust-builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release -p zs-server && \
+    strip target/release/zs-server target/release/zstep
+
+FROM ${BASE_IMAGE} AS runtime
+ARG BASE_IMAGE
+ARG ZSTEP_DCU_GFX_ARCH
+ARG ZSTEP_GIT_REV
+
+LABEL org.opencontainers.image.source="https://github.com/EeroEternal/zstep" \
+      org.opencontainers.image.revision="${ZSTEP_GIT_REV}" \
+      org.opencontainers.image.licenses="MIT" \
+      zstep.backend="dcu" \
+      zstep.gfx_arch="${ZSTEP_DCU_GFX_ARCH}" \
+      zstep.base_image="${BASE_IMAGE}"
+
+COPY --from=rust-builder /src/target/release/zs-server /usr/local/bin/zs-server
+COPY --from=rust-builder /src/target/release/zstep /usr/local/bin/zstep
+COPY worker /opt/zstep/worker
+COPY LICENSE /opt/zstep/LICENSE
+
+# Install zstep_worker without replacing the container's DTK / PyTorch / HIP stack.
+RUN pip install --no-cache-dir --no-deps --no-build-isolation /opt/zstep/worker
+
+RUN mkdir -p /opt/zstep-jit-cache
+
+ENV ZSTEP_BACKEND=dcu \
+    ZSTEP_DCU_GFX_ARCH=${ZSTEP_DCU_GFX_ARCH} \
+    ZSTEP_DCU_ENABLE_HIP_GRAPH=1 \
+    ZSTEP_WORKER_ROOT=/opt/zstep/worker \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False \
+    HSA_ENABLE_SDMA=0 \
+    HF_HOME=/model/.cache/huggingface \
+    XDG_CACHE_HOME=/model/.cache \
+    TORCH_EXTENSIONS_DIR=/model/.cache/torch_extensions
+
+WORKDIR /opt/zstep
+ENTRYPOINT ["zs-server"]
+CMD ["serve", "--host", "0.0.0.0", "--port", "8000", "--no-enable-prefix-caching"]
