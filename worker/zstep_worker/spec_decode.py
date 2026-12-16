@@ -427,3 +427,43 @@ def compute_spec_scratch_pool_plan(
         if b <= spec_graph_cap and b * verify_width <= max_verify_rows
     ]
     return scratch_seqs, verify_buckets, spec_graph_cap
+
+
+def speculative_scratch_slot(
+    *,
+    num_recurrent_checkpoints: int,
+    spec_slots_per_seq: int,
+    spec_scratch_seq_capacity: int,
+    num_cached_recurrent_slots: int,
+    batch_index: int,
+    accepted: int,
+) -> int:
+    """Resolve and validate the per-sequence speculative recurrent scratch slot index.
+
+    Enforces strict per-sequence ownership (`0 <= batch_index < spec_scratch_seq_capacity`
+    and `1 <= accepted <= spec_slots_per_seq`) so an out-of-range `accepted` count can
+    never underflow into `batch_index - 1` or overflow into `batch_index + 1`.
+    """
+    if not (0 <= batch_index < spec_scratch_seq_capacity):
+        raise RuntimeError(
+            f"[Spec-Scratch-01] Invalid speculative batch_index={batch_index} "
+            f"(capacity={spec_scratch_seq_capacity}) "
+            "| scheduler/worker speculative capacity contract violated "
+            "| Fix: align --max-spec-batch-size with ZSTEP_MAX_SPEC_BATCH_SIZE."
+        )
+    if not (1 <= accepted <= spec_slots_per_seq):
+        raise RuntimeError(
+            f"[Spec-Scratch-01] Invalid speculative accepted={accepted} for batch_index={batch_index} "
+            f"(expected 1..={spec_slots_per_seq}) "
+            "| per-sequence scratch slot isolation violation prevented "
+            "| Fix: verify draft length matches ZSTEP_NUM_SPEC_TOKENS and skip rollback on full accept."
+        )
+    slot = num_recurrent_checkpoints + batch_index * spec_slots_per_seq + accepted - 1
+    if not (num_recurrent_checkpoints <= slot < num_cached_recurrent_slots):
+        raise RuntimeError(
+            f"[Spec-Scratch-01] Computed scratch_slot={slot} out of bounds "
+            f"[{num_recurrent_checkpoints}, {num_cached_recurrent_slots}) "
+            "| speculative scratch pool overflow prevented "
+            "| Fix: ensure cached recurrent pool covers spec_scratch_seq_capacity * spec_slots_per_seq."
+        )
+    return slot

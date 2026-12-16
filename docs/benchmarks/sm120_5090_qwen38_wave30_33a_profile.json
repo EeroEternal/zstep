@@ -105,6 +105,29 @@
       "mtp2": 26480,
       "mtp3": 27382
     },
-    "conclusion": "max_spec_batch_size=2 is the hardware optimum on 8x RTX 5090 (2*4=8 verify rows stays strictly inside b12x direct_micro), delivering c=1 214.19 tok/s (TPOT 3.70 ms, matching static MTP-3) and c=32 1289.89 tok/s (+32.5% vs static MTP-3, matching/exceeding BASE). Pairing cap=2 with Wave 32 Adaptive Speculative Scratch Pool eliminates ~186 unused 18 MiB GDN scratch slots (~3.2 GiB/GPU)."
+    "wave32_theoretical_scratch_vram_per_gpu": {
+      "slot_breakdown_mib": {
+        "cached_ssm_states": 13.5,
+        "cached_conv_states": 0.264,
+        "cached_ple_conv_state": 0.176,
+        "cached_idx_k_tails": 0.009,
+        "total_per_slot_mib": 13.948
+      },
+      "per_spec_depth_at_max_seqs_64_mib": 892.7,
+      "measured_delta_mtp1_to_mtp2_mib": 904,
+      "measured_delta_mtp2_to_mtp3_mib": 902,
+      "slots_removed_max_seqs_64_cap_2_k_3": 186,
+      "theoretical_scratch_savings_gib_per_gpu": 2.534,
+      "theoretical_scratch_savings_gib_total_8gpu": 20.27,
+      "note": "Excludes additional CUDA Graph pool savings from pruning verify_buckets [1,2,4,8,10,12,16] -> [1,2] and mtp_batch_tail_graphs -> [2]; live 8-GPU VRAM delta to be recorded in next maintenance window."
+    },
+    "ttft_tradeoff_vs_mtp3_static_pct": {
+      "c4": "+22.5% (238.2 -> 291.9 ms)",
+      "c8": "+83.0% (355.4 -> 650.4 ms)",
+      "c16": "+32.3% (563.7 -> 745.7 ms)",
+      "c32": "+18.6% (729.0 -> 864.7 ms)",
+      "note": "Bypassing speculation above cap=2 substantially improves Output TPS (+13.5% to +32.5% at c=8..32) at the cost of higher TTFT vs static MTP-3 (similar to BASE TTFT). Single-seed AB/BA summary lacks multi-seed confidence intervals; treat as a workload-dependent policy candidate rather than a universal optimum."
+    },
+    "conclusion": "On 8x RTX 5090 (Qwen3.8-Flash-Next NVFP4, TP8, MTP-3, seed=42 AB/BA), max_spec_batch_size=2 keeps verify rows (2*4=8) strictly inside b12x direct_micro, delivering c=1 214.19 tok/s (TPOT 3.70 ms, matching static MTP-3) and c=32 1289.89 tok/s (+32.5% vs static MTP-3, matching BASE) with a documented TTFT tradeoff (+18.6% to +83.0% vs static MTP-3). Pairing cap=2 with Wave 32 Adaptive Speculative Scratch Pool eliminates 186 unused 13.948 MiB scratch slots (~2.534 GiB/GPU theoretical scratch savings, plus graph pool reduction)."
   }
 }
