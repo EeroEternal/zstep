@@ -138,8 +138,11 @@ impl ReturnGapEstimator {
             tail_weight += w;
             tail_weighted_rem += w * rem;
         }
-        // Weak prior weight (`1.0`) prevents division by zero or wild spikes when tail_weight is tiny.
-        let prior_rem = (self.prior_gap_ms - 0.5 * tau).max(self.prior_gap_ms * 0.25);
+        // Model finite-lifetime sessions honestly: if a block has been idle for `tau` with
+        // dwindling empirical survival mass `tail_weight`, it is increasingly likely that the
+        // session has already ended, so expected wait until next reuse grows with `tau`
+        // (`prior_gap_ms + tau`) rather than shrinking toward zero (which inverted LRU into MRU).
+        let prior_rem = self.prior_gap_ms + tau;
         let est = (tail_weighted_rem + prior_rem) / (tail_weight + 1.0);
         est.max(1.0)
     }
@@ -409,6 +412,13 @@ impl KvRetentionTable {
         } else {
             0u8
         };
+        if r == 0 && !pinned_root {
+            // Untracked sessions (`R == 0`) have no active-branch liveness guarantee:
+            // rank monotonically by `-age_ms` (older idle block = smaller key = evicted first)
+            // so stale finished sessions never outrank freshly created active agent tails.
+            let neg_age = -(age_ms.min((i64::MAX / 2) as u64) as i64);
+            return (tier, neg_age);
+        }
         let m_tau = self.gap_estimator.expected_remaining_ms(age_ms);
         let r_eff = (r as f64) + if soft_pinned { 1.0 } else { 0.0 };
         let denom = r_eff.max(1.0);
@@ -561,5 +571,40 @@ mod tests {
         assert_eq!(tbl.reap_expired(15_000), 2);
         assert_eq!(tbl.refcount(77), 0);
         assert_eq!(tbl.refcount(88), 0);
+    }
+
+    #[test]
+    fn belady_eviction_key_never_inverts_to_mru_for_untracked_or_stale_blocks() {
+        let mut tbl = KvRetentionTable::new();
+        for _ in 0..32 {
+            tbl.observe_return_gap_ms(4_000);
+        }
+        // Untracked blocks (`R == 0`): older dead session (120s idle) MUST be evicted before
+        // a freshly created active agent tail (10ms idle) at both tier=0 and tier=1!
+        assert!(
+            tbl.belady_eviction_key(10, false, 120_000) < tbl.belady_eviction_key(20, false, 10)
+        );
+        assert!(tbl.belady_eviction_key(10, true, 120_000) < tbl.belady_eviction_key(20, true, 10));
+        // Even for tracked branches (`R == 1`), a stale branch well beyond observed return gaps
+        // must have higher expected remaining wait and be evicted before a fresh branch!
+        tbl.apply(
+            KvRetentionOp::BranchAcquire {
+                branch_id: "b_stale".to_owned(),
+                block_hashes: vec![101],
+                ttl_ms: 300_000,
+            },
+            1_000,
+        );
+        tbl.apply(
+            KvRetentionOp::BranchAcquire {
+                branch_id: "b_fresh".to_owned(),
+                block_hashes: vec![102],
+                ttl_ms: 300_000,
+            },
+            1_000,
+        );
+        assert!(
+            tbl.belady_eviction_key(101, false, 120_000) < tbl.belady_eviction_key(102, false, 10)
+        );
     }
 }

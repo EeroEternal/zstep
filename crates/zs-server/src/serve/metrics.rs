@@ -164,6 +164,19 @@ pub(super) fn render_metrics(state: &AppState) -> String {
                 "zstep:apc_recurrent_internal_reclaims_total {ckpt_reclaims}\n"
             ));
         }
+        let ev_unhit = metrics.apc_evicted_unhit_leaves.load(Ordering::Relaxed);
+        let ev_reused = metrics.apc_evicted_reused_leaves.load(Ordering::Relaxed);
+        let ev_soft = metrics.apc_evicted_soft_pinned.load(Ordering::Relaxed);
+        out.push_str("# HELP zstep:apc_evicted_unhit_leaves_total APC prefix leaves evicted before ever receiving a reuse hit (hit_count == 0)\n# TYPE zstep:apc_evicted_unhit_leaves_total counter\n");
+        out.push_str(&format!(
+            "zstep:apc_evicted_unhit_leaves_total {ev_unhit}\n"
+        ));
+        out.push_str("# HELP zstep:apc_evicted_reused_leaves_total APC prefix leaves evicted after receiving at least one reuse hit (hit_count > 0)\n# TYPE zstep:apc_evicted_reused_leaves_total counter\n");
+        out.push_str(&format!(
+            "zstep:apc_evicted_reused_leaves_total {ev_reused}\n"
+        ));
+        out.push_str("# HELP zstep:apc_evicted_soft_pinned_total APC prefix leaves evicted while marked soft-pinned\n# TYPE zstep:apc_evicted_soft_pinned_total counter\n");
+        out.push_str(&format!("zstep:apc_evicted_soft_pinned_total {ev_soft}\n"));
     }
     let l2_put = metrics.shared_l2_put_blocks.load(Ordering::Relaxed);
     let l2_probes = metrics.shared_l2_pull_probes.load(Ordering::Relaxed);
