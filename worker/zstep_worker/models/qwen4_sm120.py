@@ -1965,7 +1965,10 @@ class Qwen4StepRunner:
             ple_head_dim *= 2
             if ple_head_dim != self.config.ple_head_dim:
                 raise ValueError("Packed NVFP4 PLE width disagrees with model geometry")
-            ple_scale_val = float(reader.get_tensor(f"{ple_scale_key}_2").item())
+            global_scale = reader.get_tensor(f"{ple_scale_key}_2")
+            if global_scale.device.type != "cpu" or global_scale.numel() != 1:
+                raise ValueError("Expected one host-side NVFP4 PLE global scale")
+            ple_scale_val = float(global_scale.reshape(-1)[0])
         keep_fp8_ple = (
             first_chunk.dtype == torch.float8_e4m3fn and ple_scale_key in reader.weight_map
         )
