@@ -980,6 +980,10 @@ fn spawn_workers(
                 config.speculative.num_speculative_tokens.to_string(),
             )
             .env(
+                "ZSTEP_MAX_SPEC_BATCH_SIZE",
+                config.speculative.max_spec_batch_size.to_string(),
+            )
+            .env(
                 "ZSTEP_SPEC_HIGH_BATCH_THRESHOLD",
                 config.speculative.high_batch_threshold.to_string(),
             )

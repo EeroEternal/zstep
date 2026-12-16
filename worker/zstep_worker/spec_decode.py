@@ -390,3 +390,40 @@ def keyed_exponential_race_sample_numpy(
     exp_noise = -np.log(u53)
     race = np.where(p > 0.0, exp_noise / np.where(p > 0.0, p, 1.0), np.inf)
     return np.argmin(race, axis=-1).astype(np.int64) + int(vocab_offset)
+
+
+def compute_spec_scratch_pool_plan(
+    *,
+    spec_method: str,
+    max_seqs: int,
+    max_graph_bucket: int,
+    max_verify_rows: int,
+    num_spec_tokens: int,
+    max_spec_batch_size: int,
+    decode_buckets: tuple[int, ...],
+) -> tuple[int, list[int], int]:
+    """Compute `(spec_scratch_seq_capacity, verify_buckets, max_spec_graph_bucket)`.
+
+    When `max_spec_batch_size > 0` (forwarded from the scheduler's `--max-spec-batch-size` via
+    `ZSTEP_MAX_SPEC_BATCH_SIZE`), sizes the speculative recurrent scratch pool strictly to
+    `min(max_seqs, max_spec_batch_size)` sequences and prunes `verify_buckets` / MTP batch-tail
+    graph capture to the smallest decode bucket covering that cap.
+    """
+    if spec_method == "none":
+        return 0, [], 0
+    if max_spec_batch_size > 0:
+        scratch_seqs = min(max_seqs, max_spec_batch_size)
+        spec_graph_cap = next(
+            (b for b in decode_buckets if b >= scratch_seqs and b <= max_graph_bucket),
+            max_graph_bucket,
+        )
+    else:
+        scratch_seqs = max_seqs
+        spec_graph_cap = max_graph_bucket
+    verify_width = max(1, num_spec_tokens) + 1
+    verify_buckets = [
+        b
+        for b in decode_buckets
+        if b <= spec_graph_cap and b * verify_width <= max_verify_rows
+    ]
+    return scratch_seqs, verify_buckets, spec_graph_cap

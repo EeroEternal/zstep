@@ -773,9 +773,16 @@ impl ServeArgs {
                 }
             }
         };
+        let is_sm120_or_cuda =
+            matches!(normalized_backend.as_deref(), None | Some("cuda" | "sm120"));
         let default_max_spec_batch =
             if is_dsv41 && speculative_method == SpeculativeMethod::Dspark && !is_ascend_backend {
                 12usize
+            } else if is_qwen4 && speculative_method == SpeculativeMethod::Mtp && is_sm120_or_cuda {
+                // Wave 31 AB/BA on 8x RTX 5090: cap=2 keeps verify rows (2*4=8) inside b12x
+                // direct_micro (<=8) while preserving c=1 MTP-3 latency (3.70ms) and c=32 BASE
+                // throughput (+32.5% vs uncapped MTP-3). Pass --max-spec-batch-size 0 to uncap.
+                2usize
             } else {
                 0usize
             };

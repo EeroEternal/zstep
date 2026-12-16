@@ -201,3 +201,103 @@ def test_dockerfile_sm120_supports_native_b12x_and_dynamic_purelib() -> None:
     assert "zs-server --help" in dockerfile
     assert 'ENTRYPOINT ["zs-server"]' in dockerfile
     assert "ZSTEP_WORKER_ROOT=/opt/zstep/worker" in dockerfile
+
+
+def test_adaptive_spec_scratch_pool_plan() -> None:
+    """Wave 32: Adaptive speculative scratch pool sizes recurrent scratch slots and
+    verify/MTP CUDA Graph buckets from `ZSTEP_MAX_SPEC_BATCH_SIZE` (pure CPU CI test)."""
+    from zstep_worker.spec_decode import compute_spec_scratch_pool_plan
+
+    decode_buckets = (1, 2, 4, 8, 10, 12, 16, 24, 32, 48, 64)
+
+    assert compute_spec_scratch_pool_plan(
+        spec_method="none",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=320,
+        num_spec_tokens=0,
+        max_spec_batch_size=0,
+        decode_buckets=decode_buckets,
+    ) == (0, [], 0)
+
+    cap0_seqs, cap0_buckets, cap0_graph = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=64,
+        num_spec_tokens=3,
+        max_spec_batch_size=0,
+        decode_buckets=decode_buckets,
+    )
+    assert cap0_seqs == 64
+    assert cap0_graph == 64
+    assert cap0_buckets == [1, 2, 4, 8, 10, 12, 16]
+
+    cap2_seqs, cap2_buckets, cap2_graph = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=320,
+        num_spec_tokens=3,
+        max_spec_batch_size=2,
+        decode_buckets=decode_buckets,
+    )
+    assert cap2_seqs == 2
+    assert cap2_graph == 2
+    assert cap2_buckets == [1, 2]
+
+    cap3_seqs, cap3_buckets, cap3_graph = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=64,
+        max_graph_bucket=64,
+        max_verify_rows=320,
+        num_spec_tokens=3,
+        max_spec_batch_size=3,
+        decode_buckets=decode_buckets,
+    )
+    assert cap3_seqs == 3
+    assert cap3_graph == 4
+    assert cap3_buckets == [1, 2, 4]
+
+    cap_hi_seqs, _, _ = compute_spec_scratch_pool_plan(
+        spec_method="mtp",
+        max_seqs=16,
+        max_graph_bucket=16,
+        max_verify_rows=320,
+        num_spec_tokens=3,
+        max_spec_batch_size=64,
+        decode_buckets=decode_buckets,
+    )
+    assert cap_hi_seqs == 16
+
+
+def test_qwen4_spec_scratch_fail_closed_rollback_contract() -> None:
+    """Wave 32: Rollback must fail closed with `[Spec-Scratch-01]` if batch_index exceeds
+    `spec_scratch_seq_capacity` (runs in PyTorch/GPU container)."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from zstep_worker.models.qwen4_sm120 import Qwen4StepRunner
+    from zstep_worker.spec_decode import VerifiedSequence
+
+    fake_runner = SimpleNamespace(
+        _pending_tree_commits={},
+        cached_conv_states=object(),
+        cached_ssm_states=object(),
+        cached_idx_k_tails=object(),
+        cached_ple_tok_hist=None,
+        cached_ple_conv_state=None,
+        num_recurrent_checkpoints=0,
+        spec_slots_per_seq=3,
+        spec_scratch_seq_capacity=2,
+        num_cached_recurrent_slots=6,
+    )
+    oob_seq = VerifiedSequence(
+        batch_index=2,
+        req_slot=3,
+        rows=(0, 1, 2, 3),
+        accepted_tokens=[100],
+        accepted_logprobs_bits=[0],
+    )
+    with pytest.raises(RuntimeError, match="Spec-Scratch-01"):
+        Qwen4StepRunner._rollback_recurrent_states(fake_runner, [oob_seq], padded_width=4)

@@ -99,7 +99,12 @@ from zstep_worker.shm_bridge import (
     StepPlanView,
     select_decode_bucket,
 )
-from zstep_worker.spec_decode import VerifiedSequence, seq_results, verify_batch
+from zstep_worker.spec_decode import (
+    VerifiedSequence,
+    compute_spec_scratch_pool_plan,
+    seq_results,
+    verify_batch,
+)
 
 
 def _advise_hugepage(tensor: torch.Tensor) -> None:
@@ -1194,8 +1199,13 @@ class Qwen4StepRunner:
 
         self.num_recurrent_checkpoints: int = self.runtime_config.num_recurrent_checkpoints
         self.spec_slots_per_seq: int = max(1, self.num_spec_tokens)
+        self.spec_scratch_seq_capacity: int = (
+            min(self.max_seqs, self.runtime_config.max_spec_batch_size)
+            if (self.spec_method != "none" and self.runtime_config.max_spec_batch_size > 0)
+            else (self.max_seqs if self.spec_method != "none" else 0)
+        )
         self.num_cached_recurrent_slots: int = self.num_recurrent_checkpoints + (
-            self.max_seqs * self.spec_slots_per_seq if self.spec_method != "none" else 0
+            self.spec_scratch_seq_capacity * self.spec_slots_per_seq
         )
         n_ckpt = self.num_cached_recurrent_slots
         self.cached_conv_states: torch.Tensor | None = (
@@ -1721,15 +1731,20 @@ class Qwen4StepRunner:
             mt, dtype=torch.int64, device=self.device
         )
         max_verify_rows = min(320, self.max_step_tokens, sc)
-        self.verify_buckets: list[int] = (
-            [
-                b
-                for b in DECODE_GRAPH_BUCKETS
-                if b <= self.max_graph_bucket and b * verify_width <= max_verify_rows
-            ]
-            if self.spec_method != "none"
-            else []
+        (
+            scratch_plan_seqs,
+            self.verify_buckets,
+            self.max_spec_graph_bucket,
+        ) = compute_spec_scratch_pool_plan(
+            spec_method=self.spec_method,
+            max_seqs=self.max_seqs,
+            max_graph_bucket=self.max_graph_bucket,
+            max_verify_rows=max_verify_rows,
+            num_spec_tokens=self.num_spec_tokens,
+            max_spec_batch_size=self.runtime_config.max_spec_batch_size,
+            decode_buckets=DECODE_GRAPH_BUCKETS,
         )
+        assert scratch_plan_seqs == self.spec_scratch_seq_capacity
         if self.spec_method == "mtp":
             from zstep_worker.models.qwen4_mtp import Qwen4MtpDrafter
 
@@ -3768,6 +3783,14 @@ class Qwen4StepRunner:
                     and self._restore_slot_ids_np is not None
                     and self._save_slot_ids_np is not None
                 ):
+                    if num_seqs > self.spec_scratch_seq_capacity:
+                        raise RuntimeError(
+                            f"[Spec-Scratch-01] Speculative verify batch num_seqs={num_seqs} "
+                            f"exceeds spec_scratch_seq_capacity={self.spec_scratch_seq_capacity} "
+                            f"(ZSTEP_MAX_SPEC_BATCH_SIZE={self.runtime_config.max_spec_batch_size}) "
+                            "| scheduler/worker speculative capacity contract violated "
+                            "| Fix: align --max-spec-batch-size with ZSTEP_MAX_SPEC_BATCH_SIZE."
+                        )
                     self._restore_slot_ids_np[parity][:v_bucket].fill(-1)
                     save_dest = self._save_slot_ids_np[parity][:rows]
                     save_dest.fill(-1)
@@ -3899,6 +3922,14 @@ class Qwen4StepRunner:
                 ):
                     save_dest = self._save_slot_ids_np[parity][:total_tokens]
                     if is_spec_verify:
+                        if num_seqs > self.spec_scratch_seq_capacity:
+                            raise RuntimeError(
+                                f"[Spec-Scratch-01] Speculative verify batch num_seqs={num_seqs} "
+                                f"exceeds spec_scratch_seq_capacity={self.spec_scratch_seq_capacity} "
+                                f"(ZSTEP_MAX_SPEC_BATCH_SIZE={self.runtime_config.max_spec_batch_size}) "
+                                "| scheduler/worker speculative capacity contract violated "
+                                "| Fix: align --max-spec-batch-size with ZSTEP_MAX_SPEC_BATCH_SIZE."
+                            )
                         save_dest.fill(-1)
                         self._restore_slot_ids_np[parity][:num_seqs].fill(-1)
                         for seq_idx in range(num_seqs):
@@ -4045,12 +4076,28 @@ class Qwen4StepRunner:
                 num_accepted = len(sequence.accepted_tokens)
                 if num_drafts <= 0 or num_accepted > num_drafts:
                     continue
+                if not (0 <= sequence.batch_index < self.spec_scratch_seq_capacity):
+                    raise RuntimeError(
+                        f"[Spec-Scratch-01] Tree rollback batch_index={sequence.batch_index} out of range "
+                        f"for spec_scratch_seq_capacity={self.spec_scratch_seq_capacity} "
+                        "| scheduler/worker speculative capacity contract violated "
+                        "| Fix: align --max-spec-batch-size with ZSTEP_MAX_SPEC_BATCH_SIZE."
+                    )
                 scratch_slot = (
                     self.num_recurrent_checkpoints
                     + sequence.batch_index * self.spec_slots_per_seq
                     + num_accepted
                     - 1
                 )
+                if not (
+                    self.num_recurrent_checkpoints <= scratch_slot < self.num_cached_recurrent_slots
+                ):
+                    raise RuntimeError(
+                        f"[Spec-Scratch-01] Computed tree scratch_slot={scratch_slot} out of bounds "
+                        f"[{self.num_recurrent_checkpoints}, {self.num_cached_recurrent_slots}) "
+                        "| speculative scratch pool overflow prevented "
+                        "| Fix: ensure num_accepted <= spec_slots_per_seq and batch_index < spec_scratch_seq_capacity."
+                    )
                 if self.cached_idx_k_tails is not None:
                     self.idx_k_tails[:, sequence.req_slot].copy_(
                         self.cached_idx_k_tails[:, scratch_slot]
@@ -4078,12 +4125,26 @@ class Qwen4StepRunner:
                     continue
             elif num_drafts <= 0 or num_accepted > num_drafts:
                 continue
+            if not (0 <= sequence.batch_index < self.spec_scratch_seq_capacity):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Rollback batch_index={sequence.batch_index} out of range "
+                    f"for spec_scratch_seq_capacity={self.spec_scratch_seq_capacity} "
+                    "| scheduler/worker speculative capacity contract violated "
+                    "| Fix: align --max-spec-batch-size with ZSTEP_MAX_SPEC_BATCH_SIZE."
+                )
             scratch_slot = (
                 self.num_recurrent_checkpoints
                 + sequence.batch_index * self.spec_slots_per_seq
                 + num_accepted
                 - 1
             )
+            if not (self.num_recurrent_checkpoints <= scratch_slot < self.num_cached_recurrent_slots):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Computed scratch_slot={scratch_slot} out of bounds "
+                    f"[{self.num_recurrent_checkpoints}, {self.num_cached_recurrent_slots}) "
+                    "| speculative scratch pool overflow prevented "
+                    "| Fix: ensure num_accepted <= spec_slots_per_seq and batch_index < spec_scratch_seq_capacity."
+                )
             self.conv_states[:, :, sequence.req_slot].copy_(
                 self.cached_conv_states[:, :, scratch_slot]
             )

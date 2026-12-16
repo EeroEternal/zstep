@@ -68,6 +68,7 @@ def test_worker_runtime_config_overrides_and_helpers() -> None:
     env = {
         "ZSTEP_SPEC_METHOD": "dspark",
         "ZSTEP_NUM_SPEC_TOKENS": "3",
+        "ZSTEP_MAX_SPEC_BATCH_SIZE": "2",
         "ZSTEP_MAX_MODEL_LEN": "16384",
         "ZSTEP_NUM_RECURRENT_CHECKPOINTS": "64",
         "ZSTEP_DISABLE_VERIFY_GRAPHS": "1",
@@ -103,6 +104,7 @@ def test_worker_runtime_config_overrides_and_helpers() -> None:
     cfg = WorkerRuntimeConfig.from_env(env)
     assert cfg.spec_method == "dspark"
     assert cfg.num_spec_tokens == 3
+    assert cfg.max_spec_batch_size == 2
     assert cfg.max_model_len == 16384
     assert cfg.num_recurrent_checkpoints == 64
     assert cfg.disable_verify_graphs is True
@@ -204,6 +206,7 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
         ({"ZSTEP_PREFILL_RUNAHEAD_DEPTH": "-1"}, "ZSTEP_PREFILL_RUNAHEAD_DEPTH"),
         ({"ZSTEP_SPEC_METHOD": "ngram", "ZSTEP_NUM_SPEC_TOKENS": "0"}, "1..=7"),
         ({"ZSTEP_SPEC_METHOD": "mtp", "ZSTEP_NUM_SPEC_TOKENS": "8"}, "1..=7"),
+        ({"ZSTEP_MAX_SPEC_BATCH_SIZE": "-1"}, "ZSTEP_MAX_SPEC_BATCH_SIZE"),
         ({"ZSTEP_MAX_MODEL_LEN": "0"}, "ZSTEP_MAX_MODEL_LEN"),
         ({"ZSTEP_NUM_RECURRENT_CHECKPOINTS": "256"}, "ZSTEP_NUM_RECURRENT_CHECKPOINTS"),
         ({"ZSTEP_P2P_MODE": "bogus"}, "ZSTEP_P2P_MODE"),

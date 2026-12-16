@@ -362,6 +362,45 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     )
     .expect("dsv41 ascend explicit max_spec_batch_size ok");
     assert_eq!(dsv41_ascend_explicit.speculative.max_spec_batch_size, 16);
+
+    // SM120 / CUDA Qwen4 MTP defaults max_spec_batch_size to 2 (keeps 2*4=8 verify rows inside
+    // b12x direct_micro), while explicit `--max-spec-batch-size 0` and Ascend/SAIL stay uncapped.
+    let qwen4_dir = TempModelDir(
+        std::env::temp_dir().join(format!("zstep_serve_qwen4_mtp_cap_{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&qwen4_dir.0).expect("create qwen4 temp dir");
+    std::fs::write(
+        qwen4_dir.0.join("config.json"),
+        r#"{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48}}"#,
+    )
+    .expect("write qwen4 config");
+    let qwen4_path = qwen4_dir.0.to_str().expect("utf8 qwen4 path");
+    let qwen4_sm120_mtp = parse_backend(
+        &["--model-dir", qwen4_path, "--speculative-method", "mtp"],
+        Some("sm120"),
+    )
+    .expect("qwen4 sm120 mtp ok");
+    assert_eq!(qwen4_sm120_mtp.speculative.num_speculative_tokens, 3);
+    assert_eq!(qwen4_sm120_mtp.speculative.max_spec_batch_size, 2);
+    let qwen4_sm120_uncapped = parse_backend(
+        &[
+            "--model-dir",
+            qwen4_path,
+            "--speculative-method",
+            "mtp",
+            "--max-spec-batch-size",
+            "0",
+        ],
+        Some("sm120"),
+    )
+    .expect("qwen4 sm120 mtp uncapped ok");
+    assert_eq!(qwen4_sm120_uncapped.speculative.max_spec_batch_size, 0);
+    let qwen4_sail_mtp = parse_backend(
+        &["--model-dir", qwen4_path, "--speculative-method", "mtp"],
+        Some("sail"),
+    )
+    .expect("qwen4 sail mtp ok");
+    assert_eq!(qwen4_sail_mtp.speculative.max_spec_batch_size, 0);
     assert_eq!(
         cli::resolve_runtime_backend(None, true).as_deref(),
         Some("ascend")
