@@ -4856,6 +4856,14 @@ namespace {
 
 constexpr int64_t kShmV5HierP2FlagOffset = 102400;  // 98304 + 4096, < 131072
 
+// Per-block, per-rank progress occupies a separate part of the SHM header.
+constexpr int64_t kHierPipelineOffset = 115200;
+constexpr int kHierMaxStripes = 16;
+constexpr uint64_t kHierRoundsPerStep = 32;
+static_assert(kHierPipelineOffset >= kShmV5HierP2FlagOffset + 64 * 64);
+static_assert(kHierPipelineOffset + 32 * 8 * 32 <= 131072);
+static_assert(kHierMaxStripes + 3 <= kHierRoundsPerStep);
+
 __device__ __forceinline__ uint4 sum4_intra_socket_vecs(
     const uint4* __restrict__ input_vec,
     char* const* __restrict__ s_peer_shm,
@@ -4984,16 +4992,112 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
         }
     }
 
-    const int64_t c_begin = (num_vecs * b_local) / gridDim.x;
-    const int64_t c_end = (num_vecs * (b_local + 1)) / gridDim.x;
+    // For large slices, each interior quarter starts on a warp of uint4s.
+    // Keep the final boundary exact so no padding can reach a neighbouring slot.
+    const bool large = use_3stage && num_vecs > 40960;
+    const bool align = large && num_vecs >= 4096LL * gridDim.x;
+    const auto boundary = [&](int i) {
+        const int64_t exact = (num_vecs * i) / gridDim.x;
+        return align && i < gridDim.x ? (exact / 128) * 128 : exact;
+    };
+    const int64_t c_begin = boundary(b_local);
+    const int64_t c_end = boundary(b_local + 1);
     const int64_t c_len = c_end - c_begin;
+    const int64_t q_begin = c_begin + (c_len * local_idx) / 4;
+    const int64_t q_end = c_begin + (c_len * (local_idx + 1)) / 4;
     const int64_t half_slot = slot_stride_bytes / 2;
     uint4* my_in = reinterpret_cast<uint4*>(my_shm + 131072 + slot * slot_stride_bytes);
     uint4* my_red = reinterpret_cast<uint4*>(my_shm + 131072 + slot * slot_stride_bytes + half_slot);
 
-    // Stage 1: Write local input to NUMA-local SHM + intra-socket 4-rank barrier.
-    for (int64_t idx = c_begin + threadIdx.x; idx < c_end; idx += blockDim.x) {
-        st_wt_uint4(my_in + idx, input_vec[idx]);
+    if (large && gridDim.x == 32 && flag_base == 0 && c_len >= 2048 && (c_len & 3) == 0 && c_len <= INT32_MAX) {
+        const int q = static_cast<int>(c_len / 4);
+        // Bound each stripe to about ten warps per quarter until the barrier budget is full.
+        const int parts = min(kHierMaxStripes, (q + 319) / 320);
+        const int stride = ((q + parts - 1) / parts + 31) / 32 * 32;
+        const int p0 = (local_idx + 1) & 3, p1 = (local_idx + 2) & 3, p2 = (local_idx + 3) & 3;
+        const uint4* remote =
+            reinterpret_cast<const uint4*>(s_peer_shm[partner] + 131072 + slot * slot_stride_bytes + half_slot) +
+            c_begin;
+        const uint4* f0 = reinterpret_cast<const uint4*>(s_peer_shm[sock_base + p0] + 131072 +
+                                                         slot * slot_stride_bytes + half_slot) +
+                          c_begin + q;
+        const uint4* f1 = reinterpret_cast<const uint4*>(s_peer_shm[sock_base + p1] + 131072 +
+                                                         slot * slot_stride_bytes + half_slot) +
+                          c_begin + q;
+        const uint4* f2 = reinterpret_cast<const uint4*>(s_peer_shm[sock_base + p2] + 131072 +
+                                                         slot * slot_stride_bytes + half_slot) +
+                          c_begin + q;
+        // In round j, publish inputs j, reduce j-1, exchange j-2, and gather j-3.
+        // Disjoint stripe offsets allow all four stages to share one peer barrier.
+        for (int j = 0; j < parts + 3; ++j) {
+            const int start = j * stride;
+            if (j < parts) {
+                for (int i = start + threadIdx.x; i < min(q, start + stride); i += blockDim.x) {
+                    const int64_t base = c_begin + i;
+                    st_wt_uint4(my_in + base + p0 * q, input_vec[base + p0 * q]);
+                    st_wt_uint4(my_in + base + p1 * q, input_vec[base + p1 * q]);
+                    st_wt_uint4(my_in + base + p2 * q, input_vec[base + p2 * q]);
+                }
+            }
+            if (j >= 1 && j <= parts) {
+                for (int i = start - stride + threadIdx.x; i < min(q, start); i += blockDim.x) {
+                    uint4 val = sum4_intra_socket_vecs(input_vec, s_peer_shm, slot, slot_stride_bytes,
+                                                       q_begin + i, rank, sock_base);
+                    output_vec[q_begin + i] = val;
+                    st_wt_uint4(my_red + c_begin + i, val);
+                }
+            }
+            if (j >= 2 && j <= parts + 1) {
+                for (int i = start - 2 * stride + threadIdx.x; i < min(q, start - stride); i += blockDim.x) {
+                    uint4 val = add2_bf16_vecs(output_vec[q_begin + i], ld_cv_uint4(remote + i));
+                    output_vec[q_begin + i] = val;
+                    st_wt_uint4(my_red + c_begin + q + i, val);
+                }
+            }
+            if (j >= 3) {
+                for (int i = start - 3 * stride + threadIdx.x; i < min(q, start - 2 * stride); i += blockDim.x) {
+                    const uint4 v0 = ld_cv_uint4(f0 + i), v1 = ld_cv_uint4(f1 + i), v2 = ld_cv_uint4(f2 + i);
+                    output_vec[c_begin + p0 * q + i] = v0;
+                    output_vec[c_begin + p1 * q + i] = v1;
+                    output_vec[c_begin + p2 * q + i] = v2;
+                }
+            }
+            __syncthreads();
+            if (j == parts + 2)
+                break;
+            if (threadIdx.x < 5) {
+                const int peer = threadIdx.x == 4 ? partner : sock_base + threadIdx.x;
+                // The block barrier orders all producers before the system-scope release.
+                const uint64_t ticket = step * kHierRoundsPerStep + j;
+                sys_store_release_u64(
+                    reinterpret_cast<uint64_t*>(s_peer_shm[peer] + kHierPipelineOffset + (b * 8 + rank) * 32),
+                    ticket);
+                if (!spin_wait_ge_u64(
+                        reinterpret_cast<const uint64_t*>(my_shm + kHierPipelineOffset + (b * 8 + peer) * 32),
+                        ticket, abort_flag))
+                    s_aborted = 1;
+            }
+            __syncthreads();
+            if (s_aborted)
+                return;
+        }
+        signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
+        return;
+    }
+
+    // Only the quarter owner reads that quarter. Its own term comes from input_vec.
+    // The two-stage path instead needs every peer's entire slice in host memory.
+    if (large && c_len >= 4) {
+        for (int64_t idx = c_begin + threadIdx.x; idx < q_begin; idx += blockDim.x) {
+            st_wt_uint4(my_in + idx, input_vec[idx]);
+        }
+        for (int64_t idx = q_end + threadIdx.x; idx < c_end; idx += blockDim.x) {
+            st_wt_uint4(my_in + idx, input_vec[idx]);
+        }
+    } else {
+        for (int64_t idx = c_begin + threadIdx.x; idx < c_end; idx += blockDim.x) {
+            st_wt_uint4(my_in + idx, input_vec[idx]);
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -5070,8 +5174,6 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
 
     // 3-Stage: Intra-socket 4-way reduce-scatter -> Cross-socket 1-partner exchange (1/4 tensor over UPI!) -> Intra-socket 4-way allgather.
     const int64_t q_max = (c_len + 3) / 4;
-    const int64_t q_begin = c_begin + (c_len * local_idx) / 4;
-    const int64_t q_end = c_begin + (c_len * (local_idx + 1)) / 4;
     const int64_t q_len = q_end - q_begin;
     uint4* my_partial = my_red + c_begin;
     uint4* my_final = my_red + c_begin + q_max;
