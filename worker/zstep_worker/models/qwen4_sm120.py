@@ -1480,8 +1480,14 @@ class Qwen4StepRunner:
         self._gdn_prefill_ws: dict[str, torch.Tensor] = {}
         self._pending_tree_commits: dict[tuple[int, int], dict[str, Any]] = {}
 
-        # QSA scratch
+        # QSA scratch: micro-tile prefill scoring in 256-row chunks (keeping >= `sc` rows for
+        # single-launch decode/verify graphs) instead of allocating full `(mt, max_blocks)` FP32.
+        from zstep_worker.kernels_sm120.qsa_grid import compute_qsa_score_workspace_rows
+
         max_blocks_per_seq = max(1, self.max_pages_per_seq * 4)
+        self.qsa_score_rows: int = compute_qsa_score_workspace_rows(
+            mt, max(sc, self.max_graph_bucket)
+        )
         self.qkv_idx_buf: torch.Tensor = torch.empty(
             (mt, self.qkv_idx_cols), dtype=torch.bfloat16, device=self.device
         )
@@ -1498,7 +1504,7 @@ class Qwen4StepRunner:
             (mt, self.q_attn_cols), dtype=torch.bfloat16, device=self.device
         )
         self.qsa_scores_buf: torch.Tensor = torch.empty(
-            (mt, max_blocks_per_seq), dtype=torch.float32, device=self.device
+            (self.qsa_score_rows, max_blocks_per_seq), dtype=torch.float32, device=self.device
         )
         self.qsa_page_mask_buf: torch.Tensor = torch.zeros(
             (mt, self.max_pages_per_seq), dtype=torch.uint8, device=self.device
@@ -3023,7 +3029,9 @@ class Qwen4StepRunner:
                         qsl,
                         self.positions_gpu[:total_tokens],
                         self.req_slot_ids_gpu[:total_tokens],
-                        qsa_scores_buf=self.qsa_scores_buf[:total_tokens],
+                        qsa_scores_buf=self.qsa_scores_buf[
+                            : min(total_tokens, self.qsa_score_rows)
+                        ],
                         qsa_page_mask_buf=self.qsa_page_mask_buf[:total_tokens],
                         out=attn_out,
                         num_seqs=num_seqs,
