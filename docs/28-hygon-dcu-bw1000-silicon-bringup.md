@@ -314,3 +314,71 @@ Implemented strictly isolated `worker/zstep_worker/models/qwen4_dcu_mtp.py` (3 n
 | `in2560_c1_o64` **HTTP APC** | Cold: `58.76 tok/s`, TTFT `807.52 ms` | Warm APC: **`180.85 tok/s`**, TTFT **`68.34 ms`**, TPOT `4.53 ms` | — | **`11.82× TTFT` / `3.08× TPS`** |
 
 Capabilities updated strictly for **`qwen4_moe` on `dcu`** (`supports_apc=True`, `supports_spec_methods=("none", "mtp")`, `allow_stochastic_verify=False`), while keeping `qwen3_5` on `dcu` fail-stop (`supports_apc=False`, `supports_spec_methods=("none",)`).
+
+---
+
+## 8. Phase-5: HBM-Channel-Swizzled MMAC MoE, 2-Barrier Double-Buffered HSW 2-Shot, and 16-Block GDN Verify (`8 × BW1000_H`, `Qwen4-35B-A3B` BF16)
+
+### 8.1 Kernel-Level Silicon Wins & Preserved Negative Trials (`gfx936`, DTK `26.10`)
+
+1. **HBM-Channel-Swizzled MMAC MoE + Wave64 `align_tiles`** (`dcu_qwen4_kernels.hip`):
+   - Replaced thread-0's serial 256-expert prefix-sum loop in `dcu_qwen4_moe_align_tiles_kernel` with a 4-wave Wave64 `__shfl_up` warp-scan (`0.37 -> 0.24 ms`, `1.5×`).
+   - Eliminated power-of-2 (`256/512 KiB` and `1 MiB`) HBM channel camping across concurrent CUs by swizzling `n_blk_idx = (blockIdx.y + eid) % n_blocks` in `dcu_qwen4_moe_fc1_swiglu_mmac_kernel` and launching `dim3(max_tiles, 8)` 256-col software-pipelined N-slices with `h_group = (blockIdx.y + eid * 3) & 7` in `dcu_qwen4_moe_fc2_mmac_kernel` while preserving canonical `K=0..K_max` accumulation order (`tile_id`-invariant -> 100% bitwise deterministic across `atomicAdd` tile assignment).
+   - **40-layer HIPGraph MoE microbenchmark (`TP8 inter_local=64` / `TP4 inter_local=128`)**:
+     - `TP8 M=24`: `6.240 -> 5.283 ms` (`1.18×`); `M=32`: `7.434 -> 6.389 ms` (`1.16×`); `M=64`: `9.817 -> 8.155 ms` (`1.20×`, `fc2_mmac` `3.777 -> 2.306 ms` = `1.64×`).
+     - **`TP4 M=24`**: `18.348 -> 10.394 ms` (`1.77×`); **`M=32`**: `22.180 -> 12.209 ms` (`1.82×`, `-9.97 ms`); **`M=64`**: `33.397 -> 15.990 ms` (**`2.09×`**, `-17.41 ms`, `fc2_mmac` `16.561 -> 4.707 ms` = **`3.52×`**).
+2. **2-Barrier Double-Buffered HSW 2-Shot AllReduce** (`hsw_allreduce_kernels.hip`, `hsw_collectives.py`):
+   - Added `hsw_allreduce_2shot_db_vec8_bf16_kernel` (`64 KiB < bytes <= 384 KiB`, fixed 32-block grid on disjoint arena `[14.0, 15.5) MiB` and barrier channels `256..287`) eliminating the trailing cross-GPU system barrier while preserving per-block `[blk_start, blk_end)` partitioning (`0.0` bit-exact diff across 80 back-to-back unsynchronized async calls).
+   - **80× HSW 2-shot HIPGraph (`8 × BW1000_H`)**: `M=32: 1.509 -> 1.311 ms` (`1.15×`), `M=64: 1.873 -> 1.517 ms` (`1.23×`).
+   - **Rejected & pruned negative trials**: (a) 1-barrier fused `HSW 1-Shot + 4-branch mHC Combine + GroupedRMSNorm` serialized 4 CUs of parallel branch work onto 1 block/row and regressed `1.24–1.46×` (`M=1: 1.507 vs 1.033 ms`); (b) standalone 1-barrier double-buffered `1-shot` regressed `1.07–1.29×` (`M=1: 0.983 vs 0.762 ms`) due to extra uncached finegrained flag reads and loss of 1-block lockstep. Both were pruned; `<= 64 KiB` stays on legacy 2-barrier `1-shot` + 4-way parallel `hc_combine_and_grouped_rmsnorm`.
+3. **High-Occupancy 16-Block-Per-Head GDN Prefill/Verify** (`dcu_qwen35_kernels.hip`):
+   - Added `dcu_qwen35_gdn_prefill_reg_splitv_kernel` (`grid = (n_v_heads * 16, num_seqs)` for `num_seqs <= 16`, 2 V-rows/wave, zero spill, bitwise identical recurrence & `save_slot_ids` checkpoints), increasing `B=1` TP8 occupancy from `16` to `64` blocks (`4×` CU utilization).
+
+### 8.2 Full 8-GPU Decode & Real MTP-3 Verify HIPGraph Timings (`TP=8`)
+
+| Captured HIPGraph (`8 × BW1000_H`, `ctx=512`) | Phase-4 `main` | Phase-5 | Delta |
+|---|---:|---:|---:|
+| `decode_M1` / `M4` / `M8` / `M16` (`is_decode=True`) | `5.981 / 8.129 / 8.923 / 10.468 ms` | **`5.973 / 8.103 / 8.919 / 10.453 ms`** | Zero regression |
+| `decode_M32` / `decode_M64` (`is_decode=True`) | `11.695 / 14.070 ms` | **`11.294 / 13.705 ms`** | **`-0.401 / -0.365 ms`** |
+| **`verify_B1_M4`** (`is_decode=False`, nosave / save) | `8.821 ms` / — | **`8.324 ms` / `8.413 ms`** | **`-0.497 ms (+6.0%)`** |
+| **`verify_B2_M8`** (`is_decode=False`, nosave / save) | `9.650 ms` / — | **`9.159 ms` / `9.254 ms`** | **`-0.491 ms (+5.4%)`** |
+| **`verify_B4_M16`** (`is_decode=False`, nosave / save) | `11.138 ms` / — | **`10.712 ms` / `10.820 ms`** | **`-0.426 ms (+4.0%)`** |
+| **`verify_B6_M24`** (`is_decode=False`, nosave / save) | `12.085 ms` / — | **`11.364 ms` / `11.447 ms`** | **`-0.721 ms (+6.3%)`** |
+| **`verify_B8_M32`** (`is_decode=False`, nosave / save) | `12.174 ms` / — | **`11.647 ms` / `11.706 ms`** | **`-0.527 ms (+4.5%)`** |
+
+### 8.3 Live GPU Regression & End-to-End HTTP 2-Rep Benchmark (`chunk=16384`, `max_seqs=128`)
+
+- **GPU Correctness Regression (`8/8 PASSED` in `245.10s` on `8 × BW1000_H`)**: `worker/tests/phase3/test_dcu_qwen4_phase5_gpu.py` (swizzled MMAC `M=16..128` + `M=129 torch._grouped_mm` + `gdn_prefill_reg_splitv` `num_seqs=1..17` + TP4/TP8 80-step async `2shot_db`) + `test_dcu_qwen4_phase4_gpu.py` (FP32 kernels + TP4/TP8 real-weight determinism) + `test_dcu_qwen4_phase3_gpu.py` (7/7 MTP/APC scenarios).
+
+- **Exact-Token End-to-End HTTP 2-Rep Benchmark (`avg_in` verified strictly `== 128 / 512 / 2560` via tokenizer + live chat-template calibration; `in2560` exercises sparse QSA `seq > 2051`)**:
+
+| Scenario (`avg_in == target`, `o128` except `in2560` `o64`) | `TP8 Base` TPS / TPOT / P99 | `TP8 MTP-3 cap=8+APC` TPS / TPOT / P99 | `TP8 MTP-3 cap=4` TPS / TPOT / P99 | `TP4×2 NUMA-pinned` TPS / TPOT / P99 |
+|---|---:|---:|---:|---:|
+| `in128_c1` (`avg_in=128`) | `157.74` / `6.04` / `7.25 ms` | **`196.38`** / **`4.64`** / `30.67 ms` | **`234.86`** / **`3.92`** / `40.53 ms` | — |
+| `in512_c1` (`avg_in=512`) | `138.44` / `6.14` / `12.18 ms` | **`172.74`** / **`4.73`** / `29.17 ms` | **`183.91`** / **`4.50`** / `18.30 ms` | — |
+| `in512_c4` (`avg_in=512`) | `363.64` / `8.50` / `10.27 ms` | **`408.36`** / **`6.91`** / `36.61 ms` | **`428.96`** / **`6.57`** / `32.03 ms` | — |
+| `in512_c8` (`avg_in=512`) | `632.82` / `9.46` / `11.90 ms` | **`679.77`** / **`7.88`** / `46.23 ms` | `627.35` / `9.51` / `12.92 ms` | — |
+| `in512_c16` (`avg_in=512`) | `962.63` / `12.50` / `15.51 ms` | `979.21` / `11.37` / `14.49 ms` | — | **`1,058.30`** / `11.62` / **`14.01 ms`** |
+| `in512_c32` (`avg_in=512`) | `1,532.80` / `14.20` / `20.78 ms` | `1,538.95` / `15.70` / `16.69 ms` | — | **`1,592.38`** / `15.06` / **`18.83 ms`** |
+| `in512_c64` (`avg_in=512`) | `2,084.26` / `20.41` / `33.12 ms` | `2,112.48` / `18.14` / `34.03 ms` | `2,106.20` / `19.46` / `31.95 ms` | **`2,522.12`** / `18.59` / **`22.03 ms`** |
+| `in512_c128` (`avg_in=512`) | `2,509.29` / `33.49` / `646.26 ms` | — | — | **`3,511.44`** / **`22.84`** / **`38.66 ms`** |
+| `in512_c256` (`avg_in=512`) | — | — | — | **`4,255.10`** / **`39.13`** / `560.26 ms` |
+| `in2560_c1_o64` (`avg_in=2560`) | **`83.55`** / `6.54` / `7.75 ms` (TTFT `353.75 ms`) | — | — | — |
+
+- **Phase-4-Prompt-Compat Apple-to-Apple Comparison** (identical `3.85 chars/tok` prompt generator as Phase-4, `avg_in=383–395` for `in512` and `1756` for `in2560`): `TP8 MTP-3 cap=8+APC` improved `+4.2%` (`in128_c1`: `208.02 -> 216.77 tok/s`), `+8.6%` (`in512_c1`: `181.22 -> 196.88 tok/s`), and `+9.7%` (`in512_c4`: `389.79 -> 427.71 tok/s`); `TP4×2` improved `+5.8%` at `c64` (`2,389.11 -> 2,526.45 tok/s`, P99 `24.22 -> 20.85 ms`), `+3.3%` at `c128` (`3,480.07 -> 3,594.38 tok/s`), and `+6.1%` at `c256` (`4,168.86 -> 4,424.83 tok/s`, TPOT `44.21 -> 34.20 ms`).
+
+### 8.4 Phase-5.1 Hardening & 5-Round AB/BA Tail-Latency Study (`origin/main` Phase-4 vs Phase-5.1)
+
+- **Long-Run HSW Barrier Wraparound & Arena Partition Hardening**:
+  - Replaced unsigned `< seq` barrier polling in `hsw_block_barrier_chan` with RFC-1982 wraparound-safe `hsw_seq_reached(cur, seq)` (`static_cast<int32_t>(cur - seq) >= 0`), eliminating `UINT32_MAX -> 0` rollover hangs/premature passes. Verified on real `TP=4` and `TP=8` silicon (`test_dcu_qwen4_phase5_gpu.py`, `4/4 PASSED` in `87.22s`) by seeding finegrained barrier counters to `0xFFFFFFFA` and crossing `UINT32_MAX -> 0` across interleaved `M=1..512`, `16×` HIPGraph replay, and `80×` unsynchronized async `2shot_db` calls (`0.0` diff vs RCCL).
+  - Pinned `HswP2pAllReduce.choose_route` legacy 2-shot ceiling to `min(max_staging_bytes, 14 MiB) // 2` (`<= 7 MiB`) whenever `max_staging_bytes >= 16 MiB`, guaranteeing zero overlap with the fixed `[14.0, 15.5) MiB` double-buffered region even on custom larger arenas (e.g., `18 MiB` / `32 MiB`).
+- **5-Round Alternating AB/BA Tail-Latency Study** (`exact_in == min_in == max_in`, `exact_out == 128`, `chunk=16384`, identical seeds per pair):
+
+| Scenario (5-pair AB/BA medians) | Phase-4 TPS | Phase-5.1 TPS | Phase-4 P95 / P99 ITL | Phase-5.1 P95 / P99 ITL | Phase-4 / Phase-5.1 P99.9 ITL |
+|---|---:|---:|---:|---:|---:|
+| `TP8 BASE in128_c1_o128` | `155.11` | `154.76` | `6.13 / 6.87 ms` | **`6.11 / 6.70 ms`** | `8.09 / 8.33 ms` |
+| `TP8 BASE in512_c64_o128` | `2,056.00` | **`2,108.92 (+2.6%)`** | `21.31 / 36.03 ms` | **`21.07 / 31.19 ms (-13.4%)`** | `822.97 / 822.18 ms` |
+| `TP8 cap8+APC in512_c8_o128` | `654.96` | **`699.91 (+6.9%)`** | `23.37 / 40.35 ms` | **`20.70 / 33.56 ms (-16.8%)`** | `41.71 / 41.75 ms` |
+| `TP8 cap8+APC in512_c64_o128` | `2,059.07` | **`2,099.55 (+2.0%)`** | `19.85 / 25.92 ms` | **`19.55 / 23.52 ms (-9.3%)`** | `834.82 / 835.18 ms` |
+
+- Note on `c=64` tail spikes: Both Phase-4 and Phase-5.1 exhibit `~822–835 ms` `P99.9 / max ITL` at `c=64, in=512` because `64 × 512 = 32,768` burst prefill tokens split into two `16,384`-token prefill chunks (chunk-2 insertion during early decode; Phase-4 itself recorded `P99 = 276.55 ms` on pair 1). Across all 5 controlled AB/BA pairs, Phase-5.1 is strictly equal or lower in both P95 and P99 ITL on all 4 scenarios while delivering `+2.0%..+6.9%` higher median throughput at `c=8..64`.
