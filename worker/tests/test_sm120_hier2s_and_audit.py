@@ -342,6 +342,7 @@ def test_qwen4_spec_scratch_fail_closed_rollback_contract() -> None:
             cached_ple_tok_hist=torch.ones((6, 2), dtype=torch.int64),
             cached_ple_conv_state=torch.ones((6, 2, 9), dtype=torch.bfloat16),
             num_recurrent_checkpoints=0,
+            max_seqs=3,
             spec_slots_per_seq=3,
             spec_scratch_seq_capacity=2,
             num_cached_recurrent_slots=6,
@@ -359,7 +360,12 @@ def test_qwen4_spec_scratch_fail_closed_rollback_contract() -> None:
     # 1. Negative test cases matching PR #305 review repros (linear rollback, padded_width=0 & 4).
     bad_cases = [
         ("neg_batch_index", VerifiedSequence(1, -1, (0, 1, 2, 3), [10], [0]), 0),
-        ("cap_batch_index", VerifiedSequence(3, 2, (0, 1, 2, 3), [10], [0]), 4),
+        ("cap_batch_index", VerifiedSequence(2, 2, (0, 1, 2, 3), [10], [0]), 4),
+        ("full_acc_cap_bi_linear", VerifiedSequence(2, 2, (0, 1, 2, 3), [1, 2, 3, 4], [0] * 4), 0),
+        ("full_acc_cap_bi_padded", VerifiedSequence(2, 2, (0, 1, 2, 3), [1, 2, 3, 4], [0] * 4), 4),
+        ("neg_req_slot", VerifiedSequence(-1, 1, (4, 5, 6, 7), [10], [0]), 0),
+        ("dummy_req_slot", VerifiedSequence(3, 1, (4, 5, 6, 7), [10], [0]), 0),
+        ("oob_req_slot", VerifiedSequence(9, 1, (4, 5, 6, 7), [10], [0]), 4),
         ("zero_accepted_seq1", VerifiedSequence(2, 1, (4, 5, 6, 7), [], []), 0),
         ("five_row_cross_seq0", VerifiedSequence(1, 0, (0, 1, 2, 3, 4), [1, 2, 3, 4], [0] * 4), 0),
         ("five_row_padded", VerifiedSequence(1, 0, (0, 1, 2, 3, 4), [1, 2, 3, 4], [0] * 4), 4),

@@ -4075,6 +4075,20 @@ class Qwen4StepRunner:
             )
         plan: list[tuple[VerifiedSequence, int]] = []
         for sequence in verified:
+            if not (0 <= sequence.req_slot < self.max_seqs):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Invalid rollback target req_slot={sequence.req_slot} "
+                    f"(expected 0..<{self.max_seqs}) "
+                    "| live recurrent slot corruption prevented "
+                    "| Fix: ensure verified sequence req_slot is a valid live slot (< max_seqs)."
+                )
+            if not (0 <= sequence.batch_index < self.spec_scratch_seq_capacity):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Invalid speculative batch_index={sequence.batch_index} "
+                    f"(capacity={self.spec_scratch_seq_capacity}) "
+                    "| scheduler/worker speculative capacity contract violated "
+                    "| Fix: align --max-spec-batch-size with ZSTEP_MAX_SPEC_BATCH_SIZE."
+                )
             num_rows = len(sequence.rows)
             num_drafts = num_rows - 1
             num_accepted = len(sequence.accepted_tokens)
