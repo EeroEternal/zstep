@@ -887,18 +887,28 @@
           "s64_us": 35.75,
           "s128_us": 35.22
         }
-      ]
+      ],
+      "legacy_baseline_rule": "64 if num_seqs <= 2 else 32",
+      "delta_vs_legacy_256k": {
+        "c1_s64_to_s128_pct": 1.2,
+        "c2_s64_to_s128_pct": -3.4,
+        "c4_s32_to_s128_pct": -31.3,
+        "note": "c=2 64K shows +1.6% (28.64 -> 29.11 us); c=4 gain applies when max_spec_batch_size >= 4 (PR #305 default cap=2)."
+      }
     },
     "live_8x5090_apc_pressure_and_fork_parity_p1_2": {
       "scenario": "4 concurrent interleaved agents x ~74K tokens (~296K total < 320K KV pool, ~288 checkpoints > 255 pool, node=1024)",
-      "reclaims_triggered": 88,
       "ckpts_used_end": 255.0,
       "ckpts_capacity": 255.0,
       "triton_recompilations_delta": 0,
       "phase2_post_reclaim_warm_tails_passed": "4/4 (73728/73976 cached, early+mid passkeys exact)",
       "phase3_mid_chain_forks_vs_cold_exact_match": "2/2 (46080/46762 cached, exact string match vs 0-cached cold reference)",
       "phase4_post_fork_agent0_tail_exact_match": "PASS (73728/73976 cached, exact match vs Phase 2)",
-      "all_passed": true
+      "all_passed": true,
+      "phase1_reclaims_delta": 33,
+      "total_test_reclaims_delta_incl_forks_and_cold_refs": 88,
+      "vram_mib_per_gpu_startup": 29154,
+      "vram_mib_per_gpu_post_load": 29216
     },
     "e2e_node1024_recheck_p2_1": {
       "multi_agent_4x_shared_run1": {
@@ -959,7 +969,7 @@
           "sum_recomputed_prev_prefix_tokens": 103744
         }
       ],
-      "p2_1_root_cause_note": "Adaptive 1D-view QSA eliminated the fixed256 Round-1 prefill regression on multi_agent_4x_shared (R1 TTFT improved from 4891ms to 4323-4374ms, beating the 68fc2a7f baseline of 4486ms). Residual TTTC/Warm-TTFT variance (17.33-18.00s vs 15.63s) when run immediately after a heavy prior workload traces to pre-existing PrefixTree::is_soft_pinned (hit_count > 0) eviction priority allowing stale hit>0 leaves to outrank newly created hit==0 active tails under KV pool pressure; tracked for Wave 36A."
+      "p2_1_root_cause_note": "Adaptive 1D-view QSA eliminated the fixed256 Round-1 prefill regression on multi_agent_4x_shared (R1 TTFT improved from 4891ms to 4323-4374ms, beating the 68fc2a7f baseline of 4486ms). Residual Warm TTFT/TTTC regression (17.33-18.00s vs 15.63s; Warm TTFT 1155-1224ms vs 885ms) when run immediately after a heavy prior workload has PrefixTree::is_soft_pinned (hit_count > 0) eviction priority as a high-confidence candidate hypothesis pending controlled ablation and victim telemetry in Wave 36A."
     }
   }
 }

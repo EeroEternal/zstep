@@ -69,8 +69,9 @@ def verify_score_splits(num_seqs: int, score_capacity: int) -> int:
     """Select Split-K blocks for `_qsa_score_prefill_tiled_kernel` on MTP verify paths.
 
     SM120 locked-clock sweeps on `_qsa_score_prefill_tiled_kernel` (c=1,2,4 x 16K..256K)
-    show 128 splits matches or beats 64 splits at c=1,2 and cuts c=4 256K verify scoring
-    by 31% vs 32 splits (51.30 -> 35.22 us) with zero short-context regression.
+    vs legacy `64 if num_seqs <= 2 else 32` show 128 splits delivers -3.4% at c=2 256K
+    (26.93 -> 26.01 us) and -31.3% at c=4 256K (51.30 -> 35.22 us when max_spec_batch_size>=4),
+    with minor noise/tradeoff at c=1 256K (+1.2%) and c=2 64K (+1.6%).
     """
     if score_capacity >= 16384 and num_seqs <= 4:
         return 128
