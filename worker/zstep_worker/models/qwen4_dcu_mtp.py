@@ -407,7 +407,7 @@ class Qwen4DcuMtpDrafter:
         if err != 0:
             raise RuntimeError(f"mtp qsa_idxk failed: hipError_t={err}")
 
-        num_splits = 32 if rows <= 4 else (16 if rows <= 8 else (8 if rows <= 64 else 4))
+        num_splits = runner._select_qsa_num_splits(rows)
         err = int(
             raw.zstep_dcu_qwen4_qsa_decode_sparse_bf16(
                 ctypes.c_void_p(int(runner.q_attn_buf.data_ptr())),

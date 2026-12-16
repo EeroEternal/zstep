@@ -359,23 +359,37 @@ __global__ void dcu_qwen35_gdn_decode_splitv_kernel(
           128u;
 
   const int vi_base = v_blk * 32 + wave_id * 8;
+  // 2x row-pipelined float2 SSM recurrence: keep 2 global state loads in flight to hide HBM latency.
   #pragma unroll
-  for (int r = 0; r < 8; ++r) {
-    const int vi = vi_base + r;
-    float2* st_row2 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi) * 128u);
-    float2 st = reset_state ? make_float2(0.0f, 0.0f) : st_row2[lane_id];
-    st.x *= decay;
-    st.y *= decay;
-    const float kv_mem = wave64_sum(st.x * k0 + st.y * k1);
-    const float v_val = static_cast<float>(v_ptr[vi]);
-    const float delta = (v_val - kv_mem) * beta;
-    st.x = fmaf(delta, k0, st.x);
-    st.y = fmaf(delta, k1, st.y);
-    st_row2[lane_id] = st;
-    const float ov = wave64_sum(st.x * q0 + st.y * q1);
-    if (lane_id == 0) {
-      raw_out_head[vi] = ov;
-    }
+  for (int r = 0; r < 8; r += 2) {
+    const int vi0 = vi_base + r;
+    const int vi1 = vi0 + 1;
+    float2* st_row0 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi0) * 128u);
+    float2* st_row1 = reinterpret_cast<float2*>(state_head + static_cast<size_t>(vi1) * 128u);
+    float2 st0 = reset_state ? make_float2(0.0f, 0.0f) : st_row0[lane_id];
+    float2 st1 = reset_state ? make_float2(0.0f, 0.0f) : st_row1[lane_id];
+    const float v_val0 = static_cast<float>(v_ptr[vi0]);
+    const float v_val1 = static_cast<float>(v_ptr[vi1]);
+
+    st0.x *= decay;
+    st0.y *= decay;
+    const float kv_mem0 = wave64_sum(st0.x * k0 + st0.y * k1);
+    const float delta0 = (v_val0 - kv_mem0) * beta;
+    st0.x = fmaf(delta0, k0, st0.x);
+    st0.y = fmaf(delta0, k1, st0.y);
+    st_row0[lane_id] = st0;
+    const float ov0 = wave64_sum(st0.x * q0 + st0.y * q1);
+    if (lane_id == 0) raw_out_head[vi0] = ov0;
+
+    st1.x *= decay;
+    st1.y *= decay;
+    const float kv_mem1 = wave64_sum(st1.x * k0 + st1.y * k1);
+    const float delta1 = (v_val1 - kv_mem1) * beta;
+    st1.x = fmaf(delta1, k0, st1.x);
+    st1.y = fmaf(delta1, k1, st1.y);
+    st_row1[lane_id] = st1;
+    const float ov1 = wave64_sum(st1.x * q0 + st1.y * q1);
+    if (lane_id == 0) raw_out_head[vi1] = ov1;
   }
 }
 

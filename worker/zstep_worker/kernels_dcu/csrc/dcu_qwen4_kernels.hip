@@ -1044,6 +1044,12 @@ __global__ void dcu_qwen4_qsa_top512_select_kernel(
     if (lane == 0) s_cnt[wave_id] = w_cnt;
     __syncthreads();
     const int tot = s_cnt[0] + s_cnt[1] + s_cnt[2] + s_cnt[3];
+    if (tot == 512) {
+      lo = mid;
+      hi = mid;
+      __syncthreads();
+      break;
+    }
     if (tot >= 512) {
       lo = mid;
     } else {
@@ -1157,7 +1163,8 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
   const int b_end = (b_start + blocks_per_split < num_blocks) ? (b_start + blocks_per_split) : num_blocks;
 
   const size_t head_meta_stride = static_cast<size_t>(num_splits);
-  const float scale = 0.0625f;  // 256^-0.5
+  // Pre-multiply by log2(e) so softmax uses 1-cycle gfx936 hardware exp2f (v_exp_f32).
+  const float scale_log2e = 0.0625f * 1.4426950408889634f;
 
   float q0[Q_PER_KV], q1[Q_PER_KV], q2[Q_PER_KV], q3[Q_PER_KV];
   float m_i[Q_PER_KV], l_i[Q_PER_KV];
@@ -1170,10 +1177,10 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
                  static_cast<size_t>(q_head)) *
                     256u)[lane];
     const hip_bfloat16* qb = reinterpret_cast<const hip_bfloat16*>(&qv);
-    q0[qi] = static_cast<float>(qb[0]) * scale;
-    q1[qi] = static_cast<float>(qb[1]) * scale;
-    q2[qi] = static_cast<float>(qb[2]) * scale;
-    q3[qi] = static_cast<float>(qb[3]) * scale;
+    q0[qi] = static_cast<float>(qb[0]) * scale_log2e;
+    q1[qi] = static_cast<float>(qb[1]) * scale_log2e;
+    q2[qi] = static_cast<float>(qb[2]) * scale_log2e;
+    q3[qi] = static_cast<float>(qb[3]) * scale_log2e;
     m_i[qi] = -1.0e30f;
     l_i[qi] = 0.0f;
     o0[qi] = 0.0f;
@@ -1187,10 +1194,7 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
   const int32_t* top_row = top512_blocks + static_cast<size_t>(row) * 512u;
   const size_t page_stride = static_cast<size_t>(16 * n_kv_local * 256);
 
-  auto process_token = [&](int tok_pos) {
-    const int p_idx = tok_pos >> 4;
-    const int p_off = tok_pos & 15;
-    const int phys_p = bt_row[p_idx];
+  auto process_token_with_page = [&](int phys_p, int p_off) {
     const size_t kv_off =
         static_cast<size_t>(phys_p) * page_stride +
         static_cast<size_t>((p_off * n_kv_local + kv_head) * 256);
@@ -1210,32 +1214,44 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage1_kernel(
     for (int qi = 0; qi < Q_PER_KV; ++qi) {
       const float dot = q4_wave64_sum(q0[qi] * k0 + q1[qi] * k1 + q2[qi] * k2 + q3[qi] * k3);
       const float m_new = fmaxf(m_i[qi], dot);
-      const float alpha = (l_i[qi] > 0.0f) ? expf(m_i[qi] - m_new) : 0.0f;
-      const float p = expf(dot - m_new);
+      const float alpha = (l_i[qi] > 0.0f) ? exp2f(m_i[qi] - m_new) : 0.0f;
+      const float p = exp2f(dot - m_new);
       l_i[qi] = l_i[qi] * alpha + p;
-      o0[qi] = o0[qi] * alpha + p * v0;
-      o1[qi] = o1[qi] * alpha + p * v1;
-      o2[qi] = o2[qi] * alpha + p * v2;
-      o3[qi] = o3[qi] * alpha + p * v3;
+      o0[qi] = fmaf(p, v0, o0[qi] * alpha);
+      o1[qi] = fmaf(p, v1, o1[qi] * alpha);
+      o2[qi] = fmaf(p, v2, o2[qi] * alpha);
+      o3[qi] = fmaf(p, v3, o3[qi] * alpha);
       m_i[qi] = m_new;
     }
   };
 
+  // Every 4-token block (`blk << 2`) lies inside a single 16-token KV page -> hoist page lookup 4x.
   for (int bi = b_start; bi < b_end; ++bi) {
     const int blk = is_sparse ? top_row[bi] : bi;
     const int base_pos = blk << 2;
-    #pragma unroll
-    for (int t = 0; t < 4; ++t) {
-      const int tp = base_pos + t;
-      if (tp < seq_len) {
-        process_token(tp);
+    const int phys_p = bt_row[base_pos >> 4];
+    const int base_off = base_pos & 15;
+    if (base_pos + 3 < seq_len) {
+      #pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        process_token_with_page(phys_p, base_off + t);
+      }
+    } else {
+      for (int t = 0; t < 4; ++t) {
+        if (base_pos + t < seq_len) {
+          process_token_with_page(phys_p, base_off + t);
+        }
       }
     }
   }
   if (is_sparse && split_id == num_splits - 1) {
     const int tail_start = (seq_len >> 2) << 2;
-    for (int tp = tail_start; tp < seq_len; ++tp) {
-      process_token(tp);
+    if (tail_start < seq_len) {
+      const int phys_p = bt_row[tail_start >> 4];
+      const int base_off = tail_start & 15;
+      for (int t = 0; tail_start + t < seq_len; ++t) {
+        process_token_with_page(phys_p, base_off + t);
+      }
     }
   }
 
@@ -1284,8 +1300,8 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage2_kernel(
     const float ps_m = partial_m[head_base + static_cast<size_t>(s)];
     const float* po = partial_o + (head_base + static_cast<size_t>(s)) * 256u;
     const float m_new = fmaxf(m, ps_m);
-    const float a_old = (l > 0.0f) ? expf(m - m_new) : 0.0f;
-    const float a_new = expf(ps_m - m_new);
+    const float a_old = (l > 0.0f) ? exp2f(m - m_new) : 0.0f;
+    const float a_new = exp2f(ps_m - m_new);
     l = l * a_old + ps_l * a_new;
     o0 = o0 * a_old + po[lane * 4 + 0] * a_new;
     o1 = o1 * a_old + po[lane * 4 + 1] * a_new;
@@ -1314,6 +1330,8 @@ __global__ void dcu_qwen4_qsa_decode_splitk_stage2_kernel(
 //    and w_down [256, 2048, inter_local].
 // ============================================================================
 
+// Single-Wave64 zero-barrier router softmax + deterministic smallest-index Top-8 + shared SwiGLU.
+// 64 threads x 4 logits = 256 experts in VGPRs -> eliminates all 18 __syncthreads() & LDS arrays.
 __global__ void dcu_qwen4_router_topk8_shared_act_kernel(
     const hip_bfloat16* __restrict__ router_shared,
     int32_t* __restrict__ topk_ids,
@@ -1325,16 +1343,16 @@ __global__ void dcu_qwen4_router_topk8_shared_act_kernel(
     int num_rows,
     int num_active_rows) {
   const int row = static_cast<int>(blockIdx.x);
-  const int tid = static_cast<int>(threadIdx.x);
-  if (row >= num_rows || tid >= 256) return;
+  const int lane = static_cast<int>(threadIdx.x);
+  if (row >= num_rows || lane >= 64) return;
 
   if (row >= num_active_rows) {
-    if (tid < 8) {
-      topk_ids[static_cast<size_t>(row) * 8u + static_cast<size_t>(tid)] = 256;
-      topk_weights[static_cast<size_t>(row) * 8u + static_cast<size_t>(tid)] = hip_bfloat16(0.0f);
+    if (lane < 8) {
+      topk_ids[static_cast<size_t>(row) * 8u + static_cast<size_t>(lane)] = 256;
+      topk_weights[static_cast<size_t>(row) * 8u + static_cast<size_t>(lane)] = hip_bfloat16(0.0f);
     }
-    if (tid == 0) shared_gate_scale[row] = 0.0f;
-    for (int c = tid; c < inter_local; c += 256) {
+    if (lane == 0) shared_gate_scale[row] = 0.0f;
+    for (int c = lane; c < inter_local; c += 64) {
       shared_inter[static_cast<size_t>(row) * static_cast<size_t>(inter_local) +
                    static_cast<size_t>(c)] = hip_bfloat16(0.0f);
     }
@@ -1343,10 +1361,13 @@ __global__ void dcu_qwen4_router_topk8_shared_act_kernel(
 
   const hip_bfloat16* base =
       router_shared + static_cast<size_t>(row) * static_cast<size_t>(stride_rs_row);
-  const float logit = static_cast<float>(base[tid]);
-
-  // Softmax across 256 experts (4 Wave64s).
-  float wm = logit;
+  float lg[4];
+  float wm = -1.0e30f;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    lg[j] = static_cast<float>(base[lane * 4 + j]);
+    wm = fmaxf(wm, lg[j]);
+  }
   wm = fmaxf(wm, __shfl_xor(wm, 32, 64));
   wm = fmaxf(wm, __shfl_xor(wm, 16, 64));
   wm = fmaxf(wm, __shfl_xor(wm, 8, 64));
@@ -1354,29 +1375,36 @@ __global__ void dcu_qwen4_router_topk8_shared_act_kernel(
   wm = fmaxf(wm, __shfl_xor(wm, 2, 64));
   wm = fmaxf(wm, __shfl_xor(wm, 1, 64));
 
-  __shared__ float s_max[4];
-  __shared__ float s_sum[4];
-  __shared__ float s_wval[4];
-  __shared__ int s_widx[4];
-  const int wave_id = tid >> 6;
-  const int lane = tid & 63;
-  if (lane == 0) s_max[wave_id] = wm;
-  __syncthreads();
-  const float max_l = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+  float cur[4];
+  float lsum = 0.0f;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    cur[j] = expf(lg[j] - wm);
+    lsum += cur[j];
+  }
+  const float sum_exp = q4_wave64_sum(lsum);
+  const float inv_sum = 1.0f / sum_exp;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    cur[j] *= inv_sum;
+  }
 
-  const float exp_v = expf(logit - max_l);
-  const float wsum = q4_wave64_sum(exp_v);
-  if (lane == 0) s_sum[wave_id] = wsum;
-  __syncthreads();
-  const float sum_exp = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
-  float cur = exp_v / sum_exp;
-
-  // Deterministic Top-8 extraction with smallest-index tie-break matching torch.topk.
-  __shared__ float s_topv[8];
-  __shared__ int s_topi[8];
+  // Deterministic Top-8 extraction with smallest-index tie-break matching torch.topk (0 barriers).
+  float topv[8];
+  int topi[8];
+  #pragma unroll
   for (int k = 0; k < 8; ++k) {
-    float bv = cur;
-    int bi = tid;
+    float bv = cur[0];
+    int bi = lane * 4;
+    #pragma unroll
+    for (int j = 1; j < 4; ++j) {
+      const float cv = cur[j];
+      const int ci = lane * 4 + j;
+      if (cv > bv) {
+        bv = cv;
+        bi = ci;
+      }
+    }
     #pragma unroll
     for (int off = 32; off > 0; off >>= 1) {
       const float ov = __shfl_xor(bv, off, 64);
@@ -1386,42 +1414,25 @@ __global__ void dcu_qwen4_router_topk8_shared_act_kernel(
         bi = oi;
       }
     }
-    if (lane == 0) {
-      s_wval[wave_id] = bv;
-      s_widx[wave_id] = bi;
-    }
-    __syncthreads();
-    if (tid == 0) {
-      float best_v = s_wval[0];
-      int best_i = s_widx[0];
-      #pragma unroll
-      for (int w = 1; w < 4; ++w) {
-        if (s_wval[w] > best_v || (s_wval[w] == best_v && s_widx[w] < best_i)) {
-          best_v = s_wval[w];
-          best_i = s_widx[w];
-        }
-      }
-      s_topv[k] = best_v;
-      s_topi[k] = best_i;
-    }
-    __syncthreads();
-    if (tid == s_topi[k]) {
-      cur = -1.0f;
+    topv[k] = bv;
+    topi[k] = bi;
+    if ((bi >> 2) == lane) {
+      cur[bi & 3] = -1.0f;
     }
   }
 
-  if (tid < 8) {
-    float w_tot = s_topv[0] + s_topv[1] + s_topv[2] + s_topv[3] + s_topv[4] + s_topv[5] +
-                  s_topv[6] + s_topv[7];
+  if (lane < 8) {
+    const float w_tot =
+        topv[0] + topv[1] + topv[2] + topv[3] + topv[4] + topv[5] + topv[6] + topv[7];
     const float denom = (w_tot > 0.0f) ? w_tot : 1.0f;
-    topk_ids[static_cast<size_t>(row) * 8u + static_cast<size_t>(tid)] = s_topi[tid];
-    topk_weights[static_cast<size_t>(row) * 8u + static_cast<size_t>(tid)] =
-        hip_bfloat16(s_topv[tid] / denom);
+    topk_ids[static_cast<size_t>(row) * 8u + static_cast<size_t>(lane)] = topi[lane];
+    topk_weights[static_cast<size_t>(row) * 8u + static_cast<size_t>(lane)] =
+        hip_bfloat16(topv[lane] / denom);
   }
-  if (tid == 0) {
+  if (lane == 0) {
     shared_gate_scale[row] = q4_sigmoid(static_cast<float>(base[256]));
   }
-  for (int c = tid; c < inter_local; c += 256) {
+  for (int c = lane; c < inter_local; c += 64) {
     const float sg = static_cast<float>(base[264 + c]);
     const float su = static_cast<float>(base[264 + inter_local + c]);
     shared_inter[static_cast<size_t>(row) * static_cast<size_t>(inter_local) +
@@ -1557,6 +1568,93 @@ __global__ void dcu_qwen4_moe_fc2_combine_decode_kernel(
     total = fmaf(s_w[k], dot, total);
   }
   if (lane == 0) {
+    const float sh_s = shared_gate_scale[row];
+    const float sh_v =
+        static_cast<float>(shared_out[static_cast<size_t>(row) * 2048u + static_cast<size_t>(h)]);
+    moe_out[static_cast<size_t>(row) * 2048u + static_cast<size_t>(h)] =
+        hip_bfloat16(total + sh_s * sh_v);
+  }
+}
+
+// 128-bit uint4 8-lane sub-wave MoE FC2 + Top-8 combine (`inter_local % 64 == 0`, M <= 4):
+// 128 threads/block = 16 sub-waves of 8 lanes -> 16 output rows `h` per block (grid = 128 x M).
+// Replaces scalar 2B loads + 6-step wave64_sum with 16B coalesced uint4 loads + 3-step sub-wave XOR.
+__global__ void dcu_qwen4_moe_fc2_combine_u4_decode_kernel(
+    const hip_bfloat16* __restrict__ moe_inter,
+    const hip_bfloat16* __restrict__ w_down,
+    const int32_t* __restrict__ topk_ids,
+    const hip_bfloat16* __restrict__ topk_weights,
+    const hip_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ shared_gate_scale,
+    hip_bfloat16* __restrict__ moe_out,
+    int inter_local,
+    int num_rows,
+    int num_active_rows) {
+  const int h_blk = static_cast<int>(blockIdx.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x);  // 0..127
+  if (row >= num_rows) return;
+
+  const int sw = tid >> 3;      // 0..15 (16 output rows per block)
+  const int lane8 = tid & 7;    // 0..7 (8 lanes * 8 BF16 = 64 BF16 per uint4 sweep)
+  const int h = h_blk * 16 + sw;
+  if (row >= num_active_rows) {
+    if (lane8 == 0 && h < 2048) {
+      moe_out[static_cast<size_t>(row) * 2048u + static_cast<size_t>(h)] = hip_bfloat16(0.0f);
+    }
+    return;
+  }
+
+  __shared__ int s_eid[8];
+  __shared__ float s_w[8];
+  alignas(16) __shared__ hip_bfloat16 s_inter[8 * 512];
+
+  if (tid < 8) {
+    const int pair = row * 8 + tid;
+    s_eid[tid] = topk_ids[pair];
+    s_w[tid] = static_cast<float>(topk_weights[pair]);
+  }
+  const int total_u4 = (8 * inter_local) >> 3;
+  const uint4* inter_u4 = reinterpret_cast<const uint4*>(
+      moe_inter + static_cast<size_t>(row * 8) * static_cast<size_t>(inter_local));
+  uint4* s_inter_u4 = reinterpret_cast<uint4*>(s_inter);
+  for (int i = tid; i < total_u4; i += 128) {
+    s_inter_u4[i] = inter_u4[i];
+  }
+  __syncthreads();
+
+  if (h >= 2048) return;
+
+  const size_t exp_stride = 2048u * static_cast<size_t>(inter_local);
+  const size_t row_off = static_cast<size_t>(h) * static_cast<size_t>(inter_local);
+  const int inter_u4_cnt = inter_local >> 3;  // 8 at TP8, 16 at TP4, 32 at TP2, 64 at TP1
+  float total = 0.0f;
+
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const int eid = s_eid[k];
+    if (eid < 0 || eid >= 256) continue;
+    const uint4* wd4 = reinterpret_cast<const uint4*>(
+        w_down + static_cast<size_t>(eid) * exp_stride + row_off);
+    const uint4* ik4 = reinterpret_cast<const uint4*>(s_inter + k * inter_local);
+    float dot = 0.0f;
+    for (int c8 = lane8; c8 < inter_u4_cnt; c8 += 8) {
+      const uint4 wv = wd4[c8];
+      const uint4 iv = ik4[c8];
+      const hip_bfloat16* wb = reinterpret_cast<const hip_bfloat16*>(&wv);
+      const hip_bfloat16* ib = reinterpret_cast<const hip_bfloat16*>(&iv);
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        dot = fmaf(static_cast<float>(wb[j]), static_cast<float>(ib[j]), dot);
+      }
+    }
+    // XOR masks 4, 2, 1 stay strictly inside each 8-lane sub-group of Wave64.
+    dot += __shfl_xor(dot, 4, 64);
+    dot += __shfl_xor(dot, 2, 64);
+    dot += __shfl_xor(dot, 1, 64);
+    total = fmaf(s_w[k], dot, total);
+  }
+  if (lane8 == 0) {
     const float sh_s = shared_gate_scale[row];
     const float sh_v =
         static_cast<float>(shared_out[static_cast<size_t>(row) * 2048u + static_cast<size_t>(h)]);
@@ -2199,29 +2297,33 @@ __global__ void dcu_qwen4_moe_fc1_swiglu_mmac_kernel(
   q4_floatx4 acc_g = {0.f, 0.f, 0.f, 0.f};
   q4_floatx4 acc_u = {0.f, 0.f, 0.f, 0.f};
 
+  // Software-pipelined K=2048 loop: prefetch next K-tile uint4 loads into VGPRs while MMAC runs.
+  const int tok_ld = (r_ld < 16) ? s_tok[r_ld] : -1;
+  uint4 nx_v = (tok_ld >= 0)
+      ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok_ld) * 2048u)[c8]
+      : make_uint4(0u, 0u, 0u, 0u);
+  uint4 ng0_v = reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld) * 2048u)[c8];
+  uint4 ng1_v = reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld + 32) * 2048u)[c8];
+  uint4 nu0_v = reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld) * 2048u)[c8];
+  uint4 nu1_v = reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld + 32) * 2048u)[c8];
+  if (r_ld < 16) q4_lds_store_u4_as_u2(&s_x[r_ld][c8 * 8], nx_v);
+  q4_lds_store_u4_as_u2(&s_wg[r_ld][c8 * 8], ng0_v);
+  q4_lds_store_u4_as_u2(&s_wg[r_ld + 32][c8 * 8], ng1_v);
+  q4_lds_store_u4_as_u2(&s_wu[r_ld][c8 * 8], nu0_v);
+  q4_lds_store_u4_as_u2(&s_wu[r_ld + 32][c8 * 8], nu1_v);
+  __syncthreads();
+
   for (int k0 = 0; k0 < 2048; k0 += 64) {
-    if (k0 > 0) __syncthreads();
-    if (r_ld < 16) {
-      const int tok = s_tok[r_ld];
-      q4_lds_store_u4_as_u2(
-          &s_x[r_ld][c8 * 8],
-          (tok >= 0)
-              ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok) * 2048u + k0)[c8]
-              : make_uint4(0u, 0u, 0u, 0u));
+    const int k_next = k0 + 64;
+    if (k_next < 2048) {
+      if (tok_ld >= 0) {
+        nx_v = reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok_ld) * 2048u + k_next)[c8];
+      }
+      ng0_v = reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld) * 2048u + k_next)[c8];
+      ng1_v = reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld + 32) * 2048u + k_next)[c8];
+      nu0_v = reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld) * 2048u + k_next)[c8];
+      nu1_v = reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld + 32) * 2048u + k_next)[c8];
     }
-    q4_lds_store_u4_as_u2(
-        &s_wg[r_ld][c8 * 8],
-        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8]);
-    q4_lds_store_u4_as_u2(
-        &s_wg[r_ld + 32][c8 * 8],
-        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8]);
-    q4_lds_store_u4_as_u2(
-        &s_wu[r_ld][c8 * 8],
-        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8]);
-    q4_lds_store_u4_as_u2(
-        &s_wu[r_ld + 32][c8 * 8],
-        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8]);
-    __syncthreads();
 
     #pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
@@ -2235,6 +2337,16 @@ __global__ void dcu_qwen4_moe_fc1_swiglu_mmac_kernel(
           a_reg, *reinterpret_cast<const q4_shortx4*>(&gv), acc_g);
       acc_u = q4_mmac_bf16_16x16x16(
           a_reg, *reinterpret_cast<const q4_shortx4*>(&uv), acc_u);
+    }
+
+    if (k_next < 2048) {
+      __syncthreads();
+      if (r_ld < 16) q4_lds_store_u4_as_u2(&s_x[r_ld][c8 * 8], nx_v);
+      q4_lds_store_u4_as_u2(&s_wg[r_ld][c8 * 8], ng0_v);
+      q4_lds_store_u4_as_u2(&s_wg[r_ld + 32][c8 * 8], ng1_v);
+      q4_lds_store_u4_as_u2(&s_wu[r_ld][c8 * 8], nu0_v);
+      q4_lds_store_u4_as_u2(&s_wu[r_ld + 32][c8 * 8], nu1_v);
+      __syncthreads();
     }
   }
 
@@ -3102,7 +3214,7 @@ hipError_t zstep_dcu_qwen4_router_topk8_shared_act_bf16(
   hipLaunchKernelGGL(
       zstep_dcu::dcu_qwen4_router_topk8_shared_act_kernel,
       dim3(static_cast<unsigned int>(num_rows)),
-      dim3(256u),
+      dim3(64u),
       0,
       stream,
       static_cast<const hip_bfloat16*>(router_shared),
@@ -3145,22 +3257,41 @@ hipError_t zstep_dcu_qwen4_moe_decode_bf16(
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) return err;
 
-  hipLaunchKernelGGL(
-      zstep_dcu::dcu_qwen4_moe_fc2_combine_decode_kernel,
-      dim3(512u, static_cast<unsigned int>(num_rows)),
-      dim3(256u),
-      0,
-      stream,
-      static_cast<const hip_bfloat16*>(moe_inter),
-      static_cast<const hip_bfloat16*>(w_down),
-      topk_ids,
-      static_cast<const hip_bfloat16*>(topk_weights),
-      static_cast<const hip_bfloat16*>(shared_out),
-      shared_gate_scale,
-      static_cast<hip_bfloat16*>(moe_out),
-      inter_local,
-      num_rows,
-      num_active_rows);
+  if ((inter_local & 63) == 0) {
+    hipLaunchKernelGGL(
+        zstep_dcu::dcu_qwen4_moe_fc2_combine_u4_decode_kernel,
+        dim3(128u, static_cast<unsigned int>(num_rows)),
+        dim3(128u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(moe_inter),
+        static_cast<const hip_bfloat16*>(w_down),
+        topk_ids,
+        static_cast<const hip_bfloat16*>(topk_weights),
+        static_cast<const hip_bfloat16*>(shared_out),
+        shared_gate_scale,
+        static_cast<hip_bfloat16*>(moe_out),
+        inter_local,
+        num_rows,
+        num_active_rows);
+  } else {
+    hipLaunchKernelGGL(
+        zstep_dcu::dcu_qwen4_moe_fc2_combine_decode_kernel,
+        dim3(512u, static_cast<unsigned int>(num_rows)),
+        dim3(256u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(moe_inter),
+        static_cast<const hip_bfloat16*>(w_down),
+        topk_ids,
+        static_cast<const hip_bfloat16*>(topk_weights),
+        static_cast<const hip_bfloat16*>(shared_out),
+        shared_gate_scale,
+        static_cast<hip_bfloat16*>(moe_out),
+        inter_local,
+        num_rows,
+        num_active_rows);
+  }
   return hipGetLastError();
 }
 
