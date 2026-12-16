@@ -1025,19 +1025,20 @@ class Qwen4DcuStepRunner:
         self.qsa_scores_buf = torch.empty((mt, max_blocks_per_seq), dtype=torch.float32, device=dev)
         self.qsa_top512_buf = torch.empty((mt, 512), dtype=torch.int32, device=dev)
         self.qsa_max_splits = 32
+        self.qsa_partial_capacity = max(mt * self.qsa_max_splits, 4 * 64)
         self.qsa_partial_m = torch.empty(
-            (mt, self.n_q_local, self.qsa_max_splits), dtype=torch.float32, device=dev
+            (self.qsa_partial_capacity, self.n_q_local), dtype=torch.float32, device=dev
         )
         self.qsa_partial_l = torch.empty(
-            (mt, self.n_q_local, self.qsa_max_splits), dtype=torch.float32, device=dev
+            (self.qsa_partial_capacity, self.n_q_local), dtype=torch.float32, device=dev
         )
         self.qsa_partial_o = torch.empty(
-            (mt, self.n_q_local, self.qsa_max_splits, 256), dtype=torch.float32, device=dev
+            (self.qsa_partial_capacity, self.n_q_local, 256), dtype=torch.float32, device=dev
         )
 
         # MoE scratch:
-        # - M <= 4: Wave64 uint4 decode GEMV (`moe_decode_bf16`)
-        # - 4 < M <= 128 (`inter_local % 64 == 0`): 128B-coalesced gfx936 MMAC ragged MoE (`moe_tiled_bf16`, 0 empty experts, 0 overflow)
+        # - M <= 16 (`inter_local % 64 == 0`, else M <= 4): Wave64 uint4 8-lane sub-wave decode GEMV (`moe_decode_bf16`)
+        # - 16 < M <= 128 (`inter_local % 64 == 0`): software-pipelined 128B-coalesced gfx936 MMAC ragged MoE (`moe_tiled_bf16`)
         # - M > 128 (prefill): native `torch._grouped_mm` (PyTorch 2.11 / DTK 26.10, zero overflow)
         # - Fallback: 3D strided `torch.bmm` + overflow fallback
         self._has_grouped_mm = hasattr(torch, "_grouped_mm")
@@ -1112,6 +1113,20 @@ class Qwen4DcuStepRunner:
         self.samp_pres_gpu = torch.zeros((sc,), dtype=torch.float32, device=dev)
         self.samp_freq_gpu = torch.zeros((sc,), dtype=torch.float32, device=dev)
         self.samp_reset_gpu = torch.zeros((sc,), dtype=torch.uint8, device=dev)
+
+    def _select_qsa_num_splits(self, num_active_rows: int) -> int:
+        """Select QSA decode Split-K bounded strictly by `qsa_partial_capacity`."""
+        raw_splits = (
+            64
+            if (num_active_rows <= 2 and self.n_kv_local == 1)
+            else (
+                32
+                if num_active_rows <= 4
+                else (16 if num_active_rows <= 8 else (8 if num_active_rows <= 64 else 4))
+            )
+        )
+        max_safe = max(1, self.qsa_partial_capacity // max(1, num_active_rows))
+        return min(raw_splits, max_safe)
 
     def _run_hc_mix(
         self,
@@ -1608,7 +1623,8 @@ class Qwen4DcuStepRunner:
             out=self.shared_out_buf[:rows],
         )
 
-        if rows <= 4:
+        moe_decode_max_rows = 16 if (self.inter_local & 63) == 0 else 4
+        if rows <= moe_decode_max_rows:
             err = int(
                 raw.zstep_dcu_qwen4_moe_decode_bf16(
                     ctypes.c_void_p(int(mixed.data_ptr())),
@@ -1630,7 +1646,7 @@ class Qwen4DcuStepRunner:
                 raise RuntimeError(f"qwen4_moe_decode failed: hipError_t={err}")
         elif rows <= 128 and (self.inter_local & 63) == 0:
             num_pairs = rows * 8
-            max_tiles = (num_pairs + 16) if num_pairs < 256 else (256 + (num_pairs + 15) // 16)
+            max_tiles = num_pairs if num_pairs < 256 else (256 + (num_pairs + 15) // 16)
             err = int(
                 raw.zstep_dcu_qwen4_moe_tiled_bf16(
                     ctypes.c_void_p(int(mixed.data_ptr())),
@@ -1904,7 +1920,7 @@ class Qwen4DcuStepRunner:
                     )
                     if err != 0:
                         raise RuntimeError(f"conv1d_decode failed: hipError_t={err}")
-                    if num_active_rows <= 4:
+                    if num_active_rows <= 64:
                         err = int(
                             raw.zstep_dcu_qwen35_gdn_decode_splitv_bf16(
                                 ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
@@ -2184,11 +2200,7 @@ class Qwen4DcuStepRunner:
                     if err != 0:
                         raise RuntimeError(f"apply_gate_transpose failed: hipError_t={err}")
                 else:
-                    num_splits = (
-                        32
-                        if num_active_rows <= 4
-                        else (16 if num_active_rows <= 8 else (8 if num_active_rows <= 64 else 4))
-                    )
+                    num_splits = self._select_qsa_num_splits(num_active_rows)
                     err = int(
                         raw.zstep_dcu_qwen4_qsa_decode_sparse_bf16(
                             ctypes.c_void_p(int(self.q_attn_buf.data_ptr())),

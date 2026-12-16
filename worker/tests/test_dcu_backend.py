@@ -427,3 +427,34 @@ def test_dcu_mtp_page_boundary_clamp_and_h2d_ring_logic() -> None:
     assert acquired == [0, 1, 2, 3, 0, 1, 2]
     assert sync_calls == [0, 1, 2]
     assert record_calls == [0, 1, 2, 3, 0, 1, 2]
+
+
+def test_dcu_phase4_kernel_invariants() -> None:
+    """Lock down Phase-4 BW1000_H kernel invariants and prevent regressions."""
+    q4_hip = (CSRC_DIR / "dcu_qwen4_kernels.hip").read_text(encoding="utf-8")
+    q35_hip = (CSRC_DIR / "dcu_qwen35_kernels.hip").read_text(encoding="utf-8")
+    models_dir = CSRC_DIR.parent.parent / "models"
+    q4_py = (models_dir / "qwen4_dcu.py").read_text(encoding="utf-8")
+    mtp_py = (models_dir / "qwen4_dcu_mtp.py").read_text(encoding="utf-8")
+
+    # 1. Single-Wave64 zero-barrier router kernel (eliminates 18 __syncthreads() barriers)
+    r_start = q4_hip.index("__global__ void dcu_qwen4_router_topk8_shared_act_kernel(")
+    r_end = q4_hip.index("__global__ void dcu_qwen4_moe_fc1_swiglu_decode_kernel(", r_start)
+    router_body = q4_hip[r_start:r_end]
+    assert "__syncthreads()" not in router_body, "Router Top-8 kernel must remain zero-barrier Wave64"
+    assert "__shared__" not in router_body, "Router Top-8 kernel must stay purely in VGPRs"
+
+    # 2. MoE 128-bit uint4 8-lane sub-wave FC2 decode + M<=16 dispatch + pipelined MMAC FC1
+    assert "dcu_qwen4_moe_fc2_combine_u4_decode_kernel" in q4_hip
+    assert "moe_decode_max_rows = 16 if (self.inter_local & 63) == 0 else 4" in q4_py
+
+    # 3. GDN 2x row-pipelined splitv + M<=64 dispatch (fixes M>=8 CU cliff)
+    assert "for (int r = 0; r < 8; r += 2)" in q35_hip
+    assert "if num_active_rows <= 64:" in q4_py
+
+    # 4. QSA hardware exp2f, 4-token page-lookup hoisting, exact bisection early-exit, bounded splits
+    assert "const float scale_log2e = 0.0625f * 1.4426950408889634f;" in q4_hip
+    assert "process_token_with_page" in q4_hip
+    assert "if (tot == 512)" in q4_hip
+    assert "def _select_qsa_num_splits(" in q4_py
+    assert "runner._select_qsa_num_splits(rows)" in mtp_py
