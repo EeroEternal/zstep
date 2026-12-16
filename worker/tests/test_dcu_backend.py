@@ -131,8 +131,8 @@ def test_dcu_backend_resolution_and_capability_matrix(tmp_path: Path) -> None:
     assert cap_q4.runner_class == "Qwen4DcuStepRunner"
     assert cap_q4.required_page_block_tokens == 16
     assert cap_q4.supported_precisions == ("bf16",)
-    assert cap_q4.supports_apc is False
-    assert cap_q4.supports_spec_methods == ("none",)
+    assert cap_q4.supports_apc is True
+    assert cap_q4.supports_spec_methods == ("none", "mtp")
 
     model_dir = tmp_path / "qwen4"
     model_dir.mkdir()
@@ -161,8 +161,18 @@ def test_dcu_backend_resolution_and_capability_matrix(tmp_path: Path) -> None:
         spec_method="mtp",
         page_block_tokens=16,
     )
-    assert not diag_mtp.ok
-    assert any("spec_method" in e for e in diag_mtp.errors)
+    assert diag_mtp.ok, diag_mtp.format_report()
+
+    diag_dspark = run_startup_diagnostics(
+        model_dir=model_dir,
+        backend="bw1000",
+        world_size=8,
+        pp_size=1,
+        spec_method="dspark",
+        page_block_tokens=16,
+    )
+    assert not diag_dspark.ok
+    assert any("spec_method" in e for e in diag_dspark.errors)
 
 
 def test_dcu_hip_csrc_exports_and_fingerprint() -> None:
@@ -231,6 +241,9 @@ def test_dcu_hip_csrc_exports_and_fingerprint() -> None:
         "dcu_qwen4_moe_fc1_swiglu_mmac_kernel",
         "dcu_qwen4_moe_fc2_mmac_kernel",
         "dcu_qwen4_moe_combine_u4_kernel",
+        "zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16",
+        "zstep_dcu_qwen4_mtp_fuse_residual_bf16",
+        "zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16",
     )
     for sym in expected_symbols:
         assert re.search(rf"\b{re.escape(sym)}\s*\(", combined), f"Missing HIP symbol {sym}"
@@ -350,3 +363,14 @@ def test_dcu_hsw_2shot_partition_property() -> None:
                         assert phase2_owner[idx] == (blk, owner)
                 assert len(phase1_owner_blk) == n_vec8
                 assert len(phase2_owner) == n_vec8
+
+
+def test_dcu_mtp_drafter_backend_isolation() -> None:
+    """Ensure Qwen4DcuMtpDrafter strictly isolates DCU kernels from SM120/Ascend/vLLM."""
+    models_dir = CSRC_DIR.parent.parent / "models"
+    mtp_src = (models_dir / "qwen4_dcu_mtp.py").read_text(encoding="utf-8")
+    for forbidden in ("kernels_sm120", "qwen4_sm120", "kernels_ascend", "torch_npu", "vllm"):
+        assert forbidden not in mtp_src, f"qwen4_dcu_mtp.py must not import {forbidden}"
+    assert "zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16" in mtp_src
+    assert "zstep_dcu_qwen4_mtp_fuse_residual_bf16" in mtp_src
+    assert "zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16" in mtp_src

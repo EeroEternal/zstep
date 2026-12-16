@@ -317,6 +317,8 @@ __global__ void dcu_qwen4_ple_build_mix_varlen_kernel(
     int64_t* __restrict__ ple_hist,
     const int64_t* __restrict__ multipliers,
     int64_t* __restrict__ mix_out,
+    const int32_t* __restrict__ save_slot_ids,
+    int64_t* __restrict__ cached_ple_hist,
     int64_t eos_token_id,
     int num_seqs) {
   const int seq = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -347,6 +349,14 @@ __global__ void dcu_qwen4_ple_build_mix_varlen_kernel(
     mix_out[static_cast<size_t>(row) * 2u + 1u] = mix3;
     prev2 = prev1;
     prev1 = t0;
+    if (save_slot_ids != nullptr && cached_ple_hist != nullptr) {
+      const int s_slot = save_slot_ids[row];
+      if (s_slot >= 0) {
+        int64_t* dst_h = cached_ple_hist + static_cast<size_t>(s_slot) * 2u;
+        dst_h[0] = prev2;
+        dst_h[1] = prev1;
+      }
+    }
   }
   hist[0] = prev2;
   hist[1] = prev1;
@@ -503,6 +513,8 @@ __global__ void dcu_qwen4_ple_dilated_conv1d_varlen_kernel(
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ req_slots,
+    const int32_t* __restrict__ save_slot_ids,
+    hip_bfloat16* __restrict__ cached_ple_conv,
     int num_seqs) {
   const int seq = static_cast<int>(blockIdx.y);
   const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -553,6 +565,22 @@ __global__ void dcu_qwen4_ple_dilated_conv1d_varlen_kernel(
     s6 = s7;
     s7 = s8;
     s8 = x;
+    if (save_slot_ids != nullptr && cached_ple_conv != nullptr) {
+      const int s_slot = save_slot_ids[row];
+      if (s_slot >= 0) {
+        hip_bfloat16* dst_st =
+            cached_ple_conv + (static_cast<size_t>(s_slot) * 8192u + static_cast<size_t>(c)) * 9u;
+        dst_st[0] = hip_bfloat16(s0);
+        dst_st[1] = hip_bfloat16(s1);
+        dst_st[2] = hip_bfloat16(s2);
+        dst_st[3] = hip_bfloat16(s3);
+        dst_st[4] = hip_bfloat16(s4);
+        dst_st[5] = hip_bfloat16(s5);
+        dst_st[6] = hip_bfloat16(s6);
+        dst_st[7] = hip_bfloat16(s7);
+        dst_st[8] = hip_bfloat16(s8);
+      }
+    }
   }
   st[0] = hip_bfloat16(s0);
   st[1] = hip_bfloat16(s1);
@@ -802,6 +830,8 @@ __global__ void dcu_qwen4_qsa_idxk_varlen_kernel(
     const float* __restrict__ sin_table,
     hip_bfloat16* __restrict__ idx_k_tail,
     hip_bfloat16* __restrict__ idx_k_comp_cache,
+    const int32_t* __restrict__ save_slot_ids,
+    hip_bfloat16* __restrict__ cached_idx_k_tail,
     int stride_in_row,
     int max_pages_per_seq,
     int idx_k_offset,
@@ -875,6 +905,15 @@ __global__ void dcu_qwen4_qsa_idxk_varlen_kernel(
       idx_k_comp_cache[static_cast<size_t>(phys_page) * 512u +
                        static_cast<size_t>(blk_in_page * 128 + tid)] = hip_bfloat16(out_k);
       __syncthreads();
+    }
+    if (save_slot_ids != nullptr && cached_idx_k_tail != nullptr) {
+      const int s_slot = save_slot_ids[row];
+      if (s_slot >= 0) {
+        hip_bfloat16* dst_t = cached_idx_k_tail + static_cast<size_t>(s_slot) * (3u * 128u);
+        dst_t[0 + tid] = t0;
+        dst_t[128 + tid] = t1;
+        dst_t[256 + tid] = t2;
+      }
     }
   }
   tail_base[0 + tid] = t0;
@@ -2428,6 +2467,111 @@ __global__ void dcu_qwen4_moe_grouped_combine_kernel(
   dst4[vec_idx] = ov;
 }
 
+// ============================================================================
+// 8. MTP Input Fusion & Speculative QSA Tail Save/Restore (gfx936, Wave64)
+// ============================================================================
+
+__global__ void dcu_qwen4_ungrouped_gemma_rmsnorm_8192_kernel(
+    const hip_bfloat16* __restrict__ x,
+    const hip_bfloat16* __restrict__ weight,
+    hip_bfloat16* __restrict__ out,
+    int num_rows,
+    float eps) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (row >= num_rows || tid >= 256) return;
+
+  const uint4* x4 = reinterpret_cast<const uint4*>(x + static_cast<size_t>(row) * 8192u);
+  const uint4* w4 = reinterpret_cast<const uint4*>(weight);
+  uint4* o4 = reinterpret_cast<uint4*>(out + static_cast<size_t>(row) * 8192u);
+
+  uint4 xv[4];
+  float ssq = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = i * 256 + tid;
+    xv[i] = x4[idx];
+    const hip_bfloat16* xb = reinterpret_cast<const hip_bfloat16*>(&xv[i]);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = static_cast<float>(xb[j]);
+      ssq = fmaf(v, v, ssq);
+    }
+  }
+  ssq = q4_wave64_sum(ssq);
+  __shared__ float s_wave[4];
+  if ((tid & 63) == 0) s_wave[tid >> 6] = ssq;
+  __syncthreads();
+  const float total_ssq = s_wave[0] + s_wave[1] + s_wave[2] + s_wave[3];
+  const float inv_rms = rsqrtf(total_ssq * (1.0f / 8192.0f) + eps);
+
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int idx = i * 256 + tid;
+    const uint4 wv = w4[idx];
+    const hip_bfloat16* xb = reinterpret_cast<const hip_bfloat16*>(&xv[i]);
+    const hip_bfloat16* wb = reinterpret_cast<const hip_bfloat16*>(&wv);
+    uint4 ov;
+    hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = static_cast<float>(xb[j]);
+      const float w = 1.0f + static_cast<float>(wb[j]);
+      ob[j] = hip_bfloat16(v * inv_rms * w);
+    }
+    o4[idx] = ov;
+  }
+}
+
+__global__ void dcu_qwen4_mtp_fuse_residual_kernel(
+    const hip_bfloat16* __restrict__ emb_proj,
+    const hip_bfloat16* __restrict__ hid_proj,
+    hip_bfloat16* __restrict__ hyper_out,
+    int num_rows) {
+  const int row = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (row >= num_rows || tid >= 256) return;
+
+  const uint4 ev = reinterpret_cast<const uint4*>(emb_proj + static_cast<size_t>(row) * 2048u)[tid];
+  const hip_bfloat16* eb = reinterpret_cast<const hip_bfloat16*>(&ev);
+  const uint4* h4 = reinterpret_cast<const uint4*>(hid_proj + static_cast<size_t>(row) * 8192u);
+  uint4* o4 = reinterpret_cast<uint4*>(hyper_out + static_cast<size_t>(row) * 8192u);
+
+  #pragma unroll
+  for (int b = 0; b < 4; ++b) {
+    const int idx = b * 256 + tid;
+    const uint4 hv = h4[idx];
+    const hip_bfloat16* hb = reinterpret_cast<const hip_bfloat16*>(&hv);
+    uint4 ov;
+    hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&ov);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      ob[j] = hip_bfloat16(static_cast<float>(eb[j]) + static_cast<float>(hb[j]));
+    }
+    o4[idx] = ov;
+  }
+}
+
+__global__ void dcu_qwen4_copy_slot_idx_k_tail_kernel(
+    hip_bfloat16* __restrict__ idx_k_tails,
+    hip_bfloat16* __restrict__ scratch,
+    const int32_t* __restrict__ slot_ids,
+    int num_slots,
+    int save) {
+  const int i = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (i >= num_slots || tid >= 48) return;
+  const int slot = slot_ids[i];
+  if (slot < 0) return;
+  uint4* live4 = reinterpret_cast<uint4*>(idx_k_tails + static_cast<size_t>(slot) * (3u * 128u));
+  uint4* scr4 = reinterpret_cast<uint4*>(scratch + static_cast<size_t>(i) * (3u * 128u));
+  if (save) {
+    scr4[tid] = live4[tid];
+  } else {
+    live4[tid] = scr4[tid];
+  }
+}
+
 }  // namespace zstep_dcu
 
 extern "C" {
@@ -2606,6 +2750,8 @@ hipError_t zstep_dcu_qwen4_ple_ngram_lookup_varlen_bf16(
     const void* ngram_shard,
     int64_t* mix_buf,
     void* local_embed_out,
+    const int32_t* save_slot_ids,
+    int64_t* cached_ple_hist,
     int64_t row_start,
     int64_t row_end,
     int64_t eos_token_id,
@@ -2620,8 +2766,8 @@ hipError_t zstep_dcu_qwen4_ple_ngram_lookup_varlen_bf16(
       dim3(64u),
       0,
       stream,
-      tokens, query_start_loc, positions, req_slots, ple_hist, multipliers, mix_buf, eos_token_id,
-      num_seqs);
+      tokens, query_start_loc, positions, req_slots, ple_hist, multipliers, mix_buf,
+      save_slot_ids, cached_ple_hist, eos_token_id, num_seqs);
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) return err;
   hipLaunchKernelGGL(
@@ -2696,6 +2842,8 @@ hipError_t zstep_dcu_qwen4_ple_dilated_conv1d_varlen_bf16(
     const int32_t* query_start_loc,
     const int32_t* positions,
     const int32_t* req_slots,
+    const int32_t* save_slot_ids,
+    void* cached_ple_conv,
     int num_seqs,
     hipStream_t stream) {
   if (num_seqs <= 0) return hipErrorInvalidValue;
@@ -2710,7 +2858,9 @@ hipError_t zstep_dcu_qwen4_ple_dilated_conv1d_varlen_bf16(
       static_cast<hip_bfloat16*>(hyper),
       static_cast<hip_bfloat16*>(ple_conv_state),
       static_cast<const hip_bfloat16*>(conv_w),
-      query_start_loc, positions, req_slots, num_seqs);
+      query_start_loc, positions, req_slots,
+      save_slot_ids, static_cast<hip_bfloat16*>(cached_ple_conv),
+      num_seqs);
   return hipGetLastError();
 }
 
@@ -2806,6 +2956,8 @@ hipError_t zstep_dcu_qwen4_qsa_idxk_varlen_bf16(
     const float* sin_table,
     void* idx_k_tail,
     void* idx_k_comp_cache,
+    const int32_t* save_slot_ids,
+    void* cached_idx_k_tail,
     int stride_in_row,
     int max_pages_per_seq,
     int idx_k_offset,
@@ -2825,6 +2977,8 @@ hipError_t zstep_dcu_qwen4_qsa_idxk_varlen_bf16(
       cos_table, sin_table,
       static_cast<hip_bfloat16*>(idx_k_tail),
       static_cast<hip_bfloat16*>(idx_k_comp_cache),
+      save_slot_ids,
+      static_cast<hip_bfloat16*>(cached_idx_k_tail),
       stride_in_row, max_pages_per_seq, idx_k_offset, num_seqs, eps);
   return hipGetLastError();
 }
@@ -3352,6 +3506,65 @@ hipError_t zstep_dcu_qwen4_moe_grouped_combine_bf16(
       static_cast<hip_bfloat16*>(moe_out),
       num_rows,
       num_active_rows);
+  return hipGetLastError();
+}
+
+hipError_t zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16(
+    const void* x, const void* weight, void* out, int num_rows, float eps, hipStream_t stream) {
+  if (num_rows <= 0) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(
+      zstep_dcu::dcu_qwen4_ungrouped_gemma_rmsnorm_8192_kernel,
+      dim3(static_cast<unsigned int>(num_rows)),
+      dim3(256u),
+      0,
+      stream,
+      static_cast<const hip_bfloat16*>(x),
+      static_cast<const hip_bfloat16*>(weight),
+      static_cast<hip_bfloat16*>(out),
+      num_rows,
+      eps);
+  return hipGetLastError();
+}
+
+hipError_t zstep_dcu_qwen4_mtp_fuse_residual_bf16(
+    const void* emb_proj,
+    const void* hid_proj,
+    void* hyper_out,
+    int num_rows,
+    hipStream_t stream) {
+  if (num_rows <= 0) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(
+      zstep_dcu::dcu_qwen4_mtp_fuse_residual_kernel,
+      dim3(static_cast<unsigned int>(num_rows)),
+      dim3(256u),
+      0,
+      stream,
+      static_cast<const hip_bfloat16*>(emb_proj),
+      static_cast<const hip_bfloat16*>(hid_proj),
+      static_cast<hip_bfloat16*>(hyper_out),
+      num_rows);
+  return hipGetLastError();
+}
+
+hipError_t zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16(
+    void* idx_k_tails,
+    void* scratch,
+    const int32_t* slot_ids,
+    int num_slots,
+    int save,
+    hipStream_t stream) {
+  if (num_slots <= 0) return hipErrorInvalidValue;
+  hipLaunchKernelGGL(
+      zstep_dcu::dcu_qwen4_copy_slot_idx_k_tail_kernel,
+      dim3(static_cast<unsigned int>(num_slots)),
+      dim3(64u),
+      0,
+      stream,
+      static_cast<hip_bfloat16*>(idx_k_tails),
+      static_cast<hip_bfloat16*>(scratch),
+      slot_ids,
+      num_slots,
+      save);
   return hipGetLastError();
 }
 

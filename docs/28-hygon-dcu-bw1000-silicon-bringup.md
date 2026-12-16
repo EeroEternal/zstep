@@ -251,3 +251,66 @@ Both `TP=4` instances are pinned to their local socket (`HIP_VISIBLE_DEVICES=0,1
   1. Extending `torch._grouped_mm` down to `M <= 128`: `5×–30×` slower than BMM on `DTK 26.10` (`1,867 µs` vs `328 µs` at `M=64`).
   2. Custom MMAC Split-K16 HC Mix for `M = 2..64`: slower than HIPGraph-replayed `hipblasLt` (`35.7–43.6 µs` vs `23.8–34.4 µs`).
   3. LDS Split-K2 + 4N FC2 MMAC MoE variant: slower than 2-sync separate `s_wg`/`s_wu` + 128B-coalesced `fc1`/`fc2` (`226.6 µs` vs `156.3 µs` at `M=64`).
+
+
+---
+
+## 7. Phase-3: Complete HIPGraph Operator Timeline, Hybrid APC State Restore, and Adaptive MTP-1/2/3 (`8 × BW1000_H`, `Qwen4-35B-A3B` BF16)
+
+### 7.1 Full 40-Layer Gen-3 HIPGraph Decode Operator Timeline (`TP=8`)
+
+Measured inside captured `HIPGraph` execution on `8 × BW1000_H` (`gfx936`, DTK `26.10`):
+
+| Operator (40 layers, `TP=8`) | `M=1 (ctx=512)` | `M=1 (ctx=2560)` | `M=4 (512)` | `M=8 (512)` | `M=32 (512)` | `M=64 (512)` |
+|---|---:|---:|---:|---:|---:|---:|
+| **Full Decode HIPGraph** | **`6.512 ms`** | **`7.463 ms`** | **`9.537 ms`** | **`10.808 ms`** | **`12.794 ms`** | **`15.229 ms`** |
+| MoE (40×) | `1.658 ms` (`25.5%`) | `1.665 ms` (`22.3%`) | `2.934 ms` (`30.8%`) | `3.193 ms` (`29.5%`) | `3.671 ms` (`28.7%`) | `4.607 ms` (`30.3%`) |
+| HC Mix (80×) | `1.203 ms` (`18.5%`) | `1.205 ms` (`16.1%`) | `2.030 ms` (`21.3%`) | `2.158 ms` (`20.0%`) | `2.524 ms` (`19.7%`) | `2.736 ms` (`18.0%`) |
+| HSW AllReduce (80×) | `0.790 ms` (`12.1%`) | `0.785 ms` (`10.5%`) | `0.921 ms` (`9.7%`) | `0.997 ms` (`9.2%`) | `1.541 ms` (`12.0%`) | `1.887 ms` (`12.4%`) |
+| GDN Conv+SSM (30×) | `0.438 ms` (`6.7%`) | `0.438 ms` (`5.9%`) | `0.443 ms` (`4.6%`) | `1.021 ms` (`9.4%`) | `1.241 ms` (`9.7%`) | `1.503 ms` (`9.9%`) |
+| QSA Full (10×) | `0.633 ms` (`9.7%`) | `1.588 ms` (`21.3%`) | `0.663 ms` (`7.0%`) | `0.786 ms` (`7.3%`) | `1.311 ms` (`10.2%`) | `1.400 ms` (`9.2%`) |
+| GDN Proj (30×) | `0.317 ms` (`4.9%`) | `0.318 ms` (`4.3%`) | `0.344 ms` (`3.6%`) | `0.340 ms` (`3.1%`) | `0.390 ms` (`3.0%`) | `0.670 ms` (`4.4%`) |
+| HC Combine+Norm (80×) | `0.292 ms` (`4.5%`) | `0.293 ms` (`3.9%`) | `0.296 ms` (`3.1%`) | `0.297 ms` (`2.7%`) | `0.338 ms` (`2.6%`) | `0.462 ms` (`3.0%`) |
+| LM Head + Argmax (1×) | `0.150 ms` (`2.3%`) | `0.150 ms` (`2.0%`) | `0.207 ms` (`2.2%`) | `0.175 ms` (`1.6%`) | `0.229 ms` (`1.8%`) | `0.238 ms` (`1.6%`) |
+| PLE (1×) | `0.067 ms` (`1.0%`) | `0.067 ms` (`0.9%`) | `0.100 ms` (`1.0%`) | `0.149 ms` (`1.4%`) | `0.109 ms` (`0.9%`) | `0.138 ms` (`0.9%`) |
+| Inter-kernel / embed delta | `+0.965 ms` | `+0.954 ms` | `+1.599 ms` | `+1.692 ms` | `+1.442 ms` | `+1.588 ms` |
+
+Key architectural takeaway: `M=4` decode costs only `1.46×` of `M=1` (`9.537 ms` vs `6.512 ms`) and `M=32` costs only `1.18×` of `M=8` (`12.794 ms` vs `10.808 ms`), creating strong headroom for **Adaptive MTP-1/2/3** across low-to-moderate batch sizes (`c <= 8`).
+
+### 7.2 Hybrid APC Recurrent State Save & Restore (GDN / Conv / PLE / QSA-tail)
+
+Added inline per-row checkpoint saving (`save_slot_ids`) across all 5 varlen HIP kernels (`conv1d_prefill`, `gdn_prefill_reg`, `ple_ngram_lookup_varlen`, `ple_dilated_conv1d_varlen`, `qsa_idxk_varlen`), chunk-aligned WY checkpoint saving inside `_run_gdn_prefill_wy`, and vectorized GPU restore in `Qwen4DcuStepRunner` (`_restore_recurrent_checkpoints`, including mixed fresh+restored slot zeroing).
+
+Silicon verification on `8 × BW1000_H` (deliberately poisoning destination slots before restore):
+
+| Verification Case | Warm APC vs Chunked Diff (logits & all 5 states) | Chunked vs APC Parity | Cold vs APC Parity | Cold TTFT | Warm APC TTFT | TTFT Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `WY_512 + 37` | `0.0` (`logits/ssm/conv/ple_h/ple_c/idxk`) | `24/24` | — (WY vs Reg tie) | `207.86 ms` | `16.91 ms` | **`12.29×`** |
+| `Reg_304 + 37` | `0.0` (`logits/ssm/conv/ple_h/ple_c/idxk`) | `24/24` | `24/24` | `149.20 ms` | `21.00 ms` | **`7.10×`** |
+| `SparseQSA_2560 + 64` | `0.0` (`logits/ssm/conv/ple_h/ple_c/idxk`) | `24/24` | `24/24` | `371.52 ms` | `34.69 ms` | **`10.71×`** |
+
+### 7.3 HIP-Graphed Adaptive MTP-1/2/3 (`Qwen4DcuMtpDrafter`)
+
+Implemented strictly isolated `worker/zstep_worker/models/qwen4_dcu_mtp.py` (3 new Wave64 HIP kernels: `zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16`, `zstep_dcu_qwen4_mtp_fuse_residual_bf16`, `zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16`), shared recurrent checkpoint rollback pool (`speculative_scratch_slot`), and HIPGraph capture for both target verification buckets and single/batched MTP draft chains.
+
+1. **Worker MTP-1/2/3 Sweep (`8 × BW1000_H`, `TP=8`, `out=64`)**:
+   - **Per-card HBM delta (`max_spec_batch_size=8`)**: `BASE = 16.503 GiB`, `MTP-1 = +0.654 GiB`, `MTP-2 = +0.713 GiB`, **`MTP-3 = +0.775 GiB`** (`1.2%` of `64 GiB` HBM).
+   - **`c=1` code (`64/64` parity)**: `125.44 -> 153.09 (MTP-1, 1.22×) -> 186.77 (MTP-2, 1.49×) -> 190.36 tok/s (MTP-3, 1.52×, acc=2.74)`.
+   - **`c=1` math (`64/64` parity)**: `122.88 -> 154.41 (MTP-1, 1.26×) -> 188.42 (MTP-2, 1.53×) -> 199.41 tok/s (MTP-3, 1.62×, acc=3.00)`.
+   - **`c=4`**: `350.63 -> 583.36 tok/s` (**`1.66×`**, `acc=2.74`).
+   - **`c=8`**: `601.14 -> 1,000.16 tok/s` (**`1.66×`**, `acc=2.72`).
+
+2. **End-to-End `zs-server` HTTP/SSE Benchmark (`8 × BW1000_H`, `TP=8`, `chunk=16384`, 2 reps, unique prompts per request)**:
+
+| Tier (`out=128`) | `BASE` Output TPS / TPOT / P99 ITL | `MTP-3 cap=8 + APC` Output TPS / TPOT / P99 ITL | `MTP-3 cap=4` Output TPS / TPOT / P99 ITL | `cap=8` vs `BASE` |
+|---|---:|---:|---:|---:|
+| `in128_c1` (`avg_in=175`) | `135.07` / `6.57 ms` / `7.08 ms` | **`173.72`** / **`4.85 ms`** / `13.51 ms` | `167.24` / `5.10 ms` / `14.45 ms` | **`+28.6% TPS` / `-26.2% TPOT`** |
+| `in512_c1` (`avg_in=548`) | `120.34` / `6.70 ms` / `7.37 ms` | **`143.53`** / **`5.29 ms`** / `15.36 ms` | `142.37` / `5.35 ms` / `14.25 ms` | **`+19.3% TPS` / `-21.0% TPOT`** |
+| `in512_c4` | `286.66` / `9.98 ms` / `10.91 ms` | **`332.24`** / **`7.76 ms`** / `28.82 ms` | **`336.47`** / **`7.66 ms`** / `21.71 ms` | **`+15.9% TPS` / `-22.2% TPOT`** |
+| `in512_c8` | `490.37` / `11.62 ms` / `12.82 ms` | **`570.30`** / **`8.41 ms`** / `29.95 ms` | `490.11` / `11.62 ms` / `13.74 ms` | **`+16.3% TPS` / `-27.6% TPOT`** |
+| `in512_c16` | `847.82` / `12.82 ms` / `14.35 ms` | `842.63` / `12.87 ms` / `15.30 ms` | `844.52` / `12.85 ms` / `16.16 ms` | `-0.6%` (adaptive bypass) |
+| `in512_c32` | `1,289.12` / `15.67 ms` / `19.84 ms` | `1,263.66` / `17.57 ms` / `18.81 ms` | `1,311.51` / `15.15 ms` / `19.12 ms` | `-2.0%` (adaptive bypass) |
+| `in512_c64` | `1,768.03` / `20.63 ms` / `32.25 ms` | `1,757.05` / `22.11 ms` / `27.98 ms` | `1,771.52` / `19.57 ms` / `282.74 ms` | `-0.6%` (adaptive bypass) |
+| `in2560_c1_o64` **HTTP APC** | Cold: `58.76 tok/s`, TTFT `807.52 ms` | Warm APC: **`180.85 tok/s`**, TTFT **`68.34 ms`**, TPOT `4.53 ms` | — | **`11.82× TTFT` / `3.08× TPS`** |
+
+Capabilities updated strictly for **`qwen4_moe` on `dcu`** (`supports_apc=True`, `supports_spec_methods=("none", "mtp")`, `allow_stochastic_verify=False`), while keeping `qwen3_5` on `dcu` fail-stop (`supports_apc=False`, `supports_spec_methods=("none",)`).

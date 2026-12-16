@@ -952,6 +952,8 @@ class Qwen35DenseDcuStepRunner:
                             pos_ptr,
                             req_ptr,
                             ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
+                            ctypes.cast(ctypes.c_void_p(0), i32p),
+                            ctypes.c_void_p(0),
                             stride_qkvzba,
                             self.gdn_conv_dim_local,
                             num_seqs,
@@ -991,6 +993,8 @@ class Qwen35DenseDcuStepRunner:
                                     ctypes.c_void_p(int(self.gdn_raw_out_buf.data_ptr())), f32p
                                 ),
                                 ctypes.c_void_p(int(self.lin_normed_buf.data_ptr())),
+                                ctypes.cast(ctypes.c_void_p(0), i32p),
+                                ctypes.cast(ctypes.c_void_p(0), f32p),
                                 stride_qkvzba,
                                 self.n_k_heads_local,
                                 self.n_v_heads_local,
