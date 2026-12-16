@@ -71,6 +71,7 @@ from zstep_worker.kernels_sm120.qwen4_ops import (
     widen_streams_4x,
 )
 from zstep_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce
+from zstep_worker.models._qwen4_common import has_nvfp4_experts
 from zstep_worker.models.qwen35_moe import (
     _LaunchedStep,
     _Tp8ArgmaxShmChannel,
@@ -519,8 +520,7 @@ def load_qwen4_moe_weights(
         .contiguous()
     )
 
-    nvfp4_probe_key = f"{mlp_prefix}experts.0.gate_proj.weight_scale_2"
-    if nvfp4_probe_key in reader.weight_map:
+    if has_nvfp4_experts(reader.weight_map, mlp_prefix):
         # ModelOpt NVFP4 TP=8 sliced (`inter_local=80`, zero-padded to `I_pad=128` for SM120 b12x MMA).
         # FC1 layout is `up_first`: `[0:I_pad]=up`, `[I_pad:2*I_pad]=gate`.
         i_pad = ((inter_local + 127) // 128) * 128
@@ -1023,11 +1023,10 @@ class Qwen4StepRunner:
         self.is_fp8_checkpoint: bool = (
             isinstance(qcfg, dict) and str(qcfg.get("quant_method", "")).lower() == "fp8"
         )
-        self.is_nvfp4_checkpoint: bool = (
-            isinstance(qcfg, dict)
-            and isinstance(qcfg.get("config_groups"), dict)
-            and isinstance(qcfg["config_groups"].get("group_0"), dict)
-            and int(qcfg["config_groups"]["group_0"].get("weights", {}).get("num_bits", 0)) == 4
+        reader = _Qwen4SafetensorReader(self.model_dir)
+        self.is_nvfp4_checkpoint = any(
+            has_nvfp4_experts(reader.weight_map, f"{reader.prefix}layers.{i}.mlp.")
+            for i in range(self.config.num_hidden_layers)
         )
         self.nvfp4_moe_quant_mode: str = "nvfp4"
         total_vram_gib = torch.cuda.get_device_properties(self.device).total_memory / (1024.0**3)
@@ -1132,7 +1131,8 @@ class Qwen4StepRunner:
         self.lm_head_weight: torch.Tensor
         self.ple: Qwen4PleWeights | None = None
         self.layers: list[Qwen4LinearLayerWeights | Qwen4QsaLayerWeights] = []
-        self._load_weights()
+        self._load_weights(reader)
+        del reader
 
         self.vision_cfg: Qwen4VisionConfig | None = (
             None
@@ -1753,11 +1753,10 @@ class Qwen4StepRunner:
         self._warmup_and_capture_decode_graphs()
         self._register_static_audit_routes()
 
-    def _load_weights(self) -> None:
+    def _load_weights(self, reader: _Qwen4SafetensorReader) -> None:
         r = self.rank
         ws = self.world_size
         g = self.n_gdn_groups
-        reader = _Qwen4SafetensorReader(self.model_dir)
         pfx = reader.prefix
 
         self.embed_weight = (
