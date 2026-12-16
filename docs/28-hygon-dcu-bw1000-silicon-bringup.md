@@ -366,3 +366,19 @@ Capabilities updated strictly for **`qwen4_moe` on `dcu`** (`supports_apc=True`,
 | `in2560_c1_o64` (`avg_in=2560`) | **`83.55`** / `6.54` / `7.75 ms` (TTFT `353.75 ms`) | — | — | — |
 
 - **Phase-4-Prompt-Compat Apple-to-Apple Comparison** (identical `3.85 chars/tok` prompt generator as Phase-4, `avg_in=383–395` for `in512` and `1756` for `in2560`): `TP8 MTP-3 cap=8+APC` improved `+4.2%` (`in128_c1`: `208.02 -> 216.77 tok/s`), `+8.6%` (`in512_c1`: `181.22 -> 196.88 tok/s`), and `+9.7%` (`in512_c4`: `389.79 -> 427.71 tok/s`); `TP4×2` improved `+5.8%` at `c64` (`2,389.11 -> 2,526.45 tok/s`, P99 `24.22 -> 20.85 ms`), `+3.3%` at `c128` (`3,480.07 -> 3,594.38 tok/s`), and `+6.1%` at `c256` (`4,168.86 -> 4,424.83 tok/s`, TPOT `44.21 -> 34.20 ms`).
+
+### 8.4 Phase-5.1 Hardening & 5-Round AB/BA Tail-Latency Study (`origin/main` Phase-4 vs Phase-5.1)
+
+- **Long-Run HSW Barrier Wraparound & Arena Partition Hardening**:
+  - Replaced unsigned `< seq` barrier polling in `hsw_block_barrier_chan` with RFC-1982 wraparound-safe `hsw_seq_reached(cur, seq)` (`static_cast<int32_t>(cur - seq) >= 0`), eliminating `UINT32_MAX -> 0` rollover hangs/premature passes. Verified on real `TP=4` and `TP=8` silicon (`test_dcu_qwen4_phase5_gpu.py`, `4/4 PASSED` in `87.22s`) by seeding finegrained barrier counters to `0xFFFFFFFA` and crossing `UINT32_MAX -> 0` across interleaved `M=1..512`, `16×` HIPGraph replay, and `80×` unsynchronized async `2shot_db` calls (`0.0` diff vs RCCL).
+  - Pinned `HswP2pAllReduce.choose_route` legacy 2-shot ceiling to `min(max_staging_bytes, 14 MiB) // 2` (`<= 7 MiB`) whenever `max_staging_bytes >= 16 MiB`, guaranteeing zero overlap with the fixed `[14.0, 15.5) MiB` double-buffered region even on custom larger arenas (e.g., `18 MiB` / `32 MiB`).
+- **5-Round Alternating AB/BA Tail-Latency Study** (`exact_in == min_in == max_in`, `exact_out == 128`, `chunk=16384`, identical seeds per pair):
+
+| Scenario (5-pair AB/BA medians) | Phase-4 TPS | Phase-5.1 TPS | Phase-4 P95 / P99 ITL | Phase-5.1 P95 / P99 ITL | Phase-4 / Phase-5.1 P99.9 ITL |
+|---|---:|---:|---:|---:|---:|
+| `TP8 BASE in128_c1_o128` | `155.11` | `154.76` | `6.13 / 6.87 ms` | **`6.11 / 6.70 ms`** | `8.09 / 8.33 ms` |
+| `TP8 BASE in512_c64_o128` | `2,056.00` | **`2,108.92 (+2.6%)`** | `21.31 / 36.03 ms` | **`21.07 / 31.19 ms (-13.4%)`** | `822.97 / 822.18 ms` |
+| `TP8 cap8+APC in512_c8_o128` | `654.96` | **`699.91 (+6.9%)`** | `23.37 / 40.35 ms` | **`20.70 / 33.56 ms (-16.8%)`** | `41.71 / 41.75 ms` |
+| `TP8 cap8+APC in512_c64_o128` | `2,059.07` | **`2,099.55 (+2.0%)`** | `19.85 / 25.92 ms` | **`19.55 / 23.52 ms (-9.3%)`** | `834.82 / 835.18 ms` |
+
+- Note on `c=64` tail spikes: Both Phase-4 and Phase-5.1 exhibit `~822–835 ms` `P99.9 / max ITL` at `c=64, in=512` because `64 × 512 = 32,768` burst prefill tokens split into two `16,384`-token prefill chunks (chunk-2 insertion during early decode; Phase-4 itself recorded `P99 = 276.55 ms` on pair 1). Across all 5 controlled AB/BA pairs, Phase-5.1 is strictly equal or lower in both P95 and P99 ITL on all 4 scenarios while delivering `+2.0%..+6.9%` higher median throughput at `c=8..64`.

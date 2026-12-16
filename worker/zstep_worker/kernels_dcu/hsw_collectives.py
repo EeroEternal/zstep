@@ -28,7 +28,9 @@ from zstep_worker.kernels_dcu.hip_runtime import (
 
 _HIP_DEVICE_MALLOC_FINEGRAINED = 0x1
 _HSW_DB_MIN_ARENA_BYTES = 16 * 1024 * 1024
-_HSW_DB_RESERVED_TAIL_BYTES = 2 * 1024 * 1024
+# Fixed offset matching `kTwoShotDbBaseBf16` (14 MiB) in `hsw_allreduce_kernels.hip`.
+# Legacy 1-shot/2-shot staging strictly stays inside [0, 14 MiB) for any arena >= 16 MiB.
+_HSW_DB_RESERVED_OFFSET_BYTES = 14 * 1024 * 1024
 _HSW_TWOSHOT_DB_MAX_BYTES = 384 * 1024
 
 
@@ -177,7 +179,7 @@ class HswP2pAllReduce:
         if self.world_size <= 1:
             return "noop"
         legacy_bytes = (
-            self.max_staging_bytes - _HSW_DB_RESERVED_TAIL_BYTES
+            min(self.max_staging_bytes, _HSW_DB_RESERVED_OFFSET_BYTES)
             if self.max_staging_bytes >= _HSW_DB_MIN_ARENA_BYTES
             else self.max_staging_bytes
         )
@@ -187,6 +189,21 @@ class HswP2pAllReduce:
             self.dcu_config,
             p2p_available=p2p_ok,
         )
+
+    def seed_barrier_seq(self, seed_seq: int, device: Any) -> None:
+        """Seed this rank's finegrained barrier flags & sequence counters (wraparound testing)."""
+        if not self.p2p_available or self._lib is None:
+            raise RuntimeError("HSW P2P arena is not initialized")
+        stream_ptr = current_hip_stream_ptr(device)
+        err = int(
+            self._lib.raw.zstep_dcu_hsw_seed_barrier_seq(
+                self._peer_flag_arr[self.rank],
+                int(seed_seq) & 0xFFFFFFFF,
+                stream_ptr,
+            )
+        )
+        if err != 0:
+            raise RuntimeError(f"zstep_dcu_hsw_seed_barrier_seq failed with hipError={err}")
 
     def all_reduce(self, tensor: Any, *, out: Any | None = None) -> Any:
         """AllReduce `tensor` across TP ranks using piecewise HSW P2P or RCCL."""

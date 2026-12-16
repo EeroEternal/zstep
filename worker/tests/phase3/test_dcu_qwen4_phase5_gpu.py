@@ -409,6 +409,84 @@ def _hsw_2shot_db_stress_worker(rank: int, world_size: int, dist_file: str) -> N
             torch.distributed.all_reduce(ref, op=torch.distributed.ReduceOp.SUM)
             diff = (outs_async[i].float() - ref.to(torch.bfloat16).float()).abs().max().item()
             assert diff == 0.0, f"HSW 2shot_db async mismatch rank={rank} call={i} diff={diff}"
+
+        # 3. UINT32_MAX -> 0 barrier wraparound stress (interleaved M + HIPGraph + 80x async)
+        seed_near_wrap = 0xFFFFFFFA  # 6 ticks before UINT32_MAX -> 0 rollover (even for DB slot parity)
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+        coll.seed_barrier_seq(seed_near_wrap, dev)
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+
+        big_base = (torch.randn(512, 2048, device=dev) * 0.1).to(torch.bfloat16)
+        wrap_ms = [1, 32, 64, 16, 512, 64, 32, 1, 512, 24, 64, 32, 4, 64, 32, 512]
+        for idx, m in enumerate(wrap_ms):
+            x = (big_base[:m] * (float((idx % 5) + 1) * 0.25)).to(torch.bfloat16).contiguous()
+            out = torch.empty_like(x)
+            coll.all_reduce(x, out=out)
+            torch.cuda.synchronize(dev)
+            ref = x.float()
+            torch.distributed.all_reduce(ref, op=torch.distributed.ReduceOp.SUM)
+            diff = (out.float() - ref.to(torch.bfloat16).float()).abs().max().item()
+            assert diff == 0.0, f"HSW wraparound interleaved mismatch rank={rank} step={idx} m={m} diff={diff}"
+
+        # 3b. HIPGraph replay crossing UINT32_MAX -> 0 across 1-shot + 2-shot DB
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+        coll.seed_barrier_seq(seed_near_wrap, dev)
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+
+        g_in1 = base[:1].contiguous().clone()
+        g_out1 = torch.empty_like(g_in1)
+        g_in64 = base[:64].contiguous().clone()
+        g_out64 = torch.empty_like(g_in64)
+        g_in32 = base[:32].contiguous().clone()
+        g_out32 = torch.empty_like(g_in32)
+        cap_stream = torch.cuda.Stream(device=dev)
+        with torch.cuda.stream(cap_stream):
+            coll.all_reduce(g_in1, out=g_out1)
+            coll.all_reduce(g_in64, out=g_out64)
+            coll.all_reduce(g_in32, out=g_out32)
+        cap_stream.synchronize()
+        torch.distributed.barrier()
+        coll.seed_barrier_seq(seed_near_wrap, dev)
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=cap_stream):
+            coll.all_reduce(g_in1, out=g_out1)
+            coll.all_reduce(g_in64, out=g_out64)
+            coll.all_reduce(g_in32, out=g_out32)
+        cap_stream.synchronize()
+        for rep in range(16):
+            scale = float((rep % 5) + 1) * 0.25
+            g_in1.copy_((base[:1] * scale).to(torch.bfloat16))
+            g_in64.copy_((base[:64] * scale).to(torch.bfloat16))
+            g_in32.copy_((base[:32] * scale).to(torch.bfloat16))
+            graph.replay()
+            torch.cuda.synchronize(dev)
+            for lbl, inp, got in (("M1", g_in1, g_out1), ("M64", g_in64, g_out64), ("M32", g_in32, g_out32)):
+                ref = inp.float()
+                torch.distributed.all_reduce(ref, op=torch.distributed.ReduceOp.SUM)
+                diff = (got.float() - ref.to(torch.bfloat16).float()).abs().max().item()
+                assert diff == 0.0, f"HSW wraparound HIPGraph mismatch rank={rank} rep={rep} {lbl} diff={diff}"
+
+        # 3c. 80 unsynchronized async 2-shot DB calls crossing UINT32_MAX -> 0
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+        coll.seed_barrier_seq(seed_near_wrap, dev)
+        torch.cuda.synchronize(dev)
+        torch.distributed.barrier()
+        for i in range(80):
+            coll.all_reduce(xs_async[i], out=outs_async[i])
+        torch.cuda.synchronize(dev)
+        for i in range(80):
+            ref = xs_async[i].float()
+            torch.distributed.all_reduce(ref, op=torch.distributed.ReduceOp.SUM)
+            diff = (outs_async[i].float() - ref.to(torch.bfloat16).float()).abs().max().item()
+            assert diff == 0.0, f"HSW wraparound async mismatch rank={rank} call={i} diff={diff}"
         coll.close()
     finally:
         torch.distributed.destroy_process_group()

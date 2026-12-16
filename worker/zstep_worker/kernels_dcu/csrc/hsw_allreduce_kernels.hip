@@ -40,6 +40,12 @@ struct HswPeerArena {
   uint32_t* flags[kMaxHswRanks];
 };
 
+// Wraparound-safe serial-number comparison (RFC 1982): returns true once `cur` has reached
+// or passed `seq` modulo 2^32, preventing premature pass or deadlock across UINT32_MAX -> 0.
+__device__ __forceinline__ bool hsw_seq_reached(uint32_t cur, uint32_t seq) {
+  return static_cast<int32_t>(cur - seq) >= 0;
+}
+
 // HIP-Graph-safe per-channel barrier: increments a finegrained device counter per
 // channel `chan` so captured HIP Graphs replay cleanly without host seq updates.
 __device__ __forceinline__ void hsw_block_barrier_chan(
@@ -60,11 +66,19 @@ __device__ __forceinline__ void hsw_block_barrier_chan(
   }
   if (tid < world_size) {
     volatile uint32_t* my_flag = &peers.flags[rank][base + tid];
-    while (__atomic_load_n(my_flag, __ATOMIC_ACQUIRE) < seq) {
+    while (!hsw_seq_reached(__atomic_load_n(my_flag, __ATOMIC_ACQUIRE), seq)) {
       __builtin_amdgcn_s_sleep(1);
     }
   }
   __syncthreads();
+}
+
+__global__ void hsw_seed_barrier_seq_kernel(uint32_t* flags, int n_words, uint32_t seed_seq) {
+  const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int stride = static_cast<int>(gridDim.x * blockDim.x);
+  for (int i = tid; i < n_words; i += stride) {
+    flags[i] = seed_seq;
+  }
 }
 
 __device__ __forceinline__ void hsw_block_barrier(
@@ -497,6 +511,23 @@ hipError_t zstep_dcu_hsw_close_ipc_handle(void* ptr) {
 hipError_t zstep_dcu_hsw_free_arena(void* ptr) {
   if (ptr == nullptr) return hipSuccess;
   return hipFree(ptr);
+}
+
+hipError_t zstep_dcu_hsw_seed_barrier_seq(
+    uint32_t* local_flags, uint32_t seed_seq, hipStream_t stream) {
+  if (local_flags == nullptr) return hipErrorInvalidValue;
+  constexpr int kTotalWords =
+      zstep_dcu::kMaxBarrierBlocks * (zstep_dcu::kMaxHswRanks + 1);
+  hipLaunchKernelGGL(
+      zstep_dcu::hsw_seed_barrier_seq_kernel,
+      dim3(32u),
+      dim3(256u),
+      0,
+      stream,
+      local_flags,
+      kTotalWords,
+      seed_seq);
+  return hipGetLastError();
 }
 
 hipError_t zstep_dcu_hsw_allreduce_1shot_bf16(
