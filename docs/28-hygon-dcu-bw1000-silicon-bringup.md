@@ -168,3 +168,86 @@ With device-side monotonic barrier counters in fine-grained IPC memory (`zstep_d
    - **`DeepSeek-V4.1-Flash` on DCU**: Not yet implemented or registered in `CAPABILITY_MATRIX` (`lookup_capability("dcu", "deepseek_v41")` fails fast with `UnsupportedCombinationError`).
    - **Automatic Prefix Caching (APC) & Speculative Decoding (MTP / DSpark)**: Both `Qwen35DenseDcuStepRunner` and `Qwen4DcuStepRunner` declare `supports_apc=False` and `supports_spec_methods=("none",)` and fail-stop at both `zs-server` CLI and worker startup/launch until GDN/Conv/PLE recurrent state restore and speculative draft/verify are implemented and verified.
    - **Device visibility (`HIP_VISIBLE_DEVICES` vs `ROCR_VISIBLE_DEVICES` on `DTK 26.10`)**: Verified on `8 × BW1000_H` (`DTK 26.10`): setting both `HIP_VISIBLE_DEVICES=4,5,6,7` and `ROCR_VISIBLE_DEVICES=4,5,6,7` causes double-filtering (`RuntimeError: No CUDA GPUs are available`), whereas `HIP_VISIBLE_DEVICES=4,5,6,7` (without `ROCR_VISIBLE_DEVICES`) cleanly exposes all 4 physical DCUs.
+
+---
+
+## 6. Phase-2 / Gen-3 Optimization: Native `gfx936` MMAC Ragged MoE, V4 HC Mix, Race-Free HSW 2-Shot, Distributed Top-K, Adaptive QSA & `TP4 × 2` Dual-Instance (`8 × BW1000_H`, `DTK 26.10`)
+
+Building directly on the merged Gen-2 baseline (`97e8a5f`), Phase-2 targeted the top measured bottlenecks on `8 × BW1000_H` running real-weight `Qwen/Qwen4-35B-A3B` BF16 and resolved a pre-existing HSW 2-shot cross-block race caught by multi-request parity verification:
+
+### 6.1 Key Architectural, Kernel & Correctness Wins
+
+1. **Native `gfx936` 128B-Coalesced LDS-Staged MMAC Ragged Active-Expert MoE (`4 < M <= 128`)**:
+   - Eliminates the `85.7%–91.7%` fixed-capacity BMM padding waste at `M = 16..128` (256 experts, top-8 routing) with zero empty-expert launches, zero overflow fallback, and 100% HIPGraph compatibility.
+   - Uses Hygon `gfx936`'s native `/opt/dtk/include/du_mma.hpp` builtin `__builtin_amdgcn_mmac_f32_16x16x16bf16` (CDNA `__builtin_amdgcn_mfma_*` is unsupported on `gfx936`). Collaborative 128-bit `uint4` global loads are stored via two strictly 8B-aligned `uint2` LDS writes (`q4_lds_store_u4_as_u2`) into `alignas(16)` stride-68 LDS tiles (`136 bytes/row`, `136 % 8 == 0`, eliminating both 16-way LDS bank conflicts and odd-row 16B alignment UB while preserving 128B global coalescing).
+   - Host-side kernel launches are gated on `-DZSTEP_DCU_HAS_MMAC=1` injected by `hip_runtime.py` for `gfx936`/`gfx928` (`DG-BW1000-NO-HOST-GFX-MACRO-01` — `hipcc` omits `__gfx936__` in its host pass).
+   - **Optimal 3-regime MoE dispatch**: `M <= 4` Wave64 decode (`zstep_dcu_qwen4_moe_decode_bf16`) -> `4 < M <= 128` 128B-coalesced MMAC ragged MoE (`zstep_dcu_qwen4_moe_tiled_bf16`) -> `M > 128` native `torch._grouped_mm`.
+2. **V4 `M=1` HC Mix (`zstep_dcu_qwen4_hc_mix_gemv_m1_bf16`)**:
+   - Upgraded down-projection to 2-wave/block (`130` blocks > `80` CUs) 2× unrolled `uint4` GEMV and up-projection to 32-lane sub-wave `uint4` (`256` blocks). HIPGraph-replayed latency dropped `20.32 -> 14.35 µs` (`1.42×`, 80 calls `1.63 -> 1.15 ms`, `diff = 0.00000`).
+3. **Race-Free Per-Block Disjoint HSW 2-Shot AllReduce (`hsw_allreduce_2shot_vec8_bf16_kernel`, `DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01`)**:
+   - Multi-request E2E parity caught a cross-block data race in the original 2-shot AllReduce: `hsw_block_barrier` synchronizes only matching `blockIdx.x` across peer ranks, so global `rank * chunk` indexing read unsynchronized peer blocks whenever `chunk % (gridDim.x * blockDim.x) != 0` (e.g., `rows = 19`, `chunk = 608`).
+   - Fixed by partitioning `[0, n_vec8)` into disjoint contiguous per-block slices `[blk_start, blk_end)` first and splitting `blk_len` across `world_size` ranks inside each block, guaranteeing zero cross-block dependencies while improving contiguous L2/HBM locality.
+4. **Distributed Local-Top-K Sampling (`Qwen4DcuStepRunner` & `Qwen35DenseDcuStepRunner`)**:
+   - Ported local-Top-K staging into both DCU runners (`world_size` + `tp_group` forwarded to `stage_and_sample_stochastic_logits`), cutting `TP=8` stochastic sampling communication by `~388×` while preserving exact full-vocab fallback for penalty, logit-mask, and unbounded-`top_p` requests.
+5. **Long-Context QSA Adaptive Scoring Splits**:
+   - Scaled `num_score_splits` in `zstep_dcu_qwen4_qsa_decode_sparse_bf16` from `16/4/1` to `64/32/8/2` for `M <= 2 / <= 8 / <= 32 / > 32`, reducing `in2560_c1` TPOT by `-5.8%` (`8.07 -> 7.60 ms`, apples-to-apples `out=64` Output TPS `+4.0%`, `74.27 -> 77.27 tok/s`) and sustaining `7.92 ms` TPOT at `8K` context.
+
+### 6.2 Phase-2 Operator Microbenchmarks (`8 × BW1000_H`, Real `Qwen4-35B-A3B` Shapes)
+
+| Operator | Gen-2 Baseline | **Gen-3 Optimized** | Speedup | Parity |
+|---|---:|---:|---:|---|
+| MoE `M=8` (`40L`, real routing) | `4.30 ms` (`107.6 µs/L`) | **`3.11 ms`** (`77.8 µs/L`) | **`1.38×`** | `max_abs <= 0.00195` vs FP32 |
+| MoE `M=16` (`40L`, real routing) | `8.01 ms` (`200.2 µs/L`) | **`3.71 ms`** (`92.9 µs/L`) | **`2.16×`** | `max_abs <= 0.00195` vs FP32 |
+| MoE `M=24` (`40L`, real routing) | `9.92 ms` (`247.9 µs/L`) | **`3.91 ms`** (`97.6 µs/L`) | **`2.54×`** | `max_abs <= 0.00195` vs FP32 |
+| MoE `M=32` (`40L`, real routing) | `10.66 ms` (`266.6 µs/L`) | **`4.43 ms`** (`110.7 µs/L`) | **`2.41×`** | `max_abs <= 0.00195` vs FP32 |
+| MoE `M=64` (`40L`, real routing) | `13.12 ms` (`328.0 µs/L`) | **`6.25 ms`** (`156.3 µs/L`) | **`2.10×`** | `max_abs <= 0.00195` vs FP32 |
+| MoE `M=128` (`40L`, real routing) | `16.44 ms` (`411.0 µs/L`) | **`8.36 ms`** (`209.0 µs/L`) | **`1.97×`** | `max_abs <= 0.00195` vs FP32 |
+| `mHC` Mix `M=1` (`80×`, HIPGraph) | `1.63 ms` (`20.32 µs`) | **`1.15 ms`** (`14.35 µs`) | **`1.42×`** | `diff = 0.00000` |
+| Distributed Top-K `TP=8` (`M=64`, `top_k=20`) | `4,099.3 µs` (full gather) | **`1,947.4 µs`** | **`2.10×`** | `exact=True, lp_err=0.000000` |
+| Distributed Top-K `TP=8` (`M=128`, `top_k=20`) | `7,624.6 µs` (full gather) | **`1,952.2 µs`** | **`3.91×`** | `exact=True, lp_err=0.000000` |
+
+### 6.3 End-to-End `TP=8` Apples-to-Apples Gen-3 vs Gen-2 (`chunk=16384`, 2-Repeat Mean, Post-HSW-Fix)
+
+| Tier (`in_len`, `conc`, `out_len`) | Gen-2 (`TP=8`) | **Gen-3 (`TP=8`, `chunk=16384`, 2-rep mean)** | Gen-3 vs Gen-2 | Med TTFT / Mean TPOT (or med ITL / P99 ITL) |
+|---|---:|---:|---:|---|
+| **`in128_c1` (`out=128`)** | `137.11 tok/s` | **`146.86 tok/s`** (`[145.67, 148.05]`) | **`+7.1%` (`1.07×`)** | **`43.11 ms` / `6.51 ms`** (`P99 ITL 7.07 ms`) |
+| **`in512_c1` (`out=128`)** | `126.75 tok/s` | **`133.16 tok/s`** (`[133.39, 132.93]`) | **`+5.1%` (`1.05×`)** | `114.46 ms` / **`6.66 ms`** (`P99 ITL 6.90 ms`) |
+| **`in512_c8` (`out=128`)** | `531.43 tok/s` | **`584.12 tok/s`** (`[585.80, 582.45]`) | **`+9.9%` (`1.10×`)** | `281.30 ms` / **`11.59 ms`** (`P99 ITL 12.27 ms`) |
+| **`in512_c32` (`out=128`)** | `1,089.32 tok/s` | **`1,529.49 tok/s`** (`[1494.57, 1564.40]`) | **`+40.4%` (`1.40×`)** | `814.09 ms` / **`14.73 ms` ITL** (`P99 15.11 ms`) |
+| **`in512_c64` (`out=128`)** | `1,483.64 tok/s` | **`2,015.74 tok/s`** (`[2003.37, 2028.11]`, `10,079 tot`) | **`+35.9%` (`1.36×`)** | `813.64 ms` / **`19.28 ms` ITL** (`P99 20.12 ms`) |
+| **`in512_c128` (`out=128`)** | — | **`2,541.16 tok/s`** (`[2541.42, 2540.90]`, `12,706 tot`) | — | `1,643.50 ms` / **`24.99 ms` ITL** (`P99 832.95 ms`) |
+| **`in512_c256` (`out=128`, 128-slot queue)** | — | `2,539.07 tok/s` (`[2545.79, 2532.35]`, `12,695 tot`) | — | `815.15 ms` / `25.16 ms` ITL (`P99 839.90 ms`) |
+| **`in2560_c1` (`out=64`, apples-to-apples)** | `74.27 tok/s` | **`77.27 tok/s`** (`[77.25, 77.29]`) | **`+4.0%` (`-5.8%` TPOT)** | `348.85 ms` / **`7.60 ms`** (vs `8.07 ms`) |
+| **`in2560_c1` (`out=128`)** | — | **`97.51 tok/s`** (`[97.50, 97.52]`) | — | `348.80 ms` / **`7.59 ms`** (`P99 ITL 8.38 ms`) |
+| **`in8192_c1` (`out=128`, `chunk=4096`)** | — | **`57.73 tok/s`** (`3,753 tot`) | — | `1,211.54 ms` / **`7.92 ms`** (`+0.33 ms` vs `2.5K`) |
+
+### 6.4 Apples-to-Apples `TP4 × 2` Dual-Instance vs Solo `TP=4` Baseline vs Optimal `TP=8` (All `chunk=16384`, 2-Repeat Mean)
+
+Both `TP=4` instances are pinned to their local socket (`HIP_VISIBLE_DEVICES=0,1,2,3` + `numactl --cpunodebind=0 --membind=0` and `HIP_VISIBLE_DEVICES=4,5,6,7` + `numactl --cpunodebind=1 --membind=1`, identical `chunk=16384`, `num_kv_pages=12288`, `in=512, out=128`), and measured against an **independent solo `TP=4` baseline** on `HCU 0–3 / NUMA 0` to directly quantify cross-instance resource contention:
+
+| Total Concurrency (`2 × per-inst`) | Solo `TP=4` Baseline | Dual Inst A / Inst B | **Combined `TP4 × 2` Output TPS** (`Total TPS`) | Solo Retention (`A / B`) | **vs Optimal `TP=8` (`chunk=16384`)** | Dual Med TTFT / Med ITL / P99 ITL |
+|---|---:|---:|---:|---:|---:|---|
+| **`c=64` (`2 × in512_c32`)** | `1,122.63` | `1,123.33` / `1,122.63` | **`2,245.96 tok/s`** (`11,230 tot`) | **`100.06% / 100.00%`** | **`1.114×`** (vs `2,015.74`) | `953.6 ms` / `21.42 ms` / `22.30 ms` |
+| **`c=128` (`2 × in512_c64`)** | `1,411.07` | `1,410.95` / `1,410.26` | **`2,821.21 tok/s`** (`14,106 tot`) | **`99.99% / 99.94%`** | **`1.110×`** (vs `2,541.16`) | **`953.3 ms`** / `31.50 ms` / **`34.47 ms`** |
+| **`c=256` (`2 × in512_c128`)** | `1,762.30` | `1,761.69` / `1,762.10` | **`3,523.79 tok/s`** (**`17,619 tot`**) | **`99.97% / 99.99%`** | **`1.388×`** (vs `2,539.07`) | `1,925.6 ms` / `43.77 ms` / `976.67 ms` |
+
+- **Topology, SLO & capacity guidance**:
+  - **`c <= 32` or strict tail-latency SLO at `c=64` (`P99 ITL 20.12 ms` vs `22.30 ms`) / `c=256` (`839.90 ms` vs `976.67 ms`)**: prefer `TP=8` (`in128_c1 = 146.86 tok/s / 6.51 ms TPOT`).
+  - **High-concurrency throughput (`c = 64..256`) and `c = 128` balanced SLO**: NUMA-pinned `TP4 × 2` (`chunk=16384`) retains `99.94%–100.06%` of independent solo `TP=4` throughput (confirming negligible cross-socket contention), outperforms optimal `TP=8` (`chunk=16384`) by `+11.4%` (`c64`) and `+11.0%` (`c128`, where it also cuts median TTFT `953 ms` vs `1,644 ms` and P99 ITL `34.47 ms` vs `832.95 ms`). At `c=256`, the `+38.8%` deployment throughput gain (`3,523.79` vs `2,539.07 tok/s`) reflects both `TP=4` scaling and active-slot capacity (`2 × 128 = 256` concurrent slots vs single-instance `TP=8`'s `128`-slot queue cap).
+
+### 6.5 Phase-2 Hardware Verification Receipts & Reverted Negative Experiments
+
+- **MMAC Ragged MoE Numerical & Boundary Suite (`30/30 PASS` vs independent PyTorch FP32 reference)**:
+  - Both `inter_local = 64` (`TP=8`) and `inter_local = 128` (`TP=4`): all dispatch boundaries `M = 4, 5, 8, 16, 32, 64, 127, 128, 129` passed (`max_abs <= 0.00195`, `rel <= 0.00157`).
+  - **Extreme 100% expert skew** (all tokens routed to the exact same Top-8 experts `0..7` at `M = 5, 32, 64, 128`): all passed (`max_abs <= 0.00195`, zero overflow).
+  - **HIPGraph capture-bucket padding** (`bucket=64 active=5/17`, `bucket=128 active=33/64` with non-zero padded inputs): active rows matched FP32 (`max_abs <= 0.00195`), inactive rows strictly zeroed (`pad_max = 0.0`).
+- **HSW 2-Shot AllReduce 8-GPU Stress Parity (`450/450 PASS`)**: 50 random non-constant iterations × 9 sizes (`M = 17, 19, 29, 32, 64, 128, 256, 512, 963`) vs FP32 RCCL (`max_abs = 0.000000` on `M = 17, 19, 29, 64, 128`; `<= 1 ULP BF16` everywhere).
+- **QSA Long-Context Parity (`6/6 PASS`)**: `seq_len = 2048, 2051, 2052, 2560, 8192, 16384` vs independent FP32 reference (`score_diff = 0.000000`, `top512_sum_err = 0.0`, `max_abs <= 0.000030`, `rel <= 0.00174`).
+- **8-GPU Distributed Top-K Edge-Case Suite (`6/6 PASS`)**: standard `top_k=20`, 8-rank cross-rank exact ties, all-identical constant vocab logits, presence/frequency penalty fallback, logit-mask fallback, and unbounded `top_p` (`top_k=0`) fallback — all **`exact=True, lp_err=0.000000`**.
+- **Real-Weight Multi-Request E2E Greedy Parity & Repeat Determinism (`8 × BW1000_H`, `TP=8`)**:
+  - **Back-to-back Repeat Determinism (`576/576 = 100.00%`)**: Running all 8 diverse prompts (`len = 5, 19, 29, 36, 128, 174, 256, 316`, `24` tokens each) across all 3 modes (`single`, `batched (M=8 MMAC)`, `chunked (128)`) twice back-to-back (`Run A` vs `Run B`) produced **100.00% bit-exact identical tokens (`576/576`, `True/True/True` on all 8 prompts)**, confirming zero residual HSW/MMAC/kernel non-determinism.
+  - **First-divergence attribution (`single` vs `batched`)**: `p1_len17_math` (`len=19`) matches `24/24` bit-exact across all 3 modes; `p2_len33_code` (`idx=17`, `m=0.000`), `p3_len64_hist` (`idx=7`, `m=0.000`), `p7_len384_long` (`idx=2`, `m=0.000`), `p0_len5_paris` (`idx=5`, `m=0.125`), `p6_len256_mix` (`idx=14`, `m=0.125`), and `p5_len192_sci` (`idx=0`, `m=0.250`) are deterministic low-margin BF16 reduction tie-flips across batch sizes; `p4_len128_sys` (`len=128`, `idx=5`) reflects Chunkwise WY (`use_wy=True` on uniform `len=128` single prefill) vs sequential GDN recurrence (`use_wy=False` on non-uniform batched prefill).
+- **Reverted negative experiments** (preserved to prevent re-exploration):
+  1. Extending `torch._grouped_mm` down to `M <= 128`: `5×–30×` slower than BMM on `DTK 26.10` (`1,867 µs` vs `328 µs` at `M=64`).
+  2. Custom MMAC Split-K16 HC Mix for `M = 2..64`: slower than HIPGraph-replayed `hipblasLt` (`35.7–43.6 µs` vs `23.8–34.4 µs`).
+  3. LDS Split-K2 + 4N FC2 MMAC MoE variant: slower than 2-sync separate `s_wg`/`s_wu` + 128B-coalesced `fc1`/`fc2` (`226.6 µs` vs `156.3 µs` at `M=64`).

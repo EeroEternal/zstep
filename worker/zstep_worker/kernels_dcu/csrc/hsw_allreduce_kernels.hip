@@ -106,48 +106,67 @@ __global__ void hsw_allreduce_2shot_vec8_bf16_kernel(
     int world_size,
     int n_vec8,
     uint32_t seq) {
-  const int tid = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  const int stride = static_cast<int>(gridDim.x * blockDim.x);
+  // Partition [0, n_vec8) into disjoint per-block slices FIRST so that
+  // hsw_block_barrier (which synchronizes matching blockIdx.x across peers)
+  // guarantees zero cross-block data races across all 3 phases.
+  const int blk = static_cast<int>(blockIdx.x);
+  const int n_blks = static_cast<int>(gridDim.x);
+  const int ltid = static_cast<int>(threadIdx.x);
+  const int lstride = static_cast<int>(blockDim.x);
+  const int blk_start = static_cast<int>(
+      (static_cast<int64_t>(n_vec8) * static_cast<int64_t>(blk)) / static_cast<int64_t>(n_blks));
+  const int blk_end = static_cast<int>(
+      (static_cast<int64_t>(n_vec8) * static_cast<int64_t>(blk + 1)) /
+      static_cast<int64_t>(n_blks));
+  const int blk_len = blk_end - blk_start;
+
   const uint4* src4 = reinterpret_cast<const uint4*>(src);
   uint4* my_in = reinterpret_cast<uint4*>(peers.data[rank]);
   uint4* my_red = my_in + n_vec8;
 
-  for (int i = tid; i < n_vec8; i += stride) {
+  for (int j = ltid; j < blk_len; j += lstride) {
+    const int i = blk_start + j;
     my_in[i] = src4[i];
   }
   __threadfence_system();
   hsw_block_barrier(peers, rank, world_size);
 
-  const int chunk = (n_vec8 + world_size - 1) / world_size;
-  const int start = rank * chunk;
-  const int end = (start + chunk < n_vec8) ? (start + chunk) : n_vec8;
-  for (int i = start + tid; i < end; i += stride) {
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int p = 0; p < world_size; ++p) {
-      const uint4 v = reinterpret_cast<const uint4*>(peers.data[p])[i];
-      const hip_bfloat16* b = reinterpret_cast<const hip_bfloat16*>(&v);
-      #pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        acc[j] += static_cast<float>(b[j]);
+  if (blk_len > 0) {
+    const int r_chunk = (blk_len + world_size - 1) / world_size;
+    const int r_start = blk_start + rank * r_chunk;
+    const int r_end = (r_start + r_chunk < blk_end) ? (r_start + r_chunk) : blk_end;
+    for (int i = r_start + ltid; i < r_end; i += lstride) {
+      float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      for (int p = 0; p < world_size; ++p) {
+        const uint4 v = reinterpret_cast<const uint4*>(peers.data[p])[i];
+        const hip_bfloat16* b = reinterpret_cast<const hip_bfloat16*>(&v);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          acc[k] += static_cast<float>(b[k]);
+        }
       }
+      uint4 out_v;
+      hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&out_v);
+      #pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        ob[k] = hip_bfloat16(acc[k]);
+      }
+      my_red[i] = out_v;
     }
-    uint4 out_v;
-    hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&out_v);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      ob[j] = hip_bfloat16(acc[j]);
-    }
-    my_red[i] = out_v;
   }
   __threadfence_system();
   hsw_block_barrier(peers, rank, world_size);
 
-  uint4* dst4 = reinterpret_cast<uint4*>(dst);
-  for (int i = tid; i < n_vec8; i += stride) {
-    const int owner = i / chunk;
-    const uint4* owner_red =
-        reinterpret_cast<const uint4*>(peers.data[owner]) + n_vec8;
-    dst4[i] = owner_red[i];
+  if (blk_len > 0) {
+    const int r_chunk = (blk_len + world_size - 1) / world_size;
+    uint4* dst4 = reinterpret_cast<uint4*>(dst);
+    for (int j = ltid; j < blk_len; j += lstride) {
+      const int i = blk_start + j;
+      const int owner = j / r_chunk;
+      const uint4* owner_red =
+          reinterpret_cast<const uint4*>(peers.data[owner]) + n_vec8;
+      dst4[i] = owner_red[i];
+    }
   }
   hsw_block_barrier(peers, rank, world_size);
 }

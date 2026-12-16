@@ -228,6 +228,125 @@ def test_dcu_hip_csrc_exports_and_fingerprint() -> None:
         "zstep_dcu_qwen4_moe_grouped_scatter_bf16",
         "zstep_dcu_qwen4_moe_grouped_combine_bf16",
         "zstep_dcu_qwen4_hc_mix_gemv_m1_bf16",
+        "dcu_qwen4_moe_fc1_swiglu_mmac_kernel",
+        "dcu_qwen4_moe_fc2_mmac_kernel",
+        "dcu_qwen4_moe_combine_u4_kernel",
     )
     for sym in expected_symbols:
         assert re.search(rf"\b{re.escape(sym)}\s*\(", combined), f"Missing HIP symbol {sym}"
+
+
+def test_dcu_hip_no_host_gfx_arch_macro_around_launch() -> None:
+    """Ratchet [DG-BW1000-NO-HOST-GFX-MACRO-01]: hipcc host pass lacks __gfx936__."""
+    for name in HIP_SOURCES:
+        src = (CSRC_DIR / name).read_text(encoding="utf-8")
+        # Detect any #if block mentioning __gfx936__ / __gfx928__ that contains a host kernel launch.
+        for match in re.finditer(
+            r"#\s*(?:if|ifdef)\b[^\n]*__gfx9(?:36|28)__[^\n]*\n(.*?)#\s*endif\b",
+            src,
+            re.DOTALL,
+        ):
+            body = match.group(1)
+            assert "hipLaunchKernelGGL" not in body, (
+                f"[DG-BW1000-NO-HOST-GFX-MACRO-01] {name} gates hipLaunchKernelGGL with "
+                "device-only __gfx936__/__gfx928__ macro | why: hipcc omits __gfx*__ in the "
+                "host pass, silently compiling out MMAC launches | Fix: gate host launches with "
+                "ZSTEP_DCU_HAS_MMAC injected by hip_runtime.py."
+            )
+
+    hip_rt_src = (CSRC_DIR.parent / "hip_runtime.py").read_text(encoding="utf-8")
+    assert "-DZSTEP_DCU_HAS_MMAC=1" in hip_rt_src
+
+
+def test_dcu_runners_use_distributed_topk_and_gated_apc_guard() -> None:
+    """Ensure DCU runners pass tp_group/world_size for Distributed Top-K and gate APC fail-stop."""
+    models_dir = CSRC_DIR.parent.parent / "models"
+    for filename in ("qwen4_dcu.py", "qwen35_dense_dcu.py"):
+        src = (models_dir / filename).read_text(encoding="utf-8")
+        assert "stage_and_sample_stochastic_logits(" in src
+        assert "tp_grp = self.collectives.tp_group" in src, (
+            f"{filename} missing distributed Top-K tp_group forwarding"
+        )
+        assert "tp_group=tp_grp" in src, f"{filename} not passing tp_group to stochastic sampler"
+        assert "num_recurrent_checkpoints" in src, (
+            f"{filename} must gate APC SHM slot check on num_recurrent_checkpoints > 0"
+        )
+
+
+def test_dcu_hsw_2shot_uses_per_block_disjoint_slices() -> None:
+    """Ratchet [DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01]: prevent cross-block race after barrier."""
+    hsw_src = (CSRC_DIR / "hsw_allreduce_kernels.hip").read_text(encoding="utf-8")
+    m = re.search(
+        r"hsw_allreduce_2shot_vec8_bf16_kernel\b(.*?)^\}",
+        hsw_src,
+        re.DOTALL | re.MULTILINE,
+    )
+    assert m is not None, "Missing hsw_allreduce_2shot_vec8_bf16_kernel"
+    body = m.group(1)
+    assert "blk_start" in body and "blk_end" in body, (
+        "[DG-BW1000-HSW-2SHOT-CROSS-BLOCK-RACE-01] hsw_allreduce_2shot_vec8_bf16_kernel must "
+        "partition [0, n_vec8) into per-block disjoint [blk_start, blk_end) slices before "
+        "hsw_block_barrier | why: hsw_block_barrier only synchronizes matching blockIdx.x across "
+        "ranks, so global rank*chunk indexing reads unwritten slices from peer blocks | Fix: split "
+        "by blockIdx.x first, then split blk_len across ranks."
+    )
+    assert "const int start = rank * chunk;" not in body
+
+
+def test_dcu_mmac_lds_stride68_alignment_ratchet() -> None:
+    """Ratchet: stride-68 BF16 LDS rows (136B) are 8B-aligned, never 16B-aligned on odd rows."""
+    q4_src = (CSRC_DIR / "dcu_qwen4_kernels.hip").read_text(encoding="utf-8")
+    # Every stride-68 BF16 LDS write must use strictly 8B-aligned uint2 stores (q4_lds_store_u4_as_u2),
+    # never 16B-aligned reinterpret_cast<uint4*>(&s_...[...]).
+    assert re.search(r"reinterpret_cast<\s*uint4\s*\*>\s*\(\s*&s_", q4_src) is None, (
+        "[DCU-LDS-ALIGN-01] Found 16B-aligned uint4* store into stride-68 BF16 LDS | "
+        "why: 68 * sizeof(bf16) = 136 bytes (136 % 16 == 8), misaligning every odd row | "
+        "Fix: load global memory with uint4 and store into LDS via q4_lds_store_u4_as_u2 (two uint2 stores)."
+    )
+    assert "q4_lds_store_u4_as_u2(" in q4_src
+    # Verify address arithmetic invariant across all stride-68 LDS shapes:
+    for rows in (16, 64, 128):
+        for r in range(rows):
+            for c8 in range(8):
+                byte_off0 = (r * 68 + c8 * 8) * 2
+                byte_off1 = (r * 68 + c8 * 8 + 4) * 2
+                assert byte_off0 % 8 == 0 and byte_off1 % 8 == 0
+
+
+def test_dcu_hsw_2shot_partition_property() -> None:
+    """Property test for HSW 2-shot per-block disjoint slice + intra-block rank owner mapping."""
+    test_n_vec8 = (1, 2, 7, 15, 16, 17, 19, 29, 31, 32, 64, 127, 128, 256, 512, 963, 4864, 32768)
+    for world_size in (2, 4, 8):
+        for n_blks in (1, 3, 7, 16, 32):
+            for n_vec8 in test_n_vec8:
+                phase1_owner_blk: dict[int, int] = {}
+                phase2_owner: dict[int, tuple[int, int]] = {}
+                for blk in range(n_blks):
+                    blk_start = (n_vec8 * blk) // n_blks
+                    blk_end = (n_vec8 * (blk + 1)) // n_blks
+                    blk_len = blk_end - blk_start
+                    assert 0 <= blk_start <= blk_end <= n_vec8
+                    # Phase 1: block owns [blk_start, blk_end)
+                    for j in range(blk_len):
+                        idx = blk_start + j
+                        assert idx not in phase1_owner_blk
+                        phase1_owner_blk[idx] = blk
+                    if blk_len == 0:
+                        continue
+                    r_chunk = (blk_len + world_size - 1) // world_size
+                    # Phase 2: intra-block ReduceScatter
+                    for rank in range(world_size):
+                        r_start = blk_start + rank * r_chunk
+                        r_end = min(blk_end, r_start + r_chunk)
+                        for idx in range(r_start, r_end):
+                            assert phase1_owner_blk[idx] == blk
+                            assert idx not in phase2_owner
+                            phase2_owner[idx] = (blk, rank)
+                    # Phase 3: intra-block AllGather reads only from same block's owner rank
+                    for j in range(blk_len):
+                        idx = blk_start + j
+                        owner = j // r_chunk
+                        assert 0 <= owner < world_size
+                        assert phase2_owner[idx] == (blk, owner)
+                assert len(phase1_owner_blk) == n_vec8
+                assert len(phase2_owner) == n_vec8

@@ -1998,7 +1998,7 @@ __global__ void dcu_qwen4_moe_bmm_gather_combine_kernel(
 }
 
 // Fused M == 1 mHC down-projection [260/256, 8192] + silu(bf16(d * 0.25)) + inj split.
-// Eliminates 80 standalone hc_down_silu_split kernel launches and intermediate buffer writes.
+// Uses 2 waves/block (130 blocks > 80 CUs) and 2x-unrolled uint4 loads to saturate BW1000_H HBM.
 __global__ void dcu_qwen4_hc_down_silu_gemv_m1_kernel(
     const hip_bfloat16* __restrict__ h_norm,
     const hip_bfloat16* __restrict__ w_down_inj,
@@ -2009,26 +2009,31 @@ __global__ void dcu_qwen4_hc_down_silu_gemv_m1_kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int wave_id = tid >> 6;
   const int lane = tid & 63;
-  const int n = static_cast<int>(blockIdx.x) * 4 + wave_id;
+  const int n = static_cast<int>(blockIdx.x) * 2 + wave_id;
   if (n >= out_rows) return;
 
   const uint4* x4 = reinterpret_cast<const uint4*>(h_norm);
   const uint4* w4 = reinterpret_cast<const uint4*>(w_down_inj + static_cast<size_t>(n) * 8192u);
-  float acc = 0.0f;
-  // 8192 BF16 = 1024 uint4 = 16 iterations across 64 lanes.
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  // 8192 BF16 = 1024 uint4 = 16 iterations across 64 lanes, unrolled 2x to hide HBM latency.
   #pragma unroll
-  for (int it = 0; it < 16; ++it) {
-    const int idx = it * 64 + lane;
-    const uint4 xv = x4[idx];
-    const uint4 wv = w4[idx];
-    const hip_bfloat16* xb = reinterpret_cast<const hip_bfloat16*>(&xv);
-    const hip_bfloat16* wb = reinterpret_cast<const hip_bfloat16*>(&wv);
+  for (int it = 0; it < 16; it += 2) {
+    const uint4 xv0 = x4[it * 64 + lane];
+    const uint4 wv0 = w4[it * 64 + lane];
+    const uint4 xv1 = x4[(it + 1) * 64 + lane];
+    const uint4 wv1 = w4[(it + 1) * 64 + lane];
+    const hip_bfloat16* xb0 = reinterpret_cast<const hip_bfloat16*>(&xv0);
+    const hip_bfloat16* wb0 = reinterpret_cast<const hip_bfloat16*>(&wv0);
+    const hip_bfloat16* xb1 = reinterpret_cast<const hip_bfloat16*>(&xv1);
+    const hip_bfloat16* wb1 = reinterpret_cast<const hip_bfloat16*>(&wv1);
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      acc = fmaf(static_cast<float>(xb[j]), static_cast<float>(wb[j]), acc);
+      acc0 = fmaf(static_cast<float>(xb0[j]), static_cast<float>(wb0[j]), acc0);
+      acc1 = fmaf(static_cast<float>(xb1[j]), static_cast<float>(wb1[j]), acc1);
     }
   }
-  const float sum = q4_wave64_sum(acc);
+  const float sum = q4_wave64_sum(acc0 + acc1);
   if (lane == 0) {
     const float d_bf = q4_round_bf16(sum);
     if (n < 256) {
@@ -2041,47 +2046,287 @@ __global__ void dcu_qwen4_hc_down_silu_gemv_m1_kernel(
 }
 
 // Fused M == 1 mHC up-projection [8192, 256] + sigmoid gate * h_norm + 4-branch mean.
-// Keeps low[256] in 4 registers per lane across all 4 branches; zero up_buf HBM traffic!
+// Uses 32-lane half-waves with 128-bit uint4 loads (32 * 8 BF16 = 256) across 8 columns/block
+// (256 blocks total) so low[256] stays in 8 FP32 registers and w_up achieves full 128B coalescing.
 __global__ void dcu_qwen4_hc_up_gate_mean_gemv_m1_kernel(
     const hip_bfloat16* __restrict__ low,
     const hip_bfloat16* __restrict__ w_up,
     const hip_bfloat16* __restrict__ h_norm,
     hip_bfloat16* __restrict__ mixed_out) {
   const int tid = static_cast<int>(threadIdx.x);
-  const int wave_id = tid >> 6;
-  const int lane = tid & 63;
-  const int c = static_cast<int>(blockIdx.x) * 4 + wave_id;
+  const int half_wave = tid >> 5;  // 0..7 (8 sub-waves of 32 lanes per 256-thread block)
+  const int lane32 = tid & 31;     // 0..31 -> 32 * 8 BF16 = 256 BF16
+  const int c = static_cast<int>(blockIdx.x) * 8 + half_wave;
   if (c >= 2048) return;
 
-  // 256 BF16 = 64 uint2 (4 BF16 per Wave64 lane).
-  const uint2 lv = reinterpret_cast<const uint2*>(low)[lane];
+  const uint4 lv = reinterpret_cast<const uint4*>(low)[lane32];
   const hip_bfloat16* lb = reinterpret_cast<const hip_bfloat16*>(&lv);
-  const float l0 = static_cast<float>(lb[0]);
-  const float l1 = static_cast<float>(lb[1]);
-  const float l2 = static_cast<float>(lb[2]);
-  const float l3 = static_cast<float>(lb[3]);
+  float lf[8];
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) lf[j] = static_cast<float>(lb[j]);
 
   float acc_mix = 0.0f;
   #pragma unroll
   for (int b = 0; b < 4; ++b) {
     const int row_idx = b * 2048 + c;
-    const uint2 wv = reinterpret_cast<const uint2*>(w_up + static_cast<size_t>(row_idx) * 256u)[lane];
+    const uint4 wv = reinterpret_cast<const uint4*>(w_up + static_cast<size_t>(row_idx) * 256u)[lane32];
     const hip_bfloat16* wb = reinterpret_cast<const hip_bfloat16*>(&wv);
-    float dot = fmaf(l0, static_cast<float>(wb[0]), 0.0f);
-    dot = fmaf(l1, static_cast<float>(wb[1]), dot);
-    dot = fmaf(l2, static_cast<float>(wb[2]), dot);
-    dot = fmaf(l3, static_cast<float>(wb[3]), dot);
-    const float u_sum = q4_wave64_sum(dot);
-    if (lane == 0) {
-      const float u_bf = q4_round_bf16(u_sum);
+    float dot = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      dot = fmaf(lf[j], static_cast<float>(wb[j]), dot);
+    }
+    dot += __shfl_xor(dot, 16, 32);
+    dot += __shfl_xor(dot, 8, 32);
+    dot += __shfl_xor(dot, 4, 32);
+    dot += __shfl_xor(dot, 2, 32);
+    dot += __shfl_xor(dot, 1, 32);
+    if (lane32 == 0) {
+      const float u_bf = q4_round_bf16(dot);
       const float gate = q4_round_bf16(q4_sigmoid(u_bf));
       const float h = static_cast<float>(h_norm[row_idx]);
       acc_mix += q4_round_bf16(gate * h);
     }
   }
-  if (lane == 0) {
+  if (lane32 == 0) {
     mixed_out[c] = hip_bfloat16(acc_mix * 0.25f);
   }
+}
+
+typedef short q4_shortx4 __attribute__((ext_vector_type(4)));
+typedef float q4_floatx4 __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ q4_floatx4 q4_mmac_bf16_16x16x16(
+    q4_shortx4 a, q4_shortx4 b, q4_floatx4 c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx936__) || defined(__gfx928__))
+  return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
+#else
+  (void)a;
+  (void)b;
+  return c;
+#endif
+}
+
+__device__ __forceinline__ void q4_lds_store_u4_as_u2(hip_bfloat16* dst, uint4 v) {
+  // Stride-68 BF16 LDS rows are 136 bytes apart (8B aligned, not 16B aligned on odd rows);
+  // keep 128-bit coalesced global uint4 loads and emit two strictly 8B-aligned uint2 LDS stores.
+  uint2* p = reinterpret_cast<uint2*>(dst);
+  p[0] = make_uint2(v.x, v.y);
+  p[1] = make_uint2(v.z, v.w);
+}
+
+// 128B-coalesced LDS-staged native gfx936 MMAC Ragged Active-Expert MoE FC1 + SwiGLU.
+// Processes only active expert tiles (zero empty experts, zero overflow, 100% HIPGraph-safe).
+// Stride-68 LDS eliminates 16-way bank conflicts on uint2 MMAC fragment loads.
+__global__ void dcu_qwen4_moe_fc1_swiglu_mmac_kernel(
+    const hip_bfloat16* __restrict__ x,
+    const hip_bfloat16* __restrict__ w_gate_up,
+    const int32_t* __restrict__ sorted_pair_ids,
+    const int32_t* __restrict__ expert_ids_per_tile,
+    const int32_t* __restrict__ num_valid_tiles,
+    hip_bfloat16* __restrict__ moe_inter,
+    int inter_local) {
+  const int tile_id = static_cast<int>(blockIdx.x);
+  if (tile_id >= num_valid_tiles[0]) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 6;
+  const int lane = tid & 63;
+  const int lane_r = lane & 15;
+  const int lane_g = lane >> 4;
+  const int n_base_blk = static_cast<int>(blockIdx.y) * 64;
+  const int eid = expert_ids_per_tile[tile_id];
+
+  __shared__ int s_pair[16];
+  __shared__ int s_tok[16];
+  alignas(16) __shared__ hip_bfloat16 s_x[16][68];
+  alignas(16) __shared__ hip_bfloat16 s_wg[64][68];
+  alignas(16) __shared__ hip_bfloat16 s_wu[64][68];
+
+  if (tid < 16) {
+    const int p = sorted_pair_ids[tile_id * 16 + tid];
+    s_pair[tid] = p;
+    s_tok[tid] = (p >= 0) ? (p >> 3) : -1;
+  }
+  __syncthreads();
+
+  const size_t exp_stride = static_cast<size_t>(2 * inter_local) * 2048u;
+  const hip_bfloat16* wg_base =
+      w_gate_up + static_cast<size_t>(eid) * exp_stride + static_cast<size_t>(n_base_blk) * 2048u;
+  const hip_bfloat16* wu_base = wg_base + static_cast<size_t>(inter_local) * 2048u;
+  const int r_ld = tid >> 3;
+  const int c8 = tid & 7;
+
+  q4_floatx4 acc_g = {0.f, 0.f, 0.f, 0.f};
+  q4_floatx4 acc_u = {0.f, 0.f, 0.f, 0.f};
+
+  for (int k0 = 0; k0 < 2048; k0 += 64) {
+    if (k0 > 0) __syncthreads();
+    if (r_ld < 16) {
+      const int tok = s_tok[r_ld];
+      q4_lds_store_u4_as_u2(
+          &s_x[r_ld][c8 * 8],
+          (tok >= 0)
+              ? reinterpret_cast<const uint4*>(x + static_cast<size_t>(tok) * 2048u + k0)[c8]
+              : make_uint4(0u, 0u, 0u, 0u));
+    }
+    q4_lds_store_u4_as_u2(
+        &s_wg[r_ld][c8 * 8],
+        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8]);
+    q4_lds_store_u4_as_u2(
+        &s_wg[r_ld + 32][c8 * 8],
+        reinterpret_cast<const uint4*>(wg_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8]);
+    q4_lds_store_u4_as_u2(
+        &s_wu[r_ld][c8 * 8],
+        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld) * 2048u + k0)[c8]);
+    q4_lds_store_u4_as_u2(
+        &s_wu[r_ld + 32][c8 * 8],
+        reinterpret_cast<const uint4*>(wu_base + static_cast<size_t>(r_ld + 32) * 2048u + k0)[c8]);
+    __syncthreads();
+
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const uint2 av = *reinterpret_cast<const uint2*>(&s_x[lane_r][ks * 16 + lane_g * 4]);
+      const q4_shortx4 a_reg = *reinterpret_cast<const q4_shortx4*>(&av);
+      const uint2 gv =
+          *reinterpret_cast<const uint2*>(&s_wg[wave_id * 16 + lane_r][ks * 16 + lane_g * 4]);
+      const uint2 uv =
+          *reinterpret_cast<const uint2*>(&s_wu[wave_id * 16 + lane_r][ks * 16 + lane_g * 4]);
+      acc_g = q4_mmac_bf16_16x16x16(
+          a_reg, *reinterpret_cast<const q4_shortx4*>(&gv), acc_g);
+      acc_u = q4_mmac_bf16_16x16x16(
+          a_reg, *reinterpret_cast<const q4_shortx4*>(&uv), acc_u);
+    }
+  }
+
+  const int pair_r = s_pair[lane_r];
+  if (pair_r >= 0) {
+    hip_bfloat16* dst = moe_inter + static_cast<size_t>(pair_r) * static_cast<size_t>(inter_local) +
+                        n_base_blk + wave_id * 16;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      dst[lane_g + i * 4] = hip_bfloat16(q4_silu(acc_g[i]) * acc_u[i]);
+    }
+  }
+}
+
+// 128B-coalesced LDS-staged native gfx936 MMAC Ragged Active-Expert MoE FC2.
+__global__ void dcu_qwen4_moe_fc2_mmac_kernel(
+    const hip_bfloat16* __restrict__ moe_inter,
+    const hip_bfloat16* __restrict__ w_down,
+    const int32_t* __restrict__ sorted_pair_ids,
+    const int32_t* __restrict__ expert_ids_per_tile,
+    const int32_t* __restrict__ num_valid_tiles,
+    hip_bfloat16* __restrict__ pair_out,
+    int inter_local) {
+  const int tile_id = static_cast<int>(blockIdx.x);
+  if (tile_id >= num_valid_tiles[0]) return;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave_id = tid >> 6;
+  const int lane = tid & 63;
+  const int lane_r = lane & 15;
+  const int lane_g = lane >> 4;
+  const int h_blk = static_cast<int>(blockIdx.y) * 128;
+  const int eid = expert_ids_per_tile[tile_id];
+
+  __shared__ int s_pair[16];
+  alignas(16) __shared__ hip_bfloat16 s_a[16][68];
+  alignas(16) __shared__ hip_bfloat16 s_w[128][68];
+
+  if (tid < 16) s_pair[tid] = sorted_pair_ids[tile_id * 16 + tid];
+  __syncthreads();
+
+  const size_t exp_stride = 2048u * static_cast<size_t>(inter_local);
+  const hip_bfloat16* wd_base = w_down + static_cast<size_t>(eid) * exp_stride +
+                                static_cast<size_t>(h_blk) * static_cast<size_t>(inter_local);
+  const int r_ld = tid >> 3;
+  const int c8 = tid & 7;
+  q4_floatx4 acc0 = {0.f, 0.f, 0.f, 0.f};
+  q4_floatx4 acc1 = {0.f, 0.f, 0.f, 0.f};
+
+  for (int k0 = 0; k0 < inter_local; k0 += 64) {
+    if (k0 > 0) __syncthreads();
+    if (r_ld < 16) {
+      const int p = s_pair[r_ld];
+      q4_lds_store_u4_as_u2(
+          &s_a[r_ld][c8 * 8],
+          (p >= 0)
+              ? reinterpret_cast<const uint4*>(
+                    moe_inter + static_cast<size_t>(p) * static_cast<size_t>(inter_local) + k0)[c8]
+              : make_uint4(0u, 0u, 0u, 0u));
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int row = r_ld + t * 32;
+      q4_lds_store_u4_as_u2(
+          &s_w[row][c8 * 8],
+          reinterpret_cast<const uint4*>(
+              wd_base + static_cast<size_t>(row) * static_cast<size_t>(inter_local) + k0)[c8]);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const uint2 av = *reinterpret_cast<const uint2*>(&s_a[lane_r][ks * 16 + lane_g * 4]);
+      const q4_shortx4 a_reg = *reinterpret_cast<const q4_shortx4*>(&av);
+      const uint2 b0 =
+          *reinterpret_cast<const uint2*>(&s_w[wave_id * 32 + lane_r][ks * 16 + lane_g * 4]);
+      const uint2 b1 =
+          *reinterpret_cast<const uint2*>(&s_w[wave_id * 32 + 16 + lane_r][ks * 16 + lane_g * 4]);
+      acc0 = q4_mmac_bf16_16x16x16(
+          a_reg, *reinterpret_cast<const q4_shortx4*>(&b0), acc0);
+      acc1 = q4_mmac_bf16_16x16x16(
+          a_reg, *reinterpret_cast<const q4_shortx4*>(&b1), acc1);
+    }
+  }
+
+  const int pair_r = s_pair[lane_r];
+  if (pair_r >= 0) {
+    hip_bfloat16* dst = pair_out + static_cast<size_t>(pair_r) * 2048u + h_blk + wave_id * 32;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      dst[lane_g + i * 4] = hip_bfloat16(acc0[i]);
+      dst[16 + lane_g + i * 4] = hip_bfloat16(acc1[i]);
+    }
+  }
+}
+
+__global__ void dcu_qwen4_moe_combine_u4_kernel(
+    const hip_bfloat16* __restrict__ pair_out,
+    const hip_bfloat16* __restrict__ topk_weights,
+    const hip_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ shared_gate_scale,
+    hip_bfloat16* __restrict__ moe_out,
+    int num_rows,
+    int num_active_rows) {
+  const int row = static_cast<int>(blockIdx.y);
+  if (row >= num_rows) return;
+  const int h8 = static_cast<int>(threadIdx.x);
+  if (row >= num_active_rows) {
+    reinterpret_cast<uint4*>(moe_out + static_cast<size_t>(row) * 2048u)[h8] =
+        make_uint4(0u, 0u, 0u, 0u);
+    return;
+  }
+  const hip_bfloat16* tw = topk_weights + static_cast<size_t>(row) * 8u;
+  float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  #pragma unroll
+  for (int k = 0; k < 8; ++k) {
+    const float w = static_cast<float>(tw[k]);
+    const uint4 pv =
+        reinterpret_cast<const uint4*>(pair_out + static_cast<size_t>(row * 8 + k) * 2048u)[h8];
+    const hip_bfloat16* pb = reinterpret_cast<const hip_bfloat16*>(&pv);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sum[j] = fmaf(w, static_cast<float>(pb[j]), sum[j]);
+  }
+  const float sh_s = shared_gate_scale[row];
+  const uint4 sv = reinterpret_cast<const uint4*>(shared_out + static_cast<size_t>(row) * 2048u)[h8];
+  const hip_bfloat16* sb = reinterpret_cast<const hip_bfloat16*>(&sv);
+  uint4 outv;
+  hip_bfloat16* ob = reinterpret_cast<hip_bfloat16*>(&outv);
+  #pragma unroll
+  for (int j = 0; j < 8; ++j) ob[j] = hip_bfloat16(fmaf(sh_s, static_cast<float>(sb[j]), sum[j]));
+  reinterpret_cast<uint4*>(moe_out + static_cast<size_t>(row) * 2048u)[h8] = outv;
 }
 
 // ============================================================================
@@ -2609,7 +2854,8 @@ hipError_t zstep_dcu_qwen4_qsa_decode_sparse_bf16(
     int num_splits,
     hipStream_t stream) {
   if (num_active_rows <= 0 || num_splits <= 0) return hipErrorInvalidValue;
-  const int num_score_splits = (num_active_rows <= 8) ? 16 : ((num_active_rows <= 32) ? 4 : 1);
+  const int num_score_splits =
+      (num_active_rows <= 2) ? 64 : ((num_active_rows <= 8) ? 32 : ((num_active_rows <= 32) ? 8 : 2));
   hipLaunchKernelGGL(
       zstep_dcu::dcu_qwen4_qsa_score_parallel_kernel,
       dim3(static_cast<unsigned int>(num_score_splits), static_cast<unsigned int>(num_active_rows)),
@@ -2797,6 +3043,53 @@ hipError_t zstep_dcu_qwen4_moe_tiled_bf16(
   hipError_t err = hipGetLastError();
   if (err != hipSuccess) return err;
 
+#if defined(ZSTEP_DCU_HAS_MMAC) && ZSTEP_DCU_HAS_MMAC
+  if ((inter_local & 63) == 0) {
+    hipLaunchKernelGGL(
+        zstep_dcu::dcu_qwen4_moe_fc1_swiglu_mmac_kernel,
+        dim3(static_cast<unsigned int>(max_tiles), static_cast<unsigned int>(inter_local >> 6)),
+        dim3(256u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(x),
+        static_cast<const hip_bfloat16*>(w_gate_up),
+        sorted_pair_ids, expert_ids_per_tile, num_valid_tiles,
+        static_cast<hip_bfloat16*>(moe_inter),
+        inter_local);
+    err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    hipLaunchKernelGGL(
+        zstep_dcu::dcu_qwen4_moe_fc2_mmac_kernel,
+        dim3(static_cast<unsigned int>(max_tiles), 16u),
+        dim3(256u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(moe_inter),
+        static_cast<const hip_bfloat16*>(w_down),
+        sorted_pair_ids, expert_ids_per_tile, num_valid_tiles,
+        static_cast<hip_bfloat16*>(pair_out),
+        inter_local);
+    err = hipGetLastError();
+    if (err != hipSuccess) return err;
+
+    hipLaunchKernelGGL(
+        zstep_dcu::dcu_qwen4_moe_combine_u4_kernel,
+        dim3(1u, static_cast<unsigned int>(num_rows)),
+        dim3(256u),
+        0,
+        stream,
+        static_cast<const hip_bfloat16*>(pair_out),
+        static_cast<const hip_bfloat16*>(topk_weights),
+        static_cast<const hip_bfloat16*>(shared_out),
+        shared_gate_scale,
+        static_cast<hip_bfloat16*>(moe_out),
+        num_rows,
+        num_active_rows);
+    return hipGetLastError();
+  }
+#endif
+
   hipLaunchKernelGGL(
       zstep_dcu::dcu_qwen4_moe_fc1_swiglu_tiled_kernel,
       dim3(static_cast<unsigned int>(max_tiles), static_cast<unsigned int>(inter_local >> 4)),
@@ -2973,11 +3266,11 @@ hipError_t zstep_dcu_qwen4_hc_mix_gemv_m1_bf16(
     int has_inject,
     hipStream_t stream) {
   if (down_out_rows <= 0) return hipErrorInvalidValue;
-  const unsigned int dn_blks = static_cast<unsigned int>((down_out_rows + 3) / 4);
+  const unsigned int dn_blks = static_cast<unsigned int>((down_out_rows + 1) / 2);
   hipLaunchKernelGGL(
       zstep_dcu::dcu_qwen4_hc_down_silu_gemv_m1_kernel,
       dim3(dn_blks),
-      dim3(256u),
+      dim3(128u),
       0,
       stream,
       static_cast<const hip_bfloat16*>(h_norm),
@@ -2991,7 +3284,7 @@ hipError_t zstep_dcu_qwen4_hc_mix_gemv_m1_bf16(
 
   hipLaunchKernelGGL(
       zstep_dcu::dcu_qwen4_hc_up_gate_mean_gemv_m1_kernel,
-      dim3(512u),
+      dim3(256u),
       dim3(256u),
       0,
       stream,
