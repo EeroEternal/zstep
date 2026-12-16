@@ -3520,19 +3520,23 @@ def _router_softmax512_topk10_and_shared_act_kernel(
     exps = tl.exp(logits - m)
     probs = exps / tl.sum(exps, axis=0)
 
-    cur = probs
+    # Positive FP32 softmax values sort by their bit patterns. For equal
+    # probabilities the reversed nine-bit expert ID selects the lowest ID.
+    cur = (probs.to(tl.int32, bitcast=True).to(tl.int64) << 9) | (511 - e_offs)
     w_sum = 0.0
+    values = ()
     for k in tl.static_range(0, 10):
-        val = tl.max(cur, axis=0)
-        idx = tl.argmax(cur, axis=0)
-        tl.store(out_w_base + k, val)
+        best = tl.max(cur, axis=0)
+        val = (best >> 9).to(tl.int32).to(tl.float32, bitcast=True)
+        idx = 511 - (best & 511)
+        values += (val,)
         tl.store(out_id_base + k, idx.to(tl.int32))
         w_sum += val
-        cur = tl.where(e_offs == idx, -1.0, cur)
+        cur = tl.where(e_offs == idx, -1, cur)
 
     inv_sum = tl.where(w_sum > 0.0, 1.0 / w_sum, 0.0)
     for k in tl.static_range(0, 10):
-        v = tl.load(out_w_base + k)
+        v = values[k]
         tl.store(out_w_base + k, v * inv_sum)
 
 

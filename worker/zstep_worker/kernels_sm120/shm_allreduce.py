@@ -550,7 +550,7 @@ class HostMappedShmAllReduce(_PerRankShmRingBase):
 
     def can_fuse_add_rmsnorm(self, input: torch.Tensor) -> bool:
         """Return True when `input` (`[rows, hidden]`) can run the 1-op `shm_v5` epilogue."""
-        # Dual-socket `hier2s` uses dual-bank 5-peer done flags (`ring_depth=2`), whereas
+        # Dual-socket `hier2s` uses separate double-buffered small and large banks, whereas
         # legacy `shm_v5_pxb_allreduce_add_rmsnorm` uses flat 8-peer done flags (`ring_depth=4`).
         # Never mix protocols on the same communicator; route through unified `all_reduce` + norm.
         if not self._use_shm_v5 or self._dual_socket_hier or input.ndim != 2:

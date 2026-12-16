@@ -442,3 +442,41 @@ def test_hier2s_pipeline_covers_each_quarter_and_drains_before_ticket_reuse() ->
                         assert end <= progress[stage - 1]
                     progress[stage] = end
         assert progress == [quarter] * 4
+
+
+def test_router_packed_key_preserves_fp32_ties_and_zero_tail() -> None:
+    rng = np.random.default_rng(316)
+    probs = rng.random((32, 512), dtype=np.float32)
+    probs[0] = np.float32(1 / 512)
+    probs[1, 2:] = 0
+    probs[2, ::31] = 1
+    probs[3, 0] = np.nextafter(np.float32(1), np.float32(0))
+    probs[3, 511] = 1
+    keys = (probs.view(np.int32).astype(np.int64) << 9) | (511 - np.arange(512))
+    ref = np.argsort(-probs, axis=1, kind="stable")[:, :10]
+    for ids in ref.T:
+        best = keys.max(axis=1)
+        np.testing.assert_array_equal(511 - (best & 511), ids)
+        values = (best >> 9).astype(np.int32).view(np.float32)
+        np.testing.assert_array_equal(values, probs[np.arange(len(keys)), ids])
+        keys[np.arange(len(keys)), ids] = -1
+
+
+def test_hier2s_small_bank_peer_coverage() -> None:
+    """Every previous round must wait on all possible readers of a recycled slot."""
+    src = (WORKER_ROOT / "kernels_sm120/csrc/shm_allreduce_kernels.cu").read_text()
+    kernel = src.split("void shm_v5_allreduce_hier2s_kernel(", 1)[1].split(
+        "void launch_shm_v5_allreduce_hier2s_cuda(", 1
+    )[0]
+    assert "flag_base == 32 && gridDim.x == 4" in kernel
+    small = kernel.split("// Only the quarter owner", 1)[1]
+    local, stages = small.split("if (!use_3stage || c_len < 4)", 1)
+    assert "spin_wait_ge_u64(" in local and "b * 8 + peer" in local
+    two, three = stages.split("return;\n    }", 1)
+    for path in (two, three):
+        assert "s_peer_shm[partner] + kShmV5HierP2FlagOffset" in path
+        assert "my_shm + kShmV5HierP2FlagOffset" in path and "spin_wait_ge_u64(" in path, (
+            "[Hier2S-Reuse-01] Both protocols must wait for the XOR partner | "
+            "step t-1 protects the reused slot at t | Fix: restore the partner handshake "
+            "or reinstate the explicit done wait"
+        )
