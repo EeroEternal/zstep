@@ -28,7 +28,7 @@ Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
   --enable-prefix-caching        Enable Automatic Prefix Caching (APC, default: enabled)\n\
   --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n\
   --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64..8192 pow2 (auto by max_model_len)\n\
-  --apc-eviction-policy MODE     APC leaf eviction policy: lru | recency-soft-pin | legacy-soft-pin (default: lru)\n\
+  --apc-eviction-policy MODE     APC leaf eviction policy: lru | 2q | slru | recency-soft-pin | legacy-soft-pin (default: lru)\n\
   --kv-events-endpoint ADDR      Optional ZeroMQ PUB endpoint for BlockStored/BlockRemoved events\n\
   --kv-events-topic TOPIC        ZeroMQ topic (default: <served-model-name>/0)\n\
   --dram-kv-blocks N             Host DRAM KV blocks per GPU (default: 0 = disabled; enables Exclusive DRAM + sm_h2d)\n\
@@ -620,7 +620,7 @@ impl ServeArgs {
         let apc_eviction_policy = match values.get("--apc-eviction-policy") {
             Some(raw) => zs_scheduler::PrefixEvictionPolicy::parse_str(raw).ok_or_else(|| {
                 format!(
-                    "--apc-eviction-policy must be one of lru, recency-soft-pin, legacy-soft-pin (got '{raw}')"
+                    "--apc-eviction-policy must be one of lru, 2q, slru, recency-soft-pin, legacy-soft-pin (got '{raw}')"
                 )
             })?,
             None if explicit_soft_pin_depth => zs_scheduler::PrefixEvictionPolicy::RecencySoftPin,
