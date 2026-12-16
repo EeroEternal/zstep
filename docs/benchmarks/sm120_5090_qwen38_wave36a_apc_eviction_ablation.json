@@ -710,5 +710,257 @@
         "evicted_kv_pages_delta": 4736
       }
     }
-  }
+  },
+  "phase5_identical_tag_abba_verification": {
+    "order": [
+      "A1_legacy",
+      "B1_lru",
+      "B2_lru",
+      "A2_legacy"
+    ],
+    "methodology": "Each boot saturates the 20K KV pool with identical-tag agent20 c=4 (`abba_p4_indep`) followed by 3 Phase-5 multi_agent_4x_shared repeats using identical run-tags (`abba_p5_shared_1..3`) so prompt token lengths and node=1024 boundaries match bit-for-bit across policies. Eliminates the +208-token tag-length shift that caused the apparent 6,619 vs 9,921 Phase-5 Recomp delta in the initial sweep.",
+    "boots": {
+      "A1_legacy": {
+        "policy": "legacy-soft-pin",
+        "p4_agent20_c4": {
+          "tttc_wall_s": 74.502,
+          "output_tps_agg": 206.17,
+          "warm_ttft_ms_mean": 1111.11,
+          "warm_ttft_ms_p95": 1898.87,
+          "sum_recomputed_prev_prefix_tokens": 37080
+        },
+        "p5_shared_reps": [
+          {
+            "rep": 1,
+            "tttc_wall_s": 16.574,
+            "output_tps_agg": 231.69,
+            "decode_tpot_ms_mean": 8.18,
+            "round1_ttft_ms_mean": 4345.95,
+            "warm_ttft_ms_mean": 1096.89,
+            "warm_ttft_ms_p95": 1523.32,
+            "sum_recomputed_prev_prefix_tokens": 9427,
+            "evicted_unhit_leaves_delta": 7,
+            "evicted_reused_leaves_delta": 60,
+            "evicted_soft_pinned_delta": 60
+          },
+          {
+            "rep": 2,
+            "tttc_wall_s": 17.33,
+            "output_tps_agg": 221.58,
+            "decode_tpot_ms_mean": 8.358,
+            "round1_ttft_ms_mean": 4427.87,
+            "warm_ttft_ms_mean": 1221.88,
+            "warm_ttft_ms_p95": 1709.46,
+            "sum_recomputed_prev_prefix_tokens": 9425,
+            "evicted_unhit_leaves_delta": 0,
+            "evicted_reused_leaves_delta": 74,
+            "evicted_soft_pinned_delta": 74
+          },
+          {
+            "rep": 3,
+            "tttc_wall_s": 17.458,
+            "output_tps_agg": 219.95,
+            "decode_tpot_ms_mean": 8.402,
+            "round1_ttft_ms_mean": 4363.02,
+            "warm_ttft_ms_mean": 1259.52,
+            "warm_ttft_ms_p95": 1974.13,
+            "sum_recomputed_prev_prefix_tokens": 9423,
+            "evicted_unhit_leaves_delta": 0,
+            "evicted_reused_leaves_delta": 74,
+            "evicted_soft_pinned_delta": 74
+          }
+        ]
+      },
+      "A2_legacy": {
+        "policy": "legacy-soft-pin",
+        "p4_agent20_c4": {
+          "tttc_wall_s": 72.658,
+          "output_tps_agg": 211.4,
+          "warm_ttft_ms_mean": 1005.23,
+          "warm_ttft_ms_p95": 1638.87,
+          "sum_recomputed_prev_prefix_tokens": 37102
+        },
+        "p5_shared_reps": [
+          {
+            "rep": 1,
+            "tttc_wall_s": 17.175,
+            "output_tps_agg": 223.58,
+            "decode_tpot_ms_mean": 8.345,
+            "round1_ttft_ms_mean": 4362.72,
+            "warm_ttft_ms_mean": 1203.45,
+            "warm_ttft_ms_p95": 1656.94,
+            "sum_recomputed_prev_prefix_tokens": 9423,
+            "evicted_unhit_leaves_delta": 7,
+            "evicted_reused_leaves_delta": 60,
+            "evicted_soft_pinned_delta": 60
+          },
+          {
+            "rep": 2,
+            "tttc_wall_s": 15.937,
+            "output_tps_agg": 240.94,
+            "decode_tpot_ms_mean": 8.024,
+            "round1_ttft_ms_mean": 4403.62,
+            "warm_ttft_ms_mean": 959.15,
+            "warm_ttft_ms_p95": 1663.61,
+            "sum_recomputed_prev_prefix_tokens": 9425,
+            "evicted_unhit_leaves_delta": 0,
+            "evicted_reused_leaves_delta": 74,
+            "evicted_soft_pinned_delta": 74
+          },
+          {
+            "rep": 3,
+            "tttc_wall_s": 16.569,
+            "output_tps_agg": 231.76,
+            "decode_tpot_ms_mean": 8.123,
+            "round1_ttft_ms_mean": 4430.95,
+            "warm_ttft_ms_mean": 1086.81,
+            "warm_ttft_ms_p95": 1584.37,
+            "sum_recomputed_prev_prefix_tokens": 9425,
+            "evicted_unhit_leaves_delta": 0,
+            "evicted_reused_leaves_delta": 74,
+            "evicted_soft_pinned_delta": 74
+          }
+        ]
+      },
+      "B1_lru": {
+        "policy": "lru",
+        "p4_agent20_c4": {
+          "tttc_wall_s": 73.072,
+          "output_tps_agg": 210.2,
+          "warm_ttft_ms_mean": 1042.6,
+          "warm_ttft_ms_p95": 1703.07,
+          "sum_recomputed_prev_prefix_tokens": 36338
+        },
+        "p5_shared_reps": [
+          {
+            "rep": 1,
+            "tttc_wall_s": 16.957,
+            "output_tps_agg": 226.45,
+            "decode_tpot_ms_mean": 8.289,
+            "round1_ttft_ms_mean": 4446.3,
+            "warm_ttft_ms_mean": 1141.86,
+            "warm_ttft_ms_p95": 1796.79,
+            "sum_recomputed_prev_prefix_tokens": 9427,
+            "evicted_unhit_leaves_delta": 1,
+            "evicted_reused_leaves_delta": 66,
+            "evicted_soft_pinned_delta": 0
+          },
+          {
+            "rep": 2,
+            "tttc_wall_s": 17.047,
+            "output_tps_agg": 225.26,
+            "decode_tpot_ms_mean": 8.277,
+            "round1_ttft_ms_mean": 4535.31,
+            "warm_ttft_ms_mean": 1143.42,
+            "warm_ttft_ms_p95": 1741.37,
+            "sum_recomputed_prev_prefix_tokens": 9420,
+            "evicted_unhit_leaves_delta": 1,
+            "evicted_reused_leaves_delta": 73,
+            "evicted_soft_pinned_delta": 0
+          },
+          {
+            "rep": 3,
+            "tttc_wall_s": 16.869,
+            "output_tps_agg": 227.63,
+            "decode_tpot_ms_mean": 8.222,
+            "round1_ttft_ms_mean": 4666.62,
+            "warm_ttft_ms_mean": 1079.39,
+            "warm_ttft_ms_p95": 1660.91,
+            "sum_recomputed_prev_prefix_tokens": 9427,
+            "evicted_unhit_leaves_delta": 2,
+            "evicted_reused_leaves_delta": 72,
+            "evicted_soft_pinned_delta": 0
+          }
+        ]
+      },
+      "B2_lru": {
+        "policy": "lru",
+        "p4_agent20_c4": {
+          "tttc_wall_s": 72.936,
+          "output_tps_agg": 210.6,
+          "warm_ttft_ms_mean": 771.82,
+          "warm_ttft_ms_p95": 1278.64,
+          "sum_recomputed_prev_prefix_tokens": 37322
+        },
+        "p5_shared_reps": [
+          {
+            "rep": 1,
+            "tttc_wall_s": 17.288,
+            "output_tps_agg": 222.12,
+            "decode_tpot_ms_mean": 8.405,
+            "round1_ttft_ms_mean": 4352.59,
+            "warm_ttft_ms_mean": 1219.33,
+            "warm_ttft_ms_p95": 1721.08,
+            "sum_recomputed_prev_prefix_tokens": 9425,
+            "evicted_unhit_leaves_delta": 2,
+            "evicted_reused_leaves_delta": 65,
+            "evicted_soft_pinned_delta": 0
+          },
+          {
+            "rep": 2,
+            "tttc_wall_s": 15.955,
+            "output_tps_agg": 240.68,
+            "decode_tpot_ms_mean": 8.055,
+            "round1_ttft_ms_mean": 4203.62,
+            "warm_ttft_ms_mean": 1006.51,
+            "warm_ttft_ms_p95": 1637.52,
+            "sum_recomputed_prev_prefix_tokens": 9427,
+            "evicted_unhit_leaves_delta": 1,
+            "evicted_reused_leaves_delta": 73,
+            "evicted_soft_pinned_delta": 0
+          },
+          {
+            "rep": 3,
+            "tttc_wall_s": 16.431,
+            "output_tps_agg": 233.7,
+            "decode_tpot_ms_mean": 8.175,
+            "round1_ttft_ms_mean": 4340.39,
+            "warm_ttft_ms_mean": 1062.49,
+            "warm_ttft_ms_p95": 1674.1,
+            "sum_recomputed_prev_prefix_tokens": 9425,
+            "evicted_unhit_leaves_delta": 2,
+            "evicted_reused_leaves_delta": 72,
+            "evicted_soft_pinned_delta": 0
+          }
+        ]
+      }
+    },
+    "summary": {
+      "legacy": {
+        "p5_n_runs": 6,
+        "p5_tttc_mean_s": 16.84,
+        "p5_tttc_median_s": 16.875,
+        "p5_output_tps_mean": 228.25,
+        "p5_output_tps_median": 227.63,
+        "p5_tpot_mean_ms": 8.239,
+        "p5_warm_ttft_mean_ms": 1138.0,
+        "p5_warm_ttft_p95_mean_ms": 1685.3,
+        "p5_recomp_tokens_mean": 9424.7,
+        "p5_evicted_unhit_leaves_sum": 14,
+        "p4_tttc_mean_s": 73.58,
+        "p4_output_tps_mean": 208.78,
+        "p4_warm_ttft_mean_ms": 1058.2,
+        "p4_warm_ttft_p95_mean_ms": 1768.9,
+        "p4_recomp_tokens_mean": 37091
+      },
+      "lru": {
+        "p5_n_runs": 6,
+        "p5_tttc_mean_s": 16.758,
+        "p5_tttc_median_s": 16.913,
+        "p5_output_tps_mean": 229.31,
+        "p5_output_tps_median": 227.04,
+        "p5_tpot_mean_ms": 8.237,
+        "p5_warm_ttft_mean_ms": 1108.8,
+        "p5_warm_ttft_p95_mean_ms": 1705.3,
+        "p5_recomp_tokens_mean": 9425.2,
+        "p5_evicted_unhit_leaves_sum": 9,
+        "p4_tttc_mean_s": 73.0,
+        "p4_output_tps_mean": 210.4,
+        "p4_warm_ttft_mean_ms": 907.2,
+        "p4_warm_ttft_p95_mean_ms": 1490.9,
+        "p4_recomp_tokens_mean": 36830
+      }
+    }
+  },
+  "telemetry_interpretation_note": "apc_evicted_unhit_leaves_total counts all evicted leaves with hit_count == 0 (an upper-bound signal covering both unhit active tails and one-shot requests); active-tail preservation is independently confirmed by Phase 2 warm-tail counts (1/4 -> 4/4 at 73,728/73,976 cached) and recomputed token reductions."
 }

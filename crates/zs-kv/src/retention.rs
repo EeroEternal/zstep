@@ -393,21 +393,26 @@ impl KvRetentionTable {
         self.pinned_roots.contains(&hash)
     }
 
-    /// Belady $R$-weighted eviction priority key `(tier, neg_belady_ms)`:
+    /// Unified 4-tier Belady $R$-weighted eviction priority key `(tier, secondary_score)`:
     /// **smaller key = evicted FIRST**.
     ///
-    /// - `tier = 0`: `R == 0 && !soft_pinned && !pinned_root` (compacted/finished/ephemeral leaves)
-    /// - `tier = 1`: active branch (`R > 0`) or soft-pinned shared root, ranked by
-    ///   $-\frac{m(\tau)}{R_{\text{eff}}}$ so blocks with larger expected time-to-reuse per branch
-    ///   have a smaller (more negative) key and are evicted before hot/multi-branch blocks.
-    /// - `tier = 2`: explicitly pinned system/tool root (`PinRoot`).
+    /// - `tier = 0`: untracked normal leaf (`R == 0 && !soft_pinned && !pinned_root`), ranked by
+    ///   `-age_ms` (strict monotone LRU).
+    /// - `tier = 1`: untracked heuristic soft-pinned leaf (`R == 0 && soft_pinned && !pinned_root`),
+    ///   ranked by `-age_ms` (strict monotone LRU, never outranking explicit `BranchAcquire`).
+    /// - `tier = 2`: explicit active branch (`R > 0 && !pinned_root`), ranked by
+    ///   $-\frac{m(\tau)}{R_{\text{eff}}}$ in centi-milliseconds (unified Belady scale; higher $R$
+    ///   and fresher branches survive longer).
+    /// - `tier = 3`: explicitly pinned system/tool root (`PinRoot`).
     #[inline]
     pub fn belady_eviction_key(&self, hash: u64, soft_pinned: bool, age_ms: u64) -> (u8, i64) {
         let r = self.refcount(hash);
         let pinned_root = self.is_pinned_root(hash);
         let tier = if pinned_root {
+            3u8
+        } else if r > 0 {
             2u8
-        } else if r > 0 || soft_pinned {
+        } else if soft_pinned {
             1u8
         } else {
             0u8
@@ -606,5 +611,23 @@ mod tests {
         assert!(
             tbl.belady_eviction_key(101, false, 120_000) < tbl.belady_eviction_key(102, false, 10)
         );
+        // Unified 4-tier hierarchy: untracked (0) < heuristic soft-pin (1) < BranchAcquire (2) < PinRoot (3).
+        let k_untracked = tbl.belady_eviction_key(300, false, 10);
+        let k_soft_pin = tbl.belady_eviction_key(301, true, 10);
+        let k_branch = tbl.belady_eviction_key(102, false, 10);
+        tbl.apply(
+            KvRetentionOp::PinRoot {
+                block_hashes: vec![999],
+            },
+            1_000,
+        );
+        let k_pin = tbl.belady_eviction_key(999, false, 120_000);
+        assert_eq!(k_untracked.0, 0);
+        assert_eq!(k_soft_pin.0, 1);
+        assert_eq!(k_branch.0, 2);
+        assert_eq!(k_pin.0, 3);
+        assert!(k_untracked < k_soft_pin);
+        assert!(k_soft_pin < k_branch);
+        assert!(k_branch < k_pin);
     }
 }

@@ -167,7 +167,7 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         let ev_unhit = metrics.apc_evicted_unhit_leaves.load(Ordering::Relaxed);
         let ev_reused = metrics.apc_evicted_reused_leaves.load(Ordering::Relaxed);
         let ev_soft = metrics.apc_evicted_soft_pinned.load(Ordering::Relaxed);
-        out.push_str("# HELP zstep:apc_evicted_unhit_leaves_total APC prefix leaves evicted before ever receiving a reuse hit (hit_count == 0)\n# TYPE zstep:apc_evicted_unhit_leaves_total counter\n");
+        out.push_str("# HELP zstep:apc_evicted_unhit_leaves_total APC prefix leaves evicted before ever receiving a reuse hit (hit_count == 0; covers both unhit active tails and one-shot requests)\n# TYPE zstep:apc_evicted_unhit_leaves_total counter\n");
         out.push_str(&format!(
             "zstep:apc_evicted_unhit_leaves_total {ev_unhit}\n"
         ));

@@ -113,7 +113,8 @@ impl PrefixEvictionPolicy {
 /// Cumulative victim breakdown counters recorded by [`PrefixTree::evict_lru_victims`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PrefixEvictionStats {
-    /// Evicted leaves with `hit_count == 0` (never reused before eviction; active-tail mis-eviction signal).
+    /// Evicted leaves with `hit_count == 0` (never reused before eviction; upper-bound signal
+    /// covering both unhit active tails and one-shot requests).
     pub unhit_leaves: u64,
     /// Evicted leaves with `hit_count > 0` (previously reused at least once).
     pub reused_leaves: u64,
@@ -2627,5 +2628,117 @@ mod swa_safe_lru_tests {
             victims[0].token_path, unpinned_leaf,
             "StrictLru must still protect explicit control-plane PinRoot"
         );
+    }
+
+    #[test]
+    fn branch_acquire_outranks_heuristic_soft_pin_and_demotes_on_ttl_expiry() {
+        for policy in [
+            PrefixEvictionPolicy::LegacySoftPin,
+            PrefixEvictionPolicy::RecencySoftPin,
+            PrefixEvictionPolicy::StrictLru,
+        ] {
+            let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
+            let tree = PrefixTree::new(4).expect("tree");
+            let tbl = crate::KvRetentionTable::new_shared();
+            tree.set_retention_table(Some(Arc::clone(&tbl)));
+            tree.set_soft_pin_max_depth_tokens(4);
+            tree.set_eviction_policy(policy);
+
+            // 1. Shallow heuristic soft-pinned leaf A (depth 4 <= 4, hit_count=2, R=0).
+            let soft_a = [11, 12, 13, 14];
+            let la = tree
+                .extend_prefix(
+                    tree.match_prefix(&soft_a),
+                    &soft_a,
+                    vec![pool.allocate(1).expect("a")],
+                )
+                .expect("extend a");
+            drop(la);
+            for _ in 0..2 {
+                let h = tree.match_prefix(&soft_a);
+                assert_eq!(h.matched_nodes(), 1);
+                drop(h);
+            }
+
+            // 2. Deeper explicit BranchAcquire active branch B (depth 8 > 4, R=1, TTL=10s).
+            let branch_b = [21, 22, 23, 24, 25, 26, 27, 28];
+            let lb = tree
+                .extend_prefix(
+                    tree.match_prefix(&branch_b),
+                    &branch_b,
+                    vec![pool.allocate(1).expect("b1"), pool.allocate(1).expect("b2")],
+                )
+                .expect("extend b");
+            drop(lb);
+            let b_leaf_hash = {
+                let inner = tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+                let leaf_idx = inner
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, n)| !n.evicted && n.token_key.as_ref() == [25, 26, 27, 28])
+                    .map(|(i, _)| i)
+                    .expect("b leaf");
+                hash_key_u64(&inner.nodes[leaf_idx].block_hash)
+            };
+            let now_ms = crate::now_unix_ms();
+            {
+                let mut rt = tbl.lock().unwrap_or_else(|p| p.into_inner());
+                for _ in 0..16 {
+                    rt.observe_return_gap_ms(4_000);
+                }
+                rt.apply(
+                    crate::KvRetentionOp::BranchAcquire {
+                        branch_id: "active-agent-branch".to_owned(),
+                        block_hashes: vec![b_leaf_hash],
+                        ttl_ms: 60_000,
+                    },
+                    now_ms,
+                );
+            }
+
+            // Active BranchAcquire (tier 2) MUST outrank heuristic soft-pinned leaf A (tier 1 or 0)
+            // under ALL policies, including RecencySoftPin and LegacySoftPin!
+            let v1 = tree.evict_lru_victims(1);
+            assert_eq!(v1.len(), 1);
+            assert_eq!(
+                v1[0].token_path, soft_a,
+                "policy {policy:?}: heuristic soft-pin A must be evicted before active BranchAcquire B"
+            );
+
+            // 3. Expire BranchAcquire TTL and add a fresh unhit deep leaf C (newer tick, R=0):
+            //    once B's TTL expires, B drops to R=0 and MUST be evicted before newer fresh leaf C!
+            {
+                let mut rt = tbl.lock().unwrap_or_else(|p| p.into_inner());
+                let reaped = rt.reap_expired(now_ms.saturating_add(120_000));
+                assert_eq!(reaped, 1);
+                assert_eq!(rt.refcount(b_leaf_hash), 0);
+            }
+            {
+                let mut inner = tree.inner.lock().unwrap_or_else(|p| p.into_inner());
+                for node in inner.nodes.iter_mut().skip(1) {
+                    if !node.evicted {
+                        node.last_hit_ms = node.last_hit_ms.saturating_sub(120_000);
+                    }
+                }
+            }
+            let fresh_c = [31, 32, 33, 34, 35, 36, 37, 38];
+            let lc = tree
+                .extend_prefix(
+                    tree.match_prefix(&fresh_c),
+                    &fresh_c,
+                    vec![pool.allocate(1).expect("c1"), pool.allocate(1).expect("c2")],
+                )
+                .expect("extend c");
+            drop(lc);
+
+            let v2 = tree.evict_lru_victims(1);
+            assert_eq!(v2.len(), 1);
+            assert_eq!(
+                v2[0].token_path, branch_b,
+                "policy {policy:?}: TTL-expired branch B must demote and evict before newer fresh leaf C"
+            );
+        }
     }
 }
