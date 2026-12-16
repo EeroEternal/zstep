@@ -34,7 +34,28 @@ def main() -> None:
         # Integer terms and both socket subtotals remain exactly representable in BF16.
         expected = x * 8 + sum(range(8))
         x.add_(rank)
+        # Alternate slot lengths and the two protocols inside a single replay.
         vectors = (
+            1279,
+            10240,
+            2560,
+            32,
+            2560,
+            1281,
+            1280,
+            1291,
+            2560,
+            32,
+            5120,
+            1279,
+            20480,
+            35,
+            40959,
+            2560,
+            10240,
+            7680,
+            1599,
+            5120,
             1280,
             1281,
             40960,

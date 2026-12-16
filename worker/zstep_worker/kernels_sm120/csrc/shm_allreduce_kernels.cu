@@ -4957,6 +4957,10 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
     int rank,
     int flag_base,
     int use_3stage) {
+    // Each small-bank step waits for its four local ranks and its XOR partner.
+    // Those peers must finish step t-2 to publish in t-1 on their ordered streams.
+    // The t-1 waits therefore protect both slots even when message sizes change.
+    const bool small_bank = flag_base == 32 && gridDim.x == 4;
     const int b_local = blockIdx.x;
     const int b = flag_base + b_local;
     const int sock_base = rank & 4;
@@ -4982,7 +4986,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
     char* my_shm = s_peer_shm[rank];
     const uint64_t* abort_flag = reinterpret_cast<const uint64_t*>(my_shm + kShmV5AbortOffset);
 
-    if (step > ring_depth) {
+    if (!small_bank && step > ring_depth) {
         if (!wait_hier2s_done(my_shm, b, sock_base, partner, step - ring_depth, abort_flag)) {
             s_aborted = 1;
         }
@@ -5087,7 +5091,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
 
     // Only the quarter owner reads that quarter. Its own term comes from input_vec.
     // The two-stage path instead needs every peer's entire slice in host memory.
-    if (large && c_len >= 4) {
+    if (use_3stage && c_len >= 4) {
         for (int64_t idx = c_begin + threadIdx.x; idx < q_begin; idx += blockDim.x) {
             st_wt_uint4(my_in + idx, input_vec[idx]);
         }
@@ -5104,7 +5108,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
         __threadfence_system();
     }
     __syncthreads();
-    if (threadIdx.x < 4) {
+    if (threadIdx.x < 4 && (!small_bank || threadIdx.x != local_idx)) {
         const int peer = sock_base + static_cast<int>(threadIdx.x);
         sys_store_release_u64(
             reinterpret_cast<uint64_t*>(s_peer_shm[peer] + (b * 8 + rank) * 64), step);
@@ -5168,7 +5172,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
             }
         }
         __syncthreads();
-        signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
+        if (!small_bank) signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
         return;
     }
 
@@ -5231,7 +5235,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
         __threadfence_system();
     }
     __syncthreads();
-    if (threadIdx.x < 4) {
+    if (threadIdx.x < 4 && (!small_bank || threadIdx.x != local_idx)) {
         const int peer = sock_base + static_cast<int>(threadIdx.x);
         sys_store_release_u64(
             reinterpret_cast<uint64_t*>(s_peer_shm[peer] + 32768 + (b * 8 + rank) * 64), step);
@@ -5284,7 +5288,7 @@ __global__ __launch_bounds__(512, 1) void shm_v5_allreduce_hier2s_kernel(
         }
     }
     __syncthreads();
-    signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
+    if (!small_bank) signal_hier2s_done(s_peer_shm, b, rank, sock_base, partner, step);
 }
 
 
