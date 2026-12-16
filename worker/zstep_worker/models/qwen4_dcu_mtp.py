@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from zstep_worker.dcu_config import AsyncH2DRingTracker, clamp_mtp_avail_k
 from zstep_worker.kernels_dcu.dcu_ops import dcu_linear_bf16
 from zstep_worker.kernels_dcu.hip_runtime import current_hip_stream_ptr
 from zstep_worker.models._qwen4_common import (
@@ -85,10 +86,27 @@ class Qwen4DcuMtpDrafter:
         self.proj = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
         self.output_2048 = torch.empty((mt, h_dim), dtype=torch.bfloat16, device=self.device)
 
-        self.tokens_cpu = torch.zeros(mt, dtype=torch.int64, pin_memory=True)
-        self.positions_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
-        self.vis_lens_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
-        self.slots_cpu = torch.zeros(mt, dtype=torch.int32, pin_memory=True)
+        # Event-guarded pinned H2D staging ring prevents CPU overwrites while async DMA reads.
+        self._h2d_ring_size: int = 8
+        self._h2d_events: list[torch.cuda.Event] = [
+            torch.cuda.Event() for _ in range(self._h2d_ring_size)
+        ]
+        self._h2d_ring = AsyncH2DRingTracker(self._h2d_events)
+        self._batch_h2d_event = torch.cuda.Event()
+        self._batch_h2d_used: bool = False
+
+        self.tokens_cpu = torch.zeros(
+            (self._h2d_ring_size, mt), dtype=torch.int64, pin_memory=True
+        )
+        self.positions_cpu = torch.zeros(
+            (self._h2d_ring_size, mt), dtype=torch.int32, pin_memory=True
+        )
+        self.vis_lens_cpu = torch.zeros(
+            (self._h2d_ring_size, mt), dtype=torch.int32, pin_memory=True
+        )
+        self.slots_cpu = torch.zeros(
+            (self._h2d_ring_size, mt), dtype=torch.int32, pin_memory=True
+        )
         self.tokens_gpu = torch.zeros(mt, dtype=torch.int64, device=self.device)
         self.positions_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
         self.vis_lens_gpu = torch.zeros(mt, dtype=torch.int32, device=self.device)
@@ -106,8 +124,12 @@ class Qwen4DcuMtpDrafter:
         self.saved_idx_k_tail_buf = torch.zeros(
             (1, 3, 128), dtype=torch.bfloat16, device=self.device
         )
-        self.step_positions_cpu = torch.zeros(k, dtype=torch.int32, pin_memory=True)
-        self.step_vis_lens_cpu = torch.zeros(k, dtype=torch.int32, pin_memory=True)
+        self.step_positions_cpu = torch.zeros(
+            (self._h2d_ring_size, k), dtype=torch.int32, pin_memory=True
+        )
+        self.step_vis_lens_cpu = torch.zeros(
+            (self._h2d_ring_size, k), dtype=torch.int32, pin_memory=True
+        )
         self.step_positions_gpu = torch.zeros(k, dtype=torch.int32, device=self.device)
         self.step_vis_lens_gpu = torch.zeros(k, dtype=torch.int32, device=self.device)
         self.draft_out_tokens_gpu = torch.zeros((k, 1), dtype=torch.int64, device=self.device)
@@ -661,6 +683,21 @@ class Qwen4DcuMtpDrafter:
         self.reset_caches()
         torch.cuda.synchronize(self.device)
 
+    def _acquire_h2d_slot(self) -> int:
+        return self._h2d_ring.acquire()
+
+    def _clamp_avail_k_to_allocated_pages(
+        self, req_slot: int, last_pos: int, requested_k: int
+    ) -> int:
+        """Clamp draft length `avail_k` so MTP tail steps never write into `dummy_page`."""
+        return clamp_mtp_avail_k(
+            self.runner.page_table_cpu[req_slot].numpy(),
+            last_pos,
+            requested_k,
+            dummy_page=int(self.runner.dummy_page),
+            num_kv_pages=int(self.runner.num_kv_pages),
+        )
+
     def _stage_and_run_prefill_context(
         self,
         *,
@@ -670,14 +707,16 @@ class Qwen4DcuMtpDrafter:
         hidden: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows = int(tokens.shape[0])
-        self.tokens_cpu[:rows].numpy()[:] = tokens.astype(np.int64, copy=False)
-        self.positions_cpu[:rows].numpy()[:] = positions.astype(np.int32, copy=False)
-        self.vis_lens_cpu[:rows].numpy()[:] = (positions + 1).astype(np.int32, copy=False)
-        self.slots_cpu[:rows].fill_(req_slot)
-        self.tokens_gpu[:rows].copy_(self.tokens_cpu[:rows], non_blocking=True)
-        self.positions_gpu[:rows].copy_(self.positions_cpu[:rows], non_blocking=True)
-        self.vis_lens_gpu[:rows].copy_(self.vis_lens_cpu[:rows], non_blocking=True)
-        self.slots_gpu[:rows].copy_(self.slots_cpu[:rows], non_blocking=True)
+        r_idx = self._acquire_h2d_slot()
+        self.tokens_cpu[r_idx, :rows].numpy()[:] = tokens.astype(np.int64, copy=False)
+        self.positions_cpu[r_idx, :rows].numpy()[:] = positions.astype(np.int32, copy=False)
+        self.vis_lens_cpu[r_idx, :rows].numpy()[:] = (positions + 1).astype(np.int32, copy=False)
+        self.slots_cpu[r_idx, :rows].fill_(req_slot)
+        self.tokens_gpu[:rows].copy_(self.tokens_cpu[r_idx, :rows], non_blocking=True)
+        self.positions_gpu[:rows].copy_(self.positions_cpu[r_idx, :rows], non_blocking=True)
+        self.vis_lens_gpu[:rows].copy_(self.vis_lens_cpu[r_idx, :rows], non_blocking=True)
+        self.slots_gpu[:rows].copy_(self.slots_cpu[r_idx, :rows], non_blocking=True)
+        self._h2d_events[r_idx].record()
         self.qsl_gpu[0] = 0
         self.qsl_gpu[1] = rows
         return self._forward_gpu(
@@ -804,6 +843,7 @@ class Qwen4DcuMtpDrafter:
             avail_k = min(k, max_ctx - (last_pos + 1))
             if avail_k <= 0:
                 continue
+            avail_k = self._clamp_avail_k_to_allocated_pages(req_slot, last_pos, avail_k)
             pending_batched.append((req_slot, mtp_tokens, mtp_positions, mtp_hidden, avail_k))
 
         max_batch_rows = min(
@@ -820,10 +860,14 @@ class Qwen4DcuMtpDrafter:
         if can_batch:
             n_b = len(pending_batched)
             bucket = select_qwen4_decode_bucket(n_b, max_mtp_batch)
-            tok_np = self.tokens_cpu.numpy()
-            pos_np = self.positions_cpu.numpy()
-            vis_np = self.vis_lens_cpu.numpy()
-            slot_np = self.slots_cpu.numpy()
+            r_idx = self._acquire_h2d_slot()
+            if self._batch_h2d_used:
+                self._batch_h2d_event.synchronize()
+            self._batch_h2d_used = True
+            tok_np = self.tokens_cpu[r_idx].numpy()
+            pos_np = self.positions_cpu[r_idx].numpy()
+            vis_np = self.vis_lens_cpu[r_idx].numpy()
+            slot_np = self.slots_cpu[r_idx].numpy()
             qsl_np = self.batch_qsl_cpu.numpy()
             last_rows_np = self.batch_last_rows_cpu.numpy()
             b_slots_np = self.batch_slots_cpu.numpy()
@@ -855,10 +899,14 @@ class Qwen4DcuMtpDrafter:
                 b_step_vis_np[:, n_b:bucket] = 1
 
             total_m = cursor
-            self.tokens_gpu[:total_m].copy_(self.tokens_cpu[:total_m], non_blocking=True)
-            self.positions_gpu[:total_m].copy_(self.positions_cpu[:total_m], non_blocking=True)
-            self.vis_lens_gpu[:total_m].copy_(self.vis_lens_cpu[:total_m], non_blocking=True)
-            self.slots_gpu[:total_m].copy_(self.slots_cpu[:total_m], non_blocking=True)
+            self.tokens_gpu[:total_m].copy_(self.tokens_cpu[r_idx, :total_m], non_blocking=True)
+            self.positions_gpu[:total_m].copy_(
+                self.positions_cpu[r_idx, :total_m], non_blocking=True
+            )
+            self.vis_lens_gpu[:total_m].copy_(
+                self.vis_lens_cpu[r_idx, :total_m], non_blocking=True
+            )
+            self.slots_gpu[:total_m].copy_(self.slots_cpu[r_idx, :total_m], non_blocking=True)
             self.batch_qsl_gpu[: n_b + 1].copy_(self.batch_qsl_cpu[: n_b + 1], non_blocking=True)
             self.batch_last_rows_gpu[:n_b].copy_(
                 self.batch_last_rows_cpu[:n_b], non_blocking=True
@@ -870,6 +918,8 @@ class Qwen4DcuMtpDrafter:
             self.batch_step_vis_lens_gpu[:, :bucket].copy_(
                 self.batch_step_vis_lens_cpu[:, :bucket], non_blocking=True
             )
+            self._h2d_events[r_idx].record()
+            self._batch_h2d_event.record()
 
             out_2048, out_hyper = self._forward_gpu(
                 tokens_gpu=self.tokens_gpu[:total_m],
@@ -907,29 +957,32 @@ class Qwen4DcuMtpDrafter:
             for req_slot, mtp_tokens, mtp_positions, mtp_hidden, avail_k in pending_batched:
                 m = int(mtp_tokens.shape[0])
                 last_pos = int(mtp_positions[-1])
-                step_pos_np = self.step_positions_cpu.numpy()
-                step_vis_np = self.step_vis_lens_cpu.numpy()
+                r_idx = self._acquire_h2d_slot()
+                step_pos_np = self.step_positions_cpu[r_idx].numpy()
+                step_vis_np = self.step_vis_lens_cpu[r_idx].numpy()
                 for s_i in range(avail_k):
                     p = last_pos + s_i
                     step_pos_np[s_i] = p
                     step_vis_np[s_i] = p + 1
-                self.step_positions_gpu.copy_(self.step_positions_cpu, non_blocking=True)
-                self.step_vis_lens_gpu.copy_(self.step_vis_lens_cpu, non_blocking=True)
+                self.step_positions_gpu.copy_(self.step_positions_cpu[r_idx], non_blocking=True)
+                self.step_vis_lens_gpu.copy_(self.step_vis_lens_cpu[r_idx], non_blocking=True)
 
                 if avail_k == k and m in self.mtp_graphs:
-                    self.tokens_cpu[:m].numpy()[:] = mtp_tokens
-                    self.positions_cpu[:m].numpy()[:] = mtp_positions
-                    self.vis_lens_cpu[:m].numpy()[:] = mtp_positions + 1
-                    self.slots_cpu[:m].fill_(req_slot)
-                    self.tokens_gpu[:m].copy_(self.tokens_cpu[:m], non_blocking=True)
-                    self.positions_gpu[:m].copy_(self.positions_cpu[:m], non_blocking=True)
-                    self.vis_lens_gpu[:m].copy_(self.vis_lens_cpu[:m], non_blocking=True)
-                    self.slots_gpu[:m].copy_(self.slots_cpu[:m], non_blocking=True)
+                    self.tokens_cpu[r_idx, :m].numpy()[:] = mtp_tokens
+                    self.positions_cpu[r_idx, :m].numpy()[:] = mtp_positions
+                    self.vis_lens_cpu[r_idx, :m].numpy()[:] = mtp_positions + 1
+                    self.slots_cpu[r_idx, :m].fill_(req_slot)
+                    self.tokens_gpu[:m].copy_(self.tokens_cpu[r_idx, :m], non_blocking=True)
+                    self.positions_gpu[:m].copy_(self.positions_cpu[r_idx, :m], non_blocking=True)
+                    self.vis_lens_gpu[:m].copy_(self.vis_lens_cpu[r_idx, :m], non_blocking=True)
+                    self.slots_gpu[:m].copy_(self.slots_cpu[r_idx, :m], non_blocking=True)
+                    self._h2d_events[r_idx].record()
                     self.target_hidden_in_buf[:m].copy_(mtp_hidden)
                     self.qsl_gpu[0] = 0
                     self.qsl_gpu[1] = m
                     self.mtp_graphs[m].replay()
                 else:
+                    self._h2d_events[r_idx].record()
                     out_2048, out_hyper = self._stage_and_run_prefill_context(
                         tokens=mtp_tokens,
                         positions=mtp_positions,
@@ -939,8 +992,10 @@ class Qwen4DcuMtpDrafter:
                     self._sample_into_step(out_2048[m - 1 : m], 0)
                     if avail_k > 1:
                         last_hyper = out_hyper[m - 1 : m].clone()
-                        self.slots_cpu[:1].fill_(req_slot)
-                        self.slots_gpu[:1].copy_(self.slots_cpu[:1], non_blocking=True)
+                        s_idx = self._acquire_h2d_slot()
+                        self.slots_cpu[s_idx, :1].fill_(req_slot)
+                        self.slots_gpu[:1].copy_(self.slots_cpu[s_idx, :1], non_blocking=True)
+                        self._h2d_events[s_idx].record()
                         if avail_k == k and self.mtp_tail_graph is not None:
                             self.tail_hidden_buf.copy_(last_hyper)
                             self.mtp_tail_graph.replay()

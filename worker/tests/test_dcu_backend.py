@@ -374,3 +374,56 @@ def test_dcu_mtp_drafter_backend_isolation() -> None:
     assert "zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16" in mtp_src
     assert "zstep_dcu_qwen4_mtp_fuse_residual_bf16" in mtp_src
     assert "zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16" in mtp_src
+    assert "_clamp_avail_k_to_allocated_pages" in mtp_src
+    assert "_acquire_h2d_slot" in mtp_src
+
+
+def test_dcu_mtp_page_boundary_clamp_and_h2d_ring_logic() -> None:
+    """CPU unit test for MTP KV page-boundary clamping (P1-1) & pinned ring wrap-around (P1-2)."""
+    import numpy as np
+
+    from zstep_worker.dcu_config import AsyncH2DRingTracker, clamp_mtp_avail_k
+
+    dummy_page = 64
+    pt = np.full((4, 64), dummy_page, dtype=np.int32)
+    # Slot 0: pages 0..31 allocated (512 tokens, page 32 unallocated = dummy_page)
+    pt[0, :32] = np.arange(32, dtype=np.int32)
+    # Slot 1: pages 0..32 allocated (528 tokens, covers 511 -> 512..513 lookahead)
+    pt[1, :33] = np.arange(33, dtype=np.int32)
+
+    # Position 511 on slot 0 (page 32 = dummy_page): must clamp K=3 -> 1 so pos 512..513 never touch dummy_page
+    assert clamp_mtp_avail_k(pt[0], 511, 3, dummy_page=dummy_page, num_kv_pages=dummy_page) == 1
+    # Position 510 on slot 0: pos 511 is in page 31 (allocated), pos 512 is page 32 (unallocated) -> clamp to 2
+    assert clamp_mtp_avail_k(pt[0], 510, 3, dummy_page=dummy_page, num_kv_pages=dummy_page) == 2
+    # Position 509 on slot 0: pos 510 & 511 both in page 31 -> full K=3
+    assert clamp_mtp_avail_k(pt[0], 509, 3, dummy_page=dummy_page, num_kv_pages=dummy_page) == 3
+    # Position 511 on slot 1 (page 32 allocated!): full K=3 preserved
+    assert clamp_mtp_avail_k(pt[1], 511, 3, dummy_page=dummy_page, num_kv_pages=dummy_page) == 3
+    # Position 15 on slot 0 (page 1 allocated): full K=3
+    assert clamp_mtp_avail_k(pt[0], 15, 3, dummy_page=dummy_page, num_kv_pages=dummy_page) == 3
+    # Out-of-table position beyond page table capacity: clamp to 1
+    assert clamp_mtp_avail_k(pt[0], 64 * 16 - 1, 3, dummy_page=dummy_page, num_kv_pages=dummy_page) == 1
+
+    # Verify ring-slot acquisition wraps and synchronizes previous event before overwrite
+    sync_calls: list[int] = []
+    record_calls: list[int] = []
+
+    class _FakeEvent:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def record(self) -> None:
+            record_calls.append(self.idx)
+
+        def synchronize(self) -> None:
+            sync_calls.append(self.idx)
+
+    ring = AsyncH2DRingTracker([_FakeEvent(i) for i in range(4)])
+    acquired: list[int] = []
+    for _ in range(7):
+        slot = ring.acquire()
+        ring.record(slot)
+        acquired.append(slot)
+    assert acquired == [0, 1, 2, 3, 0, 1, 2]
+    assert sync_calls == [0, 1, 2]
+    assert record_calls == [0, 1, 2, 3, 0, 1, 2]
