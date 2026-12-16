@@ -30,7 +30,12 @@ import triton.language as tl
 
 from zstep_worker.kernels_sm120.primitives import rmsnorm as _prim_rmsnorm
 from zstep_worker.kernels_sm120.primitives import stream_widen as _prim_stream_widen
-from zstep_worker.kernels_sm120.qsa_grid import decode_score_splits, prefill_score_splits
+from zstep_worker.kernels_sm120.qsa_grid import (
+    decode_score_splits,
+    plan_qsa_prefill_score_view,
+    prefill_score_splits,
+    verify_score_splits,
+)
 
 QSA_DENSE_MAX_SEQ_LEN = 2051  # 512 blocks * 4 + 3 open tail tokens
 
@@ -3074,7 +3079,7 @@ def paged_qsa_decode_gated(
         else torch.empty((batch_rows, 512), dtype=torch.int32, device=q.device)
     )
     if pos_is_seqlen and query_start_loc is not None and num_seqs > 0 and max_q_len > 1:
-        tiled_splits = 64 if num_seqs <= 2 else 32
+        tiled_splits = verify_score_splits(num_seqs, int(qsa_scores_buf.shape[1]))
         _qsa_score_prefill_tiled_kernel[(triton.cdiv(max_q_len, 16), num_seqs, tiled_splits)](
             idx_q,
             idx_k_comp_cache,
@@ -3365,11 +3370,28 @@ def paged_qsa_prefill_varlen_gated(
     if rows == 0 or num_seqs == 0:
         return out
     is_known_dense = 0 < max_kv_len <= 2051
-    score_tile_cap = max(1, int(qsa_scores_buf.shape[0]))
+    buf_rows, buf_cols = int(qsa_scores_buf.shape[0]), int(qsa_scores_buf.shape[1])
+    score_tile_cap, eff_score_cols = plan_qsa_prefill_score_view(
+        rows,
+        max_kv_len,
+        buf_rows,
+        buf_cols,
+        is_contiguous=qsa_scores_buf.is_contiguous(),
+    )
+    if eff_score_cols != buf_cols or score_tile_cap > buf_rows:
+        active_scores_buf = qsa_scores_buf.reshape(-1)[: score_tile_cap * eff_score_cols].view(
+            score_tile_cap, eff_score_cols
+        )
+    else:
+        active_scores_buf = qsa_scores_buf
     if not is_known_dense:
         if qsa_top512_buf is not None and max_kv_len > 4096:
             fi_topk = _flashinfer_top_k_varlen_fn()
-            use_fi = fi_topk is not None and qsa_scores_buf.shape[1] >= 512
+            use_fi = (
+                fi_topk is not None
+                and active_scores_buf.shape[1] >= 512
+                and active_scores_buf.is_contiguous()
+            )
             vis_lens: torch.Tensor | None = None
             if use_fi:
                 vis_lens = (
@@ -3390,18 +3412,18 @@ def paged_qsa_prefill_varlen_gated(
                     query_start_loc,
                     positions,
                     req_slot_ids,
-                    qsa_scores_buf,
+                    active_scores_buf,
                     idx_q.stride(0),
                     idx_k_comp_cache.stride(0),
                     page_table.stride(0),
-                    qsa_scores_buf.stride(0),
+                    active_scores_buf.stride(0),
                     tile_start,
                     tile_end,
                     num_warps=4,
                 )
                 if use_fi and fi_topk is not None and vis_lens is not None:
                     fi_topk(
-                        qsa_scores_buf[:tile_rows],
+                        active_scores_buf[:tile_rows],
                         vis_lens[tile_start:tile_end],
                         512,
                         compress_ratio=4,
@@ -3411,10 +3433,10 @@ def paged_qsa_prefill_varlen_gated(
                     )
                 else:
                     _qsa_select_top512_decode_kernel[(tile_rows,)](
-                        qsa_scores_buf,
+                        active_scores_buf,
                         positions[tile_start:tile_end],
                         qsa_top512_buf[tile_start:tile_end],
-                        qsa_scores_buf.stride(0),
+                        active_scores_buf.stride(0),
                         qsa_top512_buf.stride(0),
                         tile_rows,
                         num_warps=8,
@@ -3458,21 +3480,21 @@ def paged_qsa_prefill_varlen_gated(
                 query_start_loc,
                 positions,
                 req_slot_ids,
-                qsa_scores_buf,
+                active_scores_buf,
                 idx_q.stride(0),
                 idx_k_comp_cache.stride(0),
                 page_table.stride(0),
-                qsa_scores_buf.stride(0),
+                active_scores_buf.stride(0),
                 tile_start,
                 tile_end,
                 num_warps=4,
             )
             _qsa_select_top512_mask_kernel[(tile_rows,)](
-                qsa_scores_buf,
+                active_scores_buf,
                 positions[tile_start:tile_end],
                 qsa_page_mask_buf[tile_start:tile_end],
                 grp_buf[tile_start:tile_end],
-                qsa_scores_buf.stride(0),
+                active_scores_buf.stride(0),
                 qsa_page_mask_buf.stride(0),
                 grp_buf.stride(0),
                 tile_rows,

@@ -3029,9 +3029,7 @@ class Qwen4StepRunner:
                         qsl,
                         self.positions_gpu[:total_tokens],
                         self.req_slot_ids_gpu[:total_tokens],
-                        qsa_scores_buf=self.qsa_scores_buf[
-                            : min(total_tokens, self.qsa_score_rows)
-                        ],
+                        qsa_scores_buf=self.qsa_scores_buf,
                         qsa_page_mask_buf=self.qsa_page_mask_buf[:total_tokens],
                         out=attn_out,
                         num_seqs=num_seqs,

@@ -2123,7 +2123,7 @@ mod swa_safe_lru_tests {
             })
             .collect();
 
-        // Simulate chunked prefill (4 nodes/chunk) across all 4 agents round-robin.
+        // Simulate chunked prefill (4 nodes/chunk) sequentially across 4 independent agents.
         for agent_tokens in &agents {
             let mut lease = tree.match_prefix(&[]);
             for chunk_idx in 0..4usize {
@@ -2167,5 +2167,179 @@ mod swa_safe_lru_tests {
             let slot = m.leaf_aux_id().expect("leaf aux");
             assert_eq!(tree.resolve_aux_for_kv_block(anchor), Some(slot));
         }
+    }
+
+    #[test]
+    fn reclaim_internal_aux_leases_concurrent_interleaved_agents_and_fork_recovery() {
+        use std::collections::{HashMap, HashSet};
+
+        // 4 concurrent agents hold live PrefixLeases simultaneously while extending
+        // round-robin chunk-by-chunk across 64 total nodes using only 16 aux slots.
+        let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 128);
+        let aux_pool = BlockPool::new(CacheGroupKind::RecurrentState, 16);
+        let tree = PrefixTree::new(4).expect("valid tree");
+        tree.set_requires_leaf_aux(true);
+
+        let agents: Vec<Vec<i32>> = (0..4i32)
+            .map(|a| {
+                (0..16i32)
+                    .flat_map(|n| {
+                        [
+                            a * 1000 + n * 4,
+                            a * 1000 + n * 4 + 1,
+                            a * 1000 + n * 4 + 2,
+                            a * 1000 + n * 4 + 3,
+                        ]
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut leases: Vec<PrefixLease> = (0..4).map(|_| tree.match_prefix(&[])).collect();
+        let mut last_owner_by_slot: HashMap<i32, usize> = HashMap::new();
+        let mut cross_agent_recycles = 0usize;
+
+        for chunk_idx in 0..4usize {
+            for agent_idx in 0..4usize {
+                let mut kv_leases = Vec::new();
+                let mut aux_leases = Vec::new();
+                for _ in 0..4 {
+                    if aux_pool.available() == 0 {
+                        let got = tree.reclaim_internal_aux_leases(1);
+                        assert!(
+                            got > 0,
+                            "expected linear internal aux reclaim under concurrent pressure"
+                        );
+                    }
+                    let kv = kv_pool.allocate(1).expect("kv");
+                    let aux = aux_pool.allocate(1).expect("aux");
+                    let slot = aux.ids()[0];
+                    if let Some(&prev_owner) = last_owner_by_slot.get(&slot) {
+                        if prev_owner != agent_idx {
+                            cross_agent_recycles += 1;
+                        }
+                    }
+                    last_owner_by_slot.insert(slot, agent_idx);
+                    kv_leases.push(kv);
+                    aux_leases.push(aux);
+                }
+                let start = chunk_idx * 16;
+                let end = start + 16;
+                let prev = std::mem::replace(&mut leases[agent_idx], tree.match_prefix(&[]));
+                leases[agent_idx] = tree
+                    .extend_prefix_with_aux(
+                        prev,
+                        &agents[agent_idx][start..end],
+                        kv_leases,
+                        Some(aux_leases),
+                    )
+                    .expect("extend interleaved chunk");
+
+                // Continuous invariant check: active aux pool bounded, and all active leases
+                // retain distinct, valid leaf_aux_id <-> KV anchor mappings.
+                assert!(tree.active_aux_count() <= 16);
+                let mut live_leaf_slots = HashSet::new();
+                for live_lease in &leases {
+                    if live_lease.matched_nodes() > 0 {
+                        let anchor = live_lease.leaf_anchor_block_id().expect("live anchor");
+                        let slot = live_lease.leaf_aux_id().expect("live leaf aux");
+                        assert_eq!(tree.resolve_aux_for_kv_block(anchor), Some(slot));
+                        assert!(
+                            live_leaf_slots.insert(slot),
+                            "concurrent agents must never alias live leaf aux slots"
+                        );
+                    }
+                }
+            }
+        }
+
+        assert!(
+            cross_agent_recycles > 0,
+            "expected reclaimed internal aux slots to recycle across distinct concurrent agents"
+        );
+        assert_eq!(tree.cached_blocks(), 64);
+
+        // While all 4 agents STILL hold active leases, a 5th concurrent agent forks from
+        // Agent 0 at node 10 (an internal node whose aux_lease was reclaimed under pressure).
+        // It must roll back to Agent 0's deepest surviving ancestor, recompute through node 10,
+        // heal node 10's aux_lease onto its existing canonical KV page, and branch cleanly.
+        let mut fork_tokens = agents[0][..40].to_vec(); // 10 nodes of Agent 0
+        fork_tokens.extend_from_slice(&[9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008]);
+        let base_fork = tree.match_prefix(&fork_tokens);
+        let rolled_back_nodes = base_fork.matched_nodes();
+        assert!(
+            rolled_back_nodes < 10,
+            "expected node 10 aux to be reclaimed under 16-slot pressure, got matched={rolled_back_nodes}"
+        );
+        if rolled_back_nodes > 0 {
+            let anc = base_fork.leaf_anchor_block_id().expect("ancestor anchor");
+            let slot = base_fork.leaf_aux_id().expect("ancestor aux");
+            assert_eq!(tree.resolve_aux_for_kv_block(anc), Some(slot));
+        }
+
+        let remaining_nodes = 12 - rolled_back_nodes;
+        let mut fork_kv = Vec::new();
+        let mut fork_aux = Vec::new();
+        for _ in 0..remaining_nodes {
+            if aux_pool.available() == 0 {
+                let got = tree.reclaim_internal_aux_leases(1);
+                assert!(got > 0, "expected reclaim to make room for concurrent fork");
+            }
+            fork_kv.push(kv_pool.allocate(1).expect("fork kv"));
+            fork_aux.push(aux_pool.allocate(1).expect("fork aux"));
+        }
+        let healed_branch_slot = fork_aux[10 - rolled_back_nodes - 1].ids()[0];
+        let fork_lease = tree
+            .extend_prefix_with_aux(
+                base_fork,
+                &fork_tokens[rolled_back_nodes * 4..],
+                fork_kv,
+                Some(fork_aux),
+            )
+            .expect("extend concurrent fork");
+        assert_eq!(fork_lease.matched_nodes(), 12);
+
+        // All 5 active leases (4 original agents + 1 concurrent fork) hold 5 distinct live leaf slots!
+        let mut all_five = HashSet::new();
+        for l in leases.iter().chain(std::iter::once(&fork_lease)) {
+            let anc = l.leaf_anchor_block_id().expect("anchor");
+            let slot = l.leaf_aux_id().expect("aux");
+            assert_eq!(tree.resolve_aux_for_kv_block(anc), Some(slot));
+            assert!(all_five.insert(slot));
+        }
+        assert_eq!(all_five.len(), 5);
+        assert_eq!(tree.cached_blocks(), 66); // 64 original + 2 new fork KV blocks, 0 evicted!
+
+        drop(leases);
+        drop(fork_lease);
+
+        // Aggressive reclamation after all leases drop must preserve all 5 leaves + healed branch N10!
+        let _ = tree.reclaim_internal_aux_leases(100);
+        assert_eq!(tree.cached_blocks(), 66);
+
+        let check_branch = tree.match_prefix_bounded(&agents[0], 10);
+        assert_eq!(check_branch.matched_nodes(), 10);
+        assert_eq!(check_branch.leaf_aux_id(), Some(healed_branch_slot));
+        assert_eq!(
+            tree.resolve_aux_for_kv_block(check_branch.leaf_anchor_block_id().expect("n10 anchor")),
+            Some(healed_branch_slot)
+        );
+        drop(check_branch);
+
+        let mut post_reclaim_leaf_slots = HashSet::new();
+        for (idx, tok) in agents
+            .iter()
+            .chain(std::iter::once(&fork_tokens))
+            .enumerate()
+        {
+            let expected_nodes = if idx < 4 { 16 } else { 12 };
+            let m = tree.match_prefix(tok);
+            assert_eq!(m.matched_nodes(), expected_nodes);
+            let anc = m.leaf_anchor_block_id().expect("post-reclaim anchor");
+            let slot = m.leaf_aux_id().expect("post-reclaim aux");
+            assert_eq!(tree.resolve_aux_for_kv_block(anc), Some(slot));
+            assert!(post_reclaim_leaf_slots.insert(slot));
+        }
+        assert_eq!(post_reclaim_leaf_slots.len(), 5);
     }
 }

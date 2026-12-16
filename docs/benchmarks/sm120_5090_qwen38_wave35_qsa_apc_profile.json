@@ -666,5 +666,300 @@
         }
       }
     }
+  },
+  "workload_methodology_note": "Multi-turn agent20 and multi_agent_4x_shared suites measure simulated multi-turn prefix accumulation with with_tools=false; real streaming function-calling end-to-end verification is recorded separately under evalith_long_agent_verification.",
+  "pr310_review_followup": {
+    "measured_vram_mib_per_gpu_startup": 29154,
+    "measured_vram_mib_per_gpu_post_load": 29216,
+    "triton_recompilations_total": 0,
+    "adaptive_1d_view_qsa_workspace_p2_2": {
+      "workspace_mib": 62.5,
+      "vram_saved_mib_per_gpu": 940,
+      "fi_topk_ws_extra_mib": 0.0,
+      "varlen_parity_16k_64k_128k": {
+        "top512_exact": true,
+        "max_out_diff_bf16": 0.000977
+      },
+      "prefill_t4096_3way_12L_ms": [
+        {
+          "ctx": 16384,
+          "adaptive_view": [
+            4000,
+            4096
+          ],
+          "untiled_1000mib_12L_ms": 28.96,
+          "fixed256_62mib_12L_ms": 47.83,
+          "adaptive_62mib_12L_ms": 20.65,
+          "adaptive_vs_untiled_pct": -28.7,
+          "adaptive_vs_fixed256_pct": -56.8,
+          "fi_topk_ws_cumulative_mib": 0.0
+        },
+        {
+          "ctx": 32768,
+          "adaptive_view": [
+            2000,
+            8192
+          ],
+          "untiled_1000mib_12L_ms": 30.95,
+          "fixed256_62mib_12L_ms": 36.73,
+          "adaptive_62mib_12L_ms": 22.51,
+          "adaptive_vs_untiled_pct": -27.3,
+          "adaptive_vs_fixed256_pct": -38.7,
+          "fi_topk_ws_cumulative_mib": 0.0
+        },
+        {
+          "ctx": 65536,
+          "adaptive_view": [
+            1000,
+            16384
+          ],
+          "untiled_1000mib_12L_ms": 36.48,
+          "fixed256_62mib_12L_ms": 39.3,
+          "adaptive_62mib_12L_ms": 33.46,
+          "adaptive_vs_untiled_pct": -8.3,
+          "adaptive_vs_fixed256_pct": -14.9,
+          "fi_topk_ws_cumulative_mib": 0.0
+        },
+        {
+          "ctx": 131072,
+          "adaptive_view": [
+            500,
+            32768
+          ],
+          "untiled_1000mib_12L_ms": 44.05,
+          "fixed256_62mib_12L_ms": 48.78,
+          "adaptive_62mib_12L_ms": 42.65,
+          "adaptive_vs_untiled_pct": -3.2,
+          "adaptive_vs_fixed256_pct": -12.6,
+          "fi_topk_ws_cumulative_mib": 0.0
+        },
+        {
+          "ctx": 256000,
+          "adaptive_view": [
+            256,
+            64000
+          ],
+          "untiled_1000mib_12L_ms": 74.3,
+          "fixed256_62mib_12L_ms": 81.28,
+          "adaptive_62mib_12L_ms": 81.38,
+          "adaptive_vs_untiled_pct": 9.5,
+          "adaptive_vs_fixed256_pct": 0.1,
+          "fi_topk_ws_cumulative_mib": 0.0
+        }
+      ]
+    },
+    "real_mtp3_verify_kernel_sweep_p1_1": {
+      "kernel": "_qsa_score_prefill_tiled_kernel",
+      "dispatch_rule": "verify_score_splits(num_seqs, score_capacity) -> 128 if score_capacity >= 16384 and num_seqs <= 4 else (64 if num_seqs <= 2 else 32)",
+      "locked_clock_sweep_us": [
+        {
+          "num_seqs": 1,
+          "rows": 4,
+          "ctx": 16384,
+          "s16_us": 58.39,
+          "s32_us": 56.36,
+          "s64_us": 56.32,
+          "s128_us": 56.14
+        },
+        {
+          "num_seqs": 1,
+          "rows": 4,
+          "ctx": 32768,
+          "s16_us": 56.1,
+          "s32_us": 51.06,
+          "s64_us": 51.14,
+          "s128_us": 50.14
+        },
+        {
+          "num_seqs": 1,
+          "rows": 4,
+          "ctx": 65536,
+          "s16_us": 45.03,
+          "s32_us": 45.45,
+          "s64_us": 44.75,
+          "s128_us": 42.02
+        },
+        {
+          "num_seqs": 1,
+          "rows": 4,
+          "ctx": 131072,
+          "s16_us": 51.82,
+          "s32_us": 40.87,
+          "s64_us": 40.23,
+          "s128_us": 38.2
+        },
+        {
+          "num_seqs": 1,
+          "rows": 4,
+          "ctx": 256000,
+          "s16_us": 98.53,
+          "s32_us": 50.84,
+          "s64_us": 35.21,
+          "s128_us": 35.62
+        },
+        {
+          "num_seqs": 2,
+          "rows": 8,
+          "ctx": 16384,
+          "s16_us": 34.12,
+          "s32_us": 32.79,
+          "s64_us": 32.83,
+          "s128_us": 32.66
+        },
+        {
+          "num_seqs": 2,
+          "rows": 8,
+          "ctx": 32768,
+          "s16_us": 33.05,
+          "s32_us": 30.86,
+          "s64_us": 30.83,
+          "s128_us": 30.62
+        },
+        {
+          "num_seqs": 2,
+          "rows": 8,
+          "ctx": 65536,
+          "s16_us": 31.41,
+          "s32_us": 30.63,
+          "s64_us": 28.64,
+          "s128_us": 29.11
+        },
+        {
+          "num_seqs": 2,
+          "rows": 8,
+          "ctx": 131072,
+          "s16_us": 51.53,
+          "s32_us": 29.48,
+          "s64_us": 27.77,
+          "s128_us": 27.66
+        },
+        {
+          "num_seqs": 2,
+          "rows": 8,
+          "ctx": 256000,
+          "s16_us": 98.29,
+          "s32_us": 50.76,
+          "s64_us": 26.93,
+          "s128_us": 26.01
+        },
+        {
+          "num_seqs": 4,
+          "rows": 16,
+          "ctx": 16384,
+          "s16_us": 56.78,
+          "s32_us": 56.04,
+          "s64_us": 56.16,
+          "s128_us": 55.37
+        },
+        {
+          "num_seqs": 4,
+          "rows": 16,
+          "ctx": 32768,
+          "s16_us": 54.62,
+          "s32_us": 50.74,
+          "s64_us": 49.75,
+          "s128_us": 49.04
+        },
+        {
+          "num_seqs": 4,
+          "rows": 16,
+          "ctx": 65536,
+          "s16_us": 46.1,
+          "s32_us": 45.32,
+          "s64_us": 46.26,
+          "s128_us": 40.88
+        },
+        {
+          "num_seqs": 4,
+          "rows": 16,
+          "ctx": 131072,
+          "s16_us": 51.91,
+          "s32_us": 41.21,
+          "s64_us": 38.88,
+          "s128_us": 37.38
+        },
+        {
+          "num_seqs": 4,
+          "rows": 16,
+          "ctx": 256000,
+          "s16_us": 99.13,
+          "s32_us": 51.3,
+          "s64_us": 35.75,
+          "s128_us": 35.22
+        }
+      ]
+    },
+    "live_8x5090_apc_pressure_and_fork_parity_p1_2": {
+      "scenario": "4 concurrent interleaved agents x ~74K tokens (~296K total < 320K KV pool, ~288 checkpoints > 255 pool, node=1024)",
+      "reclaims_triggered": 88,
+      "ckpts_used_end": 255.0,
+      "ckpts_capacity": 255.0,
+      "triton_recompilations_delta": 0,
+      "phase2_post_reclaim_warm_tails_passed": "4/4 (73728/73976 cached, early+mid passkeys exact)",
+      "phase3_mid_chain_forks_vs_cold_exact_match": "2/2 (46080/46762 cached, exact string match vs 0-cached cold reference)",
+      "phase4_post_fork_agent0_tail_exact_match": "PASS (73728/73976 cached, exact match vs Phase 2)",
+      "all_passed": true
+    },
+    "e2e_node1024_recheck_p2_1": {
+      "multi_agent_4x_shared_run1": {
+        "name": "multi_agent_4x_shared",
+        "with_tools": false,
+        "shared_prefix": true,
+        "tttc_wall_s": 17.998,
+        "output_tps_agg": 213.36,
+        "decode_tpot_ms_mean": 9.159,
+        "round1_ttft_ms_mean": 4323.48,
+        "warm_ttft_ms_mean": 1224.36,
+        "warm_ttft_ms_p95": 1937.47,
+        "prefix_hit_ratio": 0.8957,
+        "warm_prefix_hit_ratio": 0.936,
+        "sum_recomputed_prev_prefix_tokens": 19954
+      },
+      "multi_agent_4x_shared_run2": {
+        "name": "multi_agent_4x_shared",
+        "with_tools": false,
+        "shared_prefix": true,
+        "tttc_wall_s": 17.326,
+        "output_tps_agg": 221.63,
+        "decode_tpot_ms_mean": 8.694,
+        "round1_ttft_ms_mean": 4373.55,
+        "warm_ttft_ms_mean": 1155.29,
+        "warm_ttft_ms_p95": 1825.71,
+        "prefix_hit_ratio": 0.9,
+        "warm_prefix_hit_ratio": 0.9413,
+        "sum_recomputed_prev_prefix_tokens": 15857
+      },
+      "agent20": [
+        {
+          "name": "agent20_c1",
+          "with_tools": false,
+          "shared_prefix": false,
+          "tttc_wall_s": 24.982,
+          "output_tps_agg": 153.71,
+          "decode_tpot_ms_mean": 2.728,
+          "round1_ttft_ms_mean": 3926.63,
+          "warm_ttft_ms_mean": 557.01,
+          "warm_ttft_ms_p95": 785.49,
+          "prefix_hit_ratio": 0.9271,
+          "warm_prefix_hit_ratio": 0.9614,
+          "sum_recomputed_prev_prefix_tokens": 10526
+        },
+        {
+          "name": "agent20_c4",
+          "with_tools": false,
+          "shared_prefix": false,
+          "tttc_wall_s": 80.22,
+          "output_tps_agg": 191.47,
+          "decode_tpot_ms_mean": 12.084,
+          "round1_ttft_ms_mean": 11660.82,
+          "warm_ttft_ms_mean": 1174.38,
+          "warm_ttft_ms_p95": 2067.58,
+          "prefix_hit_ratio": 0.9146,
+          "warm_prefix_hit_ratio": 0.9484,
+          "sum_recomputed_prev_prefix_tokens": 103744
+        }
+      ],
+      "p2_1_root_cause_note": "Adaptive 1D-view QSA eliminated the fixed256 Round-1 prefill regression on multi_agent_4x_shared (R1 TTFT improved from 4891ms to 4323-4374ms, beating the 68fc2a7f baseline of 4486ms). Residual TTTC/Warm-TTFT variance (17.33-18.00s vs 15.63s) when run immediately after a heavy prior workload traces to pre-existing PrefixTree::is_soft_pinned (hit_count > 0) eviction priority allowing stale hit>0 leaves to outrank newly created hit==0 active tails under KV pool pressure; tracked for Wave 36A."
+    }
   }
 }
