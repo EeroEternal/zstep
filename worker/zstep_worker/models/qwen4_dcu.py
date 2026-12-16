@@ -937,9 +937,10 @@ class Qwen4DcuStepRunner:
         )
 
         # MoE scratch:
-        # - M <= 16: Wave64 uint4 decode GEMV (`moe_decode_bf16`)
-        # - 16 < M <= 128 (HIPGraph decode): 3D strided `torch.bmm` (`cap=16/24/36`) + overflow fallback
+        # - M <= 4: Wave64 uint4 decode GEMV (`moe_decode_bf16`)
+        # - 4 < M <= 128 (`inter_local % 64 == 0`): 128B-coalesced gfx936 MMAC ragged MoE (`moe_tiled_bf16`, 0 empty experts, 0 overflow)
         # - M > 128 (prefill): native `torch._grouped_mm` (PyTorch 2.11 / DTK 26.10, zero overflow)
+        # - Fallback: 3D strided `torch.bmm` + overflow fallback
         self._has_grouped_mm = hasattr(torch, "_grouped_mm")
         self.router_shared_buf = torch.empty(
             (mt, self.router_shared_cols), dtype=torch.bfloat16, device=dev
@@ -952,6 +953,10 @@ class Qwen4DcuStepRunner:
         self.moe_inter_buf = torch.empty((mt * 8, self.inter_local), dtype=torch.bfloat16, device=dev)
         self.pair_out_buf = torch.empty((mt * 8, 2048), dtype=torch.bfloat16, device=dev)
         self.moe_out_buf = torch.empty((mt, 2048), dtype=torch.bfloat16, device=dev)
+        max_mmac_tiles = 256 + ((max(mt, 128) * 8 + 15) // 16)
+        self.moe_sorted_pairs_buf = torch.empty((max_mmac_tiles * 16,), dtype=torch.int32, device=dev)
+        self.moe_expert_ids_buf = torch.empty((max_mmac_tiles,), dtype=torch.int32, device=dev)
+        self.moe_num_tiles_buf = torch.zeros((1,), dtype=torch.int32, device=dev)
 
         self.max_bmm_cap = min(256, max(36, ((mt * 8 + 255) // 256) * 2))
         max_bmm_slots = max(256 * self.max_bmm_cap, mt * 8)
@@ -1411,7 +1416,7 @@ class Qwen4DcuStepRunner:
             out=self.shared_out_buf[:rows],
         )
 
-        if rows <= 16:
+        if rows <= 4:
             err = int(
                 raw.zstep_dcu_qwen4_moe_decode_bf16(
                     ctypes.c_void_p(int(mixed.data_ptr())),
@@ -1431,6 +1436,33 @@ class Qwen4DcuStepRunner:
             )
             if err != 0:
                 raise RuntimeError(f"qwen4_moe_decode failed: hipError_t={err}")
+        elif rows <= 128 and (self.inter_local & 63) == 0:
+            num_pairs = rows * 8
+            max_tiles = (num_pairs + 16) if num_pairs < 256 else (256 + (num_pairs + 15) // 16)
+            err = int(
+                raw.zstep_dcu_qwen4_moe_tiled_bf16(
+                    ctypes.c_void_p(int(mixed.data_ptr())),
+                    ctypes.c_void_p(int(moe.w_experts_gate_up.data_ptr())),
+                    ctypes.c_void_p(int(moe.w_experts_down.data_ptr())),
+                    ctypes.cast(ctypes.c_void_p(int(self.topk_ids_buf.data_ptr())), i32p),
+                    ctypes.c_void_p(int(self.topk_weights_buf.data_ptr())),
+                    ctypes.c_void_p(int(self.shared_out_buf.data_ptr())),
+                    ctypes.cast(ctypes.c_void_p(int(self.shared_gate_scale_buf.data_ptr())), f32p),
+                    ctypes.cast(ctypes.c_void_p(int(self.moe_sorted_pairs_buf.data_ptr())), i32p),
+                    ctypes.cast(ctypes.c_void_p(int(self.moe_expert_ids_buf.data_ptr())), i32p),
+                    ctypes.cast(ctypes.c_void_p(int(self.moe_num_tiles_buf.data_ptr())), i32p),
+                    ctypes.c_void_p(int(self.moe_inter_buf.data_ptr())),
+                    ctypes.c_void_p(int(self.pair_out_buf.data_ptr())),
+                    ctypes.c_void_p(int(self.moe_out_buf.data_ptr())),
+                    self.inter_local,
+                    rows,
+                    num_active_rows,
+                    max_tiles,
+                    stream_ptr,
+                )
+            )
+            if err != 0:
+                raise RuntimeError(f"qwen4_moe_mmac failed: hipError_t={err}")
         elif rows > 128 and rows == num_active_rows and self._has_grouped_mm:
             num_pairs = rows * 8
             x_sorted = self.bmm_x_pad_flat[:num_pairs]
@@ -2139,19 +2171,27 @@ class Qwen4DcuStepRunner:
         use_logit_mask: bool = False,
         sample_slots_np: np.ndarray,
     ) -> None:
-        if self.world_size > 1:
+        if self.world_size > 1 and self.collectives.tp_group is not None:
+            logits_in = local_logits
+            ws_in = self.world_size
+            tp_grp = self.collectives.tp_group
+        elif self.world_size > 1:
             logits_list = self.collectives.all_gather(local_logits)
-            logits_full = torch.cat(logits_list, dim=-1)[:, : self.cfg.vocab_size]
+            logits_in = torch.cat(logits_list, dim=-1)[:, : self.cfg.vocab_size]
+            ws_in = 1
+            tp_grp = None
         else:
-            logits_full = local_logits[:, : self.cfg.vocab_size]
+            logits_in = local_logits[:, : self.cfg.vocab_size]
+            ws_in = 1
+            tp_grp = None
 
         stage_and_sample_stochastic_logits(
             plan=plan,
-            logits=logits_full,
+            logits=logits_in,
             count=num_sample,
             vocab_size=self.cfg.vocab_size,
-            world_size=1,
-            tp_group=None,
+            world_size=ws_in,
+            tp_group=tp_grp,
             temp_np=self.samp_temps_cpu.numpy(),
             top_p_np=self.samp_top_p_cpu.numpy(),
             top_k_np=self.samp_top_k_cpu.numpy(),
@@ -2258,7 +2298,7 @@ class Qwen4DcuStepRunner:
                 "Speculative verification steps are not yet supported on Qwen4DcuStepRunner"
             )
         is_decode = bool(flags & STEP_FLAG_DECODE_ONLY) and total_tokens == num_seqs
-        if not is_decode:
+        if not is_decode and int(getattr(self.runtime_config, "num_recurrent_checkpoints", 0)) > 0:
             if bool(np.any(plan.compressor_slot_ids(num_seqs) >= 0)) or bool(
                 np.any(plan.replay_mask(total_tokens) != 0xFF)
             ):

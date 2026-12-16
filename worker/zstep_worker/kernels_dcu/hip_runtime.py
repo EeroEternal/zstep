@@ -495,6 +495,7 @@ def get_dcu_kernel_library(
             "-shared",
             "-fPIC",
             f"--offload-arch={gfx_arch}",
+            *(["-DZSTEP_DCU_HAS_MMAC=1"] if gfx_arch in ("gfx936", "gfx928") else []),
             *(str(CSRC_DIR / name) for name in HIP_SOURCES),
             "-o",
             str(tmp_so),

@@ -1290,19 +1290,27 @@ class Qwen35DenseDcuStepRunner:
         use_logit_mask: bool = False,
         sample_slots_np: np.ndarray,
     ) -> None:
-        if self.world_size > 1:
+        if self.world_size > 1 and self.collectives.tp_group is not None:
+            logits_in = local_logits
+            ws_in = self.world_size
+            tp_grp = self.collectives.tp_group
+        elif self.world_size > 1:
             logits_list = self.collectives.all_gather(local_logits)
-            logits_full = torch.cat(logits_list, dim=-1)[:, : self.cfg.vocab_size]
+            logits_in = torch.cat(logits_list, dim=-1)[:, : self.cfg.vocab_size]
+            ws_in = 1
+            tp_grp = None
         else:
-            logits_full = local_logits[:, : self.cfg.vocab_size]
+            logits_in = local_logits[:, : self.cfg.vocab_size]
+            ws_in = 1
+            tp_grp = None
 
         stage_and_sample_stochastic_logits(
             plan=plan,
-            logits=logits_full,
+            logits=logits_in,
             count=num_sample,
             vocab_size=self.cfg.vocab_size,
-            world_size=1,
-            tp_group=None,
+            world_size=ws_in,
+            tp_group=tp_grp,
             temp_np=self.samp_temps_cpu.numpy(),
             top_p_np=self.samp_top_p_cpu.numpy(),
             top_k_np=self.samp_top_k_cpu.numpy(),
@@ -1406,7 +1414,7 @@ class Qwen35DenseDcuStepRunner:
                 "Speculative verification steps are not yet supported on Qwen35DenseDcuStepRunner"
             )
         is_decode = bool(flags & STEP_FLAG_DECODE_ONLY) and total_tokens == num_seqs
-        if not is_decode:
+        if not is_decode and int(getattr(self.runtime_config, "num_recurrent_checkpoints", 0)) > 0:
             if bool(np.any(plan.compressor_slot_ids(num_seqs) >= 0)) or bool(
                 np.any(plan.replay_mask(total_tokens) != 0xFF)
             ):
