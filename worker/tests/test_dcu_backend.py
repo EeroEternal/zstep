@@ -458,3 +458,41 @@ def test_dcu_phase4_kernel_invariants() -> None:
     assert "if (tot == 512)" in q4_hip
     assert "def _select_qsa_num_splits(" in q4_py
     assert "runner._select_qsa_num_splits(rows)" in mtp_py
+
+
+def test_dcu_phase5_kernel_invariants() -> None:
+    """Lock down Phase-5 BW1000_H kernel invariants and prevent regressions."""
+    q4_hip = (CSRC_DIR / "dcu_qwen4_kernels.hip").read_text(encoding="utf-8")
+    q35_hip = (CSRC_DIR / "dcu_qwen35_kernels.hip").read_text(encoding="utf-8")
+    hsw_hip = (CSRC_DIR / "hsw_allreduce_kernels.hip").read_text(encoding="utf-8")
+    hsw_py = (CSRC_DIR.parent / "hsw_collectives.py").read_text(encoding="utf-8")
+
+    # 1. Wave64 warp-shuffle prefix sum in align_tiles (zero serial 256-expert loop)
+    a_start = q4_hip.index("__global__ void dcu_qwen4_moe_align_tiles_kernel(")
+    a_end = q4_hip.index("__global__ void dcu_qwen4_moe_fc1_swiglu_tiled_kernel(", a_start)
+    align_body = q4_hip[a_start:a_end]
+    assert "__shfl_up(" in align_body, "align_tiles must use Wave64 warp-shuffle prefix sum"
+    assert "for (int e = 0; e < 256; ++e)" not in align_body
+
+    # 2. HBM-channel-swizzled MMAC FC1 (N-block swizzle) & 256-col pipelined MMAC FC2 (H-group swizzle)
+    assert "(static_cast<int>(blockIdx.y) + eid) % n_blocks" in q4_hip
+    assert "const int h_group = (static_cast<int>(blockIdx.y) + eid * 3) & 7;" in q4_hip
+    assert "dim3(static_cast<unsigned int>(max_tiles), 8u)" in q4_hip
+
+    # 3. 2-barrier double-buffered 2-shot HSW AllReduce in disjoint arena region + channels
+    assert "hsw_allreduce_2shot_db_vec8_bf16_kernel" in hsw_hip
+    assert "zstep_dcu_hsw_allreduce_2shot_db_bf16" in hsw_hip
+    assert "kTwoShotDbBaseBf16 = (14u * 1024u * 1024u)" in hsw_hip
+    assert "kTwoShotDbBlkBase = 256" in hsw_hip
+    assert "zstep_dcu_hsw_allreduce_2shot_db_bf16" in hsw_py
+    # Ensure 2-shot DB also respects per-block blk_start partitioning (zero cross-block race)
+    db_start = hsw_hip.index("__global__ void hsw_allreduce_2shot_db_vec8_bf16_kernel(")
+    db_end = hsw_hip.index("__global__ void hsw_allreduce_residual_rmsnorm_bf16_kernel(", db_start)
+    db_body = hsw_hip[db_start:db_end]
+    assert "blk_start" in db_body and "blk_end" in db_body
+    assert "hsw_block_barrier_chan(" in db_body
+
+    # 4. High-occupancy 16-block-per-head GDN prefill/verify kernel for num_seqs <= 16
+    assert "dcu_qwen35_gdn_prefill_reg_splitv_kernel" in q35_hip
+    assert "if (num_seqs <= 16)" in q35_hip
+    assert "n_v_heads * 16" in q35_hip

@@ -27,6 +27,9 @@ from zstep_worker.kernels_dcu.hip_runtime import (
 )
 
 _HIP_DEVICE_MALLOC_FINEGRAINED = 0x1
+_HSW_DB_MIN_ARENA_BYTES = 16 * 1024 * 1024
+_HSW_DB_RESERVED_TAIL_BYTES = 2 * 1024 * 1024
+_HSW_TWOSHOT_DB_MAX_BYTES = 384 * 1024
 
 
 class HswP2pAllReduce:
@@ -173,7 +176,12 @@ class HswP2pAllReduce:
         """Select collective route (`hsw_1shot`, `hsw_2shot`, or `rccl`)."""
         if self.world_size <= 1:
             return "noop"
-        p2p_ok = self.p2p_available and num_bytes <= (self.max_staging_bytes // 2)
+        legacy_bytes = (
+            self.max_staging_bytes - _HSW_DB_RESERVED_TAIL_BYTES
+            if self.max_staging_bytes >= _HSW_DB_MIN_ARENA_BYTES
+            else self.max_staging_bytes
+        )
+        p2p_ok = self.p2p_available and num_bytes <= (legacy_bytes // 2)
         return select_dcu_allreduce_route(
             num_bytes,
             self.dcu_config,
@@ -224,22 +232,42 @@ class HswP2pAllReduce:
                 )
                 self._seq += 2
             else:
-                err = int(
-                    self._lib.raw.zstep_dcu_hsw_allreduce_2shot_bf16(
-                        ctypes.c_void_p(int(tensor.data_ptr())),
-                        ctypes.c_void_p(int(target.data_ptr())),
-                        self._peer_data_arr,
-                        self._peer_flag_arr,
-                        self.rank,
-                        self.world_size,
-                        numel,
-                        blocks,
-                        threads,
-                        self._seq,
-                        stream_ptr,
-                    )
+                use_db_2shot = (
+                    self.max_staging_bytes >= _HSW_DB_MIN_ARENA_BYTES
+                    and num_bytes <= _HSW_TWOSHOT_DB_MAX_BYTES
                 )
-                self._seq += 3
+                if use_db_2shot:
+                    err = int(
+                        self._lib.raw.zstep_dcu_hsw_allreduce_2shot_db_bf16(
+                            ctypes.c_void_p(int(tensor.data_ptr())),
+                            ctypes.c_void_p(int(target.data_ptr())),
+                            self._peer_data_arr,
+                            self._peer_flag_arr,
+                            self.rank,
+                            self.world_size,
+                            numel,
+                            threads,
+                            stream_ptr,
+                        )
+                    )
+                    self._seq += 2
+                else:
+                    err = int(
+                        self._lib.raw.zstep_dcu_hsw_allreduce_2shot_bf16(
+                            ctypes.c_void_p(int(tensor.data_ptr())),
+                            ctypes.c_void_p(int(target.data_ptr())),
+                            self._peer_data_arr,
+                            self._peer_flag_arr,
+                            self.rank,
+                            self.world_size,
+                            numel,
+                            blocks,
+                            threads,
+                            self._seq,
+                            stream_ptr,
+                        )
+                    )
+                    self._seq += 3
             if err != 0:
                 raise RuntimeError(f"HSW {route} allreduce failed with hipError_t={err}")
             return target

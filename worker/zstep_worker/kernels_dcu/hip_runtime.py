@@ -236,6 +236,19 @@ class DcuHipKernelLibrary:
         ]
         self._lib.zstep_dcu_hsw_allreduce_2shot_bf16.restype = ci
 
+        self._lib.zstep_dcu_hsw_allreduce_2shot_db_bf16.argtypes = [
+            vp,
+            vp,
+            vpp,
+            u32pp,
+            ci,
+            ci,
+            ci,
+            ci,
+            vp,
+        ]
+        self._lib.zstep_dcu_hsw_allreduce_2shot_db_bf16.restype = ci
+
         self._lib.zstep_dcu_hsw_allreduce_rmsnorm_bf16.argtypes = [
             vp,
             vp,
