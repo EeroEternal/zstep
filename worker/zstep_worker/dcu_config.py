@@ -10,9 +10,10 @@ BW1000 policy JSON keys. Defaults are calibrated directly from 8x BW1000_H (`gfx
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Protocol
 
 from zstep_worker.policy_artifact import (
     PolicyLoadResult,
@@ -307,3 +308,67 @@ def should_use_dcu_skinny_gemv(
         return False
     effective_max_m = min(2, cfg.skinny_gemv_max_m) if k_in < 2048 else cfg.skinny_gemv_max_m
     return m_rows <= effective_max_m
+
+
+def clamp_mtp_avail_k(
+    page_table_row: Sequence[int],
+    last_pos: int,
+    requested_k: int,
+    *,
+    dummy_page: int,
+    num_kv_pages: int,
+    page_size: int = 16,
+) -> int:
+    """Clamp MTP draft length `avail_k` so tail steps never write into `dummy_page`.
+
+    Step `0` reads/writes at `last_pos` (already allocated by target forward). Tail steps
+    `s_i in 1..requested_k-1` write KV at `pos = last_pos + s_i`, which requires a valid
+    allocated physical page (`0 <= phys_page < num_kv_pages` and `!= dummy_page`).
+    """
+    if requested_k <= 1:
+        return requested_k
+    max_pages = len(page_table_row)
+    allowed = 1
+    for s_i in range(1, requested_k):
+        page_idx = (last_pos + s_i) // page_size
+        if page_idx >= max_pages:
+            break
+        phys_page = int(page_table_row[page_idx])
+        if phys_page == dummy_page or phys_page < 0 or phys_page >= num_kv_pages:
+            break
+        allowed = s_i + 1
+    return allowed
+
+
+class _SyncEvent(Protocol):
+    """Minimal event interface satisfied by `torch.cuda.Event` and CPU test doubles."""
+
+    def record(self) -> object: ...
+    def synchronize(self) -> object: ...
+
+
+class AsyncH2DRingTracker:
+    """Event-guarded ring slot allocator preventing CPU overwrite of in-flight pinned H2D DMA."""
+
+    def __init__(self, events: Sequence[_SyncEvent]) -> None:
+        if len(events) < 1:
+            raise ValueError("AsyncH2DRingTracker requires at least 1 event slot")
+        self._events = tuple(events)
+        self._size = len(self._events)
+        self._next_idx = 0
+        self._in_use = [False] * self._size
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def acquire(self) -> int:
+        slot = self._next_idx
+        self._next_idx = (slot + 1) % self._size
+        if self._in_use[slot]:
+            self._events[slot].synchronize()
+        self._in_use[slot] = True
+        return slot
+
+    def record(self, slot: int) -> None:
+        self._events[slot].record()
