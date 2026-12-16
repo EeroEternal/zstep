@@ -625,9 +625,9 @@ impl ServeArgs {
             })?,
             None if explicit_soft_pin_depth => zs_scheduler::PrefixEvictionPolicy::RecencySoftPin,
             // Wave 36A 8x5090 5-phase ablation: StrictLru (still honoring explicit control-plane
-            // PinRoot / BranchAcquire entries) cut P2 4x74K unhit active-tail mis-evictions by
-            // 94.5% (145 -> 8, 4/4 tails warm), P3 shared hot recomp by 51.1%, and P4 agent20
-            // c=4 recomp by 60.5% (99,471 -> 39,337, Output TPS +10.2%).
+            // PinRoot / BranchAcquire entries) cut P2 4x74K unhit leaf evictions by 94.5%
+            // (145 -> 8, preserving 4/4 warm active tails at 73.7K), P3 shared hot recomp by
+            // 51.1%, and P4 agent20 c=4 recomp by 60.5% (99,471 -> 39,337, Output TPS +10.2%).
             None => zs_scheduler::PrefixEvictionPolicy::StrictLru,
         };
         let kv_events_endpoint = values
