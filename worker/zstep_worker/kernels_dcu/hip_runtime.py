@@ -274,7 +274,7 @@ class DcuHipKernelLibrary:
         self._lib.zstep_dcu_qwen35_conv1d_decode_bf16.restype = ci
 
         self._lib.zstep_dcu_qwen35_conv1d_prefill_bf16.argtypes = [
-            vp, vp, vp, i32p, i32p, i32p, vp, ci, ci, ci, vp
+            vp, vp, vp, i32p, i32p, i32p, vp, i32p, vp, ci, ci, ci, vp
         ]
         self._lib.zstep_dcu_qwen35_conv1d_prefill_bf16.restype = ci
 
@@ -289,7 +289,8 @@ class DcuHipKernelLibrary:
         self._lib.zstep_dcu_qwen35_gdn_decode_splitv_bf16.restype = ci
 
         self._lib.zstep_dcu_qwen35_gdn_prefill_reg_bf16.argtypes = [
-            vp, vp, f32p, f32p, vp, f32p, i32p, i32p, i32p, f32p, vp, ci, ci, ci, ci, ci, cf, ci, vp
+            vp, vp, f32p, f32p, vp, f32p, i32p, i32p, i32p, f32p, vp, i32p, f32p,
+            ci, ci, ci, ci, ci, cf, ci, vp
         ]
         self._lib.zstep_dcu_qwen35_gdn_prefill_reg_bf16.restype = ci
 
@@ -370,7 +371,8 @@ class DcuHipKernelLibrary:
         self._lib.zstep_dcu_qwen4_ple_ngram_lookup_decode_bf16.restype = ci
 
         self._lib.zstep_dcu_qwen4_ple_ngram_lookup_varlen_bf16.argtypes = [
-            i64p, i32p, i32p, i32p, i64p, i64p, i64p, i64p, vp, i64p, vp, ci64, ci64, ci64, ci, ci, vp
+            i64p, i32p, i32p, i32p, i64p, i64p, i64p, i64p, vp, i64p, vp, i32p, i64p,
+            ci64, ci64, ci64, ci, ci, vp
         ]
         self._lib.zstep_dcu_qwen4_ple_ngram_lookup_varlen_bf16.restype = ci
 
@@ -385,7 +387,7 @@ class DcuHipKernelLibrary:
         self._lib.zstep_dcu_qwen4_ple_dilated_conv1d_decode_bf16.restype = ci
 
         self._lib.zstep_dcu_qwen4_ple_dilated_conv1d_varlen_bf16.argtypes = [
-            vp, vp, vp, vp, vp, i32p, i32p, i32p, ci, vp
+            vp, vp, vp, vp, vp, i32p, i32p, i32p, i32p, vp, ci, vp
         ]
         self._lib.zstep_dcu_qwen4_ple_dilated_conv1d_varlen_bf16.restype = ci
 
@@ -401,7 +403,7 @@ class DcuHipKernelLibrary:
         self._lib.zstep_dcu_qwen4_qsa_idxk_decode_bf16.restype = ci
 
         self._lib.zstep_dcu_qwen4_qsa_idxk_varlen_bf16.argtypes = [
-            vp, i32p, i32p, i32p, i32p, vp, f32p, f32p, vp, vp, ci, ci, ci, ci, cf, vp
+            vp, i32p, i32p, i32p, i32p, vp, f32p, f32p, vp, vp, i32p, vp, ci, ci, ci, ci, cf, vp
         ]
         self._lib.zstep_dcu_qwen4_qsa_idxk_varlen_bf16.restype = ci
 
@@ -453,6 +455,19 @@ class DcuHipKernelLibrary:
             vp, i32p, vp, vp, f32p, vp, ci, ci, vp
         ]
         self._lib.zstep_dcu_qwen4_moe_grouped_combine_bf16.restype = ci
+
+        self._lib.zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16.argtypes = [
+            vp, vp, vp, ci, cf, vp
+        ]
+        self._lib.zstep_dcu_qwen4_ungrouped_gemma_rmsnorm_8192_bf16.restype = ci
+
+        self._lib.zstep_dcu_qwen4_mtp_fuse_residual_bf16.argtypes = [vp, vp, vp, ci, vp]
+        self._lib.zstep_dcu_qwen4_mtp_fuse_residual_bf16.restype = ci
+
+        self._lib.zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16.argtypes = [
+            vp, vp, i32p, ci, ci, vp
+        ]
+        self._lib.zstep_dcu_qwen4_copy_slot_idx_k_tail_bf16.restype = ci
 
     @property
     def raw(self) -> ctypes.CDLL:

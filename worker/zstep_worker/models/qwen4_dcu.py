@@ -47,8 +47,11 @@ from zstep_worker.kernels_dcu.hsw_collectives import HswP2pAllReduce
 from zstep_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
 from zstep_worker.models._qwen4_common import (
     QWEN4_DECODE_GRAPH_BUCKETS,
+    compute_qwen4_sample_capacity,
     select_qwen4_decode_bucket,
+    select_qwen4_verify_bucket,
 )
+from zstep_worker.models.qwen4_dcu_mtp import Qwen4DcuMtpDrafter
 from zstep_worker.sampler import SlotPenaltyState
 from zstep_worker.shm_bridge import (
     STEP_FLAG_DECODE_ONLY,
@@ -60,6 +63,13 @@ from zstep_worker.shm_bridge import (
     ShmBridge,
     StepHeader,
     StepPlanView,
+)
+from zstep_worker.spec_decode import (
+    VerifiedSequence,
+    compute_spec_scratch_pool_plan,
+    seq_results,
+    speculative_scratch_slot,
+    verify_batch,
 )
 
 QSA_DENSE_MAX_SEQ_LEN = 2051
@@ -236,6 +246,13 @@ class _LaunchedQwen4DcuStep:
     parity: int
     num_out: int
     sample_slots_out: list[int]
+    is_speculative: bool = False
+    token_ids_np: np.ndarray | None = None
+    positions_np: np.ndarray | None = None
+    slot_np: np.ndarray | None = None
+    query_start_np: np.ndarray | None = None
+    sample_rows_np: np.ndarray | None = None
+    restored_seq_indices: frozenset[int] = frozenset()
 
 
 def _build_half_rope_cos_sin(
@@ -311,16 +328,24 @@ class Qwen4DcuStepRunner:
         self.world_size = int(self.geometry.world_size)
         self.is_result_rank = self.rank == 0
         self.runtime_config = runtime_config
-        if int(getattr(runtime_config, "num_recurrent_checkpoints", 0)) > 0:
+        self.num_recurrent_checkpoints = max(
+            0, int(getattr(runtime_config, "num_recurrent_checkpoints", 0))
+        )
+        self.spec_method = str(getattr(runtime_config, "spec_method", "none")).strip().lower()
+        if self.spec_method not in ("none", "mtp"):
             raise RuntimeError(
-                "Automatic Prefix Caching (APC) recurrent state checkpointing is not yet supported "
-                "on Qwen4DcuStepRunner; pass --no-enable-prefix-caching"
+                f"Speculative decoding (spec_method={runtime_config.spec_method!r}) is not "
+                "supported on Qwen4DcuStepRunner (supported: 'none', 'mtp')"
             )
-        if str(getattr(runtime_config, "spec_method", "none")).strip().lower() != "none":
+        self.num_spec_tokens = (
+            int(getattr(runtime_config, "num_spec_tokens", 0)) if self.spec_method == "mtp" else 0
+        )
+        if self.spec_method == "mtp" and not (1 <= self.num_spec_tokens <= 3):
             raise RuntimeError(
-                f"Speculative decoding (spec_method={runtime_config.spec_method!r}) is not yet "
-                "supported on Qwen4DcuStepRunner"
+                f"Qwen4DcuStepRunner MTP requires num_spec_tokens in 1..=3, got {self.num_spec_tokens}"
             )
+        self.max_spec_batch_size = int(getattr(runtime_config, "max_spec_batch_size", 0))
+        self.spec_slots_per_seq = self.num_spec_tokens if self.spec_method == "mtp" else 0
         self.dcu_config: DcuRuntimeConfig = runtime_config.dcu
         self.cfg = Qwen4DcuModelConfig.from_model_dir(self.model_dir)
         self._closed = False
@@ -405,7 +430,30 @@ class Qwen4DcuStepRunner:
             self.cfg.max_position_embeddings,
             self.max_pages_per_seq * self.page_block_tokens,
         )
-        self.max_sample_rows = max(self.max_seqs, min(self.max_step_tokens, self.max_seqs * 2))
+        self.max_graph_bucket = max(
+            (b for b in QWEN4_DECODE_GRAPH_BUCKETS if b <= self.max_seqs and b <= self.max_step_tokens and b <= 128),
+            default=0,
+        )
+        self.max_sample_rows = compute_qwen4_sample_capacity(
+            self.max_seqs, self.max_step_tokens, self.num_spec_tokens
+        )
+        (
+            self.spec_scratch_seq_capacity,
+            self.verify_buckets,
+            self.max_spec_graph_bucket,
+        ) = compute_spec_scratch_pool_plan(
+            spec_method=self.spec_method,
+            max_seqs=self.max_seqs,
+            max_graph_bucket=self.max_graph_bucket,
+            max_verify_rows=min(self.max_step_tokens, self.max_sample_rows, 128),
+            num_spec_tokens=self.num_spec_tokens,
+            max_spec_batch_size=self.max_spec_batch_size,
+            decode_buckets=QWEN4_DECODE_GRAPH_BUCKETS,
+        )
+        self.num_cached_recurrent_slots = (
+            self.num_recurrent_checkpoints
+            + self.spec_scratch_seq_capacity * self.spec_slots_per_seq
+        )
 
         self.cos_gpu, self.sin_gpu = _build_half_rope_cos_sin(
             self.rotary_dim, self.max_model_len + 64, self.cfg.rope_theta, self.device
@@ -419,6 +467,9 @@ class Qwen4DcuStepRunner:
         self.layers: list[_LinearLayerWeights | _QsaLayerWeights] = []
         self._load_all_weights()
         self._allocate_caches_and_workspaces()
+        self.mtp_drafter: Qwen4DcuMtpDrafter | None = (
+            Qwen4DcuMtpDrafter(self) if self.spec_method == "mtp" else None
+        )
 
         self.start_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
         self.end_events = [torch.cuda.Event(enable_timing=True) for _ in range(2)]
@@ -427,6 +478,7 @@ class Qwen4DcuStepRunner:
         self._warmup_prefill_kernels()
 
         self.decode_graphs: dict[int, torch.cuda.CUDAGraph] = {}
+        self.verify_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.decode_graph_enabled = bool(self.dcu_config.enable_hip_graph)
         if self.decode_graph_enabled:
             self._capture_decode_graphs()
@@ -643,9 +695,87 @@ class Qwen4DcuStepRunner:
             conv_w=conv_w,
         )
 
-    def _load_all_weights(self) -> None:
+    def _open_weight_reader(self) -> _SafetensorSliceReader:
+        return _SafetensorSliceReader(self.model_dir)
+
+    def _load_qsa_layer(
+        self,
+        reader: _SafetensorSliceReader,
+        lp: str,
+        *,
+        layer_idx: int,
+        kv_idx: int,
+    ) -> _QsaLayerWeights:
         r = self.rank
         ws = self.world_size
+        attn_hc = self._load_hc(reader, f"{lp}attn_hyper_connection.", has_inject=True)
+        mlp_hc = self._load_hc(reader, f"{lp}mlp_hyper_connection.", has_inject=True)
+        moe = self._load_moe(reader, f"{lp}mlp.")
+        q_rows = self.n_q_local * 512
+        qp = reader.get_slice(f"{lp}self_attn.q_proj.weight")[
+            r * q_rows : (r + 1) * q_rows, :
+        ].to(self.device, dtype=torch.bfloat16)
+        if ws == 1:
+            kp = reader.get_slice(f"{lp}self_attn.k_proj.weight")[0:512, :].to(
+                self.device, dtype=torch.bfloat16
+            )
+            vp = reader.get_slice(f"{lp}self_attn.v_proj.weight")[0:512, :].to(
+                self.device, dtype=torch.bfloat16
+            )
+        else:
+            kv_head = r // max(1, ws // 2)
+            kp = reader.get_slice(f"{lp}self_attn.k_proj.weight")[
+                kv_head * 256 : (kv_head + 1) * 256, :
+            ].to(self.device, dtype=torch.bfloat16)
+            vp = reader.get_slice(f"{lp}self_attn.v_proj.weight")[
+                kv_head * 256 : (kv_head + 1) * 256, :
+            ].to(self.device, dtype=torch.bfloat16)
+        idx_qk = reader.get_slice(f"{lp}self_attn.indexer.index_qk_proj.weight")[:].to(
+            self.device, dtype=torch.bfloat16
+        )
+        w_qkv_idx = torch.cat([qp, kp, vp, idx_qk], dim=0).contiguous()
+        q_norm_w = (
+            reader.get_slice(f"{lp}self_attn.q_norm.weight")[:]
+            .to(self.device, dtype=torch.bfloat16)
+            .contiguous()
+        )
+        k_norm_w = (
+            reader.get_slice(f"{lp}self_attn.k_norm.weight")[:]
+            .to(self.device, dtype=torch.bfloat16)
+            .contiguous()
+        )
+        idx_q_norm_w = (
+            reader.get_slice(f"{lp}self_attn.indexer.q_layernorm.weight")[:]
+            .to(self.device, dtype=torch.bfloat16)
+            .contiguous()
+        )
+        idx_k_norm_w = (
+            reader.get_slice(f"{lp}self_attn.indexer.k_layernorm.weight")[:]
+            .to(self.device, dtype=torch.bfloat16)
+            .contiguous()
+        )
+        o_cols = self.n_q_local * 256
+        w_o_proj = (
+            reader.get_slice(f"{lp}self_attn.o_proj.weight")[:, r * o_cols : (r + 1) * o_cols]
+            .to(self.device, dtype=torch.bfloat16)
+            .contiguous()
+        )
+        return _QsaLayerWeights(
+            layer_idx=layer_idx,
+            kv_idx=kv_idx,
+            attn_hc=attn_hc,
+            mlp_hc=mlp_hc,
+            w_qkv_idx=w_qkv_idx,
+            q_norm_w=q_norm_w,
+            k_norm_w=k_norm_w,
+            idx_q_norm_w=idx_q_norm_w,
+            idx_k_norm_w=idx_k_norm_w,
+            w_o_proj=w_o_proj,
+            moe=moe,
+        )
+
+    def _load_all_weights(self) -> None:
+        r = self.rank
         reader = _SafetensorSliceReader(self.model_dir)
         pfx = reader.prefix
 
@@ -744,72 +874,8 @@ class Qwen4DcuStepRunner:
                 )
                 lin_idx += 1
             else:
-                q_rows = self.n_q_local * 512
-                qp = reader.get_slice(f"{lp}self_attn.q_proj.weight")[
-                    r * q_rows : (r + 1) * q_rows, :
-                ].to(self.device, dtype=torch.bfloat16)
-                if ws == 1:
-                    kp = reader.get_slice(f"{lp}self_attn.k_proj.weight")[0:512, :].to(
-                        self.device, dtype=torch.bfloat16
-                    )
-                    vp = reader.get_slice(f"{lp}self_attn.v_proj.weight")[0:512, :].to(
-                        self.device, dtype=torch.bfloat16
-                    )
-                else:
-                    kv_head = r // max(1, ws // 2)
-                    kp = reader.get_slice(f"{lp}self_attn.k_proj.weight")[
-                        kv_head * 256 : (kv_head + 1) * 256, :
-                    ].to(self.device, dtype=torch.bfloat16)
-                    vp = reader.get_slice(f"{lp}self_attn.v_proj.weight")[
-                        kv_head * 256 : (kv_head + 1) * 256, :
-                    ].to(self.device, dtype=torch.bfloat16)
-                idx_qk = reader.get_slice(f"{lp}self_attn.indexer.index_qk_proj.weight")[:].to(
-                    self.device, dtype=torch.bfloat16
-                )
-                w_qkv_idx = torch.cat([qp, kp, vp, idx_qk], dim=0).contiguous()
-
-                q_norm_w = (
-                    reader.get_slice(f"{lp}self_attn.q_norm.weight")[:]
-                    .to(self.device, dtype=torch.bfloat16)
-                    .contiguous()
-                )
-                k_norm_w = (
-                    reader.get_slice(f"{lp}self_attn.k_norm.weight")[:]
-                    .to(self.device, dtype=torch.bfloat16)
-                    .contiguous()
-                )
-                idx_q_norm_w = (
-                    reader.get_slice(f"{lp}self_attn.indexer.q_layernorm.weight")[:]
-                    .to(self.device, dtype=torch.bfloat16)
-                    .contiguous()
-                )
-                idx_k_norm_w = (
-                    reader.get_slice(f"{lp}self_attn.indexer.k_layernorm.weight")[:]
-                    .to(self.device, dtype=torch.bfloat16)
-                    .contiguous()
-                )
-                o_cols = self.n_q_local * 256
-                w_o_proj = (
-                    reader.get_slice(f"{lp}self_attn.o_proj.weight")[
-                        :, r * o_cols : (r + 1) * o_cols
-                    ]
-                    .to(self.device, dtype=torch.bfloat16)
-                    .contiguous()
-                )
                 self.layers.append(
-                    _QsaLayerWeights(
-                        layer_idx=layer_i,
-                        kv_idx=kv_idx,
-                        attn_hc=attn_hc,
-                        mlp_hc=mlp_hc,
-                        w_qkv_idx=w_qkv_idx,
-                        q_norm_w=q_norm_w,
-                        k_norm_w=k_norm_w,
-                        idx_q_norm_w=idx_q_norm_w,
-                        idx_k_norm_w=idx_k_norm_w,
-                        w_o_proj=w_o_proj,
-                        moe=moe,
-                    )
+                    self._load_qsa_layer(reader, lp, layer_idx=layer_i, kv_idx=kv_idx)
                 )
                 kv_idx += 1
 
@@ -847,6 +913,39 @@ class Qwen4DcuStepRunner:
         self.idx_k_comp_caches = torch.zeros(
             (n_qsa, self.num_kv_pages + 1, 4, 128), dtype=torch.bfloat16, device=dev
         )
+
+        # Unified recurrent checkpoint & speculative rollback pool (APC + MTP)
+        if self.num_cached_recurrent_slots > 0:
+            n_ckpt = self.num_cached_recurrent_slots
+            self.cached_conv_states: torch.Tensor | None = torch.zeros(
+                (n_lin, n_ckpt, self.gdn_conv_dim_local, 3), dtype=torch.bfloat16, device=dev
+            )
+            self.cached_ssm_states: torch.Tensor | None = torch.zeros(
+                (n_lin, n_ckpt, self.n_v_local, 128, 128), dtype=torch.float32, device=dev
+            )
+            self.cached_ple_tok_hist: torch.Tensor | None = torch.full(
+                (n_ckpt, 2), self.cfg.eos_token_id, dtype=torch.int64, device=dev
+            )
+            self.cached_ple_conv_state: torch.Tensor | None = torch.zeros(
+                (n_ckpt, 8192, 9), dtype=torch.bfloat16, device=dev
+            )
+            self.cached_idx_k_tails: torch.Tensor | None = torch.zeros(
+                (n_qsa, n_ckpt, 3, 128), dtype=torch.bfloat16, device=dev
+            )
+            self.save_slot_ids_cpu: torch.Tensor | None = torch.full(
+                (2, mt), -1, dtype=torch.int32, pin_memory=True
+            )
+            self.save_slot_ids_gpu: torch.Tensor | None = torch.full(
+                (mt,), -1, dtype=torch.int32, device=dev
+            )
+        else:
+            self.cached_conv_states = None
+            self.cached_ssm_states = None
+            self.cached_ple_tok_hist = None
+            self.cached_ple_conv_state = None
+            self.cached_idx_k_tails = None
+            self.save_slot_ids_cpu = None
+            self.save_slot_ids_gpu = None
 
         # Step metadata staging (pinned CPU + persistent GPU)
         self.token_ids_cpu = torch.zeros((mt,), dtype=torch.int64, pin_memory=True)
@@ -1074,6 +1173,68 @@ class Qwen4DcuStepRunner:
         if err != 0:
             raise RuntimeError(f"hc_up_gate_mean failed: hipError_t={err}")
 
+    def _restore_recurrent_checkpoints(
+        self,
+        restore_pairs: list[tuple[int, int]],
+        *,
+        fresh_slots: list[int] | None = None,
+    ) -> None:
+        """Restore GDN/Conv/PLE/QSA-tail recurrent states from APC checkpoints into live slots."""
+        if restore_pairs:
+            if (
+                self.cached_conv_states is None
+                or self.cached_ssm_states is None
+                or self.cached_ple_tok_hist is None
+                or self.cached_ple_conv_state is None
+                or self.cached_idx_k_tails is None
+            ):
+                raise RuntimeError("APC checkpoint restore requested without cached recurrent pools")
+            for live_slot, ckpt_slot in restore_pairs:
+                if not (0 <= live_slot < self.max_seqs):
+                    raise RuntimeError(
+                        f"[APC-Restore-01] Invalid live_slot={live_slot} (max_seqs={self.max_seqs})"
+                    )
+                if not (0 <= ckpt_slot < self.num_cached_recurrent_slots):
+                    raise RuntimeError(
+                        f"[APC-Restore-01] Invalid ckpt_slot={ckpt_slot} "
+                        f"(capacity={self.num_cached_recurrent_slots})"
+                    )
+            if len(restore_pairs) == 1:
+                dst_s, src_c = restore_pairs[0]
+                self.conv_states[:, dst_s].copy_(self.cached_conv_states[:, src_c])
+                self.ssm_states[:, dst_s].copy_(self.cached_ssm_states[:, src_c])
+                self.ple_tok_hist[dst_s].copy_(self.cached_ple_tok_hist[src_c])
+                self.ple_conv_state[dst_s].copy_(self.cached_ple_conv_state[src_c])
+                self.idx_k_tails[:, dst_s].copy_(self.cached_idx_k_tails[:, src_c])
+            else:
+                src_idx = torch.tensor(
+                    [src_c for _, src_c in restore_pairs], dtype=torch.int64, device=self.device
+                )
+                dst_idx = torch.tensor(
+                    [dst_s for dst_s, _ in restore_pairs], dtype=torch.int64, device=self.device
+                )
+                self.conv_states.index_copy_(
+                    1, dst_idx, self.cached_conv_states.index_select(1, src_idx)
+                )
+                self.ssm_states.index_copy_(
+                    1, dst_idx, self.cached_ssm_states.index_select(1, src_idx)
+                )
+                self.ple_tok_hist.index_copy_(
+                    0, dst_idx, self.cached_ple_tok_hist.index_select(0, src_idx)
+                )
+                self.ple_conv_state.index_copy_(
+                    0, dst_idx, self.cached_ple_conv_state.index_select(0, src_idx)
+                )
+                self.idx_k_tails.index_copy_(
+                    1, dst_idx, self.cached_idx_k_tails.index_select(1, src_idx)
+                )
+        if fresh_slots:
+            if len(fresh_slots) == 1:
+                self.ssm_states[:, fresh_slots[0]].zero_()
+            else:
+                fresh_idx = torch.tensor(fresh_slots, dtype=torch.int64, device=self.device)
+                self.ssm_states[:, fresh_idx].zero_()
+
     def _run_ple_layer(
         self,
         hyper: torch.Tensor,
@@ -1083,6 +1244,7 @@ class Qwen4DcuStepRunner:
         num_active_rows: int,
         is_decode: bool,
         skip_collectives: bool,
+        has_save_slots: bool = False,
         stream_ptr: ctypes.c_void_p,
     ) -> None:
         assert self._lib is not None and self.ple is not None
@@ -1124,6 +1286,16 @@ class Qwen4DcuStepRunner:
             )
         else:
             qsl_ptr = ctypes.cast(ctypes.c_void_p(int(self.query_start_loc_gpu.data_ptr())), i32p)
+            save_ptr = (
+                ctypes.cast(ctypes.c_void_p(int(self.save_slot_ids_gpu.data_ptr())), i32p)
+                if (has_save_slots and self.save_slot_ids_gpu is not None)
+                else ctypes.cast(ctypes.c_void_p(0), i32p)
+            )
+            cached_hist_ptr = (
+                ctypes.cast(ctypes.c_void_p(int(self.cached_ple_tok_hist.data_ptr())), i64p)
+                if (has_save_slots and self.cached_ple_tok_hist is not None)
+                else ctypes.cast(ctypes.c_void_p(0), i64p)
+            )
             err = int(
                 raw.zstep_dcu_qwen4_ple_ngram_lookup_varlen_bf16(
                     tok_ptr,
@@ -1137,6 +1309,8 @@ class Qwen4DcuStepRunner:
                     ctypes.c_void_p(int(ple.ngram_shard.data_ptr())),
                     mix_ptr,
                     ctypes.c_void_p(int(ple_dst.data_ptr())),
+                    save_ptr,
+                    cached_hist_ptr,
                     int(ple.row_start),
                     int(ple.row_end),
                     int(self.cfg.eos_token_id),
@@ -1233,6 +1407,16 @@ class Qwen4DcuStepRunner:
             )
         else:
             qsl_ptr = ctypes.cast(ctypes.c_void_p(int(self.query_start_loc_gpu.data_ptr())), i32p)
+            save_ptr = (
+                ctypes.cast(ctypes.c_void_p(int(self.save_slot_ids_gpu.data_ptr())), i32p)
+                if (has_save_slots and self.save_slot_ids_gpu is not None)
+                else ctypes.cast(ctypes.c_void_p(0), i32p)
+            )
+            cached_conv_ptr = (
+                ctypes.c_void_p(int(self.cached_ple_conv_state.data_ptr()))
+                if (has_save_slots and self.cached_ple_conv_state is not None)
+                else ctypes.c_void_p(0)
+            )
             err = int(
                 raw.zstep_dcu_qwen4_ple_dilated_conv1d_varlen_bf16(
                     ctypes.c_void_p(int(gvn.data_ptr())),
@@ -1243,6 +1427,8 @@ class Qwen4DcuStepRunner:
                     qsl_ptr,
                     pos_ptr,
                     req_ptr,
+                    save_ptr,
+                    cached_conv_ptr,
                     num_seqs,
                     stream_ptr,
                 )
@@ -1259,6 +1445,7 @@ class Qwen4DcuStepRunner:
         num_seqs: int,
         seq_len: int,
         all_fresh: bool,
+        wy_chunk_saves: dict[int, list[tuple[int, int]]] | None = None,
         stream_ptr: ctypes.c_void_p,
     ) -> None:
         """Chunkwise WY (`C=64`) BF16 Matrix Core GDN prefill (`output_gate_type='sigmoid'`)."""
@@ -1354,6 +1541,11 @@ class Qwen4DcuStepRunner:
             o_chunk.baddbmm_(qk_v[:, c], u_tilde)
             o_v[:, c].copy_(o_chunk)
             s.mul_(g_dec_v[:, c]).add_(torch.bmm(u_tilde.transpose(1, 2), k_sc_v[:, c]))
+            if wy_chunk_saves and c in wy_chunk_saves and self.cached_ssm_states is not None:
+                s_view = s.view(num_seqs, n_v, 128, 128)
+                cached_layer = self.cached_ssm_states[layer.state_idx]
+                for seq_idx, ckpt_slot in wy_chunk_saves[c]:
+                    cached_layer[ckpt_slot].copy_(s_view[seq_idx])
 
         ssm_st.index_copy_(0, seq_slots_g, s.view(num_seqs, n_v, 128, 128))
 
@@ -1593,6 +1785,9 @@ class Qwen4DcuStepRunner:
         skip_collectives: bool = False,
         prefill_uniform_len: int = 0,
         prefill_all_fresh: bool = False,
+        has_save_slots: bool = False,
+        save_chunk_aligned: bool = False,
+        wy_chunk_saves: dict[int, list[tuple[int, int]]] | None = None,
     ) -> torch.Tensor:
         assert self._lib is not None
         raw = self._lib.raw
@@ -1663,6 +1858,7 @@ class Qwen4DcuStepRunner:
                     num_active_rows=num_active_rows,
                     is_decode=is_decode,
                     skip_collectives=skip_collectives,
+                    has_save_slots=has_save_slots,
                     stream_ptr=stream_ptr,
                 )
                 err = int(
@@ -1754,6 +1950,16 @@ class Qwen4DcuStepRunner:
                     if err != 0:
                         raise RuntimeError(f"gdn_decode failed: hipError_t={err}")
                 else:
+                    save_ptr = (
+                        ctypes.cast(ctypes.c_void_p(int(self.save_slot_ids_gpu.data_ptr())), i32p)
+                        if (has_save_slots and self.save_slot_ids_gpu is not None)
+                        else ctypes.cast(ctypes.c_void_p(0), i32p)
+                    )
+                    cached_conv_ptr = (
+                        ctypes.c_void_p(int(self.cached_conv_states[layer.state_idx].data_ptr()))
+                        if (has_save_slots and self.cached_conv_states is not None)
+                        else ctypes.c_void_p(0)
+                    )
                     err = int(
                         raw.zstep_dcu_qwen35_conv1d_prefill_bf16(
                             ctypes.c_void_p(int(qkvzba.data_ptr())),
@@ -1763,6 +1969,8 @@ class Qwen4DcuStepRunner:
                             pos_ptr,
                             req_ptr,
                             ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
+                            save_ptr,
+                            cached_conv_ptr,
                             stride_qkvzba,
                             self.gdn_conv_dim_local,
                             num_seqs,
@@ -1775,6 +1983,7 @@ class Qwen4DcuStepRunner:
                         prefill_uniform_len >= 64
                         and (prefill_uniform_len & 63) == 0
                         and num_seqs * prefill_uniform_len == num_active_rows
+                        and ((not has_save_slots) or save_chunk_aligned)
                     )
                     if use_wy:
                         self._run_gdn_prefill_wy(
@@ -1784,9 +1993,20 @@ class Qwen4DcuStepRunner:
                             num_seqs=num_seqs,
                             seq_len=prefill_uniform_len,
                             all_fresh=prefill_all_fresh,
+                            wy_chunk_saves=wy_chunk_saves,
                             stream_ptr=stream_ptr,
                         )
                     else:
+                        cached_ssm_ptr = (
+                            ctypes.cast(
+                                ctypes.c_void_p(
+                                    int(self.cached_ssm_states[layer.state_idx].data_ptr())
+                                ),
+                                f32p,
+                            )
+                            if (has_save_slots and self.cached_ssm_states is not None)
+                            else ctypes.cast(ctypes.c_void_p(0), f32p)
+                        )
                         err = int(
                             raw.zstep_dcu_qwen35_gdn_prefill_reg_bf16(
                                 ctypes.c_void_p(int(self.qkv_conv_buf.data_ptr())),
@@ -1800,6 +2020,8 @@ class Qwen4DcuStepRunner:
                                 req_ptr,
                                 ctypes.cast(ctypes.c_void_p(int(self.gdn_raw_out_buf.data_ptr())), f32p),
                                 ctypes.c_void_p(int(self.lin_normed_buf.data_ptr())),
+                                save_ptr,
+                                cached_ssm_ptr,
                                 stride_qkvzba,
                                 self.n_k_local,
                                 self.n_v_local,
@@ -1890,6 +2112,16 @@ class Qwen4DcuStepRunner:
                         )
                     )
                 else:
+                    save_ptr = (
+                        ctypes.cast(ctypes.c_void_p(int(self.save_slot_ids_gpu.data_ptr())), i32p)
+                        if (has_save_slots and self.save_slot_ids_gpu is not None)
+                        else ctypes.cast(ctypes.c_void_p(0), i32p)
+                    )
+                    cached_tail_ptr = (
+                        ctypes.c_void_p(int(self.cached_idx_k_tails[layer.kv_idx].data_ptr()))
+                        if (has_save_slots and self.cached_idx_k_tails is not None)
+                        else ctypes.c_void_p(0)
+                    )
                     err = int(
                         raw.zstep_dcu_qwen4_qsa_idxk_varlen_bf16(
                             ctypes.c_void_p(int(qkv_idx.data_ptr())),
@@ -1902,6 +2134,8 @@ class Qwen4DcuStepRunner:
                             sin_ptr,
                             ctypes.c_void_p(int(idx_tail.data_ptr())),
                             ctypes.c_void_p(int(idx_comp.data_ptr())),
+                            save_ptr,
+                            cached_tail_ptr,
                             int(qkv_idx.stride(0)),
                             self.max_pages_per_seq,
                             self.idx_k_offset,
@@ -2278,8 +2512,145 @@ class Qwen4DcuStepRunner:
                 h_g = self._forward_backbone(rows=b, num_seqs=b, num_active_rows=b, is_decode=True)
                 self._sample_rows_into_argmax(h_g, None, b)
             self.decode_graphs[b] = g
+
+        if self.spec_method == "mtp" and self.verify_buckets and self.save_slot_ids_gpu is not None:
+            width = self.num_spec_tokens + 1
+            for vb in self.verify_buckets:
+                v_rows = vb * width
+                if v_rows > self.max_step_tokens or v_rows > self.max_sample_rows:
+                    continue
+                self.token_ids_gpu[:v_rows].zero_()
+                pos_arr = torch.arange(width, dtype=torch.int32, device=self.device).repeat(vb)
+                self.positions_gpu[:v_rows].copy_(pos_arr)
+                self.vis_lens_gpu[:v_rows].copy_(pos_arr + 1)
+                self.req_slots_gpu[:v_rows].fill_(self.dummy_slot)
+                self.query_start_loc_gpu[: vb + 1].copy_(
+                    torch.arange(0, v_rows + 1, width, dtype=torch.int32, device=self.device)
+                )
+                self.save_slot_ids_gpu[:v_rows].fill_(-1)
+                self.page_table_gpu[self.dummy_slot].fill_(self.dummy_page)
+                with torch.cuda.stream(capture_stream):
+                    h_v = self._forward_backbone(
+                        rows=v_rows,
+                        num_seqs=vb,
+                        num_active_rows=v_rows,
+                        is_decode=False,
+                        has_save_slots=True,
+                        save_chunk_aligned=False,
+                    )
+                    self._sample_rows_into_argmax(h_v, None, v_rows)
+                capture_stream.synchronize()
+
+                vg = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(vg, pool=graph_pool, stream=capture_stream):
+                    h_vg = self._forward_backbone(
+                        rows=v_rows,
+                        num_seqs=vb,
+                        num_active_rows=v_rows,
+                        is_decode=False,
+                        has_save_slots=True,
+                        save_chunk_aligned=False,
+                    )
+                    self._sample_rows_into_argmax(h_vg, None, v_rows)
+                self.verify_graphs[vb] = vg
+
+        if self.mtp_drafter is not None:
+            self.mtp_drafter.capture_graphs(graph_pool, capture_stream)
+
         capture_stream.synchronize()
         torch.cuda.synchronize(self.device)
+
+    def _speculative_scratch_slot(self, batch_index: int, accepted: int) -> int:
+        return speculative_scratch_slot(
+            num_recurrent_checkpoints=self.num_recurrent_checkpoints,
+            spec_slots_per_seq=self.spec_slots_per_seq,
+            spec_scratch_seq_capacity=self.spec_scratch_seq_capacity,
+            num_cached_recurrent_slots=self.num_cached_recurrent_slots,
+            batch_index=batch_index,
+            accepted=accepted,
+        )
+
+    def _plan_speculative_rollbacks(
+        self, verified: list[VerifiedSequence]
+    ) -> list[tuple[VerifiedSequence, int]]:
+        """Atomically validate all verified sequences and resolve `(seq, scratch_slot)` pairs."""
+        plan: list[tuple[VerifiedSequence, int]] = []
+        for sequence in verified:
+            if not (0 <= sequence.req_slot < self.max_seqs):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Invalid rollback target req_slot={sequence.req_slot} "
+                    f"(expected 0..<{self.max_seqs})"
+                )
+            num_rows = len(sequence.rows)
+            num_drafts = num_rows - 1
+            num_accepted = len(sequence.accepted_tokens)
+            if num_drafts == 0:
+                continue
+            if not (1 <= num_rows <= self.spec_slots_per_seq + 1):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Verified seq batch_index={sequence.batch_index} has "
+                    f"rows={num_rows} outside 1..={self.spec_slots_per_seq + 1}"
+                )
+            if not (1 <= num_accepted <= num_rows):
+                raise RuntimeError(
+                    f"[Spec-Scratch-01] Verified seq batch_index={sequence.batch_index} has "
+                    f"accepted={num_accepted} outside 1..={num_rows}"
+                )
+            if num_accepted == num_rows:
+                continue
+            slot = self._speculative_scratch_slot(sequence.batch_index, num_accepted)
+            plan.append((sequence, slot))
+        return plan
+
+    def _rollback_recurrent_states(self, verified: list[VerifiedSequence]) -> None:
+        rollback_plan = self._plan_speculative_rollbacks(verified)
+        if not rollback_plan:
+            return
+        restore_pairs = [(seq.req_slot, scratch_slot) for seq, scratch_slot in rollback_plan]
+        self._restore_recurrent_checkpoints(restore_pairs)
+
+    def _speculative_results(self, step: _LaunchedQwen4DcuStep) -> list[SeqResult]:
+        assert step.token_ids_np is not None
+        assert step.positions_np is not None
+        assert step.slot_np is not None
+        assert step.query_start_np is not None
+        assert step.sample_rows_np is not None
+        toks_np = self._out_tokens_np[step.parity][: step.num_out, 0]
+        lps_np = self._out_logprobs_np[step.parity][: step.num_out, 0]
+        verified = verify_batch(
+            predictions=toks_np,
+            logprob_bits=lps_np,
+            token_ids=step.token_ids_np,
+            sample_rows=step.sample_rows_np,
+            query_start_loc=step.query_start_np,
+            req_slot_ids=step.slot_np,
+        )
+        self._rollback_recurrent_states(verified)
+        if verified:
+            n_v = len(verified)
+            self.slots_cpu[:n_v].numpy()[:] = np.asarray(
+                [seq.req_slot for seq in verified], dtype=np.int64
+            )
+            self.slots_gpu[:n_v].copy_(self.slots_cpu[:n_v], non_blocking=True)
+            acc_last = torch.tensor(
+                [int(seq.accepted_tokens[-1]) for seq in verified],
+                dtype=torch.int64,
+                device=self.device,
+            )
+            self.slot_last_tok_gpu.index_copy_(0, self.slots_gpu[:n_v], acc_last)
+
+        drafts: dict[int, list[int]] = {}
+        if self.mtp_drafter is not None:
+            drafts = self.mtp_drafter.draft(
+                verified,
+                token_ids=step.token_ids_np,
+                positions=step.positions_np,
+                req_slot_ids=step.slot_np,
+                query_start_loc=step.query_start_np,
+                target_hidden=self.hyper_buf,
+                apc_restored_seq_indices=step.restored_seq_indices,
+            )
+        return seq_results(verified, drafts) if self.is_result_rank else []
 
     @torch.inference_mode()
     def launch(self, plan: StepPlanView, header: StepHeader) -> _LaunchedQwen4DcuStep | None:
@@ -2293,19 +2664,18 @@ class Qwen4DcuStepRunner:
         self.start_events[parity].record()
 
         flags = int(header.flags)
-        if int(getattr(header, "is_dspark_verify", 0)) != 0:
+        is_spec_step = int(getattr(header, "is_dspark_verify", 0)) != 0
+        if is_spec_step and self.spec_method != "mtp":
             raise RuntimeError(
-                "Speculative verification steps are not yet supported on Qwen4DcuStepRunner"
+                "Speculative verification steps require --speculative-method mtp on Qwen4DcuStepRunner"
             )
         is_decode = bool(flags & STEP_FLAG_DECODE_ONLY) and total_tokens == num_seqs
-        if not is_decode and int(getattr(self.runtime_config, "num_recurrent_checkpoints", 0)) > 0:
-            if bool(np.any(plan.compressor_slot_ids(num_seqs) >= 0)) or bool(
-                np.any(plan.replay_mask(total_tokens) != 0xFF)
-            ):
-                raise RuntimeError(
-                    "Automatic Prefix Caching (APC) state save/restore is not yet supported on "
-                    "Qwen4DcuStepRunner; pass --no-enable-prefix-caching"
-                )
+        is_spec_verify = (
+            is_spec_step
+            and (not is_decode)
+            and num_sample == total_tokens
+            and total_tokens > num_seqs
+        )
         use_dev_tok = bool(flags & STEP_FLAG_DEVICE_TOKENS) and is_decode
         is_sampling = bool(flags & STEP_FLAG_SAMPLING)
         is_penalty = bool(flags & STEP_FLAG_PENALTY)
@@ -2330,7 +2700,25 @@ class Qwen4DcuStepRunner:
         use_decode_graph = (
             bucket > 0 and bucket in self.decode_graphs and num_sample == num_seqs
         )
-        copy_rows = bucket if use_decode_graph else total_tokens
+        verify_width = self.num_spec_tokens + 1 if self.spec_method == "mtp" else 0
+        seq_token_lens = q_start_np[1:] - q_start_np[:-1]
+        v_bucket = (
+            select_qwen4_verify_bucket(num_seqs, self.verify_graphs)
+            if (
+                is_spec_verify
+                and self.decode_graph_enabled
+                and verify_width > 1
+                and int(seq_token_lens.min()) == verify_width
+                and int(seq_token_lens.max()) == verify_width
+            )
+            else 0
+        )
+        use_verify_graph = v_bucket > 0 and v_bucket in self.verify_graphs
+        copy_rows = (
+            bucket
+            if use_decode_graph
+            else (v_bucket * verify_width if use_verify_graph else total_tokens)
+        )
 
         seq_slots_np = slot_np[q_start_np[:-1]]
         if use_dev_tok:
@@ -2354,7 +2742,13 @@ class Qwen4DcuStepRunner:
         p_c = self.positions_cpu[:copy_rows].numpy()
         p_c[:total_tokens] = pos_np
         if copy_rows > total_tokens:
-            p_c[total_tokens:copy_rows] = 0
+            if use_verify_graph:
+                pad_seqs = v_bucket - num_seqs
+                p_c[total_tokens:copy_rows] = np.tile(
+                    np.arange(verify_width, dtype=np.int32), pad_seqs
+                )
+            else:
+                p_c[total_tokens:copy_rows] = 0
         self.positions_gpu[:copy_rows].copy_(self.positions_cpu[:copy_rows], non_blocking=True)
 
         v_c = self.vis_lens_cpu[:copy_rows].numpy()
@@ -2363,7 +2757,10 @@ class Qwen4DcuStepRunner:
         else:
             v_c[:total_tokens] = pos_np + 1
         if copy_rows > total_tokens:
-            v_c[total_tokens:copy_rows] = 2
+            if use_verify_graph:
+                v_c[total_tokens:copy_rows] = p_c[total_tokens:copy_rows] + 1
+            else:
+                v_c[total_tokens:copy_rows] = 2
         self.vis_lens_gpu[:copy_rows].copy_(self.vis_lens_cpu[:copy_rows], non_blocking=True)
 
         rs_c = self.req_slots_cpu[:copy_rows].numpy()
@@ -2380,23 +2777,130 @@ class Qwen4DcuStepRunner:
 
         prefill_uniform_len = 0
         prefill_all_fresh = False
+        has_any_save = False
+        save_chunk_aligned = False
+        wy_chunk_saves: dict[int, list[tuple[int, int]]] | None = None
+        restored_seq_indices: frozenset[int] = frozenset()
         if not is_decode:
-            qsl_c = self.query_start_loc_cpu[: num_seqs + 1].numpy()
-            qsl_c[:] = q_start_np
-            self.query_start_loc_gpu[: num_seqs + 1].copy_(
-                self.query_start_loc_cpu[: num_seqs + 1], non_blocking=True
-            )
-            self.prefill_seq_slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
-            self.prefill_seq_slots_gpu[:num_seqs].copy_(
-                self.prefill_seq_slots_cpu[:num_seqs], non_blocking=True
-            )
-            seq_token_lens = q_start_np[1:] - q_start_np[:-1]
-            if int(seq_token_lens.min()) == int(seq_token_lens.max()) and int(seq_token_lens[0]) > 0:
-                prefill_uniform_len = int(seq_token_lens[0])
-                prefill_all_fresh = bool((pos_np[q_start_np[:-1]] == 0).all())
+            if use_verify_graph:
+                qsl_c = self.query_start_loc_cpu[: v_bucket + 1].numpy()
+                qsl_c[:] = np.arange(0, copy_rows + 1, verify_width, dtype=np.int32)
+                self.query_start_loc_gpu[: v_bucket + 1].copy_(
+                    self.query_start_loc_cpu[: v_bucket + 1], non_blocking=True
+                )
+            else:
+                qsl_c = self.query_start_loc_cpu[: num_seqs + 1].numpy()
+                qsl_c[:] = q_start_np
+                self.query_start_loc_gpu[: num_seqs + 1].copy_(
+                    self.query_start_loc_cpu[: num_seqs + 1], non_blocking=True
+                )
+                self.prefill_seq_slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
+                self.prefill_seq_slots_gpu[:num_seqs].copy_(
+                    self.prefill_seq_slots_cpu[:num_seqs], non_blocking=True
+                )
+                if int(seq_token_lens.min()) == int(seq_token_lens.max()) and int(seq_token_lens[0]) > 0:
+                    prefill_uniform_len = int(seq_token_lens[0])
+                    prefill_all_fresh = bool((pos_np[q_start_np[:-1]] == 0).all())
+
+            if (
+                is_spec_verify
+                and self.save_slot_ids_cpu is not None
+                and self.save_slot_ids_gpu is not None
+            ):
+                if num_seqs > self.spec_scratch_seq_capacity:
+                    raise RuntimeError(
+                        f"[Spec-Scratch-01] Verify batch num_seqs={num_seqs} exceeds "
+                        f"spec_scratch_seq_capacity={self.spec_scratch_seq_capacity}"
+                    )
+                save_dest = self.save_slot_ids_cpu[parity, :copy_rows].numpy()
+                save_dest.fill(-1)
+                for seq_idx in range(num_seqs):
+                    begin = int(q_start_np[seq_idx])
+                    end = int(q_start_np[seq_idx + 1])
+                    seq_rows = end - begin
+                    if not (1 <= seq_rows <= self.spec_slots_per_seq + 1):
+                        raise RuntimeError(
+                            f"[Spec-Scratch-01] Verify seq_idx={seq_idx} rows={seq_rows} "
+                            f"outside 1..={self.spec_slots_per_seq + 1}"
+                        )
+                    for row in range(begin, end - 1):
+                        save_dest[row] = self._speculative_scratch_slot(seq_idx, row - begin + 1)
+                self.save_slot_ids_gpu[:copy_rows].copy_(
+                    self.save_slot_ids_cpu[parity, :copy_rows], non_blocking=True
+                )
+                has_any_save = True
+            elif (
+                (not is_spec_verify)
+                and self.num_recurrent_checkpoints > 0
+                and self.save_slot_ids_cpu is not None
+                and self.save_slot_ids_gpu is not None
+            ):
+                restore_np = plan.compressor_slot_ids(num_seqs)
+                restored_seq_indices = frozenset(int(i) for i in np.flatnonzero(restore_np >= 0))
+                restore_pairs = [
+                    (int(seq_slots_np[i]), int(restore_np[i]))
+                    for i in range(num_seqs)
+                    if int(restore_np[i]) >= 0
+                ]
+                fresh_slots: list[int] | None = None
+                if not prefill_all_fresh and prefill_uniform_len >= 64 and (prefill_uniform_len & 63) == 0:
+                    fresh_slots = [
+                        int(seq_slots_np[i])
+                        for i in range(num_seqs)
+                        if int(pos_np[int(q_start_np[i])]) == 0
+                    ]
+                if restore_pairs or fresh_slots:
+                    self._restore_recurrent_checkpoints(restore_pairs, fresh_slots=fresh_slots)
+
+                save_np = plan.replay_mask(total_tokens).astype(np.int32)
+                save_dest = self.save_slot_ids_cpu[parity, :total_tokens].numpy()
+                save_dest[:] = np.where(save_np == 0xFF, -1, save_np)
+                save_positions = np.flatnonzero(save_dest >= 0)
+                has_any_save = bool(save_positions.size > 0)
+                if has_any_save:
+                    max_ckpt = int(save_dest[save_positions].max())
+                    if max_ckpt >= self.num_cached_recurrent_slots:
+                        raise RuntimeError(
+                            f"[APC-Save-01] Invalid save ckpt_slot={max_ckpt} "
+                            f"(capacity={self.num_cached_recurrent_slots})"
+                        )
+                    self.save_slot_ids_gpu[:total_tokens].copy_(
+                        self.save_slot_ids_cpu[parity, :total_tokens], non_blocking=True
+                    )
+                    seq_of_save = np.searchsorted(q_start_np, save_positions, side="right") - 1
+                    rel_of_save = save_positions - q_start_np[seq_of_save]
+                    save_chunk_aligned = bool(np.all((rel_of_save + 1) % 64 == 0))
+                    if save_chunk_aligned and prefill_uniform_len >= 64 and (prefill_uniform_len & 63) == 0:
+                        wy_chunk_saves = {}
+                        for idx_i in range(int(save_positions.size)):
+                            pos_idx = int(save_positions[idx_i])
+                            s_idx = int(seq_of_save[idx_i])
+                            rel = int(rel_of_save[idx_i])
+                            c_idx = (rel + 1) // 64 - 1
+                            ckpt_slot = int(save_dest[pos_idx])
+                            if not (0 <= ckpt_slot < self.num_cached_recurrent_slots):
+                                raise RuntimeError(
+                                    f"[APC-Save-01] Invalid save ckpt_slot={ckpt_slot} "
+                                    f"(capacity={self.num_cached_recurrent_slots})"
+                                )
+                            wy_chunk_saves.setdefault(c_idx, []).append((s_idx, ckpt_slot))
 
         if use_decode_graph:
             self.decode_graphs[bucket].replay()
+            if need_stochastic:
+                sample_slots_arr = np.asarray(
+                    [int(slot_np[int(r_i)]) for r_i in sample_rows_np], dtype=np.int32
+                )
+                self._apply_stochastic_sampling(
+                    plan=plan,
+                    local_logits=self.local_logits_buf[:num_sample],
+                    num_sample=num_sample,
+                    use_penalty=is_penalty,
+                    use_logit_mask=is_logit_mask,
+                    sample_slots_np=sample_slots_arr,
+                )
+        elif use_verify_graph:
+            self.verify_graphs[v_bucket].replay()
             if need_stochastic:
                 sample_slots_arr = np.asarray(
                     [int(slot_np[int(r_i)]) for r_i in sample_rows_np], dtype=np.int32
@@ -2417,10 +2921,13 @@ class Qwen4DcuStepRunner:
                 is_decode=is_decode,
                 prefill_uniform_len=prefill_uniform_len,
                 prefill_all_fresh=prefill_all_fresh,
+                has_save_slots=has_any_save,
+                save_chunk_aligned=save_chunk_aligned,
+                wy_chunk_saves=wy_chunk_saves,
             )
             if num_sample > 0:
                 sr_gpu: torch.Tensor | None = None
-                if not (is_decode and num_sample == total_tokens):
+                if not ((is_decode or is_spec_verify) and num_sample == total_tokens):
                     self.sample_rows_cpu[:num_sample].numpy()[:] = sample_rows_np
                     self.sample_rows_gpu[:num_sample].copy_(
                         self.sample_rows_cpu[:num_sample], non_blocking=True
@@ -2451,14 +2958,17 @@ class Qwen4DcuStepRunner:
 
         sample_slots_out = [int(slot_np[int(r_i)]) for r_i in sample_rows_np]
         if num_sample > 0:
-            self.slots_cpu[:num_sample].numpy()[:] = np.asarray(sample_slots_out, dtype=np.int64)
-            self.slots_gpu[:num_sample].copy_(self.slots_cpu[:num_sample], non_blocking=True)
-            self.slot_last_tok_gpu.index_copy_(
-                0,
-                self.slots_gpu[:num_sample],
-                self.out_tokens_gpu[:num_sample, 0].to(torch.int64),
-            )
-            if self.is_result_rank:
+            if not is_spec_verify:
+                self.slots_cpu[:num_sample].numpy()[:] = np.asarray(
+                    sample_slots_out, dtype=np.int64
+                )
+                self.slots_gpu[:num_sample].copy_(self.slots_cpu[:num_sample], non_blocking=True)
+                self.slot_last_tok_gpu.index_copy_(
+                    0,
+                    self.slots_gpu[:num_sample],
+                    self.out_tokens_gpu[:num_sample, 0].to(torch.int64),
+                )
+            if self.is_result_rank or is_spec_step:
                 self._out_tokens_cpu[parity][:num_sample].copy_(
                     self.out_tokens_gpu[:num_sample], non_blocking=True
                 )
@@ -2468,7 +2978,16 @@ class Qwen4DcuStepRunner:
 
         self.end_events[parity].record()
         return _LaunchedQwen4DcuStep(
-            parity=parity, num_out=num_sample, sample_slots_out=sample_slots_out
+            parity=parity,
+            num_out=num_sample,
+            sample_slots_out=sample_slots_out,
+            is_speculative=is_spec_step,
+            token_ids_np=tok_np.copy() if is_spec_step else None,
+            positions_np=pos_np.copy() if is_spec_step else None,
+            slot_np=slot_np.copy() if is_spec_step else None,
+            query_start_np=q_start_np.copy() if is_spec_step else None,
+            sample_rows_np=sample_rows_np.copy() if is_spec_step else None,
+            restored_seq_indices=restored_seq_indices,
         )
 
     @torch.inference_mode()
@@ -2478,7 +2997,11 @@ class Qwen4DcuStepRunner:
         p = step.parity
         self.end_events[p].synchronize()
         outputs: list[SeqResult] = []
-        if self.is_result_rank and step.num_out > 0:
+        if step.is_speculative:
+            outputs = self._speculative_results(step)
+            self.end_events[p].record()
+            self.end_events[p].synchronize()
+        elif self.is_result_rank and step.num_out > 0:
             toks_np = self._out_tokens_np[p]
             lps_np = self._out_logprobs_np[p]
             for i in range(step.num_out):
@@ -2506,6 +3029,11 @@ class Qwen4DcuStepRunner:
         self._closed = True
         if abort:
             self.signal_abort()
+        self.decode_graphs.clear()
+        self.verify_graphs.clear()
+        if self.mtp_drafter is not None:
+            self.mtp_drafter.close()
+            self.mtp_drafter = None
         with contextlib.suppress(Exception):
             self.collectives.close()
         if self.tp_group is not None and dist.is_initialized():

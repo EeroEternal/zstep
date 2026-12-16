@@ -568,9 +568,9 @@ impl ServeArgs {
             Some(
                 "--enable-prefix-caching is not yet supported for Qwen4 on Ascend backend; omit it or pass --no-enable-prefix-caching",
             )
-        } else if is_dcu_backend {
+        } else if is_dcu_backend && !is_qwen4 {
             Some(
-                "--enable-prefix-caching is not yet supported on Hygon DCU backend (GDN/Conv/PLE recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",
+                "--enable-prefix-caching is not yet supported on non-Qwen4 Hygon DCU models (GDN/Conv recurrent state restore unverified); omit it or pass --no-enable-prefix-caching",
             )
         } else {
             None
@@ -799,6 +799,7 @@ impl ServeArgs {
         let allow_stochastic_verify = ((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
             || (is_dsv41 && speculative_method == SpeculativeMethod::Dspark))
             && !is_ascend_backend
+            && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
         let speculative = SpeculativeConfig {
             method: speculative_method,
@@ -824,9 +825,12 @@ impl ServeArgs {
         if speculative_method == SpeculativeMethod::Mtp && (is_dsv41 || is_hy4) {
             return Err("--speculative-method mtp requires a Qwen3.5 or Qwen4 runner".to_owned());
         }
-        if is_dcu_backend && speculative.enabled() {
+        if is_dcu_backend
+            && speculative.enabled()
+            && !(is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
+        {
             return Err(format!(
-                "--speculative-method {} is not yet supported on Hygon DCU backend; omit it or pass --speculative-method none",
+                "--speculative-method {} is not supported for this model on Hygon DCU backend (supported: none, or mtp on Qwen4)",
                 speculative_method.as_str()
             ));
         }

@@ -247,14 +247,14 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         supported_world_sizes=(1, 2, 4, 8),
         supported_pp_sizes=(1,),
         supports_cuda_graph=True,
-        supports_apc=False,
-        supports_spec_methods=("none",),
+        supports_apc=True,
+        supports_spec_methods=("none", "mtp"),
         supports_response_format=True,
         supports_tool_calling=True,
         requires_vllm=False,
         required_page_block_tokens=16,
-        verified_evidence="8x/4x BW1000_H DTK 26.10 (`Qwen4-35B-A3B` BF16 TP8/TP4 3-regime MoE + parallel QSA + HSW HIPGraph E2E, 24/24 parity)",
-        notes="Standalone DTK/HIP Wave64 BF16 runner with piecewise HSW P2P collectives and HIP Graph decode buckets; APC and MTP disabled until state-restore and draft verification.",
+        verified_evidence="8x/4x BW1000_H DTK 26.10 (`Qwen4-35B-A3B` BF16 TP8/TP4 MMAC MoE + parallel QSA + HSW HIPGraph + bit-exact Hybrid APC + HIPGraph MTP-1/2/3)",
+        notes="Standalone DTK/HIP Wave64 BF16 runner with piecewise HSW P2P collectives, Hybrid APC recurrent state save/restore (GDN/Conv/PLE/QSA-tail), and HIP-Graphed adaptive MTP-1/2/3.",
     ),
 )
 
