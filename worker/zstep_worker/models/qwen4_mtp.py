@@ -424,7 +424,7 @@ class Qwen4MtpDrafter:
                     eff_qsl,
                     positions_gpu,
                     slots_gpu,
-                    qsa_scores_buf=runner.qsa_scores_buf[:rows],
+                    qsa_scores_buf=runner.qsa_scores_buf,
                     qsa_page_mask_buf=runner.qsa_page_mask_buf[:rows],
                     out=attn,
                     num_seqs=num_seqs,

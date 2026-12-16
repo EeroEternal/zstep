@@ -1277,6 +1277,15 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     metrics.prefix_cache_queries.store(1024, Ordering::Relaxed);
     metrics.prefix_cache_hits.store(768, Ordering::Relaxed);
     metrics.prefix_cache_evictions.store(16, Ordering::Relaxed);
+    metrics
+        .apc_recurrent_checkpoints_used
+        .store(42, Ordering::Relaxed);
+    metrics
+        .apc_recurrent_checkpoints_capacity
+        .store(255, Ordering::Relaxed);
+    metrics
+        .apc_recurrent_internal_reclaims
+        .store(128, Ordering::Relaxed);
 
     let apc_state = Arc::new(AppState {
         phase: handle.state_arc(),
@@ -1317,6 +1326,18 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     );
     assert!(
         prom.contains("zstep:prefix_cache_evictions_total 16\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("zstep:apc_recurrent_checkpoints_used 42\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("zstep:apc_recurrent_checkpoints_capacity 255\n"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("zstep:apc_recurrent_internal_reclaims_total 128\n"),
         "{prom}"
     );
 
