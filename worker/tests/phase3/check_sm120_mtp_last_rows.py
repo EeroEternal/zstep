@@ -41,9 +41,6 @@ def check(runner: Qwen4StepRunner) -> None:
         last = qsl[1:].long() - 1
         pos = ints([p for k in lengths for p in range(start, start + k)])
         ids = ints([s for s, k in zip(slots, lengths, strict=True) for _ in range(k)])
-        d.batch_last_rows_gpu[:n].copy_(last)
-        d.batch_slots_gpu[:n].copy_(ids[last])
-        d.batch_step_positions_gpu[0, :n].copy_(pos[last])
         args = dict(
             tokens_gpu=torch.randint(100, 10000, (m,), device=dev, dtype=torch.int32),
             positions_gpu=pos,
@@ -65,11 +62,19 @@ def check(runner: Qwen4StepRunner) -> None:
         tokens = d.batch_draft_tokens_gpu[0, :n, 0].clone()
         for buf, prev in zip(states, initial, strict=True):
             buf.copy_(prev)
-        d.tokens_gpu[:m].copy_(args["tokens_gpu"])
-        d.positions_gpu[:m].copy_(pos)
-        d.slots_gpu[:m].copy_(ids)
-        d.batch_hidden_in_buf[:m].copy_(args["target_hidden"])
-        d.batch_qsl_gpu[: n + 1].copy_(qsl)
+        tok, positions, row_slots, source, offsets, ends, req_slots, steps = d.batch_plan_arrays
+        tok[:m] = args["tokens_gpu"].cpu().numpy()
+        positions[:m] = pos.cpu().numpy()
+        row_slots[:m] = ids.cpu().numpy()
+        offsets[: n + 1] = qsl.cpu().numpy()
+        ends[:n] = last.cpu().numpy()
+        req_slots[:n] = slots
+        steps[:n] = positions[ends[:n]]
+        source[:m] = range(2 * m - 1, 0, -2)
+        target = args["target_hidden"].new_full((2 * m, runner.hc_hidden), float("nan"))
+        target[1::2] = args["target_hidden"].flip(0)
+        d._stage_batch_inputs(target, m)
+        assert torch.equal(d.batch_hidden_in_buf[:m], args["target_hidden"])
         d.batch_tail_hidden_buf.fill_(float("nan"))
         d.batch_out_2048_buf.fill_(float("nan"))
         d.batch_draft_tokens_gpu.fill_(-1)
@@ -88,7 +93,7 @@ def check(runner: Qwen4StepRunner) -> None:
         )
         matches = int((tokens == d.batch_draft_tokens_gpu[0, :n, 0]).sum())
         if runner.rank == 0:
-            print(f"CHECK46 {start=} {n=} {m=} {identical=} {cos=} {matches=}", flush=True)
+            print(f"CHECK47 {start=} {n=} {m=} {identical=} {cos=} {matches=}", flush=True)
         if not (identical and cos > 0.999 and matches == n):
             failures.append((start, lengths, identical, cos, matches))
     assert not failures, failures

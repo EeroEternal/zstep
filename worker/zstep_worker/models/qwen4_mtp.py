@@ -152,10 +152,24 @@ class Qwen4MtpDrafter:
         self.batch_hidden_in_buf = torch.zeros(
             (min(mt, mb * max_verify_m), hc_dim), dtype=torch.bfloat16, device=self.device
         )
-        self.batch_qsl_cpu = torch.zeros(mb + 1, dtype=torch.int32, pin_memory=True)
-        self.batch_qsl_gpu = torch.zeros(mb + 1, dtype=torch.int32, device=self.device)
-        self.batch_last_rows_cpu = torch.zeros(mb, dtype=torch.int64, pin_memory=True)
-        self.batch_last_rows_gpu = torch.zeros(mb, dtype=torch.int64, device=self.device)
+        # One pinned transfer per batch. The views keep stable addresses for graph replay.
+        cap = self.batch_hidden_in_buf.shape[0]
+        widths = (cap, cap, cap, cap, mb + 1, mb, mb, k * mb)
+        self.batch_plan_cpu = torch.zeros(sum(widths), dtype=torch.int32, pin_memory=True)
+        self.batch_plan_gpu = torch.zeros_like(self.batch_plan_cpu, device=self.device)
+        self.batch_source_rows = np.arange(mt, dtype=np.int32)
+        self.batch_plan_arrays = tuple(t.numpy() for t in self.batch_plan_cpu.split(widths))
+        (
+            self.batch_tokens_gpu,
+            self.batch_positions_gpu,
+            self.batch_row_slots_gpu,
+            self.batch_sources_gpu,
+            self.batch_qsl_gpu,
+            self.batch_last_rows_gpu,
+            self.batch_slots_gpu,
+            step_positions,
+        ) = self.batch_plan_gpu.split(widths)
+        self.batch_step_positions_gpu = step_positions.view(k, mb)
         self.batch_out_2048_buf = torch.zeros((mb, h_dim), dtype=torch.bfloat16, device=self.device)
         self.batch_tail_hidden_buf = torch.zeros(
             (mb, hc_dim), dtype=torch.bfloat16, device=self.device
@@ -166,14 +180,6 @@ class Qwen4MtpDrafter:
         self.batch_saved_idx_k_tail_buf = torch.zeros(
             (mb, 3, 128), dtype=torch.bfloat16, device=self.device
         )
-        self.batch_slots_cpu = torch.full(
-            (mb,), runner.dummy_slot, dtype=torch.int32, pin_memory=True
-        )
-        self.batch_slots_gpu = torch.full(
-            (mb,), runner.dummy_slot, dtype=torch.int32, device=self.device
-        )
-        self.batch_step_positions_cpu = torch.zeros((k, mb), dtype=torch.int32, pin_memory=True)
-        self.batch_step_positions_gpu = torch.zeros((k, mb), dtype=torch.int32, device=self.device)
         self.batch_draft_tokens_gpu = torch.zeros((k, mb, 2), dtype=torch.int32, device=self.device)
         self.batch_draft_logprobs_gpu = torch.zeros(
             (k, mb, 2), dtype=torch.int32, device=self.device
@@ -582,13 +588,19 @@ class Qwen4MtpDrafter:
         if self.num_draft_tokens > 1:
             self._run_autoregressive_tail(out_hyper[m - 1 : m])
 
+    def _stage_batch_inputs(self, target_hidden: torch.Tensor, total_m: int) -> None:
+        self.batch_plan_gpu.copy_(self.batch_plan_cpu, non_blocking=True)
+        torch.index_select(
+            target_hidden, 0, self.batch_sources_gpu[:total_m], out=self.batch_hidden_in_buf[:total_m]
+        )
+
     def _run_batch_front(self, n_b: int, total_m: int, bucket: int) -> None:
         out_2048, out_hyper = self._forward_gpu(
-            tokens_gpu=self.tokens_gpu[:total_m],
-            positions_gpu=self.positions_gpu[:total_m],
-            slots_gpu=self.slots_gpu[:total_m],
+            tokens_gpu=self.batch_tokens_gpu[:total_m],
+            positions_gpu=self.batch_positions_gpu[:total_m],
+            slots_gpu=self.batch_row_slots_gpu[:total_m],
             target_hidden=self.batch_hidden_in_buf[:total_m],
-            seq_lens_gpu=self.positions_gpu[:total_m],
+            seq_lens_gpu=self.batch_positions_gpu[:total_m],
             rows=total_m,
             num_seqs=n_b,
             qsl_gpu=self.batch_qsl_gpu[: n_b + 1],
@@ -623,9 +635,9 @@ class Qwen4MtpDrafter:
                     offsets = [i * m // b for i in range(b + 1)]
                     starts = [start for start, end in zip(offsets[:-1], offsets[1:], strict=True)
                               for _ in range(end - start)]
-                    self.tokens_gpu[:m].zero_()
-                    self.positions_gpu[:m].copy_(torch.arange(m) - torch.tensor(starts))
-                    self.slots_gpu[:m].fill_(self.runner.dummy_slot)
+                    self.batch_tokens_gpu[:m].zero_()
+                    self.batch_positions_gpu[:m].copy_(torch.arange(m) - torch.tensor(starts))
+                    self.batch_row_slots_gpu[:m].fill_(self.runner.dummy_slot)
                     self.batch_hidden_in_buf[:m].zero_()
                     self.batch_qsl_gpu[: b + 1].copy_(torch.tensor(offsets))
                     self.batch_last_rows_gpu[:b].copy_(torch.tensor(offsets[1:]) - 1)
@@ -796,7 +808,7 @@ class Qwen4MtpDrafter:
             max_pt_tokens,
         )
         drafted_specs: list[tuple[int, int]] = []
-        pending_batched: list[tuple[int, np.ndarray, np.ndarray, torch.Tensor, int]] = []
+        pending_batched: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, int]] = []
 
         for seq_idx in range(len(query_start_loc) - 1):
             begin = int(query_start_loc[seq_idx])
@@ -861,21 +873,12 @@ class Qwen4MtpDrafter:
                 mtp_tokens[:-1] = token_ids[begin + 1 : end]
                 mtp_tokens[-1] = sequence.accepted_tokens[0]
                 mtp_positions = positions[begin:end].astype(np.int32, copy=False)
-                mtp_hidden = target_hidden[begin:end]
+                source_rows = self.batch_source_rows[begin:end]
             else:
                 m_acc = len(sequence.accepted_tokens)
                 mtp_tokens = np.asarray(sequence.accepted_tokens, dtype=np.int32)
-                acc_rows = sequence.rows[:m_acc]
-                r0 = acc_rows[0]
-                if acc_rows == tuple(range(r0, r0 + m_acc)):
-                    mtp_positions = positions[r0 : r0 + m_acc].astype(np.int32, copy=False)
-                    mtp_hidden = target_hidden[r0 : r0 + m_acc]
-                else:
-                    row_list = list(acc_rows)
-                    mtp_positions = positions[row_list].astype(np.int32, copy=False)
-                    mtp_hidden = target_hidden[
-                        torch.tensor(row_list, dtype=torch.int64, device=self.device)
-                    ]
+                source_rows = np.asarray(sequence.rows[:m_acc], dtype=np.int32)
+                mtp_positions = positions[source_rows].astype(np.int32, copy=False)
 
             valid_ctx = (mtp_positions >= 0) & (mtp_positions < max_ctx)
             if not bool(np.all(valid_ctx)):
@@ -883,16 +886,14 @@ class Qwen4MtpDrafter:
                     continue
                 mtp_tokens = mtp_tokens[valid_ctx]
                 mtp_positions = mtp_positions[valid_ctx]
-                mtp_hidden = mtp_hidden[
-                    torch.from_numpy(np.flatnonzero(valid_ctx)).to(self.device)
-                ]
+                source_rows = source_rows[valid_ctx]
 
             m = int(mtp_tokens.shape[0])
             last_pos = int(mtp_positions[-1])
             avail_k = min(k, max_ctx - (last_pos + 1))
             if avail_k <= 0:
                 continue
-            pending_batched.append((req_slot, mtp_tokens, mtp_positions, mtp_hidden, avail_k))
+            pending_batched.append((req_slot, mtp_tokens, mtp_positions, source_rows, avail_k))
 
         # Fast batched MTP-3 path for B >= 2 verified decode sequences (replaces O(B) serial replays).
         max_batch_rows = min(
@@ -910,24 +911,19 @@ class Qwen4MtpDrafter:
         if can_batch:
             n_b = len(pending_batched)
             bucket = select_decode_bucket(n_b, max_mtp_batch)
-            tok_np = self.tokens_cpu.numpy()
-            pos_np = self.positions_cpu.numpy()
-            slot_np = self.slots_cpu.numpy()
-            qsl_np = self.batch_qsl_cpu.numpy()
-            last_rows_np = self.batch_last_rows_cpu.numpy()
-            b_slots_np = self.batch_slots_cpu.numpy()
-            b_step_pos_np = self.batch_step_positions_cpu.numpy()
+            (tok_np, pos_np, slot_np, src_np, qsl_np, last_rows_np, b_slots_np, step_np) = self.batch_plan_arrays
+            b_step_pos_np = step_np.reshape(k, -1)
 
             cursor = 0
             qsl_np[0] = 0
-            for bi, (req_slot, mtp_tokens, mtp_positions, mtp_hidden, _avail_k) in enumerate(
+            for bi, (req_slot, mtp_tokens, mtp_positions, source_rows, _avail_k) in enumerate(
                 pending_batched
             ):
                 m_i = int(mtp_tokens.shape[0])
                 tok_np[cursor : cursor + m_i] = mtp_tokens
                 pos_np[cursor : cursor + m_i] = mtp_positions
                 slot_np[cursor : cursor + m_i] = req_slot
-                self.batch_hidden_in_buf[cursor : cursor + m_i].copy_(mtp_hidden)
+                src_np[cursor : cursor + m_i] = source_rows
                 cursor += m_i
                 qsl_np[bi + 1] = cursor
                 last_rows_np[bi] = cursor - 1
@@ -940,18 +936,7 @@ class Qwen4MtpDrafter:
                 b_step_pos_np[:, n_b:bucket] = 0
 
             total_m = cursor
-            self.tokens_gpu[:total_m].copy_(self.tokens_cpu[:total_m], non_blocking=True)
-            self.positions_gpu[:total_m].copy_(self.positions_cpu[:total_m], non_blocking=True)
-            self.slots_gpu[:total_m].copy_(self.slots_cpu[:total_m], non_blocking=True)
-            self.batch_qsl_gpu[: n_b + 1].copy_(self.batch_qsl_cpu[: n_b + 1], non_blocking=True)
-            self.batch_last_rows_gpu[:n_b].copy_(
-                self.batch_last_rows_cpu[:n_b], non_blocking=True
-            )
-            self.batch_slots_gpu[:bucket].copy_(self.batch_slots_cpu[:bucket], non_blocking=True)
-            self.batch_step_positions_gpu[:, :bucket].copy_(
-                self.batch_step_positions_cpu[:, :bucket], non_blocking=True
-            )
-
+            self._stage_batch_inputs(target_hidden, total_m)
             front = self.mtp_batch_front_graphs.get((n_b, total_m))
             if front is None:
                 self._run_batch_front(n_b, total_m, bucket)
@@ -968,7 +953,14 @@ class Qwen4MtpDrafter:
             for req_slot, _t, _p, _h, avail_k in pending_batched:
                 drafted_specs.append((req_slot, avail_k))
         else:
-            for req_slot, mtp_tokens, mtp_positions, mtp_hidden, avail_k in pending_batched:
+            for req_slot, mtp_tokens, mtp_positions, source_rows, avail_k in pending_batched:
+                first = int(source_rows[0])
+                if len(source_rows) == 1 or np.array_equal(
+                    source_rows, self.batch_source_rows[first : first + len(source_rows)]
+                ):
+                    mtp_hidden = target_hidden[first : first + len(source_rows)]
+                else:
+                    mtp_hidden = target_hidden[torch.from_numpy(source_rows).to(self.device)]
                 m = int(mtp_tokens.shape[0])
                 last_pos = int(mtp_positions[-1])
                 step_pos_np = self.step_positions_cpu.numpy()
