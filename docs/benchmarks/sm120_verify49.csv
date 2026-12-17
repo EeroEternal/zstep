@@ -1,0 +1,10 @@
+stage,median_ms,percent_of_total_median
+total,11.6829,100.0
+hc_mix,1.8363,15.72
+linear,1.2289,10.52
+gdn,0.5304,4.54
+ar,2.0826,17.83
+hc_norm,0.3543,3.03
+moe,4.6828,40.08
+qsa_prep,0.1432,1.23
+qsa,0.4885,4.18

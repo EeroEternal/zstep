@@ -731,10 +731,11 @@ class Qwen4MtpDrafter:
             runner._barrier()
             self.mtp_tail_graph = tail_g
 
-            spec_cap = int(getattr(runner, "max_spec_graph_bucket", 0) or runner.max_graph_bucket)
-            batch_buckets = [
-                b for b in DECODE_GRAPH_BUCKETS if 2 <= b <= min(runner.max_graph_bucket, spec_cap)
-            ]
+        spec_cap = int(getattr(runner, "max_spec_graph_bucket", 0) or runner.max_graph_bucket)
+        batch_buckets = [
+            b for b in DECODE_GRAPH_BUCKETS if 2 <= b <= min(runner.max_graph_bucket, spec_cap)
+        ]
+        if k > 1:
             for b in batch_buckets:
                 self.batch_slots_gpu[:b].fill_(runner.dummy_slot)
                 self.batch_tail_hidden_buf[:b].zero_()
@@ -754,8 +755,8 @@ class Qwen4MtpDrafter:
                 runner._barrier()
                 self.mtp_batch_tail_graphs[b] = bg
 
-            if runner.num_experts == 512:
-                self._capture_batch_fronts(batch_buckets, graph_pool, capture_stream)
+        if runner.num_experts == 512:
+            self._capture_batch_fronts(batch_buckets, graph_pool, capture_stream)
 
         self.reset_caches()
 
@@ -895,13 +896,17 @@ class Qwen4MtpDrafter:
                 continue
             pending_batched.append((req_slot, mtp_tokens, mtp_positions, source_rows, avail_k))
 
-        # Fast batched MTP-3 path for B >= 2 verified decode sequences (replaces O(B) serial replays).
+        # Fast batched MTP path for B >= 2 verified decode sequences (replaces O(B) serial replays).
         max_batch_rows = min(
             int(self.batch_hidden_in_buf.shape[0]),
             int(self.runner.partial_acc_buf.shape[0]),
             int(self.runner.max_step_tokens),
         )
-        max_mtp_batch = max(self.mtp_batch_tail_graphs) if self.mtp_batch_tail_graphs else 0
+        max_mtp_batch = (
+            max(self.mtp_batch_tail_graphs, default=0)
+            if k > 1
+            else max(self.mtp_batch_front_graphs, default=(0, 0))[0]
+        )
         can_batch = (
             len(pending_batched) >= 2
             and len(pending_batched) <= max_mtp_batch
