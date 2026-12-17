@@ -34,6 +34,7 @@ import torch.distributed as dist
 from safetensors import safe_open
 
 from zstep_worker.exec_audit import ExecutionPathAuditor
+from zstep_worker.kernels_sm120.verify_workspace import plan_verify_workspace
 from zstep_worker.kernels_sm120.qwen35_ops import (
     get_qwen35_cuda_ext,
     allocate_b12x_nvfp4_workspaces,
@@ -1612,13 +1613,23 @@ class Qwen4StepRunner:
         self._b12x_dyn_ws: Any | None = None
         if self.is_nvfp4_checkpoint:
             i_pad = ((self.inter_local + 127) // 128) * 128
-            self._b12x_micro_ws, self._b12x_dyn_ws = allocate_b12x_nvfp4_workspaces(
-                num_experts=self.num_experts,
-                top_k=self.top_k,
-                hidden_size=self.hidden_size,
-                inter_pad=i_pad,
-                max_step_tokens=mt,
-                device=self.device,
+            def allocate(rows: int) -> tuple[Any, Any]:
+                return allocate_b12x_nvfp4_workspaces(
+                    num_experts=self.num_experts,
+                    top_k=self.top_k,
+                    hidden_size=self.hidden_size,
+                    inter_pad=i_pad,
+                    max_step_tokens=rows,
+                    device=self.device,
+                )
+
+            self._b12x_micro_ws, self._b12x_dyn_ws = allocate(mt)
+            self._verify_moe = plan_verify_workspace(
+                lambda rows: allocate(rows)[1],
+                buckets=self.verify_buckets,
+                depth=self.num_spec_tokens,
+                max_rows=mt,
+                default=self._b12x_dyn_ws,
             )
 
         # LM head + sampling buffers
@@ -2097,6 +2108,7 @@ class Qwen4StepRunner:
         mixed: torch.Tensor,
         *,
         num_active_rows: int,
+        is_verify: bool = False,
     ) -> torch.Tensor:
         if lw.nvfp4_moe is not None:
             nv = lw.nvfp4_moe
@@ -2124,7 +2136,9 @@ class Qwen4StepRunner:
                 w2_alpha_w4a16=nv.w2_alpha_w4a16,
                 b12x_weight_views=nv.b12x_weight_views,
                 b12x_micro_ws=self._b12x_micro_ws,
-                b12x_dyn_ws=self._b12x_dyn_ws,
+                b12x_dyn_ws=self._verify_moe.select(
+                    num_active_rows, is_verify=is_verify, default=self._b12x_dyn_ws
+                ),
             )
         if self.num_experts == 512:
             return sparse_moe_bf16_512_tp8_forward(
@@ -3066,7 +3080,9 @@ class Qwen4StepRunner:
                 mixed_out=mixed,
                 inj_out=inj,
             )
-            moe_local = self._run_moe_layer(lw, mixed, num_active_rows=total_tokens)
+            moe_local = self._run_moe_layer(
+                lw, mixed, num_active_rows=total_tokens, is_verify=is_spec_verify
+            )
             moe_reduced = moe_local if self.world_size == 1 else reduced
             if self.world_size > 1:
                 self._all_reduce_prefill(moe_local, output=reduced)
