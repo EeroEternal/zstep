@@ -22,7 +22,7 @@
 //! optional co-owned recurrent checkpoint slots (`aux_lease`), cascading LRU leaf eviction, and
 //! four-group FlatKV request admission (`RequestKvHandle`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -87,14 +87,20 @@ pub enum PrefixEvictionPolicy {
     /// Strict recency LRU across all untracked unpinned leaves (disables heuristic soft-pin
     /// tiers while still honoring explicit control-plane `PinRoot` / `BranchAcquire` entries).
     StrictLru,
+    /// FIFO admission, ghost history and a recency queue for re-admitted blocks.
+    TwoQ,
+    /// Segmented LRU with bounded promotion on reuse.
+    Slru,
 }
 
 impl PrefixEvictionPolicy {
-    /// Parse CLI flag value (`legacy-soft-pin`, `recency-soft-pin`, `lru`).
+    /// Parse the CLI eviction policy.
     pub fn parse_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "legacy-soft-pin" | "legacy" => Some(Self::LegacySoftPin),
             "recency-soft-pin" | "recency" => Some(Self::RecencySoftPin),
+            "2q" => Some(Self::TwoQ),
+            "slru" => Some(Self::Slru),
             "lru" | "strict-lru" => Some(Self::StrictLru),
             _ => None,
         }
@@ -105,6 +111,8 @@ impl PrefixEvictionPolicy {
         match self {
             Self::LegacySoftPin => "legacy-soft-pin",
             Self::RecencySoftPin => "recency-soft-pin",
+            Self::TwoQ => "2q",
+            Self::Slru => "slru",
             Self::StrictLru => "lru",
         }
     }
@@ -171,6 +179,8 @@ struct PrefixNode {
     aux_lease: Option<BlockLease>,
     pin_count: usize,
     leaf_pin_count: usize,
+    admission_tick: u64,
+    hot_tick: Option<u64>,
     last_access_tick: u64,
     last_hit_ms: u64,
     evicted: bool,
@@ -222,7 +232,37 @@ impl SwaSafeLru {
     }
 }
 
+/// HBM replacement metadata only. Ghosts retain hashes, never pages or checkpoints.
+#[derive(Default)]
+struct ReplacementQueues {
+    capacity: usize,
+    hot: BTreeSet<(u64, usize)>,
+    ghost_fifo: BTreeSet<(u64, [u8; 32])>,
+    ghosts: HashMap<[u8; 32], u64>,
+    eviction_clock: u64,
+}
+
+impl ReplacementQueues {
+    fn remember(&mut self, hash: [u8; 32]) {
+        self.eviction_clock += 1;
+        self.ghosts.insert(hash, self.eviction_clock);
+        self.ghost_fifo.insert((self.eviction_clock, hash));
+        if self.ghost_fifo.len() > (self.capacity / 2).max(1)
+            && let Some((_, old)) = self.ghost_fifo.pop_first()
+        {
+            self.ghosts.remove(&old);
+        }
+    }
+
+    fn take_ghost(&mut self, hash: [u8; 32]) -> bool {
+        self.ghosts
+            .remove(&hash)
+            .is_some_and(|t| self.ghost_fifo.remove(&(t, hash)))
+    }
+}
+
 struct PrefixTreeInner {
+    queues: ReplacementQueues,
     block_tokens: usize,
     pages_per_node: usize,
     nodes: Vec<PrefixNode>,
@@ -248,7 +288,9 @@ impl PrefixTreeInner {
             return false;
         }
         match self.eviction_policy {
-            PrefixEvictionPolicy::StrictLru => false,
+            PrefixEvictionPolicy::StrictLru
+            | PrefixEvictionPolicy::TwoQ
+            | PrefixEvictionPolicy::Slru => false,
             PrefixEvictionPolicy::LegacySoftPin => {
                 node.was_branch
                     || node.hit_count > 0
@@ -278,6 +320,41 @@ impl PrefixTreeInner {
     fn next_tick(&mut self) -> u64 {
         self.access_clock = self.access_clock.wrapping_add(1);
         self.access_clock
+    }
+
+    fn record_reuse(&mut self, idx: usize, tick: u64) {
+        let slru = self.eviction_policy == PrefixEvictionPolicy::Slru;
+        if !slru && self.eviction_policy != PrefixEvictionPolicy::TwoQ {
+            return;
+        }
+        if let Some(old) = self.nodes[idx].hot_tick.replace(tick) {
+            self.queues.hot.remove(&(old, idx));
+        }
+        self.queues.hot.insert((tick, idx));
+        if slru
+            && self.queues.hot.len() > (self.queues.capacity.saturating_mul(3) / 4).max(1)
+            && let Some((_, demoted)) = self.queues.hot.pop_first()
+        {
+            self.nodes[demoted].hot_tick = None;
+            self.nodes[demoted].last_access_tick = tick;
+        }
+    }
+
+    fn untracked_rank(&self, node: &PrefixNode, soft: bool) -> (u8, u64) {
+        match self.eviction_policy {
+            PrefixEvictionPolicy::TwoQ => {
+                let fifo_first = self.cached_blocks.saturating_sub(self.queues.hot.len())
+                    > self.queues.capacity / 4;
+                (
+                    u8::from(node.hot_tick.is_some() == fifo_first),
+                    node.hot_tick.unwrap_or(node.admission_tick),
+                )
+            }
+            PrefixEvictionPolicy::Slru => {
+                (u8::from(node.hot_tick.is_some()), node.last_access_tick)
+            }
+            _ => (u8::from(soft), node.last_access_tick),
+        }
     }
 
     fn alloc_node(&mut self, node: PrefixNode) -> usize {
@@ -336,19 +413,20 @@ impl PrefixTreeInner {
                 })
                 .min_by_key(|(idx, node)| {
                     let soft_pinned = self.is_soft_pinned(node);
+                    let (rank, clock) = self.untracked_rank(node, soft_pinned);
                     if let Some(ref rt) = retention_guard {
                         let hash = hash_key_u64(&node.block_hash);
                         if self.eviction_policy != PrefixEvictionPolicy::LegacySoftPin
                             && !rt.is_pinned_root(hash)
                             && rt.refcount(hash) == 0
                         {
-                            return (u8::from(soft_pinned), 0i64, node.last_access_tick, *idx);
+                            return (rank, 0i64, clock, *idx);
                         }
                         let age_ms = now_ms.saturating_sub(node.last_hit_ms);
                         let (tier, neg_belady) = rt.belady_eviction_key(hash, soft_pinned, age_ms);
                         (tier, neg_belady, node.last_access_tick, *idx)
                     } else {
-                        (u8::from(soft_pinned), 0i64, node.last_access_tick, *idx)
+                        (rank, 0i64, clock, *idx)
                     }
                 })
                 .map(|(idx, _)| idx);
@@ -373,6 +451,11 @@ impl PrefixTreeInner {
                 if let Some(&anchor_block_id) = lease.as_ref().and_then(|kv| kv.ids().first()) {
                     self.alias_table.remove_by_anchor(anchor_block_id);
                 }
+            }
+            if let Some(tick) = self.nodes[victim_idx].hot_tick.take() {
+                self.queues.hot.remove(&(tick, victim_idx));
+            } else if self.eviction_policy == PrefixEvictionPolicy::TwoQ {
+                self.queues.remember(victim_hash);
             }
             self.nodes[victim_idx].evicted = true;
             self.free_node_slots.push(victim_idx);
@@ -479,12 +562,15 @@ impl PrefixTree {
             aux_lease: None,
             pin_count: 1,
             leaf_pin_count: 0,
+            admission_tick: 0,
+            hot_tick: None,
             last_access_tick: 0,
             last_hit_ms: 0,
             evicted: false,
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(PrefixTreeInner {
+                queues: ReplacementQueues::default(),
                 block_tokens: block_tokens as usize,
                 pages_per_node,
                 nodes: vec![root],
@@ -558,13 +644,28 @@ impl PrefixTree {
         guard.soft_pin_max_depth_tokens = max_depth_tokens;
     }
 
+    /// Set the physical node budget before the first admission.
+    pub fn set_node_budget(&self, nodes: usize) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.queues.capacity = nodes.max(1);
+    }
+
     /// Select the leaf eviction ordering policy for this prefix tree.
     pub fn set_eviction_policy(&self, policy: PrefixEvictionPolicy) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.eviction_policy = policy;
+        if guard.eviction_policy != policy {
+            guard.queues = ReplacementQueues {
+                capacity: guard.queues.capacity,
+                ..Default::default()
+            };
+            for node in &mut guard.nodes {
+                node.hot_tick = None;
+            }
+            guard.eviction_policy = policy;
+        }
     }
 
     /// Current leaf eviction ordering policy.
@@ -835,6 +936,11 @@ impl PrefixTree {
                 break;
             };
             let tick = guard.next_tick();
+            if guard.eviction_policy == PrefixEvictionPolicy::Slru
+                || guard.nodes[child_idx].hot_tick.is_some()
+            {
+                guard.record_reuse(child_idx, tick);
+            }
             let child = &mut guard.nodes[child_idx];
             child.pin_count += 1;
             child.hit_count = child.hit_count.saturating_add(1);
@@ -1161,6 +1267,11 @@ impl PrefixTree {
                     }
                 }
                 let tick = guard.next_tick();
+                if guard.eviction_policy == PrefixEvictionPolicy::Slru
+                    || guard.nodes[child_idx].hot_tick.is_some()
+                {
+                    guard.record_reuse(child_idx, tick);
+                }
                 let child = &mut guard.nodes[child_idx];
                 child.pin_count += 1;
                 child.hit_count = child.hit_count.saturating_add(1);
@@ -1215,11 +1326,18 @@ impl PrefixTree {
                     aux_lease,
                     pin_count: 1,
                     leaf_pin_count: 0,
+                    admission_tick: tick,
+                    hot_tick: None,
                     last_access_tick: tick,
                     last_hit_ms: hit_ms,
                     evicted: false,
                 };
                 let child_idx = guard.alloc_node(node);
+                if guard.eviction_policy == PrefixEvictionPolicy::TwoQ
+                    && guard.queues.take_ghost(node_hash)
+                {
+                    guard.record_reuse(child_idx, tick);
+                }
                 let parent_node = &mut guard.nodes[current];
                 parent_node.children.insert(key, child_idx);
                 if current != 0 && parent_node.children.len() > 1 {
@@ -2537,6 +2655,8 @@ mod swa_safe_lru_tests {
             PrefixEvictionPolicy::LegacySoftPin,
             PrefixEvictionPolicy::RecencySoftPin,
             PrefixEvictionPolicy::StrictLru,
+            PrefixEvictionPolicy::TwoQ,
+            PrefixEvictionPolicy::Slru,
         ] {
             let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
             let tree = PrefixTree::new(4).expect("tree");
@@ -2636,6 +2756,8 @@ mod swa_safe_lru_tests {
             PrefixEvictionPolicy::LegacySoftPin,
             PrefixEvictionPolicy::RecencySoftPin,
             PrefixEvictionPolicy::StrictLru,
+            PrefixEvictionPolicy::TwoQ,
+            PrefixEvictionPolicy::Slru,
         ] {
             let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 32);
             let tree = PrefixTree::new(4).expect("tree");
@@ -2740,5 +2862,62 @@ mod swa_safe_lru_tests {
                 "policy {policy:?}: TTL-expired branch B must demote and evict before newer fresh leaf C"
             );
         }
+    }
+
+    fn queue_fixture(policy: PrefixEvictionPolicy) -> (PrefixTree, BlockPool) {
+        let tree = PrefixTree::new(1).expect("one token per node");
+        tree.set_node_budget(4);
+        tree.set_eviction_policy(policy);
+        tree.set_retention_table(Some(crate::KvRetentionTable::new_shared()));
+        (tree, BlockPool::new(CacheGroupKind::GlobalAndIndex, 4))
+    }
+
+    fn access(tree: &PrefixTree, pool: &BlockPool, id: i32) {
+        let matched = tree.match_prefix(&[id]);
+        if matched.matched_nodes() == 0 {
+            let page = pool.allocate(1).expect("space available");
+            drop(
+                tree.extend_prefix(matched, &[id], vec![page])
+                    .expect("admit"),
+            );
+        }
+    }
+
+    #[test]
+    fn two_q_favors_readmission_and_bounds_ghost_history() {
+        let (tree, pool) = queue_fixture(PrefixEvictionPolicy::TwoQ);
+        for i in [1, 2, 3, 4, 1] {
+            access(&tree, &pool, i);
+        }
+        assert_eq!(tree.evict_lru_victims(1)[0].token_path, [1]);
+        access(&tree, &pool, 1);
+        for i in 5..20 {
+            drop(tree.evict_lru_victims(1));
+            access(&tree, &pool, i);
+        }
+        assert_eq!(tree.peek_prefix_bounded(&[1], 1).0, 1);
+        assert_eq!(tree.cached_blocks(), 4);
+        let inner = tree.inner.lock().expect("tree");
+        assert_eq!(inner.queues.ghosts.len(), 2);
+        assert_eq!(inner.queues.ghost_fifo.len(), 2);
+        assert_eq!(inner.queues.hot.len(), 1);
+    }
+
+    #[test]
+    fn slru_promotes_reuse_demotes_oldest_and_respects_live_leases() {
+        let (tree, pool) = queue_fixture(PrefixEvictionPolicy::Slru);
+        for i in [1, 2, 3, 4, 2, 1, 3, 4] {
+            access(&tree, &pool, i);
+        }
+        assert_eq!(tree.evict_lru_victims(1)[0].token_path, [2]);
+        access(&tree, &pool, 5);
+        assert_eq!(tree.evict_lru_victims(1)[0].token_path, [5]);
+        let live = tree.match_prefix(&[1]);
+        assert_eq!(tree.evict_lru_victims(4).len(), 2);
+        assert_eq!(live.matched_nodes(), 1);
+        drop(live);
+        assert_eq!(tree.evict_lru_victims(1)[0].token_path, [1]);
+        assert_eq!(pool.available(), 4);
+        assert!(tree.inner.lock().expect("tree").queues.hot.is_empty());
     }
 }

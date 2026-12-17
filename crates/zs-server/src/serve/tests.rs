@@ -1408,6 +1408,16 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     );
 
     let argv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    for name in ["2q", "slru"] {
+        let policy = ServeArgs::parse(&argv(&[
+            "--model-dir",
+            "/tmp/m",
+            "--apc-eviction-policy",
+            name,
+        ]))
+        .expect("queue policy");
+        assert_eq!(policy.apc_eviction_policy.as_str(), name);
+    }
     let pol_default = ServeArgs::parse(&argv(&["--model-dir", "/tmp/m"])).expect("default lru");
     assert_eq!(
         pol_default.apc_eviction_policy,

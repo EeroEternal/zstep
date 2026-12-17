@@ -1870,6 +1870,7 @@ impl ServingEngine {
             .ok_or_else(|| EngineError::Protocol("prefix node_tokens overflow".to_owned()))?;
         let tree = PrefixTree::with_pages_per_node(node_tokens, pages_per_node)
             .map_err(|err| EngineError::Protocol(err.to_string()))?;
+        tree.set_node_budget(self.kv_pool.capacity() / pages_per_node);
         tree.set_event_sink(self.prefix_event_sink.clone());
         tree.set_retention_table(self.retention_table.clone());
         tree.set_requires_leaf_aux(num_recurrent_checkpoints > 0);
