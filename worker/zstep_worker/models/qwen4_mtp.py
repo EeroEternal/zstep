@@ -181,6 +181,7 @@ class Qwen4MtpDrafter:
 
         self.mtp_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.mtp_tail_graph: torch.cuda.CUDAGraph | None = None
+        self.mtp_batch_front_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self.mtp_batch_tail_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self._pending_chunk_tail: dict[int, tuple[int, torch.Tensor]] = {}
 
@@ -234,6 +235,8 @@ class Qwen4MtpDrafter:
 
     def close(self) -> None:
         self.mtp_graphs.clear()
+        self.mtp_batch_front_graphs.clear()
+        self.mtp_batch_tail_graphs.clear()
         self.mtp_tail_graph = None
         self._pending_chunk_tail.clear()
 
@@ -579,6 +582,62 @@ class Qwen4MtpDrafter:
         if self.num_draft_tokens > 1:
             self._run_autoregressive_tail(out_hyper[m - 1 : m])
 
+    def _run_batch_front(self, n_b: int, total_m: int, bucket: int) -> None:
+        out_2048, out_hyper = self._forward_gpu(
+            tokens_gpu=self.tokens_gpu[:total_m],
+            positions_gpu=self.positions_gpu[:total_m],
+            slots_gpu=self.slots_gpu[:total_m],
+            target_hidden=self.batch_hidden_in_buf[:total_m],
+            seq_lens_gpu=self.positions_gpu[:total_m],
+            rows=total_m,
+            num_seqs=n_b,
+            qsl_gpu=self.batch_qsl_gpu[: n_b + 1],
+            is_decode_batch=False,
+        )
+        torch.index_select(
+            out_2048, 0, self.batch_last_rows_gpu[:n_b], out=self.batch_out_2048_buf[:n_b]
+        )
+        torch.index_select(
+            out_hyper, 0, self.batch_last_rows_gpu[:n_b], out=self.batch_tail_hidden_buf[:n_b]
+        )
+        if bucket > n_b:
+            self.batch_tail_hidden_buf[n_b:bucket].zero_()
+        self._sample_batch_into_step(self.batch_out_2048_buf[:n_b], 0, n_b)
+        if bucket > n_b:
+            self.batch_draft_tokens_gpu[0, n_b:bucket, :].zero_()
+
+    def _capture_batch_fronts(
+        self, buckets: list[int], graph_pool: Any, capture_stream: torch.cuda.Stream
+    ) -> None:
+        # Each graph owns launch metadata even when tensor storage shares a pool.
+        # Only capture complete ranges of exact shapes. Padding changes GEMM dispatch.
+        graph_budget = 64
+        row_limit = min(self.batch_hidden_in_buf.shape[0], self.runner.partial_acc_buf.shape[0])
+        self.mtp_batch_front_graphs.clear()
+        for b in buckets:
+            max_rows = min(row_limit, b * (self.num_draft_tokens + 1))
+            if max_rows < b or len(self.mtp_batch_front_graphs) + max_rows - b + 1 > graph_budget:
+                break
+            for m in range(b, max_rows + 1):
+                with torch.cuda.stream(capture_stream):
+                    offsets = [i * m // b for i in range(b + 1)]
+                    starts = [start for start, end in zip(offsets[:-1], offsets[1:], strict=True)
+                              for _ in range(end - start)]
+                    self.tokens_gpu[:m].zero_()
+                    self.positions_gpu[:m].copy_(torch.arange(m) - torch.tensor(starts))
+                    self.slots_gpu[:m].fill_(self.runner.dummy_slot)
+                    self.batch_hidden_in_buf[:m].zero_()
+                    self.batch_qsl_gpu[: b + 1].copy_(torch.tensor(offsets))
+                    self.batch_last_rows_gpu[:b].copy_(torch.tensor(offsets[1:]) - 1)
+                    self._run_batch_front(b, m, b)
+                capture_stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=graph_pool, stream=capture_stream):
+                    self._run_batch_front(b, m, b)
+                capture_stream.synchronize()
+                self.mtp_batch_front_graphs[b, m] = graph
+            self.runner._barrier()
+
     def capture_graphs(
         self,
         graph_pool: Any,
@@ -682,6 +741,9 @@ class Qwen4MtpDrafter:
                 capture_stream.synchronize()
                 runner._barrier()
                 self.mtp_batch_tail_graphs[b] = bg
+
+            if runner.num_experts == 512:
+                self._capture_batch_fronts(batch_buckets, graph_pool, capture_stream)
 
         self.reset_caches()
 
@@ -890,28 +952,11 @@ class Qwen4MtpDrafter:
                 self.batch_step_positions_cpu[:, :bucket], non_blocking=True
             )
 
-            out_2048, out_hyper = self._forward_gpu(
-                tokens_gpu=self.tokens_gpu[:total_m],
-                positions_gpu=self.positions_gpu[:total_m],
-                slots_gpu=self.slots_gpu[:total_m],
-                target_hidden=self.batch_hidden_in_buf[:total_m],
-                seq_lens_gpu=self.positions_gpu[:total_m],
-                rows=total_m,
-                num_seqs=n_b,
-                qsl_gpu=self.batch_qsl_gpu[: n_b + 1],
-                is_decode_batch=False,
-            )
-            torch.index_select(
-                out_2048, 0, self.batch_last_rows_gpu[:n_b], out=self.batch_out_2048_buf[:n_b]
-            )
-            torch.index_select(
-                out_hyper, 0, self.batch_last_rows_gpu[:n_b], out=self.batch_tail_hidden_buf[:n_b]
-            )
-            if bucket > n_b:
-                self.batch_tail_hidden_buf[n_b:bucket].zero_()
-            self._sample_batch_into_step(self.batch_out_2048_buf[:n_b], 0, n_b)
-            if bucket > n_b:
-                self.batch_draft_tokens_gpu[0, n_b:bucket, :].zero_()
+            front = self.mtp_batch_front_graphs.get((n_b, total_m))
+            if front is None:
+                self._run_batch_front(n_b, total_m, bucket)
+            else:
+                front.replay()
             if k > 1:
                 if bucket in self.mtp_batch_tail_graphs:
                     self.mtp_batch_tail_graphs[bucket].replay()
