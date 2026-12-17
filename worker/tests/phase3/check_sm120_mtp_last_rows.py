@@ -9,6 +9,7 @@ import torch
 
 from zstep_worker.env_config import WorkerRuntimeConfig
 from zstep_worker.models.qwen4_sm120 import Qwen4StepRunner
+from zstep_worker.shm_bridge import select_decode_bucket
 
 
 @torch.inference_mode()
@@ -24,6 +25,9 @@ def check(runner: Qwen4StepRunner) -> None:
         (14, [4, 1, 2]),
         (25, [4, 3, 2, 1]),
         (15, [1, 2, 3, 4]),
+        (14, [1, 3, 2, 4, 2]),
+        (15, [3, 1, 2, 2, 3, 4]),
+        (16, [3, 2, 1, 3, 3, 1, 4]),
         (16, [1] * 8),
         (15, [4] * 8),
         (31, [4, 1, 4, 2, 3, 4, 1, 2]),
@@ -79,12 +83,27 @@ def check(runner: Qwen4StepRunner) -> None:
         d.batch_tail_hidden_buf.fill_(float("nan"))
         d.batch_out_2048_buf.fill_(float("nan"))
         d.batch_draft_tokens_gpu.fill_(-1)
-        if n == 3:
-            assert (n, m) not in d.mtp_batch_front_graphs
-            d._run_batch_front(n, m, 4)
-            assert not d.batch_tail_hidden_buf[n].count_nonzero()
-        else:
+        bucket = select_decode_bucket(n, 8)
+        if n == 3 or (n, m) not in d.mtp_batch_front_graphs:
+            d._run_batch_front(n, m, bucket)
+            assert not d.batch_tail_hidden_buf[n:bucket].count_nonzero()
+            if n == 3 and (n, m) in d.mtp_batch_front_graphs:
+                assert all(torch.equal(x, y) for x, y in zip(states, saved, strict=True))
+                assert torch.equal(tokens, d.batch_draft_tokens_gpu[0, :n, 0])
+                for buf, prev in zip(states, initial, strict=True):
+                    buf.copy_(prev)
+                d.batch_tail_hidden_buf.fill_(float("nan"))
+                d.batch_draft_tokens_gpu.fill_(-1)
+        if (
+            n in (2, 4, 8)
+            or (n == 3 and d.num_draft_tokens <= 3)
+            or (n in (5, 6) and d.num_draft_tokens <= 2)
+        ):
+            assert (n, m) in d.mtp_batch_front_graphs
+        if (n, m) in d.mtp_batch_front_graphs:
             d.mtp_batch_front_graphs[n, m].replay()
+            assert not d.batch_tail_hidden_buf[n:bucket].count_nonzero()
+            assert not d.batch_draft_tokens_gpu[0, n:bucket].count_nonzero()
         got = d.batch_out_2048_buf[:n]
         h2 = d.batch_tail_hidden_buf[:n]
         identical = all(torch.equal(x, y) for x, y in zip(states, saved, strict=True))
