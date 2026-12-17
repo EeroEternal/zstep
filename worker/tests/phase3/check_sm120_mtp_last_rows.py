@@ -30,6 +30,7 @@ def check(runner: Qwen4StepRunner) -> None:
         (2050, [1, 2, 3, 4]),
         (2111, [4, 3, 1, 2, 2, 3, 4, 1]),
     ]:
+        lengths = [min(length, d.num_draft_tokens + 1) for length in lengths]
         n = len(lengths)
         m = sum(lengths)
         slots = list(range(n, 0, -1))
@@ -106,7 +107,7 @@ def main() -> None:
         {
             "ZSTEP_BACKEND": "sm120",
             "ZSTEP_SPEC_METHOD": "mtp",
-            "ZSTEP_NUM_SPEC_TOKENS": "3",
+            "ZSTEP_NUM_SPEC_TOKENS": os.environ.get("ZSTEP_NUM_SPEC_TOKENS", "3"),
             "ZSTEP_MAX_SPEC_BATCH_SIZE": "8",
             "ZSTEP_MAX_MODEL_LEN": "4096",
             "ZSTEP_DISABLE_VISION": "1",
