@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from zstep_worker.kernels_sm120.mtp_front import front_batches
 from zstep_worker.kernels_sm120.qwen35_ops import (
     skinny_linear,
     zero_centered_rmsnorm,
@@ -623,13 +624,11 @@ class Qwen4MtpDrafter:
     ) -> None:
         # Each graph owns launch metadata even when tensor storage shares a pool.
         # Only capture complete ranges of exact shapes. Padding changes GEMM dispatch.
-        graph_budget = 64
         row_limit = min(self.batch_hidden_in_buf.shape[0], self.runner.partial_acc_buf.shape[0])
         self.mtp_batch_front_graphs.clear()
-        for b in buckets:
+        for b in front_batches(buckets, self.num_draft_tokens, row_limit):
+            tail_bucket = select_decode_bucket(b, buckets[-1])
             max_rows = min(row_limit, b * (self.num_draft_tokens + 1))
-            if max_rows < b or len(self.mtp_batch_front_graphs) + max_rows - b + 1 > graph_budget:
-                break
             for m in range(b, max_rows + 1):
                 with torch.cuda.stream(capture_stream):
                     offsets = [i * m // b for i in range(b + 1)]
@@ -641,11 +640,11 @@ class Qwen4MtpDrafter:
                     self.batch_hidden_in_buf[:m].zero_()
                     self.batch_qsl_gpu[: b + 1].copy_(torch.tensor(offsets))
                     self.batch_last_rows_gpu[:b].copy_(torch.tensor(offsets[1:]) - 1)
-                    self._run_batch_front(b, m, b)
+                    self._run_batch_front(b, m, tail_bucket)
                 capture_stream.synchronize()
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, pool=graph_pool, stream=capture_stream):
-                    self._run_batch_front(b, m, b)
+                    self._run_batch_front(b, m, tail_bucket)
                 capture_stream.synchronize()
                 self.mtp_batch_front_graphs[b, m] = graph
             self.runner._barrier()
