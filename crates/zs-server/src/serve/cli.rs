@@ -3,68 +3,81 @@
 
 use super::*;
 
-pub const SERVE_USAGE: &str = "zstep serve — persistent OpenAI-compatible HTTP/SSE engine\n\
-Usage: zstep serve --model-dir <PATH> [OPTIONS]\n\
-  --model-dir PATH               Model weights & tokenizer.json directory (required)\n\
-  --served-model-name ID         Model ID exposed on /v1/models (default: directory basename)\n\
-  --host IP                      Bind address (default: 127.0.0.1)\n\
-  --port PORT                    Bind port (default: 43537)\n\
-  --api-key TOKEN                Optional Bearer token for /v1/*, /admin/* & /metrics (or ZSTEP_API_KEY)\n\
-  --admin-port PORT              Optional loopback-only port (127.0.0.1:PORT) for /admin/* & /metrics\n\
-  --enable-hot-reload            Enable POST /admin/hot-reload weight-resident worker code reload (default: disabled)\n\
-  --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n\
-  --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or ZSTEP_ALLOW_REMOTE_METRICS=0)\n\
-  --world-size N                 GPU TP workers, 1..=16 (default: 8)\n\
-  --attention-dp-width N         Attention DP group width, 1|2|4 (auto on Ascend DP2xTP4)\n\
-  --gpu-memory-utilization F     KV page calibration factor in (0.0, 1.0] (default: 0.95)\n\
-  --max-model-len N              Max total prompt + output tokens (default: 32768)\n\
-  --max-seqs N                   Max concurrent sequences, 1..=128 (default: 128)\n\
-  --max-step-tokens N            Max tokens per step >= max-seqs (default: 4096)\n\
-  --max-prefill-chunk N          Max prefill chunk tokens (default: 2048)\n\
-  --page-block-tokens N          Physical KV page size (default: 128 on deepseek_v41, 16 otherwise)\n\
-  --num-kv-pages N               Explicit physical KV pages per GPU (overrides calibration)\n\
-  --kv-cache-dtype DTYPE         KV dtype auto|fp8|bf16 (default: auto)\n\
-  --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 | hy_v4_flash (default: auto)\n\
-  --enable-prefix-caching        Enable Automatic Prefix Caching (APC, default: enabled)\n\
-  --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n\
-  --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64..8192 pow2 (auto by max_model_len)\n\
-  --apc-eviction-policy MODE     APC leaf eviction policy: lru | recency-soft-pin | legacy-soft-pin (default: lru)\n\
-  --kv-events-endpoint ADDR      Optional ZeroMQ PUB endpoint for BlockStored/BlockRemoved events\n\
-  --kv-events-topic TOPIC        ZeroMQ topic (default: <served-model-name>/0)\n\
-  --dram-kv-blocks N             Host DRAM KV blocks per GPU (default: 0 = disabled; enables Exclusive DRAM + sm_h2d)\n\
-  --kv-loading-area-ratio F      HBM fraction reserved for DRAM->HBM reloads in (0.0, 0.5] (default: 0.10)\n\
-  --max-waiting-requests N       Bounded HTTP waiting queue depth (default: 1024)\n\
-  --prefill-policy MODE          Waiting prefill policy: srpt | fifo (default: srpt)\n\
-  --prefill-starvation-cap-ms N  Max wait (ms) before long prompt preempts SRPT (default: 60000, 0=off)\n\
-  --max-consecutive-prefills N   Max standalone prefill steps before decode (default: 1, 0=prefill-first)\n\
-  --dynamic-prefill-budget       Scale mixed-step budget from --max-mixed-step-tokens to --max-step-tokens (default on srpt)\n\
-  --no-dynamic-prefill-budget    Keep mixed-step prefill budget fixed at --max-mixed-step-tokens\n\
-  --drain-timeout-secs N         SIGTERM drain grace period in seconds (default: 30)\n\
-  --python PATH                  Python executable for GPU workers\n\
-  --worker-root PATH             Python zstep_worker package root\n\
-  --ready-timeout-secs N         Worker initialization timeout (default: 1800)\n\
-  --step-timeout-secs N          Per-step timeout (default: 300)\n\
-  --max-mixed-step-tokens N      Piggyback mixed-step cap (default: 3072 on deepseek_v41, 0=off)\n\
-  --spec-mixed-prefill           Allow piggybacking prefill onto speculative verify steps\n\
-  --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
-  --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
-  --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
-  --ep-placement-scope MODE      EP expert placement scope: group | node (default: group)\n\
-  --ep-active-extra-replicas N   Active redundant expert slots per rank in node scope (default: 0)\n\
-  --shared-l2-backend BACKEND    Cross-node Shared L2 KV backend: nebula_kv | file_mock | mooncake\n\
-  --shared-l2-master ADDR        Nebula KV URL (http://host:port), Mooncake host:port, or file_mock dir\n\
-  --shared-l2-metadata-server URL Mooncake HTTP/etcd metadata server URL\n\
-  --shared-l2-protocol PROTO     Shared L2 transport protocol: rdma | tcp | http | https (default: rdma)\n\
-  --shared-l2-rdma-devices CSV   Optional comma-separated RDMA devices (default: auto-discover)\n\
-  --shared-l2-local-hostname IP  Optional local advertise IP/hostname for Shared L2\n\
-  --shared-l2-segment-mb MB      Per-node Shared L2 segment contribution in MiB (default: 4096)\n\
-  --shared-l2-min-pull-tokens N  Min uncached tokens before Shared L2 pull probe (default: 512)\n\
-  --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
-  --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
-  --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
-  --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
-  --prompt-lookup-max N          Maximum ngram suffix window (default: 5)\n\
-  --prompt-lookup-min N          Minimum ngram suffix window (default: 2)\n";
+pub const SERVE_USAGE: &str = concat!(
+    "zstep serve — persistent OpenAI-compatible HTTP/SSE engine\n",
+    "Usage: zstep serve --model-dir <PATH> [OPTIONS]\n",
+    "  --model-dir PATH               Model weights & tokenizer.json directory (required)\n",
+    "  --served-model-name ID         Model ID exposed on /v1/models (default: directory basename)\n",
+    "  --host IP                      Bind address (default: 127.0.0.1)\n",
+    "  --port PORT                    Bind port (default: 43537)\n",
+    "  --api-key TOKEN                Optional Bearer token for /v1/*, /admin/* & /metrics (or ZSTEP_API_KEY)\n",
+    "  --admin-port PORT              Optional loopback-only port (127.0.0.1:PORT) serving /admin/* & /metrics instead of the main listener\n",
+    "  --enable-hot-reload            Enable POST /admin/hot-reload weight-resident worker code reload (default: disabled; or ZSTEP_ENABLE_HOT_RELOAD)\n",
+    "  --no-enable-hot-reload         Disable hot reload even when ZSTEP_ENABLE_HOT_RELOAD is set\n",
+    "  --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n",
+    "  --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or ZSTEP_ALLOW_REMOTE_METRICS=0)\n",
+    "  --world-size N                 GPU TP workers, 1..=16 (default: 8)\n",
+    "  --attention-dp-width N         Attention DP group width 1|2|4; must divide --world-size (default: 1; auto DP2 for deepseek_v41 on Ascend when ZSTEP_ASCEND_DP_ATTN=1)\n",
+    "  --gpu-memory-utilization F     KV page calibration factor in (0.0, 1.0]; ignored when --num-kv-pages is set (default: 0.95)\n",
+    "  --max-model-len N              Max total prompt + output tokens (default: 32768)\n",
+    "  --max-seqs N                   Max concurrent sequences, 1..=512 (default: 128)\n",
+    "  --max-step-tokens N            Max tokens per step; >= max-seqs and >= max-seqs*(K+1) with speculation (default: max(4096, --max-prefill-chunk) * --attention-dp-width)\n",
+    "  --max-prefill-chunk N          Max prefill chunk tokens (default: 2048)\n",
+    "  --page-block-tokens N          Physical KV page size (default: 128 on deepseek_v41 and hy_v4_flash, 16 otherwise)\n",
+    "  --num-kv-pages N               Explicit physical KV pages per GPU (overrides calibration)\n",
+    "  --kv-cache-dtype DTYPE         KV dtype auto|fp8|bf16; deepseek_v41 takes auto|fp8 and BF16 runners take auto|bf16 (default: auto)\n",
+    "  --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 | hy_v4_flash (default: auto)\n",
+    "  --enable-prefix-caching        Enable Automatic Prefix Caching (APC); defaults on but stays off on hy_v4_flash, Qwen4+Ascend and non-Qwen4 DCU, where enabling it is an error\n",
+    "  --no-enable-prefix-caching     Disable Automatic Prefix Caching (APC)\n",
+    "  --apc-gdn-node-tokens N        GDN hybrid APC node granularity: 64..8192 pow2 (default: 128 at max_model_len<=32768, doubling per 2x max_model_len up to 8192)\n",
+    "  --apc-eviction-policy MODE     APC leaf eviction policy: lru | recency-soft-pin | legacy-soft-pin (default: lru; recency-soft-pin when --kv-soft-pin-max-depth-tokens is set)\n",
+    "  --kv-soft-pin-max-depth-tokens N\n",
+    "                                 Depth below which APC roots stay soft-pinned (default: 65536)\n",
+    "  --kv-events-endpoint ADDR      Optional ZeroMQ PUB endpoint for BlockStored/BlockRemoved events\n",
+    "  --kv-events-topic TOPIC        ZeroMQ topic (default: <served-model-name>/0)\n",
+    "  --dram-kv-blocks N             Host DRAM KV blocks per GPU (default: 0 = disabled; requires APC; enables Exclusive DRAM + sm_h2d)\n",
+    "  --kv-loading-area-ratio F      HBM fraction reserved for DRAM->HBM reloads in (0.0, 0.5] (default: 0.10)\n",
+    "  --max-waiting-requests N       Bounded HTTP waiting queue depth (default: 1024)\n",
+    "  --prefill-policy MODE          Waiting prefill policy: srpt | fifo (default: srpt; fifo pins the starvation cap to 0 and turns dynamic budget off)\n",
+    "  --prefill-starvation-cap-ms N  Max wait (ms) before long prompt preempts SRPT (default: 60000, 0=off)\n",
+    "  --max-consecutive-prefills N   Max standalone prefill steps before decode (default: 1, 0=prefill-first)\n",
+    "  --dynamic-prefill-budget       Scale mixed-step budget from --max-mixed-step-tokens to --max-step-tokens (default: on with srpt, off with fifo)\n",
+    "  --no-dynamic-prefill-budget    Keep mixed-step prefill budget fixed at --max-mixed-step-tokens\n",
+    "  --prefill-chunk-share F        Fraction of a chunked long prompt kept per pass while sharing with waiting short prompts, in [0,1] (default: 0.5)\n",
+    "  --prefill-chunk-share-allowance F\n",
+    "                                 Max cumulative fraction of its own uncached tokens a chunked prompt may cede, in [0,1] (default: 0.10)\n",
+    "  --drain-timeout-secs N         SIGTERM drain grace period in seconds (default: 30)\n",
+    "  --python PATH                  Python executable for GPU workers\n",
+    "  --worker-root PATH             Python zstep_worker package root\n",
+    "  --ready-timeout-secs N         Worker initialization timeout (default: 1800)\n",
+    "  --step-timeout-secs N          Per-step timeout (default: 300)\n",
+    "  --max-mixed-step-tokens N      Piggyback mixed-step cap (default: 3072 * --attention-dp-width on deepseek_v41, 0=off)\n",
+    "  --spec-mixed-prefill           Allow piggybacking prefill onto speculative verify steps\n",
+    "  --max-prefill-coalesce-wait-ms N\n",
+    "                                 Max wait (ms) to coalesce prefills while decodes run (default: 25, 0=off)\n",
+    "  --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n",
+    "  --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n",
+    "  --ep-placement-scope MODE      EP expert placement scope: group | node (default: group; or ZSTEP_EP_PLACEMENT_SCOPE)\n",
+    "  --ep-active-extra-replicas N   Active redundant expert slots per rank in node scope (default: 0)\n",
+    "  --disable-vision               Disable the multimodal vision tower and shrink its KV calibration reserve (default: vision on when the model has a vision tower; or ZSTEP_DISABLE_VISION)\n",
+    "  --no-disable-vision            Re-enable the vision tower even when ZSTEP_DISABLE_VISION is set\n",
+    "  --shared-l2-backend BACKEND    Cross-node Shared L2 KV backend: nebula_kv | file_mock | mooncake (default: off)\n",
+    "  --shared-l2-master ADDR        Nebula KV URL (http://host:port), Mooncake host:port, or file_mock dir; required with a backend\n",
+    "  --shared-l2-metadata-server URL\n",
+    "                                 Mooncake HTTP/etcd metadata server URL; required for mooncake\n",
+    "  --shared-l2-protocol PROTO     Shared L2 transport protocol: rdma | tcp | http | https (default: rdma)\n",
+    "  --shared-l2-rdma-devices CSV   Optional comma-separated RDMA devices (default: auto-discover)\n",
+    "  --shared-l2-local-hostname IP  Optional local advertise IP/hostname for Shared L2\n",
+    "  --shared-l2-segment-mb MB      Per-node Shared L2 segment contribution in MiB (default: 4096)\n",
+    "  --shared-l2-min-pull-tokens N  Min uncached tokens before Shared L2 pull probe (default: 512)\n",
+    "  --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none; dspark needs deepseek_v41, dfly2 needs hy_v4_flash, mtp needs Qwen3.5/Qwen4)\n",
+    "  --num-speculative-tokens K     Draft tokens per verify step, 1..=7 (default: 5 for dspark/dfly2, 3 for ngram, 1 for mtp, 3 for Qwen4 mtp)\n",
+    "  --max-spec-batch-size N        Cap active batch for speculative verify rows, 0=uncapped (default: 0; 12 for deepseek_v41 dspark, 2 for TP8 Qwen4 NVFP4 mtp-3)\n",
+    "  --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off; requires --speculative-method)\n",
+    "  --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold, <= --num-speculative-tokens (default: 0 = off)\n",
+    "  --prompt-lookup-max N          Maximum ngram suffix window (default: 5; requires --speculative-method ngram)\n",
+    "  --prompt-lookup-min N          Minimum ngram suffix window (default: 2; requires --speculative-method ngram)\n",
+);
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -170,79 +183,83 @@ fn default_worker_root() -> PathBuf {
     PathBuf::from("./worker")
 }
 
+/// Every `serve` flag that takes a value; `SERVE_USAGE` must document each one.
+pub(crate) const VALUE_FLAGS: &[&str] = &[
+    "--model-dir",
+    "--served-model-name",
+    "--host",
+    "--port",
+    "--api-key",
+    "--admin-port",
+    "--world-size",
+    "--attention-dp-width",
+    "--gpu-memory-utilization",
+    "--max-model-len",
+    "--max-seqs",
+    "--max-step-tokens",
+    "--max-prefill-chunk",
+    "--page-block-tokens",
+    "--apc-gdn-node-tokens",
+    "--apc-eviction-policy",
+    "--kv-events-endpoint",
+    "--kv-events-topic",
+    "--num-kv-pages",
+    "--kv-cache-dtype",
+    "--tokenizer-mode",
+    "--max-waiting-requests",
+    "--drain-timeout-secs",
+    "--python",
+    "--worker-root",
+    "--ready-timeout-secs",
+    "--step-timeout-secs",
+    "--max-mixed-step-tokens",
+    "--max-prefill-coalesce-wait-ms",
+    "--prefill-policy",
+    "--prefill-starvation-cap-ms",
+    "--max-consecutive-prefills",
+    "--prefill-chunk-share",
+    "--prefill-chunk-share-allowance",
+    "--dram-kv-blocks",
+    "--kv-loading-area-ratio",
+    "--kv-soft-pin-max-depth-tokens",
+    "--allreduce-blocks",
+    "--allreduce-threads",
+    "--ep-placement-scope",
+    "--ep-active-extra-replicas",
+    "--shared-l2-backend",
+    "--shared-l2-master",
+    "--shared-l2-metadata-server",
+    "--shared-l2-protocol",
+    "--shared-l2-rdma-devices",
+    "--shared-l2-local-hostname",
+    "--shared-l2-segment-mb",
+    "--shared-l2-min-pull-tokens",
+    "--speculative-method",
+    "--num-speculative-tokens",
+    "--max-spec-batch-size",
+    "--spec-high-batch-threshold",
+    "--spec-high-batch-tokens",
+    "--prompt-lookup-max",
+    "--prompt-lookup-min",
+];
+
+/// Every boolean `serve` flag, including the `--no-*` spellings; `SERVE_USAGE` must document each one.
+pub(crate) const BOOL_FLAGS: &[&str] = &[
+    "--enable-prefix-caching",
+    "--no-enable-prefix-caching",
+    "--allow-remote-metrics",
+    "--no-allow-remote-metrics",
+    "--dynamic-prefill-budget",
+    "--no-dynamic-prefill-budget",
+    "--spec-mixed-prefill",
+    "--disable-vision",
+    "--no-disable-vision",
+    "--enable-hot-reload",
+    "--no-enable-hot-reload",
+];
+
 /// Validate CLI flags, ensuring no flag is missing its value and no unknown option is ignored.
 pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>, String> {
-    const VALUE_FLAGS: &[&str] = &[
-        "--model-dir",
-        "--served-model-name",
-        "--host",
-        "--port",
-        "--api-key",
-        "--admin-port",
-        "--world-size",
-        "--attention-dp-width",
-        "--gpu-memory-utilization",
-        "--max-model-len",
-        "--max-seqs",
-        "--max-step-tokens",
-        "--max-prefill-chunk",
-        "--page-block-tokens",
-        "--apc-gdn-node-tokens",
-        "--apc-eviction-policy",
-        "--kv-events-endpoint",
-        "--kv-events-topic",
-        "--num-kv-pages",
-        "--kv-cache-dtype",
-        "--tokenizer-mode",
-        "--max-waiting-requests",
-        "--drain-timeout-secs",
-        "--python",
-        "--worker-root",
-        "--ready-timeout-secs",
-        "--step-timeout-secs",
-        "--max-mixed-step-tokens",
-        "--max-prefill-coalesce-wait-ms",
-        "--prefill-policy",
-        "--prefill-starvation-cap-ms",
-        "--max-consecutive-prefills",
-        "--prefill-chunk-share",
-        "--prefill-chunk-share-allowance",
-        "--dram-kv-blocks",
-        "--kv-loading-area-ratio",
-        "--kv-soft-pin-max-depth-tokens",
-        "--allreduce-blocks",
-        "--allreduce-threads",
-        "--ep-placement-scope",
-        "--ep-active-extra-replicas",
-        "--shared-l2-backend",
-        "--shared-l2-master",
-        "--shared-l2-metadata-server",
-        "--shared-l2-protocol",
-        "--shared-l2-rdma-devices",
-        "--shared-l2-local-hostname",
-        "--shared-l2-segment-mb",
-        "--shared-l2-min-pull-tokens",
-        "--speculative-method",
-        "--num-speculative-tokens",
-        "--max-spec-batch-size",
-        "--spec-high-batch-threshold",
-        "--spec-high-batch-tokens",
-        "--prompt-lookup-max",
-        "--prompt-lookup-min",
-    ];
-    const BOOL_FLAGS: &[&str] = &[
-        "--enable-prefix-caching",
-        "--no-enable-prefix-caching",
-        "--allow-remote-metrics",
-        "--no-allow-remote-metrics",
-        "--dynamic-prefill-budget",
-        "--no-dynamic-prefill-budget",
-        "--spec-mixed-prefill",
-        "--disable-vision",
-        "--no-disable-vision",
-        "--enable-hot-reload",
-        "--no-enable-hot-reload",
-    ];
     let mut values = BTreeMap::new();
     let mut index = 0;
     while index < argv.len() {
