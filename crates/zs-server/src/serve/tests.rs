@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
@@ -133,6 +134,32 @@ fn http(
 
 fn chat_body(content: &str, stream: bool, extra: &str) -> String {
     format!(r#"{{"messages":[{{"role":"user","content":"{content}"}}],"stream":{stream}{extra}}}"#)
+}
+
+#[test]
+fn serve_usage_documents_every_accepted_flag() {
+    let documented: BTreeSet<&str> = SERVE_USAGE
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|token| token.starts_with("--"))
+        .collect();
+    let accepted: BTreeSet<&str> = super::cli::VALUE_FLAGS
+        .iter()
+        .chain(super::cli::BOOL_FLAGS.iter())
+        .copied()
+        .collect();
+    assert_eq!(
+        documented, accepted,
+        "SERVE_USAGE and the accepted serve flags drifted apart"
+    );
+    let max_seqs = SERVE_USAGE
+        .lines()
+        .find(|line| line.trim_start().starts_with("--max-seqs "))
+        .expect("SERVE_USAGE documents --max-seqs");
+    assert!(
+        max_seqs.contains(&format!("1..={}", zs_wire::MAX_DECODE_GRAPH_SEQS)),
+        "--max-seqs help must track MAX_DECODE_GRAPH_SEQS: {max_seqs}"
+    );
 }
 
 #[test]
