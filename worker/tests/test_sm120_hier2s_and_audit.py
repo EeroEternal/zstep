@@ -401,3 +401,44 @@ def test_qwen4_spec_scratch_fail_closed_rollback_contract() -> None:
     ok_seq0 = VerifiedSequence(1, 0, (0, 1, 2, 3), [10, 11], [0, 0])
     Qwen4StepRunner._rollback_recurrent_states(ok_runner, [ok_seq0], padded_width=4)
     assert float(ok_runner.ssm_states[:, :, 1].mean().item()) == 7.0
+
+
+def test_large_hier2s_peer_reads_and_quarter_ownership() -> None:
+    for blocks in (4, 32):
+        for vecs in (40960, 40961, 131071, 131072, 131073, 962880, 1310720, 1310721):
+            boundaries = [vecs * i // blocks for i in range(blocks + 1)]
+            if vecs > 40960 and vecs >= 4096 * blocks:
+                boundaries[:-1] = [v // 128 * 128 for v in boundaries[:-1]]
+            assert boundaries[0] == 0 and boundaries[-1] == vecs
+            for b in range(blocks):
+                start, end = boundaries[b : b + 2]
+                assert end > start
+                cut = [start + (end - start) * i // 4 for i in range(5)]
+                if vecs >= 4096 * blocks and vecs > 40960 and b + 1 < blocks:
+                    assert all(v % 32 == 0 for v in cut)
+                for owner in range(4):
+                    lo, hi = cut[owner : owner + 2]
+                    assert start <= lo < hi <= end
+                    for peer in range(4):
+                        if peer != owner:
+                            assert hi <= cut[peer] or lo >= cut[peer + 1]
+
+
+def test_hier2s_pipeline_covers_each_quarter_and_drains_before_ticket_reuse() -> None:
+    for quarter in (*range(512, 10401, 7), 65536, 2**29 - 1):
+        parts = min(16, (quarter + 319) // 320)
+        stride = ((quarter + parts - 1) // parts + 31) * 32
+        assert stride % 32 == 0
+        assert parts + 2 < 32
+        progress = [0] * 4
+        for tick in range(parts + 3):
+            for stage in reversed(range(4)):
+                stripe = tick - stage
+                if 0 <= stripe < parts:
+                    start = stripe * stride
+                    end = min(start + stride, quarter)
+                    assert progress[stage] == min(start, quarter)
+                    if stage:
+                        assert end <= progress[stage - 1]
+                    progress[stage] = end
+        assert progress == [quarter] * 4
